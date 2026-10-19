@@ -1284,7 +1284,19 @@ pub fn create_chat_session(conn: &Connection, session_id: &str) -> Result<()> {
         "INSERT OR IGNORE INTO chat_sessions (id, title) VALUES (?1, 'New Session')",
         params![session_id],
     )?;
+    conn.execute(
+        "UPDATE chat_sessions SET updated_at = strftime('%s', 'now') WHERE id = ?1",
+        params![session_id],
+    )?;
     Ok(())
+}
+
+pub fn get_latest_chat_session_id(conn: &Connection) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM chat_sessions ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.next().transpose()
 }
 
 pub fn save_chat_message(

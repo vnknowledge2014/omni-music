@@ -2,8 +2,10 @@
 
 use crate::llm_client::{parse_json_from_response, LlmClient};
 
-/// AI track analysis: generates suggestion, vibe, and sentiment.
+/// AI track analysis: measures real audio BPM via DSP / tags and generates
+/// suggestion, vibe, and sentiment.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn analyze_track(
     app: tauri::AppHandle,
     title: String,
@@ -11,15 +13,36 @@ pub async fn analyze_track(
     model: String,
     api_key: String,
     api_base_url: String,
+    track_id: Option<String>,
+    file_path: Option<String>,
+    video_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
     let model = crate::app_settings::resolve_model(&app, &model);
     let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
 
+    let detected_bpm = crate::bpm::resolve_and_detect_bpm(
+        &app,
+        track_id.as_deref(),
+        file_path.as_deref(),
+        video_id.as_deref(),
+        &title,
+        &artist,
+    )
+    .await;
+
+    let bpm_instruction = match detected_bpm {
+        Some(bpm) => format!(
+            "Measured audio tempo from the signal is exactly {} BPM. For 'vibe', start with '{} BPM • ' followed by 2-3 mood/genre words (e.g. '{} BPM • Dreamy • Synth-Pop'). Do NOT change the BPM number.",
+            bpm, bpm, bpm
+        ),
+        None => "For 'vibe', provide 3-4 words describing the tempo and mood (like '115 BPM • Chilled • Lo-Fi').".to_string(),
+    };
+
     let prompt = format!(
-        "You are a music AI. Analyze the song '{}' by '{}'. Output ONLY a JSON object with exactly 3 keys: 'suggestion' (1 sentence playlist suggestion in Vietnamese like 'Bài hát này phù hợp cho playlist làm việc...'), 'vibe' (3-4 words describing BPM and vibe like '115 BPM • Chilled • Lo-Fi'), and 'sentiment' (1 sentence in Vietnamese analyzing the emotion of the song). Output nothing else but valid JSON.",
-        title, artist
+        "You are a music AI. Analyze the song '{}' by '{}'. {} Output ONLY a JSON object with exactly 3 keys: 'suggestion' (1 sentence playlist suggestion in Vietnamese like 'Bài hát này phù hợp cho playlist làm việc...'), 'vibe', and 'sentiment' (1 sentence in Vietnamese analyzing the emotion of the song). Output nothing else but valid JSON.",
+        title, artist, bpm_instruction
     );
 
     let response_text = client
@@ -27,7 +50,16 @@ pub async fn analyze_track(
         .await
         .map_err(|e| e.to_string())?;
 
-    parse_json_from_response(&response_text).map_err(|e| e.to_string())
+    let mut parsed = parse_json_from_response(&response_text).map_err(|e| e.to_string())?;
+    if let Some(bpm) = detected_bpm {
+        if let Some(obj) = parsed.as_object_mut() {
+            let current_vibe = obj.get("vibe").and_then(|v| v.as_str()).unwrap_or("");
+            let fixed_vibe = crate::bpm::enforce_bpm_in_vibe(current_vibe, bpm);
+            obj.insert("vibe".to_string(), serde_json::Value::String(fixed_vibe));
+            obj.insert("bpm".to_string(), serde_json::json!(bpm));
+        }
+    }
+    Ok(parsed)
 }
 
 /// AI EQ: Uses LLM with professional mastering engineer knowledge to suggest

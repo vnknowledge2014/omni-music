@@ -1,6 +1,6 @@
 <script lang="ts">
   import { deviceId } from '../deviceSync'
-  import { call } from '../backend'
+  import { call, subscribe } from '../backend'
   import { audioState } from '../audio.svelte.ts';
   import { Sparkles, Info, Activity, Wand2, RefreshCw, Send } from '@lucide/svelte';
   import { i18n } from '../i18n/index.svelte.ts';
@@ -136,9 +136,41 @@
     };
     window.addEventListener('omni-agent-system-response', handleSystemResponse);
 
+    // Mirror external A2A / CLI chat turns directly in the Agent UI Chat pane
+    const unlistenExternalTurn = subscribe<{
+      phase: 'start' | 'complete' | 'error';
+      session_id?: string;
+      prompt?: string;
+      response?: string;
+      error?: string;
+    }>('agent-external-chat-turn', (event) => {
+      const p = event.payload;
+      if (!p) return;
+      if (p.session_id && p.session_id !== sessionId) {
+        sessionId = p.session_id;
+        localStorage.setItem('omni_chat_session_id', p.session_id);
+      }
+      if (p.phase === 'start' && p.prompt) {
+        chatMessages = [...chatMessages, { role: 'user', content: p.prompt }];
+        isChatting = true;
+      } else if (p.phase === 'complete') {
+        if (p.response) {
+          chatMessages = [...chatMessages, { role: 'agent', content: p.response }];
+        }
+        isChatting = false;
+      } else if (p.phase === 'error') {
+        chatMessages = [
+          ...chatMessages,
+          { role: 'agent', content: 'Error: ' + (p.error || 'Unknown error') },
+        ];
+        isChatting = false;
+      }
+    });
+
     return () => {
       window.removeEventListener('omni-ai-command', handleVoiceCommand);
       window.removeEventListener('omni-agent-system-response', handleSystemResponse);
+      unlistenExternalTurn.then((fn) => fn());
     };
   });
 
@@ -256,15 +288,20 @@
   }
 
   async function loadAnalysis(title: string, artist: string) {
-    // Check localStorage cache first
+    // Check localStorage cache first — require `bpm` from the real DSP analyzer
+    // so legacy hallucinated entries (which lacked `bpm`) are refreshed automatically.
     const cached = localStorage.getItem(getCacheKey(currentTrackId));
     if (cached) {
       try {
-        aiData = JSON.parse(cached);
-        fromCache = true;
-        errorMsg = '';
-        isAnalyzing = false;
-        return;
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed.bpm === 'number') {
+          aiData = parsed;
+          fromCache = true;
+          errorMsg = '';
+          isAnalyzing = false;
+          return;
+        }
+        localStorage.removeItem(getCacheKey(currentTrackId));
       } catch (e) {
         localStorage.removeItem(getCacheKey(currentTrackId));
       }
@@ -289,6 +326,7 @@
     const model = /* resolved by the backend from shared settings */ '';
     const apiKey = /* API key lives in the OS keychain; Rust resolves it. */ '';
     const apiBaseUrl = /* resolved by the backend from shared settings */ '';
+    const track = audioState.currentTrack;
 
     try {
       const result = await call('analyze_track', { 
@@ -296,7 +334,10 @@
         artist,
         model,
         apiKey,
-        apiBaseUrl
+        apiBaseUrl,
+        trackId: track?.id,
+        filePath: track?.file_path,
+        videoId: track?.video_id,
       });
       aiData = result;
       // Save to localStorage cache

@@ -8,6 +8,7 @@ mod agent;
 pub mod app_settings;
 mod audio_engine;
 mod autoeq;
+pub mod bpm;
 mod commands;
 pub mod db;
 mod downloader;

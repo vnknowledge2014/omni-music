@@ -3392,6 +3392,9 @@ pub async fn agent_chat(
     // broadcast behaviour.
     device_id: Option<String>,
 ) -> Result<String, String> {
+    if prompt.trim().is_empty() {
+        return Err("Empty prompt: provide a non-empty 'prompt' or 'message' field.".to_string());
+    }
     // The WebView no longer holds the secret: an empty value means
     // "use the key stored in the OS keychain".
     let api_key = crate::secrets::resolve_api_key(&api_key);
@@ -3402,17 +3405,61 @@ pub async fn agent_chat(
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         use crate::db::{save_chat_message, get_chat_history, search_agent_memory};
 
+        // Detect external A2A / CLI invocations (which omit session_id or context_json)
+        let is_external = session_id.trim().is_empty()
+            || context_json.as_deref().unwrap_or("").trim().is_empty();
+
+        // Resolve session_id so external CLI / A2A callers share the active UI chat session.
+        let mut session_id = session_id.trim().to_string();
+        if session_id.is_empty() {
+            if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                if let Ok(conn) = db_state.conn.lock() {
+                    if let Ok(Some(latest)) = crate::db::get_latest_chat_session_id(&conn) {
+                        session_id = latest;
+                    }
+                }
+            }
+            if session_id.is_empty() {
+                session_id = "omni-a2a-default-session".to_string();
+            }
+        }
+
         // Build context
-    let mut context_str = AGENT_SYSTEM_PROMPT.to_string();
+        let mut context_str = AGENT_SYSTEM_PROMPT.to_string();
 
-    // The frontend sends accurate state in context_json (currentTrack, isPlaying, currentTime)
-    // No need to query AudioEngine directly since get_position() is not implemented.
+        // The frontend sends accurate state in context_json (currentTrack, isPlaying, currentTime).
+        // When called from an external A2A / CLI client (`context_json` absent), fall back to
+        // the live cross-device `PlaybackSyncState` snapshot so the agent still knows what is playing.
+        let mut resolved_ctx = context_json
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if resolved_ctx.is_none() {
+            if let Some(pb) = app.try_state::<crate::playback_sync::PlaybackSyncState>() {
+                if let Ok(guard) = pb.snapshot.lock() {
+                    if let Some(ref snap) = *guard {
+                        if let Some(ref tr) = snap.track {
+                            let fallback_ctx = serde_json::json!({
+                                "id": tr.get("id"),
+                                "title": tr.get("title"),
+                                "artist": tr.get("artist"),
+                                "album": tr.get("album"),
+                                "duration": tr.get("duration").cloned().unwrap_or_else(|| serde_json::json!(snap.duration_seconds)),
+                                "isPlaying": snap.is_playing,
+                                "currentTime": snap.position_seconds,
+                                "volume": snap.volume,
+                                "isShuffle": snap.shuffle,
+                                "repeatMode": snap.repeat_mode,
+                            });
+                            resolved_ctx = Some(fallback_ctx.to_string());
+                        }
+                    }
+                }
+            }
+        }
 
-    if let Some(json_str) = context_json {
-        if !json_str.trim().is_empty() {
+        if let Some(json_str) = resolved_ctx {
             context_str.push_str(&format!("\nApp Context (Current Track/State): {}", json_str));
         }
-    }
 
     if let Some(engine) = app.try_state::<crate::audio_engine::AudioEngine>() {
         let eq_gains = engine.get_eq_gains();
@@ -3462,6 +3509,19 @@ pub async fn agent_chat(
         }
     }
 
+    // Mirror external A2A user prompt immediately in the Agent UI Chat pane.
+    if is_external {
+        crate::emit_all(
+            &app,
+            "agent-external-chat-turn",
+            serde_json::json!({
+                "phase": "start",
+                "session_id": &session_id,
+                "prompt": &prompt,
+            }),
+        );
+    }
+
     let mut messages = vec![
         ChatMessage {
             role: "system".to_string(),
@@ -3506,19 +3566,54 @@ pub async fn agent_chat(
     }
 
     let requester = device_id.unwrap_or_default();
-    let ai_response = run_agent_loop(
+    let ai_response = match run_agent_loop(
         messages.clone(),
         &agent_model,
         &api_base_url,
         &api_key,
         &app,
         &requester,
-    )?;
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if is_external {
+                crate::emit_all(
+                    &app,
+                    "agent-external-chat-turn",
+                    serde_json::json!({
+                        "phase": "error",
+                        "session_id": &session_id,
+                        "prompt": &prompt,
+                        "error": &err,
+                    }),
+                );
+            }
+            return Err(err);
+        }
+    };
 
     // Save AI response
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
             let _ = save_chat_message(&conn, &session_id, "agent", &ai_response);
+        }
+    }
+
+    if is_external {
+        crate::emit_all(
+            &app,
+            "agent-external-chat-turn",
+            serde_json::json!({
+                "phase": "complete",
+                "session_id": &session_id,
+                "prompt": &prompt,
+                "response": &ai_response,
+            }),
+        );
+    }
+
+    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        if let Ok(conn) = db_state.conn.lock() {
 
             // Auto Summarization (Sliding Window Compression)
             if history_len >= 20 {

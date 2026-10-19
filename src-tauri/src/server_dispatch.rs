@@ -367,19 +367,29 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 .await?,
             )
         }
-        "agent_chat" => to_value(
-            crate::agent::agent_chat(
-                app.clone(),
-                s(&args, "sessionId", "session_id"),
-                s(&args, "prompt", "prompt"),
-                opt_s(&args, "contextJson", "context_json"),
-                s(&args, "agentModel", "agent_model"),
-                s(&args, "apiBaseUrl", "api_base_url"),
-                String::new(), // key resolved from the OS keychain
-                opt_s(&args, "deviceId", "device_id"),
+        "agent_chat" => {
+            let prompt = {
+                let p = s(&args, "prompt", "prompt");
+                if p.is_empty() {
+                    s(&args, "message", "message")
+                } else {
+                    p
+                }
+            };
+            to_value(
+                crate::agent::agent_chat(
+                    app.clone(),
+                    s(&args, "sessionId", "session_id"),
+                    prompt,
+                    opt_s(&args, "contextJson", "context_json"),
+                    s(&args, "agentModel", "agent_model"),
+                    s(&args, "apiBaseUrl", "api_base_url"),
+                    String::new(), // key resolved from the OS keychain
+                    opt_s(&args, "deviceId", "device_id"),
+                )
+                .await?,
             )
-            .await?,
-        ),
+        }
         "get_chat_session" => to_value(crate::agent::get_chat_session(
             app.clone(),
             s(&args, "sessionId", "session_id"),
@@ -401,6 +411,9 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 s(&args, "model", "model"),
                 String::new(),
                 s(&args, "apiBaseUrl", "api_base_url"),
+                opt_s(&args, "trackId", "track_id"),
+                opt_s(&args, "filePath", "file_path"),
+                opt_s(&args, "videoId", "video_id"),
             )
             .await?,
         ),
