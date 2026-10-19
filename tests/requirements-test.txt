@@ -1,0 +1,9 @@
+# Python dependencies for tests/e2e_pairing.py
+# User instruction: create a runnable end-to-end pairing test in this session.
+# Affected API: Omni Music HTTP + WebSocket pairing endpoints.
+# No runtime data schemas; this file lists pip packages only.
+
+aiohttp
+pycryptodome
+requests
+websockets

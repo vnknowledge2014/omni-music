@@ -1,0 +1,17 @@
+use rodio::{Decoder, Source};
+use std::fs::File;
+use std::io::BufReader;
+
+fn main() {
+    let path = "/Users/mike/Documents/omni_spotify/test_music.mp3";
+    let file = File::open(path).unwrap();
+    let reader = BufReader::new(file);
+    let mut decoder = Decoder::new(reader).unwrap();
+
+    println!("Total duration: {:?}", decoder.total_duration());
+
+    match decoder.try_seek(std::time::Duration::from_secs(10)) {
+        Ok(_) => println!("try_seek 10s: Ok"),
+        Err(e) => println!("try_seek 10s Error: {:?}", e),
+    }
+}

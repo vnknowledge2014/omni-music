@@ -1,0 +1,60 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+.vite
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Database
+library.db
+*.db-journal
+src-tauri/omni.db
+
+# Tauri user data & build artifacts
+src-tauri/Library/
+src-tauri/target/
+
+# Media artifacts
+*.webm
+
+# Security audit artifacts
+THREAT_MODEL.md
+VULN-FINDINGS.json
+VULN-FINDINGS.md
+TRIAGE.json
+TRIAGE.md
+PATCHES/
+PATCHES.json
+PATCHES.md
+
+# Scratch / debug files
+scratch.*
+test_db.rs
+
+# Local test & agent artifacts
+.venv*
+.ruff_cache/
+__pycache__/
+*.pyc
+test-results/
+.agents/
+.claude/

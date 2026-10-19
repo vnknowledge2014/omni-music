@@ -1,0 +1,82 @@
+/**
+ * Tests for the markdown render-surface defences.
+ * These guard against exfiltration via agent-authored <img> tags.
+ */
+import { describe, it, expect } from 'vitest'
+import { isAllowedImageHost, sanitizeImageUrl, ALLOWED_IMAGE_HOSTS } from '../lib/security'
+
+describe('isAllowedImageHost', () => {
+  it('accepts the artwork CDNs the app actually uses', () => {
+    expect(isAllowedImageHost('is1-ssl.mzstatic.com')).toBe(true)
+    expect(isAllowedImageHost('i.ytimg.com')).toBe(true)
+    expect(isAllowedImageHost('coverartarchive.org')).toBe(true)
+    expect(isAllowedImageHost('ia801504.us.archive.org')).toBe(true)
+    expect(isAllowedImageHost('picsum.photos')).toBe(true)
+  })
+
+  it('is case- and trailing-dot-insensitive', () => {
+    expect(isAllowedImageHost('I.YTIMG.COM')).toBe(true)
+    expect(isAllowedImageHost('i.ytimg.com.')).toBe(true)
+  })
+
+  it('rejects arbitrary hosts', () => {
+    expect(isAllowedImageHost('evil.example.com')).toBe(false)
+    expect(isAllowedImageHost('localhost')).toBe(false)
+    expect(isAllowedImageHost('')).toBe(false)
+  })
+
+  it('cannot be fooled by suffix look-alikes', () => {
+    // "notytimg.com" must not match the "ytimg.com" entry.
+    expect(isAllowedImageHost('notytimg.com')).toBe(false)
+    expect(isAllowedImageHost('evil-mzstatic.com')).toBe(false)
+    expect(isAllowedImageHost('ytimg.com.evil.net')).toBe(false)
+  })
+})
+
+describe('sanitizeImageUrl', () => {
+  it('keeps allowlisted https images', () => {
+    expect(sanitizeImageUrl('https://i.ytimg.com/vi/abc/hqdefault.jpg')).toBe(
+      'https://i.ytimg.com/vi/abc/hqdefault.jpg',
+    )
+  })
+
+  it('strips the query string that carries exfiltrated data', () => {
+    expect(sanitizeImageUrl('https://i.ytimg.com/vi/a.jpg?leak=SECRET&more=DATA')).toBe(
+      'https://i.ytimg.com/vi/a.jpg',
+    )
+    expect(sanitizeImageUrl('https://picsum.photos/500/500#SECRET')).toBe(
+      'https://picsum.photos/500/500',
+    )
+  })
+
+  it('drops images pointing at attacker-controlled hosts', () => {
+    expect(sanitizeImageUrl('https://evil.example.com/log?d=SECRET')).toBeNull()
+    expect(sanitizeImageUrl('https://attacker.io/pixel.gif')).toBeNull()
+  })
+
+  it('drops non-https schemes', () => {
+    expect(sanitizeImageUrl('http://i.ytimg.com/vi/a.jpg')).toBeNull()
+    expect(sanitizeImageUrl('javascript:alert(1)')).toBeNull()
+    expect(sanitizeImageUrl('file:///etc/passwd')).toBeNull()
+    // The local file protocol must not be reachable from agent markdown.
+    expect(sanitizeImageUrl('omni://localhost/etc/passwd')).toBeNull()
+  })
+
+  it('keeps inline data images (no network request)', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    expect(sanitizeImageUrl(png)).toBe(png)
+  })
+
+  it('drops malformed and empty input', () => {
+    expect(sanitizeImageUrl('')).toBeNull()
+    expect(sanitizeImageUrl('not a url')).toBeNull()
+  })
+
+  it('every allowlist entry is a bare registrable domain', () => {
+    for (const host of ALLOWED_IMAGE_HOSTS) {
+      expect(host.startsWith('*')).toBe(false)
+      expect(host.startsWith('.')).toBe(false)
+      expect(host).toContain('.')
+    }
+  })
+})

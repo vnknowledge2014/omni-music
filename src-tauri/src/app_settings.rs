@@ -1,0 +1,216 @@
+//! Shared, non-secret app settings that both hosts must agree on.
+//!
+//! The LLM model and API base URL used to live in the WebView's
+//! `localStorage`, which is per-browser. A browser client therefore never saw
+//! the model configured in the desktop app and silently fell back to the
+//! built-in default — producing `model 'llama3' not found` against an Ollama
+//! server that has no such model.
+//!
+//! Same reasoning as `secrets.rs`: configuration the backend acts on belongs to
+//! the backend. Clients may still override per call by sending a non-empty
+//! value; an empty one means "use what's configured".
+
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+pub const DEFAULT_MODEL: &str = "ollama/llama3";
+pub const DEFAULT_BASE_URL: &str = "http://localhost:11434";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentSettings {
+    pub agent_model: String,
+    pub api_base_url: String,
+    /// Serve the HTTP API on every interface instead of loopback only, so
+    /// other devices on the LAN can open the web UI.
+    ///
+    /// `serde(default)` keeps settings files written before this field existed
+    /// readable — without it they fail to parse and `load()` falls back to the
+    /// built-in defaults, silently discarding the configured model and base URL.
+    #[serde(default)]
+    pub lan_access: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            agent_model: DEFAULT_MODEL.to_string(),
+            api_base_url: DEFAULT_BASE_URL.to_string(),
+            // Off by default: this API can spawn yt-dlp and mutate the
+            // library, so reaching beyond loopback is the user's decision.
+            lan_access: false,
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<Option<AgentSettings>> {
+    static CACHE: OnceLock<Mutex<Option<AgentSettings>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("settings.json"))
+}
+
+/// Read the stored settings, falling back to defaults.
+pub fn load(app: &AppHandle) -> AgentSettings {
+    if let Ok(guard) = cache().lock() {
+        if let Some(s) = guard.as_ref() {
+            return s.clone();
+        }
+    }
+    let loaded = settings_path(app)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<AgentSettings>(&raw).ok())
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(loaded.clone());
+    }
+    loaded
+}
+
+/// An explicitly supplied value wins; otherwise use the stored configuration.
+pub fn resolve_model(app: &AppHandle, supplied: &str) -> String {
+    if !supplied.trim().is_empty() {
+        return supplied.to_string();
+    }
+    let m = load(app).agent_model;
+    if m.trim().is_empty() {
+        DEFAULT_MODEL.to_string()
+    } else {
+        m
+    }
+}
+
+pub fn resolve_base_url(app: &AppHandle, supplied: &str) -> String {
+    if !supplied.trim().is_empty() {
+        return supplied.to_string();
+    }
+    let u = load(app).api_base_url;
+    if u.trim().is_empty() {
+        DEFAULT_BASE_URL.to_string()
+    } else {
+        u
+    }
+}
+
+/// `Option` variant for commands whose parameter is optional.
+pub fn resolve_base_url_opt(app: &AppHandle, supplied: Option<String>) -> String {
+    resolve_base_url(app, supplied.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+pub fn get_agent_settings(app: AppHandle) -> AgentSettings {
+    load(&app)
+}
+
+/// Whether the HTTP API should listen beyond loopback.
+///
+/// `OMNI_LAN=1` forces it on without touching the settings file — the escape
+/// hatch for a headless/CI run where no one can click the toggle.
+pub fn lan_access(app: &AppHandle) -> bool {
+    if std::env::var("OMNI_LAN").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    load(app).lan_access
+}
+
+/// Persist the LAN toggle.
+///
+/// Deliberately NOT part of `set_agent_settings`: that command is reachable
+/// over HTTP, which would let any token-bearing browser widen the server's
+/// own exposure. This one is only callable from the desktop WebView.
+#[tauri::command]
+pub fn set_lan_access(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mut current = load(&app);
+    current.lan_access = enabled;
+
+    let path = settings_path(&app)?;
+    let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(current);
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn set_agent_settings(
+    app: AppHandle,
+    agent_model: Option<String>,
+    api_base_url: Option<String>,
+) -> Result<AgentSettings, String> {
+    let mut current = load(&app);
+    if let Some(m) = agent_model {
+        if !m.trim().is_empty() {
+            current.agent_model = m.trim().to_string();
+        }
+    }
+    if let Some(u) = api_base_url {
+        if !u.trim().is_empty() {
+            current.api_base_url = u.trim().trim_end_matches('/').to_string();
+        }
+    }
+
+    let path = settings_path(&app)?;
+    let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(current.clone());
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_defaults_are_sane() {
+        let d = AgentSettings::default();
+        assert_eq!(d.agent_model, DEFAULT_MODEL);
+        assert_eq!(d.api_base_url, DEFAULT_BASE_URL);
+        assert!(!d.lan_access, "LAN access must be opt-in");
+    }
+
+    #[test]
+    fn test_settings_roundtrip_json() {
+        let s = AgentSettings {
+            agent_model: "openai/gpt-4o".into(),
+            api_base_url: "http://127.0.0.1:20128/v1".into(),
+            lan_access: true,
+        };
+        let back: AgentSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.agent_model, "openai/gpt-4o");
+        assert_eq!(back.api_base_url, "http://127.0.0.1:20128/v1");
+        assert!(back.lan_access);
+    }
+
+    /// Settings files written before `lan_access` existed must still parse.
+    /// Without `#[serde(default)]` they do not, and the fallback to defaults
+    /// silently discards the user's configured model and base URL.
+    #[test]
+    fn test_settings_without_lan_field_still_parse() {
+        let parsed: AgentSettings = serde_json::from_str(
+            r#"{"agent_model":"ollama/gemma","api_base_url":"https://example.invalid"}"#,
+        )
+        .expect("pre-existing settings file must remain readable");
+        assert_eq!(parsed.agent_model, "ollama/gemma");
+        assert_eq!(parsed.api_base_url, "https://example.invalid");
+        assert!(!parsed.lan_access);
+    }
+
+    #[test]
+    fn test_malformed_settings_file_falls_back_to_defaults() {
+        // A corrupt file must not brick the agent.
+        let parsed = serde_json::from_str::<AgentSettings>("{ not json ");
+        assert!(parsed.is_err());
+        let fallback = parsed.unwrap_or_default();
+        assert_eq!(fallback.agent_model, DEFAULT_MODEL);
+    }
+}

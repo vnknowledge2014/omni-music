@@ -1,0 +1,59 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Omni Music",
+  "version": "0.1.0",
+  "identifier": "com.omnimusic.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Omni Music",
+        "width": 1000,
+        "height": 700,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https://*.mzstatic.com https://*.shazam.com https://i.ytimg.com https://*.ytimg.com https://*.ggpht.com https://coverartarchive.org https://*.archive.org https://loremflickr.com https://picsum.photos https://*.picsum.photos asset: http://asset.localhost omni: http://omni.localhost; media-src 'self' blob: https://*.mzstatic.com https://*.shazam.com https://i.ytimg.com https://*.ytimg.com https://*.ggpht.com https://coverartarchive.org https://*.archive.org https://loremflickr.com https://picsum.photos https://*.picsum.photos asset: http://asset.localhost omni: http://omni.localhost; connect-src 'self' ipc: http://ipc.localhost tauri: asset: http://asset.localhost omni: http://omni.localhost ws://localhost:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "android": {
+      "debugApplicationIdSuffix": ".debug"
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    },
+    "resources": [
+      "scripts"
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "schemes": [
+        "omnimusic"
+      ]
+    }
+  }
+}

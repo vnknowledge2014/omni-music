@@ -1,0 +1,85 @@
+[package]
+name = "omni_music"
+version = "0.1.0"
+description = "A Tauri App"
+authors = ["you"]
+license = ""
+default-run = "omni_music"
+repository = ""
+edition = "2021"
+# Auto-discovery would also compile src/bin/test_seek.rs and Tauri copies every
+# built binary into Contents/MacOS — shipping a dev tool inside the .app.
+autobins = false
+
+[[bin]]
+name = "omni_music"
+path = "src/main.rs"
+rust-version = "1.77.2"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+base32 = "0.5"
+rand = "0.8"
+base64 = "0.22"
+log = "0.4"
+urlencoding = "2.1"
+# `stream` backs /api/stream: a track is tens of megabytes, so the proxy
+# forwards chunks as they arrive instead of buffering a whole file in memory.
+reqwest = { version = "0.12", features = ["json", "blocking", "stream"] }
+tauri = { version = "2.11.3", features = ["protocol-asset"] }
+tauri-plugin-log = "2"
+tauri-plugin-dialog = "2.7.1"
+tauri-plugin-fs = "2.5.1"
+lofty = "0.22.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2"
+rayon = "1.10"
+notify = "7.0"
+crossbeam-channel = "0.5"
+tempfile = "3.27.0"
+rodio = { version = "0.20", features = ["symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-mp3"] }
+souvlaki = "0.8.3"
+cpal = "0.15"
+rustfft = "6.2"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+songrec-lib = "0.5.3"
+tauri-plugin-deep-link = "2.4.9"
+tokio = { version = "1.53.0", features = ["full"] }
+regex = "1.13.1"
+obscura = { git = "https://github.com/h4ckf0r0day/obscura", version = "0.1.0" }
+rusty-chromaprint = "0.3.0"
+lazy_static = "1.5.0"
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "ws"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.26"
+
+[dev-dependencies]
+# Already in the tree via axum; declared here so tests can assert that a query
+# struct parses the names the JS client actually sends — a mismatch there is
+# rejected before any handler runs, so no handler test would catch it.
+serde_urlencoded = "0.7"
+
+[patch."https://github.com/h4ckf0r0day/obscura"]
+obscura = { path = "crates/obscura/crates/obscura" }
+obscura-browser = { path = "crates/obscura/crates/obscura-browser" }
+obscura-dom = { path = "crates/obscura/crates/obscura-dom" }
+obscura-js = { path = "crates/obscura/crates/obscura-js" }
+obscura-net = { path = "crates/obscura/crates/obscura-net" }
+
