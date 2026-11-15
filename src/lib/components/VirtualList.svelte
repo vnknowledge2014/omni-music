@@ -69,7 +69,7 @@
 <div class="virtual-list" bind:this={viewport}>
   <div class="virtual-list-phantom" style:height="{totalHeight}px"></div>
   <div class="virtual-list-content" style:transform="translateY({offsetY}px)">
-    {#each visibleItems as item, i (item.id || i)}
+    {#each visibleItems as item, i (item.id ?? `idx-${startIndex + i}`)}
       {#if row}
         {@render row(item, startIndex + i)}
       {:else}

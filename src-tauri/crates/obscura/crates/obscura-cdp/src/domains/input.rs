@@ -203,13 +203,11 @@ pub async fn handle(
                         );
                         page.evaluate(&js);
                     }
-                    "char" => {
-                        if !text.is_empty() {
-                            let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
-                            page.evaluate(&insert_text_js(&escaped_text));
-                            // Pump event loop so Angular change detection picks up the input
-                            page.settle(50).await;
-                        }
+                    "char" if !text.is_empty() => {
+                        let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
+                        page.evaluate(&insert_text_js(&escaped_text));
+                        // Pump event loop so Angular change detection picks up the input
+                        page.settle(50).await;
                     }
                     _ => {}
                 }

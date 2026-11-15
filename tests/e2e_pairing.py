@@ -5,38 +5,24 @@ Run against the real desktop app:
 
     python3 tests/e2e_pairing.py
 
-Run in self-test mode (starts a local mock server):
+Run in self-test mode (starts a local mock server; never touches library.db):
 
-    python3 tests/e2e_pairing.py --self-test
-
-The self-test exercises the same HTTP + WebSocket flow that `omnimusic pair`
-uses, but without needing the desktop app to be open.
+    OMNI_DISABLE_KEYCHAIN=1 OMNI_PORT=38712 python3 tests/e2e_pairing.py --self-test
 
 Both modes:
   1. Create a pairing session via POST /api/pairing/start.
-  2. Look up the session id by short code.
-  3. Run the PAKE handshake over WebSocket.
-  4. Decrypt the bearer token with AES-GCM.
+  2. Verify removed legacy endpoint GET /api/pairing/session returns 404.
+  3. Run the zero-cleartext PAKE v2 mutual-auth handshake over WS /api/pairing/ws
+     (including hyphenated code normalization).
+  4. Verify server_proof and decrypt the bearer token with AES-256-GCM.
   5. Probe /api/command/get_tracks (should succeed with read token).
   6. Probe /api/command/toggle_favorite (should fail with 403 for read token).
-
-Affected API:
-  - GET /api/health
-  - POST /api/pairing/start  (JSON body: {permission_level, device_name?})
-  - GET /api/pairing/session?code=...
-  - GET /api/pairing/{session_id} (WebSocket PAKE)
-  - POST /api/command/get_tracks (read)
-  - POST /api/command/toggle_favorite (write, expected 403 for read token)
-
-User instruction: create a runnable end-to-end pairing test in this session.
-
-Requires: websockets, requests, pycryptodome, aiohttp (only for --self-test)
-    pip install websockets requests pycryptodome aiohttp
 """
 
 import argparse
 import asyncio
 import base64
+import glob
 import hashlib
 import hmac
 import json
@@ -48,9 +34,15 @@ import urllib.parse
 import uuid
 from typing import Any
 
+for _venv_site in glob.glob(
+    os.path.join(os.path.dirname(__file__), "..", ".venv-test", "lib", "python*", "site-packages")
+):
+    if _venv_site not in sys.path:
+        sys.path.insert(0, _venv_site)
+
+import aiohttp.web
 import requests
 import websockets
-import aiohttp.web
 from Crypto.Cipher import AES
 
 HOST = os.environ.get("OMNI_HOST", "127.0.0.1")
@@ -75,21 +67,24 @@ def hkdf_sha256(salt: bytes, ikm: bytes, info: bytes, length: int = 32) -> bytes
 
 
 def derive_session_key(
-    code: str, session_id: str, client_nonce: str, server_nonce: str
+    code: str, client_nonce: str, server_nonce: str
 ) -> bytes:
-    info = f"omnimusic-pair-v1|{session_id}|{client_nonce}|{server_nonce}".encode()
-    return hkdf_sha256(session_id.encode(), code.encode(), info)
+    salt = b"omnimusic-pair-v2"
+    ikm = code.strip().replace("-", "").upper().encode()
+    info = b"omnimusic-pair-v2|" + client_nonce.encode() + b"|" + server_nonce.encode()
+    return hkdf_sha256(salt, ikm, info, 32)
 
 
 def derive_token_wrap_key(session_key: bytes) -> bytes:
-    return hkdf_sha256(b"token-wrap", session_key, b"")
+    return hkdf_sha256(b"token-wrap", session_key, b"", 32)
 
 
-def client_proof(session_key: bytes, session_id: str) -> str:
-    mac = hmac.new(
-        session_key, b"client" + session_id.encode(), hashlib.sha256
-    ).digest()
-    return mac.hex()
+def client_proof(session_key: bytes) -> str:
+    return hmac.new(session_key, b"client", hashlib.sha256).hexdigest()
+
+
+def server_proof(session_key: bytes) -> str:
+    return hmac.new(session_key, b"server", hashlib.sha256).hexdigest()
 
 
 def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
@@ -106,20 +101,31 @@ def aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes) -> bytes:
 # ── Client handshake (used by both modes) ─────────────────────────────────
 
 
-async def ws_handshake(http_base: str, session_id: str, code: str) -> tuple[str, str, str]:
+async def ws_handshake(http_base: str, code: str) -> tuple[str, str, str]:
     host_port = http_base.replace("http://", "")
-    uri = f"ws://{host_port}/api/pairing/{session_id}"
+    uri = f"ws://{host_port}/api/pairing/ws"
     async with websockets.connect(uri) as ws:
         client_nonce = str(uuid.uuid4())
         await ws.send(json.dumps({"type": "hello", "client_nonce": client_nonce}))
         challenge = json.loads(await ws.recv())
         server_nonce = challenge["server_nonce"]
 
-        session_key = derive_session_key(code, session_id, client_nonce, server_nonce)
-        proof = client_proof(session_key, session_id)
+        session_key = derive_session_key(code, client_nonce, server_nonce)
+        proof = client_proof(session_key)
         await ws.send(json.dumps({"type": "proof", "client_proof": proof}))
 
         wrapped = json.loads(await ws.recv())
+        if wrapped.get("type") == "error":
+            raise RuntimeError(f"PAKE handshake error from server: {wrapped.get('message')}")
+
+        # Mutual authentication verification
+        expected_server_proof = server_proof(session_key)
+        received_server_proof = wrapped.get("server_proof", "")
+        if not hmac.compare_digest(expected_server_proof, received_server_proof):
+            raise ValueError(
+                f"Server proof mismatch! Expected {expected_server_proof}, got {received_server_proof}"
+            )
+
         wrap_key = derive_token_wrap_key(session_key)
         ct = base64.b64decode(wrapped["ciphertext"])
         nonce = base64.b64decode(wrapped["nonce"])
@@ -127,29 +133,63 @@ async def ws_handshake(http_base: str, session_id: str, code: str) -> tuple[str,
         return bearer, wrapped["device_id"], wrapped["permission_level"]
 
 
-# ── Real app mode ───────────────────────────────────────────────────────
+# ── Real app & self-test runner ───────────────────────────────────────────
 
 
 def find_legacy_token() -> str:
-    """Read the desktop app's server token from its data directory."""
-    candidates = [
+    """Read the desktop app's server token from env or its cross-platform data directory."""
+    env_tok = (os.environ.get("OMNI_SERVER_TOKEN") or os.environ.get("OMNI_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+
+    candidates = []
+    if os.environ.get("XDG_DATA_HOME"):
+        candidates.append(
+            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
+        )
+    candidates.extend([
         os.path.expanduser(
             "~/Library/Application Support/com.omnimusic.desktop/server_token"
         ),
-        os.path.expanduser("~/.local/share/omni-music/server_token"),
+        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
         os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ]
+    ])
     for path in candidates:
         if os.path.exists(path):
-            return open(path).read().strip()
+            with open(path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
     raise RuntimeError(
         "Could not find server_token. Open Omni Music once so it creates the token, "
-        "or set OMNI_TOKEN explicitly."
+        "or set OMNI_SERVER_TOKEN / OMNI_TOKEN explicitly."
     )
 
 
-def run_app_test(http_base: str) -> int:
-    token = os.environ.get("OMNI_TOKEN") or find_legacy_token()
+def find_live_db_path() -> str | None:
+    candidates = []
+    if os.environ.get("XDG_DATA_HOME"):
+        candidates.append(
+            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "library.db")
+        )
+    candidates.extend([
+        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/library.db"),
+        os.path.expanduser("~/.local/share/com.omnimusic.desktop/library.db"),
+        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/library.db"),
+    ])
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def run_app_test(
+    http_base: str,
+    *,
+    is_self_test: bool = False,
+    token_override: str | None = None,
+) -> int:
+    token = token_override or find_legacy_token()
     print(f"[1] Read legacy token: {token[:8]}...")
 
     device_id = None
@@ -173,14 +213,16 @@ def run_app_test(http_base: str) -> int:
             f"{http_base}/api/pairing/session?code={urllib.parse.quote(code)}",
             timeout=5,
         )
-        r.raise_for_status()
-        assert r.json()["session_id"] == session_id
-        print("[4] Session lookup by code OK")
+        assert r.status_code == 404, f"Removed endpoint /api/pairing/session must return 404, got {r.status_code}"
+        print("[4] Removed session lookup endpoint /api/pairing/session returns 404 OK")
 
+        # Pass hyphenated display format (XXXX-XXXX) to verify hyphen-stripping normalization
+        clean = code.strip().replace("-", "")
+        hyphenated_code = f"{clean[:4]}-{clean[4:]}" if len(clean) == 8 else code
         bearer, device_id, perm = asyncio.run(
-            ws_handshake(http_base, session_id, code)
+            ws_handshake(http_base, hyphenated_code)
         )
-        print(f"[5] PAKE handshake OK — device_id={device_id[:8]}..., perm={perm}")
+        print(f"[5] PAKE v2 handshake OK — device_id={device_id[:8]}..., perm={perm}")
         assert perm == "read"
 
         r = requests.post(
@@ -204,11 +246,13 @@ def run_app_test(http_base: str) -> int:
         assert r.status_code == 403
         assert "requires 'write' permission" in r.json()["error"]
 
-        print("\n✅ End-to-end pairing test passed (real app).")
+        mode_label = "self-test mock server" if is_self_test else "real app"
+        print(f"\n✅ End-to-end pairing test passed ({mode_label}).")
         return 0
     finally:
         if device_id:
             print(f"[cleanup] Revoking test device {device_id[:8]}...")
+            api_revoked = False
             try:
                 rev = requests.post(
                     f"{http_base}/api/command/revoke_paired_device_cmd",
@@ -217,37 +261,45 @@ def run_app_test(http_base: str) -> int:
                     timeout=5,
                 )
                 if rev.status_code == 200:
+                    api_revoked = True
                     print("[cleanup] Successfully revoked paired test device via API.")
                 else:
                     print(f"[cleanup] API revoke returned status {rev.status_code}: {rev.text}")
             except Exception as e:
                 print(f"[cleanup] API revocation request error: {e}")
 
-            db_path = os.path.expanduser(
-                "~/Library/Application Support/com.omnimusic.desktop/library.db"
-            )
-            if os.path.exists(db_path):
-                try:
-                    conn = sqlite3.connect(db_path)
+            # CRITICAL: Never touch live library.db during --self-test!
+            if not is_self_test:
+                db_path = find_live_db_path()
+                if db_path:
                     try:
-                        cursor = conn.cursor()
-                        cursor.execute(
-                            "DELETE FROM paired_devices WHERE name = 'e2e-test' OR id = ?",
-                            (device_id,),
-                        )
-                        conn.commit()
-                        cursor.execute(
-                            "SELECT count(*) FROM paired_devices WHERE name = 'e2e-test'"
-                        )
-                        count = cursor.fetchone()[0]
-                        if count == 0:
-                            print("[cleanup] Verified SQLite library.db has 0 'e2e-test' records.")
-                        else:
-                            print(f"[cleanup] Warning: {count} 'e2e-test' records remain in library.db")
-                    finally:
-                        conn.close()
-                except Exception as e:
-                    print(f"[cleanup] SQLite cleanup/verification error: {e}")
+                        if not api_revoked:
+                            conn = sqlite3.connect(db_path, timeout=5.0)
+                            try:
+                                cursor = conn.cursor()
+                                cursor.execute(
+                                    "DELETE FROM paired_devices WHERE name = 'e2e-test' OR id = ?",
+                                    (device_id,),
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                        conn_ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+                        try:
+                            cursor = conn_ro.cursor()
+                            cursor.execute(
+                                "SELECT count(*) FROM paired_devices WHERE name = 'e2e-test' OR id = ?",
+                                (device_id,),
+                            )
+                            count = cursor.fetchone()[0]
+                            if count == 0:
+                                print("[cleanup] Verified SQLite library.db has 0 'e2e-test' records.")
+                            else:
+                                print(f"[cleanup] Warning: {count} 'e2e-test' records remain in library.db")
+                        finally:
+                            conn_ro.close()
+                    except Exception as e:
+                        print(f"[cleanup] SQLite cleanup/verification error: {e}")
 
 
 # ── Self-test mock server (aiohttp) ──────────────────────────────────────
@@ -260,6 +312,7 @@ class MockPairingServer:
         self.port = port
         self.legacy_token = str(uuid.uuid4())
         self.sessions: dict[str, dict[str, Any]] = {}  # session_id -> {code, token, perm}
+        self.issued_tokens: dict[str, dict[str, Any]] = {}  # token -> {"perm": perm, "device_id": device_id}
 
     async def health(self, request):
         return aiohttp.web.json_response({"app": "omni-music-mock", "api": 1})
@@ -283,56 +336,68 @@ class MockPairingServer:
         )
 
     async def pairing_lookup(self, request: aiohttp.web.Request):
-        code = request.query.get("code", "")
-        for sid, data in self.sessions.items():
-            if data["code"].lower() == code.lower():
-                return aiohttp.web.json_response({"session_id": sid})
         return aiohttp.web.json_response(
-            {"error": "unknown or expired pairing code"}, status=404
+            {"error": "Endpoint removed in PAKE v2; connect to /api/pairing/ws directly"},
+            status=404,
         )
 
     async def pairing_ws(self, request: aiohttp.web.Request):
-        session_id = request.match_info["session_id"]
-        session = self.sessions.get(session_id)
-        if not session:
-            return aiohttp.web.Response(status=404)
-
         ws = aiohttp.web.WebSocketResponse()
         await ws.prepare(request)
 
         try:
             hello = json.loads((await ws.receive_str()).strip())
+            if set(hello.keys()) != {"type", "client_nonce"} or hello.get("type") != "hello":
+                await ws.send_str(json.dumps({"type": "error", "message": "invalid hello"}))
+                return ws
             client_nonce = hello["client_nonce"]
             server_nonce = str(uuid.uuid4())
-            await ws.send_str(json.dumps({"server_nonce": server_nonce}))
+            await ws.send_str(json.dumps({"type": "challenge", "server_nonce": server_nonce}))
 
             proof_msg = json.loads((await ws.receive_str()).strip())
+            if set(proof_msg.keys()) != {"type", "client_proof"} or proof_msg.get("type") != "proof":
+                await ws.send_str(json.dumps({"type": "error", "message": "invalid proof message"}))
+                return ws
             proof_hex = proof_msg["client_proof"]
 
-            session_key = derive_session_key(
-                session["code"], session_id, client_nonce, server_nonce
-            )
-            expected = client_proof(session_key, session_id)
-            if not hmac.compare_digest(expected, proof_hex):
+            matched_session = None
+            matched_key = None
+            device_id = str(uuid.uuid4())
+            for sid, sdata in list(self.sessions.items()):
+                s_key = derive_session_key(sdata["code"], client_nonce, server_nonce)
+                expected_proof = client_proof(s_key)
+                if hmac.compare_digest(expected_proof, proof_hex):
+                    matched_session = sdata
+                    matched_key = s_key
+                    self.issued_tokens[sdata["token"]] = {
+                        "perm": sdata["perm"],
+                        "device_id": device_id,
+                    }
+                    del self.sessions[sid]
+                    break
+
+            if matched_session is None:
                 await ws.send_str(json.dumps({"type": "error", "message": "bad proof"}))
                 return ws
 
-            wrap_key = derive_token_wrap_key(session_key)
+            wrap_key = derive_token_wrap_key(matched_key)
             nonce = secrets.token_bytes(12)
-            ct = aes_gcm_encrypt(wrap_key, nonce, session["token"].encode())
+            ct = aes_gcm_encrypt(wrap_key, nonce, matched_session["token"].encode())
+            s_proof = server_proof(matched_key)
             await ws.send_str(
                 json.dumps(
                     {
                         "type": "wrapped_token",
                         "ciphertext": base64.b64encode(ct).decode(),
                         "nonce": base64.b64encode(nonce).decode(),
-                        "device_id": str(uuid.uuid4()),
-                        "permission_level": session["perm"],
+                        "device_id": device_id,
+                        "permission_level": matched_session["perm"],
+                        "server_proof": s_proof,
                     }
                 )
             )
             # Give client a moment before closing.
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.2)
         finally:
             await ws.close()
         return ws
@@ -349,6 +414,8 @@ class MockPairingServer:
         # Legacy token => write
         if provided == self.legacy_token:
             perm = "write"
+        elif provided in self.issued_tokens:
+            perm = self.issued_tokens[provided]["perm"]
         else:
             for data in self.sessions.values():
                 if data["token"] == provided:
@@ -377,6 +444,14 @@ class MockPairingServer:
                     },
                     status=403,
                 )
+            try:
+                body = await request.json()
+                dev_id = body.get("id")
+                self.issued_tokens = {
+                    t: d for t, d in self.issued_tokens.items() if d.get("device_id") != dev_id
+                }
+            except Exception:
+                pass
             return aiohttp.web.json_response({"ok": True})
         return aiohttp.web.json_response({"error": "not implemented"}, status=400)
 
@@ -385,7 +460,7 @@ class MockPairingServer:
         app.router.add_get("/api/health", self.health)
         app.router.add_post("/api/pairing/start", self.pairing_start)
         app.router.add_get("/api/pairing/session", self.pairing_lookup)
-        app.router.add_get("/api/pairing/{session_id}", self.pairing_ws)
+        app.router.add_get("/api/pairing/ws", self.pairing_ws)
         app.router.add_post("/api/command/{cmd}", self.command)
         return app
 
@@ -400,10 +475,16 @@ def run_self_test() -> int:
         await site.start()
         print(f"[mock] listening on {HTTP_BASE}, legacy token: {server.legacy_token[:8]}...")
 
-        os.environ["OMNI_TOKEN"] = server.legacy_token
         loop = asyncio.get_running_loop()
         try:
-            return await loop.run_in_executor(None, run_app_test, HTTP_BASE)
+            return await loop.run_in_executor(
+                None,
+                lambda: run_app_test(
+                    HTTP_BASE,
+                    is_self_test=True,
+                    token_override=server.legacy_token,
+                ),
+            )
         finally:
             await runner.cleanup()
 
@@ -418,13 +499,13 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Start a local mock server and test against it",
+        help="Start a local mock server and test against it (never touches library.db)",
     )
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
-    return run_app_test(HTTP_BASE)
+    return run_app_test(HTTP_BASE, is_self_test=False)
 
 
 if __name__ == "__main__":

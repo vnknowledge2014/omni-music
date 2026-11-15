@@ -3,7 +3,7 @@
  * These guard against exfiltration via agent-authored <img> tags.
  */
 import { describe, it, expect } from 'vitest'
-import { isAllowedImageHost, sanitizeImageUrl, ALLOWED_IMAGE_HOSTS } from '../lib/security'
+import { isAllowedImageHost, sanitizeImageUrl, safeExternalHref, ALLOWED_IMAGE_HOSTS } from '../lib/security'
 
 describe('isAllowedImageHost', () => {
   it('accepts the artwork CDNs the app actually uses', () => {
@@ -78,5 +78,25 @@ describe('sanitizeImageUrl', () => {
       expect(host.startsWith('.')).toBe(false)
       expect(host).toContain('.')
     }
+  })
+})
+
+describe('safeExternalHref', () => {
+  it('allows https and http external URLs', () => {
+    expect(safeExternalHref('https://www.shazam.com/track/12345')).toBe(
+      'https://www.shazam.com/track/12345',
+    )
+    expect(safeExternalHref('http://example.com/song')).toBe('http://example.com/song')
+  })
+
+  it('blocks dangerous or non-web protocols and malformed input', () => {
+    expect(safeExternalHref('javascript:alert(1)')).toBeNull()
+    expect(safeExternalHref('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(safeExternalHref('file:///etc/passwd')).toBeNull()
+    expect(safeExternalHref('omni://localhost/etc/passwd')).toBeNull()
+    expect(safeExternalHref('')).toBeNull()
+    expect(safeExternalHref(null)).toBeNull()
+    expect(safeExternalHref(undefined)).toBeNull()
+    expect(safeExternalHref('not a valid url')).toBeNull()
   })
 })

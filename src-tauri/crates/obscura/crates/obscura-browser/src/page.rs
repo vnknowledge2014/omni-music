@@ -182,6 +182,7 @@ pub struct Page {
     pub history: Vec<String>,
     pub history_index: usize,
     pub network_events: Vec<NetworkEvent>,
+    pub console_messages: Vec<String>,
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
@@ -219,9 +220,10 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            Some(Arc::new(StealthHttpClient::with_proxy(
+            Some(Arc::new(StealthHttpClient::with_full_options(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
+                context.allow_private_network,
             )))
         } else {
             None
@@ -241,6 +243,7 @@ impl Page {
             history: Vec::new(),
             history_index: 0,
             network_events: Vec::new(),
+            console_messages: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
             network_event_counter: 0,
@@ -281,6 +284,8 @@ impl Page {
             .await
     }
     fn init_js(&mut self) {
+        // Drain any buffered console messages before dropping the prior realm.
+        self.sync_console_messages();
         // Drop any existing runtime so the JS realm starts clean on
         // every navigation. The old code reused the V8 isolate and
         // only re-bound `globalThis.document`, leaving window.onload,
@@ -296,9 +301,11 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
-        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(
+        let mut rt = ObscuraJsRuntime::with_full_options(
             &self.url_string(),
             self.context.proxy_url.clone(),
+            self.context.allow_private_network,
+            self.context.allow_file_access,
         );
         rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
@@ -501,8 +508,8 @@ impl Page {
 
         tracing::info!("Found {} regular + {} deferred + {} async scripts", scripts.len(), deferred.len(), async_scripts.len());
         let all_to_execute: Vec<ScriptInfo> = scripts.into_iter()
-            .chain(deferred.into_iter())
-            .chain(async_scripts.into_iter())
+            .chain(deferred)
+            .chain(async_scripts)
             .collect();
 
         let mut resolved: Vec<(usize, String)> = Vec::new();
@@ -605,13 +612,11 @@ impl Page {
         };
 
         let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response)> = std::collections::HashMap::new();
-        for result in fetch_results {
-            if let Some((idx, url, resp)) = result {
-                // Script bodies: only the HTTP Content-Type charset matters
-                // (no in-band meta-charset for JS).
-                let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
-                fetched.insert(idx, (url, code, resp));
-            }
+        for (idx, url, resp) in fetch_results.into_iter().flatten() {
+            // Script bodies: only the HTTP Content-Type charset matters
+            // (no in-band meta-charset for JS).
+            let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
+            fetched.insert(idx, (url, code, resp));
         }
 
         // Spec: readyState is "loading" while parser-discovered scripts execute.
@@ -708,6 +713,27 @@ impl Page {
                 } else {
                     src.clone()
                 };
+
+                if !subresource_allowed(self.url.as_ref(), &full_url) {
+                    tracing::warn!("blocking cross-scheme <script type=module src>: page={} src={}", self.url_string(), full_url);
+                    continue;
+                }
+
+                if let Ok(parsed) = Url::parse(&full_url) {
+                    if let Err(e) = obscura_net::client::validate_url(
+                        &parsed,
+                        self.context.allow_private_network,
+                        self.context.allow_file_access,
+                    ) {
+                        tracing::warn!("blocking SSRF/file in <script type=module src>: {} ({})", full_url, e);
+                        continue;
+                    }
+                }
+
+                if self.should_block_url(&full_url) {
+                    tracing::info!("Blocked module script by interception: {}", full_url);
+                    continue;
+                }
 
                 tracing::info!("Loading ES module: {}", full_url);
                 if let Some(js) = &mut self.js {
@@ -961,6 +987,13 @@ impl Page {
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
 
+        if url.scheme() == "file" && !self.context.allow_file_access {
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::NetworkError(
+                "Page.navigate to file:// is disabled. Enable allow_file_access in BrowserContext.".to_string(),
+            ));
+        }
+
         self.lifecycle = LifecycleState::Loading;
         self.url = Some(url.clone());
         self.network_events.clear();
@@ -1139,14 +1172,12 @@ impl Page {
             .collect()
             .await;
         let mut css_sources = Vec::new();
-        for result in css_results {
-            if let Some((url_str, resp)) = result {
-                // CSS bodies: honor the Content-Type charset; CSS @charset is
-                // out of scope for the current scrape-focused pipeline.
-                let css = obscura_net::decode_non_html(&resp.body, resp.content_type());
-                self.record_network_event_with_body(&url_str, "GET", "Stylesheet", resp.status, &resp.headers, &resp.body, false);
-                css_sources.push(css);
-            }
+        for (url_str, resp) in css_results.into_iter().flatten() {
+            // CSS bodies: honor the Content-Type charset; CSS @charset is
+            // out of scope for the current scrape-focused pipeline.
+            let css = obscura_net::decode_non_html(&resp.body, resp.content_type());
+            self.record_network_event_with_body(&url_str, "GET", "Stylesheet", resp.status, &resp.headers, &resp.body, false);
+            css_sources.push(css);
         }
 
         self.dom = Some(dom);
@@ -1313,6 +1344,30 @@ impl Page {
         }
     }
 
+    /// Move buffered console output from the live JS runtime into `self.console_messages`,
+    /// bounded to `MAX_CONSOLE_MESSAGES` (500) entries.
+    pub fn sync_console_messages(&mut self) {
+        let msgs = match self.js.as_ref() {
+            Some(js) => js.take_console_messages(),
+            None => return,
+        };
+        if msgs.is_empty() {
+            return;
+        }
+        self.console_messages.extend(msgs);
+        let max = obscura_js::ops::MAX_CONSOLE_MESSAGES;
+        if self.console_messages.len() > max {
+            let overflow = self.console_messages.len() - max;
+            self.console_messages.drain(0..overflow);
+        }
+    }
+
+    /// Sync and drain buffered console messages from this `Page`.
+    pub fn take_console_messages(&mut self) -> Vec<String> {
+        self.sync_console_messages();
+        std::mem::take(&mut self.console_messages)
+    }
+
     pub fn dom(&self) -> Option<&DomTree> {
         self.dom.as_ref()
     }
@@ -1473,6 +1528,7 @@ impl Page {
         self.record_network_event_inner(url, method, resource_type, status, response_headers, body_size);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_network_event_with_body(
         &mut self,
         url: &str,
@@ -1613,6 +1669,8 @@ impl Page {
     }
 
     pub fn suspend_js(&mut self) {
+        self.sync_console_messages();
+        self.sync_js_network_events();
         if let Some(js) = &self.js {
             if let Some(dom) = js.take_dom() {
                 self.dom = Some(dom);

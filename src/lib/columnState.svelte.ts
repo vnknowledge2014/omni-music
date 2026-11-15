@@ -1,10 +1,12 @@
+import { safeLocalGet, safeLocalSet } from './storage';
+
 export class ColumnState {
-  titleWidth = $state(Number(localStorage.getItem('col-title-width')) || 200);
-  albumWidth = $state(Number(localStorage.getItem('col-album-width')) || 120);
+  titleWidth = $state(Number(safeLocalGet('col-title-width')) || 200);
+  albumWidth = $state(Number(safeLocalGet('col-album-width')) || 120);
 
   save() {
-    localStorage.setItem('col-title-width', this.titleWidth.toString());
-    localStorage.setItem('col-album-width', this.albumWidth.toString());
+    safeLocalSet('col-title-width', this.titleWidth.toString());
+    safeLocalSet('col-album-width', this.albumWidth.toString());
   }
 }
 

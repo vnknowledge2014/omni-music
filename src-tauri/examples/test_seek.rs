@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io::BufReader;
 
 fn main() {
-    let path = "/Users/mike/Documents/omni_spotify/test_music.mp3";
-    let file = File::open(path).unwrap();
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "test_music.mp3".to_string());
+    let file = File::open(&path).unwrap();
     let reader = BufReader::new(file);
     let mut decoder = Decoder::new(reader).unwrap();
 

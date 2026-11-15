@@ -29,20 +29,31 @@ function ensureListeners() {
     'download_progress',
     (event) => {
       const p = event.payload;
-      phase = p.phase as DownloadPhase;
+      const nextPhase = p.phase as DownloadPhase;
+      // Starting a new download clears any stale error message or auto-clear timer
+      if (nextPhase === 'downloading' || nextPhase === 'converting' || nextPhase === 'processing') {
+        errorMessage = '';
+        if (_autoClearTimer) {
+          clearTimeout(_autoClearTimer);
+          _autoClearTimer = null;
+        }
+      }
+      phase = nextPhase;
       percent = Math.round(p.percent);
       if (p.title) title = p.title;
       if (p.error) errorMessage = p.error;
 
-      // Auto-clear after 5s when done
-      if (phase === 'done') {
+      // Auto-clear after 5s when done, or after 8s when error so the pill doesn't stick forever
+      if (phase === 'done' || phase === 'error') {
+        const clearDelay = phase === 'done' ? 5000 : 8000;
         if (_autoClearTimer) clearTimeout(_autoClearTimer);
         _autoClearTimer = setTimeout(() => {
           phase = 'idle';
           percent = 0;
           title = '';
           errorMessage = '';
-        }, 5000);
+          _autoClearTimer = null;
+        }, clearDelay);
       }
     },
   );

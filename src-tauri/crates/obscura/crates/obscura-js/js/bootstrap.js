@@ -389,8 +389,8 @@ const _consoleFn = (level, args) => {
 
 globalThis.console = {
   log: (...a) => _consoleFn("log", a), warn: (...a) => _consoleFn("warn", a),
-  error: (...a) => _consoleFn("error", a), info: (...a) => _consoleFn("log", a),
-  debug: () => {}, dir: () => {}, trace: () => {}, table: () => {}, group: () => {},
+  error: (...a) => _consoleFn("error", a), info: (...a) => _consoleFn("info", a),
+  debug: (...a) => _consoleFn("debug", a), dir: () => {}, trace: () => {}, table: () => {}, group: () => {},
   groupEnd: () => {}, groupCollapsed: () => {}, time: () => {}, timeEnd: () => {},
   timeLog: () => {}, count: () => {}, countReset: () => {}, clear: () => {},
   assert: (c, ...a) => { if (!c) _consoleFn("error", ["Assertion failed:", ...a]); },
@@ -5402,12 +5402,13 @@ var _commonFonts = [
 ];
 Object.defineProperty(Document.prototype, 'fonts', {
   get() {
+    if (this._fonts) return this._fonts;
     const _set = _commonFonts.map((name, i) => ({
       family: name, style: 'normal', weight: '400', stretch: 'normal',
       status: 'loaded', loaded: Promise.resolve(this),
       [Symbol.toStringTag]: 'FontFace',
     }));
-    _set.forEach = (fn) => { _set.forEach(fn); };
+    _set.forEach = function(fn, thisArg) { Array.prototype.forEach.call(this, fn, thisArg); };
     _set.has = (f) => typeof f === 'string'
       ? _commonFonts.some(n => n.toLowerCase() === f.toLowerCase())
       : _set.some(ff => ff.family === f?.family);
@@ -5424,6 +5425,7 @@ Object.defineProperty(Document.prototype, 'fonts', {
     _set.addEventListener = () => {};
     _set.removeEventListener = () => {};
     _set.dispatchEvent = () => true;
+    this._fonts = _set;
     return _set;
   },
   configurable: true,
@@ -8033,13 +8035,15 @@ if (typeof FontFace === 'undefined') {
     has() { return false; }
     [Symbol.iterator]() { return [][Symbol.iterator](); }
   };
-  Object.defineProperty(Document.prototype, 'fonts', {
-    get() {
-      if (!this._fonts) this._fonts = new FontFaceSet();
-      return this._fonts;
-    },
-    configurable: true
-  });
+  if (typeof Document !== 'undefined' && !Document.prototype.hasOwnProperty('fonts')) {
+    Object.defineProperty(Document.prototype, 'fonts', {
+      get() {
+        if (!this._fonts) this._fonts = new FontFaceSet();
+        return this._fonts;
+      },
+      configurable: true
+    });
+  }
 }
 
 if (typeof SharedWorker === 'undefined') {

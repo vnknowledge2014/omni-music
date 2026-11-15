@@ -1,6 +1,25 @@
 use crate::WatcherState;
 use std::process::Command;
 
+lazy_static::lazy_static! {
+    static ref AGENT_DOWNLOAD_SESSION_REGISTRY: std::sync::Mutex<std::collections::HashMap<String, String>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+}
+
+pub fn register_agent_download_session(url: &str, session_id: &str) {
+    if let Ok(mut reg) = AGENT_DOWNLOAD_SESSION_REGISTRY.lock() {
+        reg.insert(url.trim().to_string(), session_id.trim().to_string());
+    }
+}
+
+pub fn take_agent_download_session(url: &str) -> Option<String> {
+    if let Ok(mut reg) = AGENT_DOWNLOAD_SESSION_REGISTRY.lock() {
+        reg.remove(url.trim())
+    } else {
+        None
+    }
+}
+
 /// 4-tier metadata extraction:
 /// 1. iTunes Search API (fastest, mainstream, includes cover art)
 /// 2. MusicBrainz API (indie, V-Pop, world music)
@@ -772,7 +791,7 @@ pub fn search_youtube(
     let ytdlp_bin = find_command("yt-dlp")
         .ok_or_else(|| "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)".to_string())?;
 
-    let n = limit.unwrap_or(8).min(20);
+    let n = limit.unwrap_or(10).min(25);
     let search_query = format!("ytsearch{}:{}", n, query);
 
     let output = Command::new(&ytdlp_bin)
@@ -780,6 +799,8 @@ pub fn search_youtube(
         .arg("--flat-playlist")
         .arg("--dump-json")
         .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg("10")
         .output()
         .map_err(|e| format!("Failed to run yt-dlp search: {}", e))?;
 
@@ -958,8 +979,145 @@ pub fn fetch_youtube_mix(
     }
 
     let mut results = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
-    results.retain(|r| r.id != video_id);
+    results.retain(|r| r.id != video_id && crate::streamer::is_valid_video_id(&r.id));
     Ok(results)
+}
+
+/// Expand a YouTube playlist URL (or playlist ID such as `PL...` / `OLAK5uy_...`)
+/// into playable individual `YouTubeSearchResult` entries without downloading audio.
+pub fn fetch_youtube_playlist(
+    playlist_url_or_id: &str,
+    limit: Option<u32>,
+) -> Result<Vec<YouTubeSearchResult>, String> {
+    let trimmed = playlist_url_or_id.trim();
+    if trimmed.is_empty() {
+        return Err("Playlist URL hoặc ID không được để trống.".to_string());
+    }
+
+    let normalized_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        validate_media_url(trimmed)?
+    } else if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && (trimmed.starts_with("PL")
+            || trimmed.starts_with("OLAK5uy_")
+            || trimmed.starts_with("RD")
+            || trimmed.starts_with("UU")
+            || trimmed.starts_with("FL"))
+    {
+        format!("https://www.youtube.com/playlist?list={}", trimmed)
+    } else {
+        return Err(format!("Playlist URL/ID không hợp lệ: '{}'", trimmed));
+    };
+
+    let ytdlp_bin = find_command("yt-dlp").ok_or_else(|| {
+        "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)"
+            .to_string()
+    })?;
+
+    let n = limit.unwrap_or(10).clamp(1, 30);
+    let output = Command::new(&ytdlp_bin)
+        .arg(&normalized_url)
+        .arg("--flat-playlist")
+        .arg("--playlist-end")
+        .arg(n.to_string())
+        .arg("--dump-json")
+        .arg("--no-warnings")
+        .output()
+        .map_err(|e| format!("Failed to run yt-dlp playlist fetch: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp playlist fetch failed: {}", stderr.trim()));
+    }
+
+    let mut results = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
+    results.retain(|r| crate::streamer::is_valid_video_id(&r.id));
+    results.truncate(n as usize);
+    if let Some(first) = results.first() {
+        crate::streamer::prefetch_stream_url(&first.id);
+    }
+    Ok(results)
+}
+
+/// Search YouTube for a curated batch of individual playable songs matching a topic/playlist theme
+/// (e.g. `"Christmas Jazz"`), avoiding 3-to-12-hour ambience livestreams.
+pub fn search_youtube_playlist_tracks(
+    query: &str,
+    limit: Option<u32>,
+) -> Result<Vec<YouTubeSearchResult>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Từ khoá tìm kiếm không được để trống.".to_string());
+    }
+
+    // If caller passed a YouTube playlist URL or playlist ID directly, expand it!
+    if ((trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && trimmed.contains("list="))
+        || trimmed.starts_with("PL")
+        || trimmed.starts_with("OLAK5uy_")
+    {
+        return fetch_youtube_playlist(trimmed, limit);
+    }
+
+    let ytdlp_bin = find_command("yt-dlp").ok_or_else(|| {
+        "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)"
+            .to_string()
+    })?;
+
+    let target_len = limit.unwrap_or(8).clamp(1, 20) as usize;
+    let fetch_n = (target_len + 6).min(25);
+    // Use ytsearch with improved query - more reliable than YouTube filter URLs.
+    // The sp=EgIYAw%3D%3D YouTube internal filter was unstable (changed frequently by
+    // YouTube), causing zero results for AI Chat playlist requests.
+    let search_q = format!("ytsearch{}:{} songs", fetch_n, trimmed);
+
+    let mut collected: Vec<YouTubeSearchResult> = Vec::new();
+    if let Ok(output) = Command::new(&ytdlp_bin)
+        .arg(&search_q)
+        .arg("--flat-playlist")
+        .arg("--dump-json")
+        .arg("--no-warnings")
+        .arg("--match-filter")
+        .arg("duration > 90 & duration < 1200")
+        .output()
+    {
+        if output.status.success() {
+            let parsed = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
+            for item in parsed {
+                if crate::streamer::is_valid_video_id(&item.id)
+                    && item.url != "0:00"
+                    && !collected.iter().any(|x| x.id == item.id)
+                {
+                    collected.push(item);
+                    if collected.len() >= target_len {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to standard ytsearch if filtered search returned fewer tracks than needed
+    if collected.len() < target_len {
+        if let Ok(fallback) = search_youtube(format!("{} classic track audio", trimmed), Some(fetch_n as u32)) {
+            for item in fallback {
+                if crate::streamer::is_valid_video_id(&item.id)
+                    && !collected.iter().any(|x| x.id == item.id)
+                {
+                    collected.push(item);
+                    if collected.len() >= target_len {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(first) = collected.first() {
+        crate::streamer::prefetch_stream_url(&first.id);
+    }
+    Ok(collected)
 }
 
 /// Directories to search for a helper binary, per platform.
@@ -1109,6 +1267,7 @@ pub async fn download_youtube(
     std::fs::create_dir_all(&task_dir).map_err(|e| e.to_string())?;
 
     let (url, is_playlist) = (url, is_playlist);
+    let agent_session_id = take_agent_download_session(&url);
 
     // Map the UI's quality choice onto a yt-dlp `--audio-quality` value.
     let ytdlp_quality = match audio_quality.as_deref().unwrap_or("bestaudio") {
@@ -1342,6 +1501,8 @@ pub async fn download_youtube(
                         "successTracks": success_tracks,
                         "errors": errors,
                         "targetPlaylist": target_playlist,
+                        "agent_session_id": agent_session_id.clone(),
+                        "agentSessionId": agent_session_id.clone(),
                     }),
                 );
             }
@@ -1367,6 +1528,8 @@ pub async fn download_youtube(
                         "successTracks": success_tracks,
                         "errors": errors,
                         "targetPlaylist": target_playlist,
+                        "agent_session_id": agent_session_id.clone(),
+                        "agentSessionId": agent_session_id.clone(),
                     }),
                 );
             }
@@ -1385,6 +1548,8 @@ pub async fn download_youtube(
                         "successTracks": success_tracks,
                         "errors": errors,
                         "targetPlaylist": target_playlist,
+                        "agent_session_id": agent_session_id.clone(),
+                        "agentSessionId": agent_session_id.clone(),
                     }),
                 );
             }
@@ -1407,6 +1572,7 @@ pub fn fix_metadata(
     api_base_url: Option<String>,
     state: tauri::State<'_, WatcherState>,
     db_config: tauri::State<'_, crate::DbConfig>,
+    agent_session_id: Option<String>,
 ) -> Result<String, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
     let agent_model = crate::app_settings::resolve_model(&app, &agent_model);
@@ -1460,6 +1626,55 @@ pub fn fix_metadata(
         .as_millis();
     let id = format!("fix_{}", timestamp);
 
+    // Snapshot original physical tags before fix_metadata modifies or moves the file
+    {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::Accessor;
+        let (orig_title, orig_artist, orig_album, orig_genre, orig_year) = match lofty::probe::Probe::open(path).and_then(|p| p.read()) {
+            Ok(tf) => {
+                let tag = tf.primary_tag().or_else(|| tf.first_tag());
+                if let Some(t) = tag {
+                    (
+                        t.title().as_deref().map(String::from),
+                        t.artist().as_deref().map(String::from),
+                        t.album().as_deref().map(String::from),
+                        t.genre().as_deref().map(String::from),
+                        t.year(),
+                    )
+                } else {
+                    (Some(title.clone()), Some(artist.clone()), None, None, None)
+                }
+            }
+            Err(_) => (Some(title.clone()), Some(artist.clone()), None, None, None),
+        };
+
+        use tauri::Manager;
+        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+            if let Ok(conn) = db_state.conn.lock() {
+                let session_id = crate::db::get_latest_chat_session_id(&conn)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let _ = crate::db::push_undo_entry(
+                    &conn,
+                    &session_id,
+                    "update_metadata",
+                    &format!("Auto-fix metadata bài '{}'", orig_title.as_deref().unwrap_or(&title)),
+                    &serde_json::json!({
+                        "track_id": track_id,
+                        "file_path": file_path,
+                        "title": orig_title,
+                        "artist": orig_artist,
+                        "album": orig_album,
+                        "genre": orig_genre,
+                        "year": orig_year,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+
     let target_mp3 = raw_dir.join(format!("{}.mp3", id));
     std::fs::copy(path, &target_mp3).map_err(|e| e.to_string())?;
 
@@ -1469,7 +1684,7 @@ pub fn fix_metadata(
     let api_base = api_base_url;
 
     // Helper to emit progress
-    let emit_fix_progress = |app: &tauri::AppHandle,
+    let emit_fix_progress = move |app: &tauri::AppHandle,
                              track_id: &str,
                              step: &str,
                              message: &str,
@@ -1477,7 +1692,9 @@ pub fn fix_metadata(
         let mut payload = serde_json::json!({
             "trackId": track_id,
             "step": step,
-            "message": message
+            "message": message,
+            "agent_session_id": agent_session_id.clone(),
+            "agentSessionId": agent_session_id.clone(),
         });
         if let Some(m) = metadata {
             payload["metadata"] = m.clone();
@@ -1906,6 +2123,7 @@ fn rank(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_single_video(
     app: &tauri::AppHandle,
     task_dir: &std::path::Path,

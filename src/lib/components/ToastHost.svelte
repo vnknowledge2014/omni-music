@@ -1,6 +1,7 @@
 <script lang="ts">
   import { toasts } from '../toastState.svelte.ts'
   import { CircleCheck, CircleAlert, Info, X } from '@lucide/svelte'
+  import { i18n } from '../i18n/index.svelte.ts'
 </script>
 
 {#if toasts.items.length > 0}
@@ -13,7 +14,7 @@
           {:else}<Info size={16} />{/if}
         </span>
         <span class="toast-msg">{toast.message}</span>
-        <button class="toast-close" aria-label="Đóng" onclick={() => toasts.dismiss(toast.id)}>
+        <button type="button" class="toast-close" aria-label={i18n.t('common.close')} onclick={() => toasts.dismiss(toast.id)}>
           <X size={14} />
         </button>
       </div>
@@ -24,14 +25,22 @@
 <style>
   .toast-host {
     position: fixed;
-    bottom: 110px;
-    right: 24px;
-    z-index: 10000;
+    bottom: 118px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10500;
     display: flex;
     flex-direction: column;
+    align-items: center;
     gap: 8px;
-    max-width: min(420px, calc(100vw - 48px));
+    inline-size: max-content;
+    max-inline-size: min(440px, calc(100% - 32px));
     pointer-events: none;
+  }
+  @media (max-width: 720px) {
+    .toast-host {
+      bottom: 132px;
+    }
   }
   .toast {
     display: flex;
@@ -43,7 +52,7 @@
     border: 1px solid var(--glass-border);
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
     backdrop-filter: blur(12px);
-    color: var(--text-primary);
+    color: var(--text-main);
     font-size: 13px;
     line-height: 1.45;
     pointer-events: auto;
@@ -65,5 +74,5 @@
     padding: 0;
     line-height: 1;
   }
-  .toast-close:hover { color: var(--text-primary); }
+  .toast-close:hover { color: var(--text-main); }
 </style>

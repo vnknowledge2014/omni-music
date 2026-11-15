@@ -28,10 +28,14 @@ dist-ssr
 library.db
 *.db-journal
 src-tauri/omni.db
+*.db
+*.db-wal
+*.db-shm
 
 # Tauri user data & build artifacts
 src-tauri/Library/
 src-tauri/target/
+src-tauri/crates/obscura/target/
 
 # Media artifacts
 *.webm
@@ -56,5 +60,7 @@ test_db.rs
 __pycache__/
 *.pyc
 test-results/
+playwright-report/
 .agents/
+.agent/
 .claude/

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { call, isTauri } from '../backend'
+  import { authState } from '../authState.svelte.ts'
   import { onMount, onDestroy } from 'svelte';
   import { toasts } from '../toastState.svelte.ts';
   import { contextMenuState, closeContextMenu } from '../contextMenu.svelte.ts';
   import { audioState } from '../audio.svelte.ts';
-  import { ListPlus, PlaySquare, PlusCircle, RefreshCcw, HardDriveDownload } from '@lucide/svelte';
+  import { ListPlus, PlaySquare, RefreshCcw, HardDriveDownload } from '@lucide/svelte';
+  import { i18n } from '../i18n/index.svelte.ts';
 
   let menuElement: HTMLElement | null = $state(null);
 
@@ -50,7 +52,7 @@
   async function downloadStream() {
     const track = contextMenuState.track;
     closeContextMenu();
-    if (!track) return;
+    if (!track || !isTauri() || !authState.canWrite) return;
     try {
       await call('convert_stream_to_download', {
         trackId: track.id,
@@ -59,7 +61,7 @@
         apiBaseUrl: /* resolved by the backend from shared settings */ '',
       });
     } catch (e) {
-      toasts.error(`Không tải được bài này: ${e}`);
+      toasts.error(i18n.t('context_menu.download_failed', { error: String(e) }));
     }
   }
 
@@ -70,45 +72,76 @@
     closeContextMenu();
   }
 
-  // Calculate position to prevent overflowing off-screen
-  let posX = $derived(contextMenuState.x);
-  let posY = $derived(contextMenuState.y);
+  // Clamp coordinates against viewport edges so menus near bottom/right never clip off-screen
+  let menuWidth = $state(220);
+  let menuHeight = $state(160);
 
-  // We can refine position in an effect if we want to check window boundaries
+  $effect(() => {
+    if (contextMenuState.isOpen && menuElement) {
+      void contextMenuState.x;
+      void contextMenuState.y;
+      const rect = menuElement.getBoundingClientRect();
+      if (rect.width > 0) menuWidth = rect.width;
+      if (rect.height > 0) menuHeight = rect.height;
+    }
+  });
+
+  let posX = $derived.by(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const pad = 8;
+    return Math.max(pad, Math.min(contextMenuState.x, Math.max(pad, vw - menuWidth - pad)));
+  });
+
+  let posY = $derived.by(() => {
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const pad = 8;
+    return Math.max(pad, Math.min(contextMenuState.y, Math.max(pad, vh - menuHeight - pad)));
+  });
+
   let styleStr = $derived(`top: ${posY}px; left: ${posX}px;`);
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && contextMenuState.isOpen) {
+      closeContextMenu();
+    }
+  }}
+/>
+
 {#if contextMenuState.isOpen}
-  <div class="context-menu glass" bind:this={menuElement} style={styleStr}>
+  <div class="context-menu glass" role="menu" bind:this={menuElement} style={styleStr}>
     <ul>
-      <li>
-        <button onclick={playNext}>
-          <PlaySquare size={16} />
-          Play Next
-        </button>
-      </li>
-      <li>
-        <button onclick={addToQueue}>
-          <ListPlus size={16} />
-          Add to Queue
-        </button>
-      </li>
-      <!-- Downloading and metadata repair write to the library on this machine,
-           so both commands are desktop-only. Offering them in a browser gave a
-           raw "not exposed over HTTP" error on click. -->
-      {#if isTauri() && contextMenuState.track?.source_type === 'stream'}
-        <li class="divider"></li>
+      {#if authState.canPlayback || authState.isGuest}
         <li>
-          <button onclick={downloadStream}>
-            <HardDriveDownload size={16} />
-            Tải về máy (giữ vĩnh viễn)
+          <button type="button" onclick={playNext}>
+            <PlaySquare size={16} aria-hidden="true" />
+            {i18n.t('context_menu.play_next')}
+          </button>
+        </li>
+        <li>
+          <button type="button" onclick={addToQueue}>
+            <ListPlus size={16} aria-hidden="true" />
+            {i18n.t('context_menu.add_to_queue')}
           </button>
         </li>
       {/if}
-      {#if isTauri() && contextMenuState.track?.source_type !== 'stream'}
+      <!-- Downloading and metadata repair write to the library on this machine,
+           so both commands are desktop-only. Offering them in a browser gave a
+           raw "not exposed over HTTP" error on click. -->
+      {#if isTauri() && authState.canWrite && contextMenuState.track?.source_type === 'stream'}
         <li class="divider"></li>
         <li>
-          <button onclick={() => {
+          <button type="button" onclick={downloadStream}>
+            <HardDriveDownload size={16} />
+            {i18n.t('context_menu.download_offline')}
+          </button>
+        </li>
+      {/if}
+      {#if isTauri() && authState.canWrite && contextMenuState.track?.source_type !== 'stream'}
+        <li class="divider"></li>
+        <li>
+          <button type="button" onclick={() => {
             if (contextMenuState.track) {
               const track = contextMenuState.track!;
               // Dispatch event so MainView shows progress toast
@@ -123,12 +156,12 @@
                 agentModel: /* resolved by the backend from shared settings */ '',
                 apiKey: /* API key lives in the OS keychain; Rust resolves it. */ '',
                 apiBaseUrl: /* resolved by the backend from shared settings */ ''
-              }).catch((e) => { console.error('Fix metadata error:', e); toasts.error(`Không sửa được metadata: ${e}`); });
+              }).catch((e) => { console.error('Fix metadata error:', e); toasts.error(i18n.t('context_menu.fix_failed', { error: String(e) })); });
             }
             closeContextMenu();
           }}>
             <RefreshCcw size={16} />
-            Fix Metadata
+            {i18n.t('context_menu.fix_metadata')}
           </button>
         </li>
       {/if}
@@ -141,12 +174,14 @@
   .context-menu {
     position: fixed;
     z-index: 9999;
-    min-width: 200px;
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
-    border-radius: 8px;
-    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
-    padding: 6px 0;
+    min-width: 212px;
+    background: var(--surface-menu);
+    border: 1px solid var(--glass-border-strong);
+    border-radius: 12px;
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+    padding: 6px;
     /* Adjust origin so it pops outwards */
     transform-origin: top left;
     animation: popIn 0.15s ease-out;
@@ -155,7 +190,7 @@
   @keyframes popIn {
     from {
       opacity: 0;
-      transform: scale(0.95);
+      transform: scale(0.96);
     }
     to {
       opacity: 1;
@@ -169,21 +204,24 @@
     padding: 0;
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
 
   .context-menu li button {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     width: 100%;
-    padding: 10px 16px;
+    padding: 9px 12px;
     background: transparent;
     border: none;
+    border-radius: 8px;
     color: var(--text-h);
-    font-size: 14px;
+    font-size: 13.5px;
+    font-weight: 500;
     text-align: left;
     cursor: pointer;
-    transition: background 0.1s;
+    transition: background 0.14s ease, color 0.14s ease;
   }
 
   .context-menu li button:hover {
@@ -193,6 +231,6 @@
   .context-menu li.divider {
     height: 1px;
     background: var(--glass-border);
-    margin: 4px 0;
+    margin: 4px 6px;
   }
 </style>

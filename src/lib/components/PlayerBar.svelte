@@ -1,6 +1,11 @@
 <script lang="ts">
-  import { call, subscribe } from '../backend'
-  import { deviceId } from '../deviceSync'
+  import { onDestroy } from 'svelte'
+  import { call, subscribe, isTauri } from '../backend'
+  import { portalToBody } from '../actions/portal'
+  import { safeLocalGet, safeLocalRemove, safeLocalSet } from '../storage'
+  import { deviceId, isGuestMode } from '../deviceSync'
+  import { roomSync } from '../roomSync.svelte'
+  import { authState } from '../authState.svelte'
   import {
     Play,
     Pause,
@@ -23,8 +28,11 @@
     Cloud,
     HardDrive,
     MonitorSpeaker,
+    Radio,
+    Headphones,
   } from '@lucide/svelte'
-  import { audioState, formatDuration } from '../audio.svelte.ts'
+  import { audioState, formatDuration, resolveCoverUrl } from '../audio.svelte.ts'
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
   import { downloadState } from '../downloadState.svelte.ts'
   import { i18n } from '../i18n/index.svelte.ts'
   import MarqueeText from './MarqueeText.svelte'
@@ -32,6 +40,7 @@
   let { showContextPane = $bindable(false), isMiniPlayer = false } = $props()
 
   let isMoreMenuOpen = $state(false)
+  const covers = createBrokenImageTracker()
 
   $effect(() => {
     const closeMenu = (e: MouseEvent) => {
@@ -54,42 +63,266 @@
   let isScrubbing = $state(false)
   let scrubValue = $state(0)
 
+  const isRoomMode = $derived(roomSync.activePlaybackSource === 'room')
+  const roomTrack = $derived(roomSync.currentTrack)
+  const personalTrack = $derived(audioState.currentTrack)
+  const matchedRoomLibraryTrack = $derived(
+    isRoomMode && roomTrack ? audioState.tracks.find((t) => t.id === roomTrack.id) ?? null : null,
+  )
+  const activeTrackId = $derived(isRoomMode ? (roomTrack?.id ?? null) : (personalTrack?.id ?? null))
+  const hasActiveTrack = $derived(isRoomMode ? Boolean(roomTrack) : Boolean(personalTrack))
+  const activeCover = $derived(
+    isRoomMode ? resolveCoverUrl(roomTrack?.cover_url) : personalTrack?.cover,
+  )
+  const activeTitle = $derived(
+    isRoomMode
+      ? roomTrack?.title || i18n.t('rooms.not_playing')
+      : personalTrack?.title || i18n.t('player.not_playing'),
+  )
+  const activeArtist = $derived(
+    isRoomMode
+      ? roomTrack?.artist || roomSync.currentRoom?.meta.name || ''
+      : personalTrack?.artist || i18n.t('player.select_track'),
+  )
+  const activeIsFavorite = $derived(
+    isRoomMode ? Boolean(matchedRoomLibraryTrack?.is_favorite) : Boolean(personalTrack?.is_favorite),
+  )
+  const activeDuration = $derived(isRoomMode ? roomSync.duration : audioState.duration)
+  const activeCurrentTime = $derived(isRoomMode ? roomSync.localCurrentTime : audioState.currentTime)
+  const activeIsBuffering = $derived(!isRoomMode && audioState.isBuffering)
+  const canControlActiveTransport = $derived(!isRoomMode || roomSync.canControlPlayback)
+  const canSeekActive = $derived(
+    isRoomMode ? roomSync.canControlPlayback && Boolean(roomTrack) : Boolean(personalTrack),
+  )
+  const canTogglePrimary = $derived(
+    isRoomMode
+      ? roomSync.autoplayBlocked && roomSync.isPlaying
+        ? true
+        : roomSync.canControlPlayback
+          ? Boolean(roomTrack) || roomSync.queue.length > 0
+          : roomSync.isPlaying
+      : Boolean(personalTrack),
+  )
+  const activeIsPlaying = $derived(
+    isRoomMode
+      ? roomSync.isPlaying && !roomSync.localRoomAudioMuted && !roomSync.autoplayBlocked
+      : audioState.isPlaying,
+  )
+  const activeRepeatMode = $derived<'none' | 'all' | 'one'>(
+    isRoomMode
+      ? roomSync.repeatMode === 'off'
+        ? 'none'
+        : roomSync.repeatMode
+      : audioState.repeatMode,
+  )
+  const activeVolume = $derived(
+    isRoomMode
+      ? roomSync.localRoomAudioMuted
+        ? 0
+        : roomSync.effectiveVolume
+      : audioState.volume,
+  )
+  const activeIsMuted = $derived(
+    isRoomMode
+      ? roomSync.localRoomAudioMuted || roomSync.effectiveVolume === 0
+      : audioState.volume === 0,
+  )
+  const primaryActionLabel = $derived(
+    isRoomMode && roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted
+      ? i18n.t('rooms.tap_to_enable_audio')
+      : !isRoomMode && audioState.autoplayBlocked
+        ? i18n.t('rooms.tap_to_enable_audio')
+        : isRoomMode && !roomSync.canControlPlayback
+          ? roomSync.localRoomAudioMuted
+            ? i18n.t('player.unmute_room_local')
+            : i18n.t('player.mute_room_local')
+          : activeIsPlaying
+            ? i18n.t('player.pause')
+            : i18n.t('player.play'),
+  )
+
+  $effect(() => {
+    // Reset scrubbing state if playback source, active track, or seek permission changes mid-drag
+    void isRoomMode
+    void (isRoomMode ? roomTrack?.id : personalTrack?.id)
+    void canSeekActive
+    isScrubbing = false
+  })
+
+  let scrubReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  const clearScrubReleaseTimer = () => {
+    if (scrubReleaseTimer) {
+      clearTimeout(scrubReleaseTimer)
+      scrubReleaseTimer = null
+    }
+  }
+
+  $effect(() => {
+    if (!isScrubbing || typeof window === 'undefined') return
+    const scheduleRelease = () => {
+      clearScrubReleaseTimer()
+      // Defer briefly so native `onchange` on the range input runs first.
+      scrubReleaseTimer = setTimeout(() => {
+        scrubReleaseTimer = null
+        isScrubbing = false
+      }, 50)
+    }
+    const immediateRelease = () => {
+      clearScrubReleaseTimer()
+      isScrubbing = false
+    }
+    window.addEventListener('pointerup', scheduleRelease, true)
+    window.addEventListener('mouseup', scheduleRelease, true)
+    window.addEventListener('touchend', scheduleRelease, true)
+    window.addEventListener('pointercancel', immediateRelease, true)
+    window.addEventListener('blur', immediateRelease)
+    return () => {
+      clearScrubReleaseTimer()
+      window.removeEventListener('pointerup', scheduleRelease, true)
+      window.removeEventListener('mouseup', scheduleRelease, true)
+      window.removeEventListener('touchend', scheduleRelease, true)
+      window.removeEventListener('pointercancel', immediateRelease, true)
+      window.removeEventListener('blur', immediateRelease)
+    }
+  })
+
+  onDestroy(() => {
+    clearScrubReleaseTimer()
+  })
+
+  function openCurrentRoomView() {
+    const roomId = roomSync.currentRoom?.meta.id
+    if (!roomId || typeof window === 'undefined') return
+    window.dispatchEvent(new CustomEvent('omni-navigate-rooms', { detail: { room_id: roomId } }))
+  }
+
+  function handlePrimaryPlayToggle() {
+    if (isRoomMode) {
+      if (roomSync.autoplayBlocked && roomSync.isPlaying) {
+        void roomSync.unlockRoomAudio()
+        return
+      }
+      if (roomSync.canControlPlayback) {
+        if (roomSync.isPlaying && roomSync.localRoomAudioMuted) {
+          roomSync.setRoomAudioMuted(false)
+        } else if (roomSync.isPlaying) {
+          void roomSync.pause()
+        } else {
+          void roomSync.play()
+        }
+      } else if (roomSync.isPlaying) {
+        roomSync.toggleLocalMute()
+      }
+      return
+    }
+    if (audioState.autoplayBlocked) {
+      void audioState.unlockPersonalAudio()
+      return
+    }
+    audioState.togglePlay()
+  }
+
+  function handlePreviousTrack() {
+    if (isRoomMode) {
+      if (roomSync.canControlPlayback) {
+        void roomSync.previous()
+      }
+      return
+    }
+    audioState.playPrevious()
+  }
+
+  function handleNextTrack() {
+    if (isRoomMode) {
+      if (roomSync.canControlPlayback) {
+        void roomSync.skip()
+      }
+      return
+    }
+    audioState.playNext()
+  }
+
+  function handleToggleRepeat() {
+    if (isRoomMode) {
+      if (roomSync.canControlPlayback) {
+        void roomSync.cycleRepeatMode()
+      }
+      return
+    }
+    audioState.toggleRepeat()
+  }
+
+  function handleToggleMute() {
+    if (isRoomMode) {
+      roomSync.toggleLocalMute()
+      return
+    }
+    audioState.toggleMute()
+  }
+
   const handleSeekStart = () => {
-    isScrubbing = true
+    if (!canSeekActive) return
+    clearScrubReleaseTimer()
     scrubValue = progress
+    isScrubbing = true
   }
 
   const handleSeekInput = (event: Event) => {
+    if (!canSeekActive) return
     const target = event.target as HTMLInputElement
-    scrubValue = Number(target.value)
+    const pct = Number(target.value)
+    if (Number.isFinite(pct)) {
+      scrubValue = Math.max(0, Math.min(100, pct))
+    }
   }
 
   const handleSeekEnd = (event: Event) => {
-    if (!isScrubbing) return
+    clearScrubReleaseTimer()
+    if (!canSeekActive) {
+      isScrubbing = false
+      return
+    }
     const target = event.target as HTMLInputElement
     const pct = Number(target.value)
-    const seconds = (pct / 100) * audioState.duration
-    audioState.seek(seconds)
+    const clampedPct = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : scrubValue
+    const seconds = (clampedPct / 100) * activeDuration
+    scrubValue = clampedPct
+    if (isRoomMode) {
+      void roomSync.seek(seconds)
+    } else {
+      audioState.seek(seconds)
+    }
     isScrubbing = false
   }
 
   const handleVolumeInput = (event: Event) => {
     const target = event.target as HTMLInputElement
-    audioState.setVolume(Number(target.value))
-  }
-
-  const handleProgressInput = (event: Event) => {
-    const target = event.target as HTMLInputElement
-    const pct = Number(target.value)
-    const seconds = (pct / 100) * audioState.duration
-    audioState.seek(seconds)
+    const val = Number(target.value)
+    if (isRoomMode) {
+      if (roomSync.localRoomAudioMuted && val > 0) {
+        roomSync.setRoomAudioMuted(false)
+      }
+      if (roomSync.isVolumeSynced && roomSync.canControlPlayback) {
+        void roomSync.setVolume(val)
+      } else {
+        roomSync.setLocalVolume(val)
+      }
+      return
+    }
+    audioState.setVolume(val)
   }
 
   async function toggleFavorite() {
-    if (!audioState.currentTrack) return
+    if (!authState.canWrite || !activeTrackId) return
     try {
-      await call('toggle_favorite', { trackId: audioState.currentTrack.id })
-      audioState.currentTrack.is_favorite = !audioState.currentTrack.is_favorite
+      await call('toggle_favorite', { trackId: activeTrackId })
+      if (!isRoomMode && audioState.currentTrack && audioState.currentTrack.id === activeTrackId) {
+        audioState.currentTrack.is_favorite = !audioState.currentTrack.is_favorite
+      }
+      const libTrack = audioState.tracks.find((t) => t.id === activeTrackId)
+      if (libTrack && libTrack !== audioState.currentTrack) {
+        libTrack.is_favorite = !libTrack.is_favorite
+      }
     } catch (e) {
       console.error('Failed to toggle favorite', e)
     }
@@ -106,9 +339,9 @@
 
   function persistSleepTimer() {
     if (sleepTimerEndAt) {
-      localStorage.setItem(SLEEP_TIMER_KEY, String(sleepTimerEndAt))
+      safeLocalSet(SLEEP_TIMER_KEY, String(sleepTimerEndAt))
     } else {
-      localStorage.removeItem(SLEEP_TIMER_KEY)
+      safeLocalRemove(SLEEP_TIMER_KEY)
     }
   }
 
@@ -128,6 +361,13 @@
     if (remainingMs <= 0) {
       stopSleepTimer()
       if (audioState.isPlaying) audioState.togglePlay()
+      if (roomSync.isInRoom) {
+        if (roomSync.canControlPlayback) {
+          void roomSync.pause()
+        } else {
+          void roomSync.leaveRoom()
+        }
+      }
       return
     }
     sleepTimerMinutes = Math.ceil(remainingMs / 60000)
@@ -149,16 +389,33 @@
   // The sleep timer lives in this component, so the chat tool reaches it here.
   // Addressed to the device the user is talking to: a timer set from the phone
   // should not silence the desktop.
-  subscribe<{ minutes: number; target_device_id?: string | null }>('agent-sleep-timer', (event) => {
-    const { minutes, target_device_id } = event.payload
-    if (target_device_id && target_device_id !== deviceId()) return
-    startSleepTimer(Math.round(minutes ?? 0))
+  const unlistenSleepTimer = subscribe<{ minutes: number; target_device_id?: string | null }>(
+    'agent-sleep-timer',
+    (event) => {
+      const { minutes, target_device_id } = event.payload
+      if (isGuestMode() && target_device_id !== deviceId()) {
+        return
+      }
+      if (
+        target_device_id &&
+        target_device_id !== deviceId() &&
+        !(isTauri() && target_device_id === 'desktop')
+      ) {
+        return
+      }
+      startSleepTimer(Math.round(minutes ?? 0))
+    },
+  )
+
+  onDestroy(() => {
+    clearScrubReleaseTimer()
+    unlistenSleepTimer.then((fn) => fn?.()).catch(() => {})
   })
 
   // Restore an in-progress sleep timer across reloads, and clean up the
   // interval when this (always-mounted) component is destroyed.
   $effect(() => {
-    const raw = localStorage.getItem(SLEEP_TIMER_KEY)
+    const raw = safeLocalGet(SLEEP_TIMER_KEY)
     if (raw) {
       const endAt = parseInt(raw, 10)
       if (Number.isFinite(endAt) && endAt > Date.now()) {
@@ -166,7 +423,7 @@
         sleepTimerMinutes = Math.ceil((endAt - Date.now()) / 60000)
         sleepTimerInterval = setInterval(tickSleepTimer, 1000)
       } else {
-        localStorage.removeItem(SLEEP_TIMER_KEY)
+        safeLocalRemove(SLEEP_TIMER_KEY)
       }
     }
     return () => {
@@ -175,50 +432,92 @@
   })
 
   const progress = $derived(
-    audioState.duration > 0 ? (audioState.currentTime / audioState.duration) * 100 : 0,
+    activeDuration > 0 ? Math.min(100, (activeCurrentTime / activeDuration) * 100) : 0,
   )
 
   const displayProgress = $derived(isScrubbing ? scrubValue : progress)
   const displayTime = $derived(
-    isScrubbing ? (scrubValue / 100) * audioState.duration : audioState.currentTime,
+    isScrubbing ? (scrubValue / 100) * activeDuration : activeCurrentTime,
   )
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      isMoreMenuOpen = false
+      showSleepTimer = false
+    }
+  }}
+/>
 
 {#if isMiniPlayer}
   <!-- Mini Player Layout (Square, Edge-to-Edge Cover) -->
   <div
     class="mini-player-container glass"
     data-tauri-drag-region
-    style="background-image: url('{audioState.currentTrack?.cover || ''}')"
+    style="background-image: url('{activeCover || ''}')"
   >
     <div class="cover-overlay" data-tauri-drag-region></div>
 
-    {#if !audioState.currentTrack}
+    {#if !hasActiveTrack}
       <div class="placeholder-icon" data-tauri-drag-region>
-        <Music size="48" color="rgba(255,255,255,0.2)" />
+        <Music size="48" color="rgba(255,255,255,0.2)" aria-hidden="true" />
       </div>
     {/if}
 
     <div class="mini-player-content fade-in" data-tauri-drag-region>
-      <div class="top-bar">
+      <div class="top-bar" class:has-switcher={roomSync.isInRoom}>
+        {#if roomSync.isInRoom}
+          <div
+            class="mini-source-switcher"
+            role="group"
+            aria-label={i18n.t('player.playback_source')}
+          >
+            <button
+              type="button"
+              class="mini-source-pill"
+              class:active={isRoomMode}
+              aria-pressed={isRoomMode}
+              aria-label={i18n.t('player.switch_to_room')}
+              title={i18n.t('player.switch_to_room')}
+              onclick={() => roomSync.selectPlaybackSource('room')}
+            >
+              <Radio size="13" aria-hidden="true" />
+              <span>{i18n.t('player.source_room')}</span>
+            </button>
+            <button
+              type="button"
+              class="mini-source-pill"
+              class:active={!isRoomMode}
+              aria-pressed={!isRoomMode}
+              aria-label={i18n.t('player.switch_to_personal')}
+              title={i18n.t('player.switch_to_personal')}
+              data-no-room-unlock
+              onclick={() => roomSync.selectPlaybackSource('personal')}
+            >
+              <Headphones size="13" aria-hidden="true" />
+              <span>{i18n.t('player.source_personal')}</span>
+            </button>
+          </div>
+        {/if}
         <button
           type="button"
           class="icon-btn-mini hover-scale press"
-          aria-label="Maximize"
-          title="Maximize"
+          aria-label={i18n.t('player.maximize')}
+          title={i18n.t('player.maximize')}
           onclick={() => document.dispatchEvent(new CustomEvent('toggleMiniPlayer'))}
         >
-          <Maximize2 size="16" />
+          <Maximize2 size="16" aria-hidden="true" />
         </button>
       </div>
 
       <div class="bottom-section">
         <div class="track-info-mini">
           <span class="track-title-mini">
-            <MarqueeText text={audioState.currentTrack?.title || i18n.t('player.not_playing')} />
+            <MarqueeText text={activeTitle} />
           </span>
           <span class="track-artist-mini">
-            <MarqueeText text={audioState.currentTrack?.artist || i18n.t('player.select_track')} />
+            <MarqueeText text={activeArtist} />
           </span>
         </div>
 
@@ -227,30 +526,39 @@
             type="button"
             class="icon-btn-mini hover-scale press"
             aria-label={i18n.t('player.previous')}
-            onclick={audioState.playPrevious}
+            title={canControlActiveTransport
+              ? i18n.t('player.previous')
+              : i18n.t('rooms.listener_disabled')}
+            disabled={!canControlActiveTransport}
+            onclick={handlePreviousTrack}
           >
-            <SkipBack size="24" fill="currentColor" />
+            <SkipBack size="24" fill="currentColor" aria-hidden="true" />
           </button>
           <button
             type="button"
             class="play-btn-mini hover-scale press"
-            aria-label={audioState.isPlaying ? i18n.t('player.pause') : i18n.t('player.play')}
-            onclick={audioState.togglePlay}
-            disabled={!audioState.currentTrack}
+            aria-label={primaryActionLabel}
+            title={primaryActionLabel}
+            onclick={handlePrimaryPlayToggle}
+            disabled={!canTogglePrimary}
           >
-            {#if audioState.isPlaying}
-              <Pause size="32" fill="currentColor" />
+            {#if activeIsPlaying}
+              <Pause size="32" fill="currentColor" aria-hidden="true" />
             {:else}
-              <Play size="32" fill="currentColor" style="margin-left: 4px" />
+              <Play size="32" fill="currentColor" style="margin-left: 4px" aria-hidden="true" />
             {/if}
           </button>
           <button
             type="button"
             class="icon-btn-mini hover-scale press"
             aria-label={i18n.t('player.next')}
-            onclick={() => audioState.playNext()}
+            title={canControlActiveTransport
+              ? i18n.t('player.next')
+              : i18n.t('rooms.listener_disabled')}
+            disabled={!canControlActiveTransport}
+            onclick={handleNextTrack}
           >
-            <SkipForward size="24" fill="currentColor" />
+            <SkipForward size="24" fill="currentColor" aria-hidden="true" />
           </button>
         </div>
 
@@ -260,10 +568,14 @@
             min="0"
             max="100"
             step="0.1"
-            aria-label="Playback progress"
-            value={progress}
-            oninput={handleProgressInput}
-            disabled={!audioState.currentTrack}
+            aria-label={i18n.t('player.playback_progress')}
+            value={displayProgress}
+            onpointerdown={handleSeekStart}
+            ontouchstart={handleSeekStart}
+            oninput={handleSeekInput}
+            onchange={handleSeekEnd}
+            onblur={() => { isScrubbing = false }}
+            disabled={!canSeekActive}
           />
         </div>
       </div>
@@ -271,57 +583,145 @@
   </div>
 {:else}
   <!-- Standard Player Layout -->
-  <footer id="tour-player-bar" class="player-bar glass">
+  <footer id="tour-player-bar" class="player-bar glass" class:in-room={roomSync.isInRoom}>
+    {#if roomSync.isInRoom}
+      <div
+        class="mobile-room-source-strip"
+        role="group"
+        aria-label={i18n.t('player.playback_source')}
+      >
+        <button
+          type="button"
+          class="source-pill"
+          class:active={isRoomMode}
+          aria-pressed={isRoomMode}
+          onclick={() => roomSync.selectPlaybackSource('room')}
+        >
+          <Radio size="13" aria-hidden="true" />
+          <span>{i18n.t('player.source_room')}</span>
+          {#if roomSync.isPlaying}
+            <span class="source-live-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="source-pill"
+          class:active={!isRoomMode}
+          aria-pressed={!isRoomMode}
+          data-no-room-unlock
+          onclick={() => roomSync.selectPlaybackSource('personal')}
+        >
+          <Headphones size="13" aria-hidden="true" />
+          <span>{i18n.t('player.source_personal')}</span>
+          {#if audioState.isPlaying}
+            <span class="source-live-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+        {#if roomSync.currentRoom}
+          <button
+            type="button"
+            class="mobile-open-room-btn"
+            onclick={openCurrentRoomView}
+            aria-label={i18n.t('player.open_room', { name: roomSync.currentRoom.meta.name })}
+          >
+            <span>{roomSync.currentRoom.meta.name}</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     <div class="now-playing">
-      {#if audioState.currentTrack}
+      {#if hasActiveTrack || (isRoomMode && roomSync.currentRoom)}
         <div class="cover" aria-hidden="true">
-          {#if audioState.currentTrack.cover}
-            <img src={audioState.currentTrack.cover} alt={audioState.currentTrack.title} />
+          {#if covers.usable(activeCover)}
+            <img src={covers.usable(activeCover)} alt={activeTitle} onerror={covers.handleError} />
           {:else}
-            <div class="cover-placeholder"><Music size="24" /></div>
+            <div class="cover-placeholder"><Music size="24" aria-hidden="true" /></div>
           {/if}
         </div>
         <div class="track-info">
           <span class="track-title">
-            {#if audioState.isMirroring}
+            {#if isRoomMode ? roomTrack?.source_type === 'stream' : personalTrack?.source_type === 'stream'}
+              <span class="stream-badge" title={i18n.t('player.streaming_from_yt')}>
+                <Cloud size="12" aria-hidden="true" /> {i18n.t('player.stream_badge')}
+              </span>
+            {:else if isRoomMode ? roomTrack?.video_id : personalTrack?.video_id}
+              <span class="offline-badge" title={i18n.t('player.stream_upgraded')}>
+                <HardDrive size="12" aria-hidden="true" /> {i18n.t('player.offline_badge')}
+              </span>
+            {/if}
+            <MarqueeText text={activeTitle} />
+          </span>
+          <div class="track-subline">
+            {#if isRoomMode && roomSync.currentRoom}
+              <button
+                type="button"
+                class="room-badge"
+                data-testid="player-room-badge"
+                title={i18n.t('player.open_room', { name: roomSync.currentRoom.meta.name })}
+                aria-label={i18n.t('player.open_room', { name: roomSync.currentRoom.meta.name })}
+                onclick={openCurrentRoomView}
+              >
+                <Radio size="11" aria-hidden="true" />
+                <span class="room-badge-text">{roomSync.currentRoom.meta.name}</span>
+              </button>
+              {#if roomSync.localRoomAudioMuted}
+                <span class="muted-badge" title={i18n.t('player.room_muted_badge')}>
+                  <VolumeX size="11" aria-hidden="true" />
+                </span>
+              {:else if roomSync.autoplayBlocked}
+                <button
+                  type="button"
+                  class="autoplay-unlock-badge"
+                  data-testid="playerbar-unlock-audio-btn"
+                  title={i18n.t('rooms.tap_to_enable_audio')}
+                  aria-label={i18n.t('rooms.tap_to_enable_audio')}
+                  onclick={() => roomSync.unlockRoomAudio()}
+                >
+                  <Volume2 size="11" aria-hidden="true" />
+                  <span>{i18n.t('rooms.tap_to_enable_audio')}</span>
+                </button>
+              {/if}
+            {:else if !isRoomMode && audioState.isMirroring}
               <!-- Another device owns playback; transport here forwards to it. -->
               <button
+                type="button"
                 class="device-badge"
-                title="Đang phát trên {audioState.activeDeviceName}. Bấm để chuyển về máy này."
+                title={i18n.t('player.playing_on_device', { device: audioState.activeDeviceName })}
                 onclick={() => audioState.takeOverPlayback()}
               >
-                <MonitorSpeaker size="12" /> {audioState.activeDeviceName}
+                <MonitorSpeaker size="12" aria-hidden="true" /> {audioState.activeDeviceName}
+              </button>
+            {:else if !isRoomMode && audioState.autoplayBlocked}
+              <button
+                type="button"
+                class="autoplay-unlock-badge"
+                data-testid="playerbar-personal-unlock-audio-btn"
+                title={i18n.t('rooms.tap_to_enable_audio')}
+                aria-label={i18n.t('rooms.tap_to_enable_audio')}
+                onclick={() => audioState.unlockPersonalAudio()}
+              >
+                <Volume2 size="11" aria-hidden="true" />
+                <span>{i18n.t('rooms.tap_to_enable_audio')}</span>
               </button>
             {/if}
-            {#if audioState.currentTrack.source_type === 'stream'}
-              <span class="stream-badge" title="Đang phát trực tuyến từ YouTube">
-                <Cloud size="12" /> Stream
-              </span>
-            {:else if audioState.currentTrack.video_id}
-              <!-- Started life as a YouTube stream but is now served from the
-                   local file. Previously the only cue was the cloud badge
-                   *disappearing*, which nobody notices. -->
-              <span class="offline-badge" title="Đã tự động chuyển sang bản offline chất lượng cao">
-                <HardDrive size="12" /> Offline
-              </span>
-            {/if}
-            <MarqueeText text={audioState.currentTrack.title} />
-          </span>
-          <span class="track-artist"><MarqueeText text={audioState.currentTrack.artist} /></span>
+            <span class="track-artist"><MarqueeText text={activeArtist} /></span>
+          </div>
         </div>
-        <button
-          type="button"
-          class="icon-btn hover-lift press {audioState.currentTrack.is_favorite
-            ? 'favorite-active'
-            : ''}"
-          aria-label="Toggle Favorite"
-          onclick={toggleFavorite}
-        >
-          <Heart size="18" fill={audioState.currentTrack.is_favorite ? 'currentColor' : 'none'} />
-        </button>
+        {#if authState.canWrite && activeTrackId}
+          <button
+            type="button"
+            class="icon-btn btn-fav-inline hover-lift press {activeIsFavorite ? 'favorite-active' : ''}"
+            aria-label={i18n.t('player.toggle_favorite')}
+            aria-pressed={activeIsFavorite}
+            onclick={toggleFavorite}
+          >
+            <Heart size="18" fill={activeIsFavorite ? 'currentColor' : 'none'} aria-hidden="true" />
+          </button>
+        {/if}
       {:else}
         <div class="cover" aria-hidden="true">
-          <div class="cover-placeholder"><Music size="24" /></div>
+          <div class="cover-placeholder"><Music size="24" aria-hidden="true" /></div>
         </div>
         <div class="track-info">
           <span class="track-title"><MarqueeText text={i18n.t('player.not_playing')} /></span>
@@ -334,62 +734,78 @@
       <div class="buttons">
         <button
           type="button"
-          class="icon-btn hover-lift press {audioState.isShuffle ? 'active' : ''}"
-          aria-label="Shuffle"
-          title="Shuffle"
+          class="icon-btn hide-mobile-transport hover-lift press {!isRoomMode && audioState.isShuffle ? 'active' : ''}"
+          aria-label={i18n.t('player.shuffle')}
+          aria-pressed={!isRoomMode && audioState.isShuffle}
+          title={isRoomMode ? i18n.t('player.room_shuffle_disabled') : i18n.t('player.shuffle')}
+          disabled={isRoomMode}
           onclick={audioState.toggleShuffle}
         >
-          <Shuffle size="18" />
+          <Shuffle size="18" aria-hidden="true" />
         </button>
         <button
           type="button"
           class="icon-btn hover-lift press"
           aria-label={i18n.t('player.previous')}
-          onclick={audioState.playPrevious}
+          title={canControlActiveTransport
+            ? i18n.t('player.previous')
+            : i18n.t('rooms.listener_disabled')}
+          disabled={!canControlActiveTransport}
+          onclick={handlePreviousTrack}
         >
-          <SkipBack size="20" fill="currentColor" />
+          <SkipBack size="20" fill="currentColor" aria-hidden="true" />
         </button>
         <button
           type="button"
           class="play-btn hover-lift press"
-          aria-label={audioState.isPlaying ? i18n.t('player.pause') : i18n.t('player.play')}
-          onclick={audioState.togglePlay}
-          disabled={!audioState.currentTrack}
+          data-testid="player-play-toggle"
+          aria-label={primaryActionLabel}
+          title={isRoomMode && !roomSync.canControlPlayback && !roomSync.isPlaying
+            ? i18n.t('rooms.listener_disabled')
+            : primaryActionLabel}
+          onclick={handlePrimaryPlayToggle}
+          disabled={!canTogglePrimary}
         >
-          {#if audioState.isPlaying}
-            <Pause size="20" fill="currentColor" />
+          {#if activeIsPlaying}
+            <Pause size="20" fill="currentColor" aria-hidden="true" />
           {:else}
-            <Play size="20" fill="currentColor" style="margin-left: 2px" />
+            <Play size="20" fill="currentColor" style="margin-left: 2px" aria-hidden="true" />
           {/if}
         </button>
         <button
           type="button"
           class="icon-btn hover-lift press"
           aria-label={i18n.t('player.next')}
-          onclick={() => audioState.playNext()}
+          title={canControlActiveTransport
+            ? i18n.t('player.next')
+            : i18n.t('rooms.listener_disabled')}
+          disabled={!canControlActiveTransport}
+          onclick={handleNextTrack}
         >
-          <SkipForward size="20" fill="currentColor" />
+          <SkipForward size="20" fill="currentColor" aria-hidden="true" />
         </button>
         <button
           type="button"
-          class="icon-btn hover-lift press {audioState.repeatMode !== 'none' ? 'active' : ''}"
-          aria-label="Repeat"
-          title="Repeat"
-          onclick={audioState.toggleRepeat}
+          class="icon-btn hide-mobile-transport hover-lift press {activeRepeatMode !== 'none' ? 'active' : ''}"
+          aria-label={i18n.t('player.repeat')}
+          aria-pressed={activeRepeatMode !== 'none'}
+          title={canControlActiveTransport
+            ? i18n.t('player.repeat')
+            : i18n.t('rooms.listener_disabled')}
+          disabled={!canControlActiveTransport}
+          onclick={handleToggleRepeat}
         >
-          {#if audioState.repeatMode === 'one'}
-            <Repeat1 size="18" />
+          {#if activeRepeatMode === 'one'}
+            <Repeat1 size="18" aria-hidden="true" />
           {:else}
-            <Repeat size="18" />
+            <Repeat size="18" aria-hidden="true" />
           {/if}
         </button>
       </div>
 
-      <div class="scrubber" class:buffering={audioState.isBuffering}>
+      <div class="scrubber" class:buffering={activeIsBuffering}>
         <span class="time">
-          {#if audioState.isBuffering}
-            <!-- A percentage beats three dots when the wait is measured in
-                 tens of seconds on a slow line. -->
+          {#if activeIsBuffering}
             {#if audioState.bufferProgress != null}
               <span class="buffering-pct">{Math.round(audioState.bufferProgress)}%</span>
             {:else}
@@ -404,18 +820,63 @@
           min="0"
           max="100"
           step="0.1"
-          aria-label="Playback progress"
+          aria-label={i18n.t('player.playback_progress')}
+          title={isRoomMode && !roomSync.canControlPlayback
+            ? i18n.t('rooms.listener_disabled')
+            : i18n.t('player.playback_progress')}
           value={displayProgress}
-          onmousedown={handleSeekStart}
+          disabled={!canSeekActive}
+          onpointerdown={handleSeekStart}
           ontouchstart={handleSeekStart}
           oninput={handleSeekInput}
           onchange={handleSeekEnd}
+          onblur={() => { isScrubbing = false }}
         />
-        <span class="time">{formatDuration(audioState.duration)}</span>
+        <span class="time">{formatDuration(activeDuration)}</span>
       </div>
     </div>
 
     <div class="extra-controls">
+      {#if roomSync.isInRoom}
+        <div
+          class="source-switcher desktop-source-switcher"
+          role="group"
+          aria-label={i18n.t('player.playback_source')}
+          data-testid="player-source-switcher"
+        >
+          <button
+            type="button"
+            class="source-pill"
+            class:active={isRoomMode}
+            aria-pressed={isRoomMode}
+            data-testid="player-source-room"
+            title={i18n.t('player.switch_to_room')}
+            onclick={() => roomSync.selectPlaybackSource('room')}
+          >
+            <Radio size="14" aria-hidden="true" />
+            <span>{i18n.t('player.source_room')}</span>
+            {#if roomSync.isPlaying}
+              <span class="source-live-dot" aria-hidden="true"></span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="source-pill"
+            class:active={!isRoomMode}
+            aria-pressed={!isRoomMode}
+            data-testid="player-source-personal"
+            data-no-room-unlock
+            title={i18n.t('player.switch_to_personal')}
+            onclick={() => roomSync.selectPlaybackSource('personal')}
+          >
+            <Headphones size="14" aria-hidden="true" />
+            <span>{i18n.t('player.source_personal')}</span>
+            {#if audioState.isPlaying}
+              <span class="source-live-dot" aria-hidden="true"></span>
+            {/if}
+          </button>
+        </div>
+      {/if}
       {#if downloadState.isActive}
         <div
           class="dl-pill"
@@ -423,7 +884,7 @@
           class:dl-error={downloadState.phase === 'error'}
           title={downloadState.title}
         >
-          <Download size={14} />
+          <Download size={14} aria-hidden="true" />
           <span class="dl-pill-pct">{downloadState.percent}%</span>
           <div class="dl-pill-bar">
             <div class="dl-pill-fill" style="width: {downloadState.percent}%"></div>
@@ -434,65 +895,78 @@
         <button
           type="button"
           class="icon-btn hover-lift press {sleepTimerMinutes > 0 ? 'active' : ''}"
-          style="margin-right: 8px;"
-          aria-label="Sleep Timer"
+          aria-label={i18n.t('player.sleep_timer')}
+          aria-expanded={showSleepTimer}
           title={sleepTimerMinutes > 0
-            ? `Sleep timer: ${sleepTimerMinutes}m left`
-            : 'Set Sleep Timer'}
+            ? i18n.t('player.sleep_timer_left', { minutes: sleepTimerMinutes })
+            : i18n.t('player.set_sleep_timer')}
           onclick={() => (showSleepTimer = !showSleepTimer)}
         >
-          <Moon size="18" fill={sleepTimerMinutes > 0 ? 'currentColor' : 'none'} />
+          <Moon size="18" fill={sleepTimerMinutes > 0 ? 'currentColor' : 'none'} aria-hidden="true" />
         </button>
       </div>
 
       {#if showSleepTimer}
-        <!-- Rendered outside `.btn-sleep` (fixed position) so it still shows up
-             even when the trigger button is hidden on narrow screens and the
-             menu is opened via the "More Options" dropdown instead. -->
-        <div class="sleep-timer-portal fade-in">
+        <!-- Backdrop: portaled click-away overlay behind the sleep timer menu -->
+        <div
+          use:portalToBody
+          class="sleep-timer-backdrop"
+          role="presentation"
+          onclick={() => (showSleepTimer = false)}
+        ></div>
+        <!-- Portal: mounted on document.body to escape the footer's backdrop-filter stacking context -->
+        <div use:portalToBody class="sleep-timer-portal fade-in">
           <div class="sleep-timer-menu glass">
-            <div class="timer-title">Sleep Timer</div>
-            <button class="timer-option" onclick={() => startSleepTimer(0)}>Off</button>
-            <button class="timer-option" onclick={() => startSleepTimer(15)}>15 Minutes</button>
-            <button class="timer-option" onclick={() => startSleepTimer(30)}>30 Minutes</button>
-            <button class="timer-option" onclick={() => startSleepTimer(45)}>45 Minutes</button>
-            <button class="timer-option" onclick={() => startSleepTimer(60)}>1 Hour</button>
+            <div class="timer-title">{i18n.t('player.sleep_timer')}</div>
+            <button type="button" class="timer-option" onclick={() => startSleepTimer(0)}>{i18n.t('player.timer_off')}</button>
+            <button type="button" class="timer-option" onclick={() => startSleepTimer(15)}>{i18n.t('player.minutes', { count: 15 })}</button>
+            <button type="button" class="timer-option" onclick={() => startSleepTimer(30)}>{i18n.t('player.minutes', { count: 30 })}</button>
+            <button type="button" class="timer-option" onclick={() => startSleepTimer(45)}>{i18n.t('player.minutes', { count: 45 })}</button>
+            <button type="button" class="timer-option" onclick={() => startSleepTimer(60)}>{i18n.t('player.one_hour')}</button>
           </div>
         </div>
       {/if}
       <button
         type="button"
         class="icon-btn btn-queue hover-lift press"
-        style="margin-right: 8px;"
         data-testid="btn-queue"
         aria-label={i18n.t('player.queue')}
         title={i18n.t('player.queue')}
         onclick={() => document.dispatchEvent(new CustomEvent('navToQueue'))}
       >
-        <List size="18" />
+        <List size="18" aria-hidden="true" />
       </button>
       <button
         type="button"
         class="icon-btn hover-lift press {showContextPane ? 'active' : ''}"
-        style="margin-right: 8px;"
         data-testid="btn-omni-context"
         aria-label={i18n.t('player.omni_context')}
+        aria-pressed={showContextPane}
         title={i18n.t('player.omni_context')}
         onclick={() => (showContextPane = !showContextPane)}
       >
-        <Sparkles size="18" />
+        <Sparkles size="18" aria-hidden="true" />
       </button>
       <button
         type="button"
-        class="icon-btn hover-lift press"
-        style="margin-right: 8px;"
-        aria-label="Mute"
-        onclick={audioState.toggleMute}
+        class="icon-btn btn-mute-desktop hover-lift press"
+        aria-label={isRoomMode
+          ? roomSync.localRoomAudioMuted
+            ? i18n.t('player.unmute_room_local')
+            : i18n.t('player.mute_room_local')
+          : i18n.t('player.mute')}
+        aria-pressed={activeIsMuted}
+        title={isRoomMode
+          ? roomSync.localRoomAudioMuted
+            ? i18n.t('player.unmute_room_local')
+            : i18n.t('player.mute_room_local')
+          : i18n.t('player.mute')}
+        onclick={handleToggleMute}
       >
-        {#if audioState.volume === 0}
-          <VolumeX size="18" />
+        {#if activeIsMuted}
+          <VolumeX size="18" aria-hidden="true" />
         {:else}
-          <Volume2 size="18" />
+          <Volume2 size="18" aria-hidden="true" />
         {/if}
       </button>
       <input
@@ -501,36 +975,96 @@
         min="0"
         max="100"
         step="1"
-        aria-label="Volume"
-        value={audioState.volume}
+        aria-label={isRoomMode
+          ? roomSync.isVolumeSynced && roomSync.canControlPlayback
+            ? i18n.t('player.room_volume_synced')
+            : i18n.t('player.room_volume_local')
+          : i18n.t('player.volume')}
+        title={isRoomMode
+          ? roomSync.isVolumeSynced && roomSync.canControlPlayback
+            ? i18n.t('player.room_volume_synced')
+            : i18n.t('player.room_volume_local')
+          : i18n.t('player.volume')}
+        value={activeVolume}
         oninput={handleVolumeInput}
       />
-      <span class="volume-value">{audioState.volume}%</span>
+      <span class="volume-value">{activeVolume}%</span>
+      {#if isTauri()}
       <button
         type="button"
         class="icon-btn btn-miniplayer hover-lift press"
-        style="margin-left: 8px;"
-        aria-label="Mini Player"
-        title="Mini Player"
+        aria-label={i18n.t('player.mini_player')}
+        title={i18n.t('player.mini_player')}
         onclick={() => document.dispatchEvent(new CustomEvent('toggleMiniPlayer'))}
       >
-        <PictureInPicture size="18" />
+        <PictureInPicture size="18" aria-hidden="true" />
       </button>
+      {/if}
 
-      <div class="more-menu-wrapper" style="position: relative; margin-left: 8px;">
+      <div class="more-menu-wrapper" style="position: relative;">
         <button
           type="button"
           class="icon-btn btn-more hover-lift press {isMoreMenuOpen ? 'active' : ''}"
-          aria-label="More Options"
-          title="More Options"
+          aria-label={i18n.t('player.more_options')}
+          aria-expanded={isMoreMenuOpen}
+          title={i18n.t('player.more_options')}
           onclick={() => (isMoreMenuOpen = !isMoreMenuOpen)}
         >
-          <EllipsisVertical size="18" />
+          <EllipsisVertical size="18" aria-hidden="true" />
         </button>
 
         {#if isMoreMenuOpen}
           <div class="more-menu glass fade-in">
+            {#if roomSync.isInRoom}
+              <button
+                type="button"
+                class="more-menu-item"
+                onclick={() => {
+                  roomSync.selectPlaybackSource(isRoomMode ? 'personal' : 'room')
+                  isMoreMenuOpen = false
+                }}
+              >
+                {#if isRoomMode}
+                  <Headphones size="16" aria-hidden="true" />
+                  <span>{i18n.t('player.switch_to_personal')}</span>
+                {:else}
+                  <Radio size="16" aria-hidden="true" />
+                  <span>{i18n.t('player.switch_to_room')}</span>
+                {/if}
+              </button>
+              {#if roomSync.currentRoom}
+                <button
+                  type="button"
+                  class="more-menu-item"
+                  onclick={() => {
+                    openCurrentRoomView()
+                    isMoreMenuOpen = false
+                  }}
+                >
+                  <Radio size="16" aria-hidden="true" color="var(--accent)" />
+                  <span>{i18n.t('player.open_room', { name: roomSync.currentRoom.meta.name })}</span>
+                </button>
+              {/if}
+            {/if}
             <button
+              type="button"
+              class="more-menu-item"
+              onclick={() => {
+                showContextPane = !showContextPane
+                isMoreMenuOpen = false
+              }}
+            >
+              <Sparkles
+                size="16"
+                aria-hidden="true"
+                color={showContextPane ? 'var(--accent)' : 'currentColor'}
+              />
+              <span style={showContextPane ? 'color: var(--accent)' : ''}
+                >{i18n.t('player.omni_context')}</span
+              >
+            </button>
+            <button
+              type="button"
               class="more-menu-item"
               onclick={() => {
                 showSleepTimer = !showSleepTimer
@@ -539,33 +1073,77 @@
             >
               <Moon
                 size="16"
+                aria-hidden="true"
                 fill={sleepTimerMinutes > 0 ? 'var(--accent)' : 'none'}
                 color={sleepTimerMinutes > 0 ? 'var(--accent)' : 'currentColor'}
               />
               <span style={sleepTimerMinutes > 0 ? 'color: var(--accent)' : ''}
-                >Sleep Timer {sleepTimerMinutes > 0 ? `(${sleepTimerMinutes}m)` : ''}</span
+                >{i18n.t('player.sleep_timer')}{sleepTimerMinutes > 0 ? ` (${sleepTimerMinutes}m)` : ''}</span
               >
             </button>
             <button
+              type="button"
               class="more-menu-item"
               onclick={() => {
                 document.dispatchEvent(new CustomEvent('navToQueue'))
                 isMoreMenuOpen = false
               }}
             >
-              <List size="16" />
+              <List size="16" aria-hidden="true" />
               <span>{i18n.t('player.queue')}</span>
             </button>
             <button
+              type="button"
               class="more-menu-item"
               onclick={() => {
-                document.dispatchEvent(new CustomEvent('toggleMiniPlayer'))
+                handleToggleMute()
                 isMoreMenuOpen = false
               }}
             >
-              <PictureInPicture size="16" />
-              <span>Mini Player</span>
+              {#if activeIsMuted}
+                <VolumeX size="16" aria-hidden="true" />
+              {:else}
+                <Volume2 size="16" aria-hidden="true" />
+              {/if}
+              <span>{isRoomMode
+                ? roomSync.localRoomAudioMuted
+                  ? i18n.t('player.unmute_room_local')
+                  : i18n.t('player.mute_room_local')
+                : i18n.t('player.mute')}</span>
             </button>
+            {#if isTauri()}
+              <button
+                type="button"
+                class="more-menu-item"
+                onclick={() => {
+                  isMoreMenuOpen = false
+                  document.dispatchEvent(new CustomEvent('toggleMiniPlayer'))
+                }}
+              >
+                <PictureInPicture size="16" aria-hidden="true" />
+                <span>{i18n.t('player.mini_player')}</span>
+              </button>
+            {/if}
+            {#if authState.canWrite && activeTrackId}
+              <button
+                type="button"
+                class="more-menu-item"
+                onclick={() => {
+                  toggleFavorite()
+                  isMoreMenuOpen = false
+                }}
+              >
+                <Heart
+                  size="16"
+                  aria-hidden="true"
+                  fill={activeIsFavorite ? 'var(--accent)' : 'none'}
+                  color={activeIsFavorite ? 'var(--accent)' : 'currentColor'}
+                />
+                <span style={activeIsFavorite ? 'color: var(--accent)' : ''}
+                  >{i18n.t('player.toggle_favorite')}</span
+                >
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
@@ -589,8 +1167,8 @@
 <style>
   .player-bar {
     position: relative;
-    display: flex;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: 16px;
     width: 100%;
@@ -605,10 +1183,11 @@
   .now-playing {
     display: flex;
     align-items: center;
+    justify-self: start;
     gap: 14px;
-    flex: 1;
-    min-width: 0;
-    max-width: 300px;
+    inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 340px;
   }
 
   .cover {
@@ -695,7 +1274,16 @@
     flex-shrink: 0;
   }
 
+  .track-subline {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
   .track-artist {
+    display: block;
+    min-inline-size: 0;
     color: var(--text-secondary);
     font-size: 12px;
     overflow: hidden;
@@ -703,14 +1291,19 @@
     white-space: nowrap;
   }
 
+  .track-subline .track-artist {
+    flex: 1 1 0;
+  }
+
   .controls {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    flex: 2;
-    min-width: 0;
-    max-width: 600px;
+    justify-self: center;
+    inline-size: clamp(210px, 34vw, 540px);
+    min-inline-size: 0;
+    max-inline-size: 100%;
     gap: 8px;
   }
 
@@ -758,10 +1351,168 @@
     cursor: not-allowed;
   }
 
-  .icon-btn:hover,
+  .icon-btn:disabled,
+  .icon-btn-mini:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+    transform: none;
+  }
+
+  .icon-btn:hover:not(:disabled),
   .play-btn:hover:not(:disabled) {
     transform: scale(1.08);
     color: var(--text-h);
+  }
+
+  .scrubber input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .source-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--glass-border);
+    flex-shrink: 0;
+    margin-right: 4px;
+  }
+
+  .source-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background 0.2s ease,
+      color 0.2s ease,
+      box-shadow 0.2s ease;
+  }
+
+  .source-pill:hover {
+    color: var(--text-h);
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .source-pill.active {
+    background: rgba(29, 185, 84, 0.2);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(29, 185, 84, 0.42);
+  }
+
+  .source-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 6px var(--accent);
+    flex-shrink: 0;
+  }
+
+  .room-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border: 1px solid rgba(29, 185, 84, 0.35);
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--accent);
+    background: rgba(29, 185, 84, 0.14);
+    cursor: pointer;
+    vertical-align: middle;
+    flex-shrink: 0;
+    max-inline-size: 52%;
+    overflow: hidden;
+  }
+
+  .room-badge:hover {
+    background: rgba(29, 185, 84, 0.26);
+  }
+
+  .room-badge-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .muted-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 5px;
+    border-radius: 4px;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.16);
+    flex-shrink: 0;
+  }
+
+  .autoplay-unlock-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid rgba(30, 215, 96, 0.45);
+    color: var(--accent, #1ed760);
+    background: rgba(30, 215, 96, 0.16);
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: background 0.18s ease;
+  }
+
+  .autoplay-unlock-badge:hover {
+    background: rgba(30, 215, 96, 0.28);
+  }
+
+  .mobile-room-source-strip {
+    display: none;
+  }
+
+  .mini-source-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    -webkit-app-region: no-drag;
+  }
+
+  .mini-source-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+  }
+
+  .mini-source-pill.active {
+    background: rgba(29, 185, 84, 0.35);
+    color: #fff;
   }
 
   .icon-btn.active {
@@ -857,99 +1608,38 @@
   .extra-controls {
     display: flex;
     align-items: center;
+    align-items: safe center;
     justify-content: flex-end;
-    flex: 1;
-    min-width: 0;
-    max-width: 400px;
-    gap: 10px;
+    justify-self: end;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    gap: 6px;
   }
 
-  .extra-controls input {
-    width: 110px;
-    max-width: 110px;
+  .extra-controls .volume-slider {
+    width: 92px;
+    max-width: 92px;
+    flex: 0 0 92px;
   }
 
   .volume-value {
     font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
-    min-width: 36px;
+    min-width: 34px;
     text-align: right;
-  }
-
-  .error-toast {
-    position: absolute;
-    top: -34px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 8px 16px;
-    border-radius: 8px;
-    background: rgba(255, 107, 107, 0.92);
-    color: #000;
-    font-size: 12px;
-    font-weight: 600;
-    box-shadow: var(--shadow-soft);
-    pointer-events: none;
-    white-space: nowrap;
-    max-width: 600px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    animation: toast-fade 8s ease-in-out forwards;
-  }
-
-  .upgrade-toast {
-    position: absolute;
-    top: -40px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 8px 16px;
-    border-radius: 20px;
-    background: rgba(46, 204, 113, 0.92);
-    color: #fff;
-    font-size: 13px;
-    font-weight: 600;
-    box-shadow: 0 4px 12px rgba(46, 204, 113, 0.3);
-    pointer-events: none;
-    white-space: nowrap;
-    display: flex;
-    align-items: center;
-    animation: toast-pop-fade 5s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
-  }
-
-  @keyframes toast-pop-fade {
-    0% {
-      opacity: 0;
-      transform: translate(-50%, 10px) scale(0.9);
-    }
-    10% {
-      opacity: 1;
-      transform: translate(-50%, 0) scale(1);
-    }
-    80% {
-      opacity: 1;
-      transform: translate(-50%, 0) scale(1);
-    }
-    100% {
-      opacity: 0;
-      transform: translate(-50%, -10px) scale(0.9);
-    }
-  }
-
-  @keyframes toast-fade {
-    0% {
-      opacity: 1;
-    }
-    75% {
-      opacity: 1;
-    }
-    100% {
-      opacity: 0;
-    }
   }
 
   /* Fixed-position portal so the panel is reachable regardless of which
      trigger (desktop button or mobile "More" menu) opened it, and
      independent of any hidden ancestor at narrow widths. */
+  .sleep-timer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 999;
+    background: transparent;
+  }
+
   .sleep-timer-portal {
     position: fixed;
     left: 0;
@@ -963,9 +1653,12 @@
 
   .sleep-timer-menu {
     pointer-events: auto;
-    width: 140px;
+    width: 148px;
     border-radius: 12px;
-    border: 1px solid var(--glass-border);
+    background: rgba(20, 22, 28, 0.96);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid var(--glass-border-strong);
     padding: 8px 0;
     box-shadow: var(--shadow-lg);
   }
@@ -1003,8 +1696,8 @@
   .mini-player-container {
     position: fixed;
     inset: 0;
-    width: 100vw;
-    height: 100vh;
+    inline-size: 100%;
+    block-size: 100%;
     background-size: cover;
     background-position: center;
     background-color: var(--glass-raised); /* Fallback */
@@ -1055,7 +1748,8 @@
     transition: opacity 0.3s ease;
   }
 
-  .mini-player-container:hover .mini-player-content {
+  .mini-player-container:hover .mini-player-content,
+  .mini-player-container:focus-within .mini-player-content {
     opacity: 1;
     pointer-events: auto;
   }
@@ -1063,7 +1757,13 @@
   .top-bar {
     display: flex;
     justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
     -webkit-app-region: no-drag;
+  }
+
+  .top-bar.has-switcher {
+    justify-content: space-between;
   }
 
   .bottom-section {
@@ -1240,13 +1940,17 @@
     position: absolute;
     bottom: calc(100% + 12px);
     right: 0;
-    min-width: 160px;
-    border-radius: 8px;
+    min-width: 176px;
+    border-radius: 10px;
     padding: 6px;
+    background: rgba(20, 22, 28, 0.96);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
     display: flex;
     flex-direction: column;
     gap: 2px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
     z-index: 100;
   }
 
@@ -1273,43 +1977,87 @@
     background: rgba(255, 255, 255, 0.1);
   }
 
-  .error-toast, .upgrade-toast {
+  .error-toast,
+  .upgrade-toast {
     position: absolute;
-    bottom: calc(100% + 20px);
+    top: auto;
+    bottom: calc(100% + 16px);
     left: 50%;
     transform: translateX(-50%);
-    background: rgba(239, 68, 68, 0.9);
+    background: rgba(239, 68, 68, 0.92);
     color: white;
     padding: 8px 16px;
     border-radius: 8px;
     font-size: 13px;
-    font-weight: 500;
+    font-weight: 600;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     z-index: 1000;
     display: flex;
     align-items: center;
     white-space: nowrap;
+    max-width: 600px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     pointer-events: none;
-    animation: toastIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    animation: toastPopFade 6s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
   }
 
   .upgrade-toast {
-    background: rgba(var(--accent-rgb, 29, 185, 84), 0.9);
+    border-radius: 20px;
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.92);
+    animation: toastPopFade 5s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
   }
 
-  @keyframes toastIn {
-    from {
+  @keyframes toastPopFade {
+    0% {
       opacity: 0;
-      transform: translate(-50%, 10px);
+      transform: translate(-50%, 10px) scale(0.95);
     }
-    to {
+    8% {
       opacity: 1;
-      transform: translate(-50%, 0);
+      transform: translate(-50%, 0) scale(1);
+    }
+    82% {
+      opacity: 1;
+      transform: translate(-50%, 0) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, -8px) scale(0.95);
     }
   }
 
   /* --- Responsive Layout --- */
-  @media (max-width: 1100px) {
+  @media (max-width: 1560px) {
+    .player-bar.in-room .btn-sleep,
+    .player-bar.in-room .btn-miniplayer,
+    .player-bar.in-room .volume-value {
+      display: none !important;
+    }
+
+    .player-bar.in-room .extra-controls .volume-slider {
+      width: 64px;
+      max-width: 64px;
+      flex: 0 0 64px;
+    }
+
+    .player-bar.in-room .more-menu-wrapper {
+      display: block !important;
+    }
+
+    .player-bar {
+      padding: 12px 20px;
+      gap: 12px;
+    }
+  }
+
+  @media (max-width: 1380px) {
+    .player-bar.in-room .volume-slider {
+      display: none !important;
+    }
+  }
+
+  @media (max-width: 1180px) {
     .btn-sleep,
     .btn-queue,
     .btn-miniplayer {
@@ -1331,16 +2079,246 @@
     }
   }
 
-  @media (max-width: 768px) {
-    .buttons > .icon-btn[aria-label='Shuffle'],
-    .buttons > .icon-btn[aria-label='Repeat'],
-    .buttons > .icon-btn[title='Repeat'],
-    .buttons > .icon-btn[title='Shuffle'] {
+  @media (max-width: 960px) {
+    .dl-pill,
+    .player-bar.in-room .btn-mute-desktop {
       display: none !important;
+    }
+
+    .player-bar {
+      padding: 10px 14px;
+      gap: 10px;
+    }
+
+    .now-playing {
+      gap: 10px;
+    }
+
+    .cover {
+      width: 46px;
+      height: 46px;
+    }
+
+    .buttons {
+      gap: 10px;
+    }
+
+    .player-bar.in-room .source-pill {
+      padding: 3px 7px;
+      font-size: 11px;
+    }
+
+    .extra-controls {
+      gap: 4px;
+    }
+
+    .extra-controls .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+  }
+
+  @media (max-width: 768px) {
+    .buttons > .hide-mobile-transport {
+      display: none !important;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .player-bar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      grid-template-rows: auto auto;
+      height: auto;
+      min-height: 84px;
+      padding: 8px 14px;
+      gap: 6px 10px;
+      align-items: center;
+    }
+
+    .player-bar.in-room {
+      grid-template-rows: auto auto auto;
+    }
+
+    .desktop-source-switcher {
+      display: none !important;
+    }
+
+    .mobile-room-source-strip {
+      grid-column: 1 / -1;
+      grid-row: 1;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      min-width: 0;
+    }
+
+    .mobile-room-source-strip .source-pill {
+      padding: 3px 9px;
+      font-size: 11px;
+    }
+
+    .mobile-open-room-btn {
+      margin-left: auto;
+      padding: 2px 8px;
+      border: 1px solid rgba(29, 185, 84, 0.3);
+      border-radius: 999px;
+      background: rgba(29, 185, 84, 0.12);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      max-width: 42%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .now-playing {
+      grid-column: 1;
+      grid-row: 1;
+      justify-self: stretch;
+      max-inline-size: none;
+      gap: 8px;
+    }
+
+    .now-playing .cover {
+      width: 40px;
+      height: 40px;
+      border-radius: 6px;
+    }
+
+    .now-playing .cover-placeholder :global(svg) {
+      width: 18px;
+      height: 18px;
+    }
+
+    .player-bar.in-room .now-playing {
+      grid-row: 2;
+    }
+
+    .controls {
+      display: contents;
+    }
+
+    .buttons {
+      grid-column: 2;
+      grid-row: 1;
+      justify-self: center;
+      gap: 6px;
+    }
+
+    .player-bar.in-room .buttons {
+      grid-row: 2;
+    }
+
+    .buttons .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+
+    .buttons .play-btn {
+      width: 40px;
+      height: 40px;
+    }
+
+    .extra-controls {
+      grid-column: 3;
+      grid-row: 1;
+      justify-self: end;
+      max-inline-size: none;
+      gap: 2px;
+    }
+
+    .player-bar.in-room .extra-controls {
+      grid-row: 2;
+    }
+
+    .extra-controls > * {
+      margin: 0 !important;
+    }
+
+    .extra-controls .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+
+    .btn-mute-desktop,
+    .dl-pill {
+      display: none !important;
+    }
+
+    .scrubber {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      max-width: none;
+      width: 100%;
+      gap: 8px;
+    }
+
+    .player-bar.in-room .scrubber {
+      grid-row: 3;
+    }
+
+    .scrubber .time {
+      font-size: 10px;
+      min-width: 28px;
+    }
+
+    .sleep-timer-portal {
+      bottom: 94px;
+    }
+  }
+
+  /* Compact portrait phones (<= 520px): switch to 2-side mobile mini-bar so song titles retain readable width */
+  @media (max-width: 520px) {
+    .player-bar {
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      min-height: 82px;
+      padding: 8px 12px;
+      gap: 4px 8px;
     }
 
     .now-playing .cover {
       display: none !important;
+    }
+
+    /* Row 1 .mobile-room-source-strip already displays the active room pill */
+    .player-bar.in-room .now-playing .room-badge {
+      display: none !important;
+    }
+
+    .buttons {
+      gap: 4px;
+    }
+
+    .buttons .icon-btn {
+      width: 32px;
+      height: 32px;
+    }
+
+    .buttons .play-btn {
+      width: 38px;
+      height: 38px;
+    }
+  }
+
+  /* Minimum smartphone viewport floor (<= 420px, down to 320px): fold inline Heart into More menu so track titles stay readable */
+  @media (max-width: 420px) {
+    .player-bar {
+      padding: 6px 10px;
+      gap: 4px 6px;
+    }
+
+    .now-playing .btn-fav-inline {
+      display: none !important;
+    }
+
+    .extra-controls .icon-btn {
+      width: 32px;
+      height: 32px;
     }
   }
 </style>

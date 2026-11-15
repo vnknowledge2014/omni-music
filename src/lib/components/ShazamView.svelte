@@ -1,20 +1,17 @@
 <script lang="ts">
   import { call, subscribe } from '../backend'
   import { onMount } from 'svelte'
-  import { Download, RefreshCw, Check } from '@lucide/svelte'
+  import { Download, RefreshCw, Check, Music, Mic } from '@lucide/svelte'
   import { downloadState } from '../downloadState.svelte.ts'
   import { getDownloadQuality, getAutoFixMetadata } from '../settingsState.svelte.ts'
+  import { isAlreadyDownloaded, type ShazamResult, type ShazamState } from '../shazamUtils'
+  import { resolveCoverUrl } from '../audio.svelte.ts'
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
+  import { safeExternalHref } from '../security'
+  import { safeLocalGet, safeLocalSet, safeLocalRemove } from '../storage'
+  import { i18n } from '../i18n/index.svelte.ts'
 
-  type ShazamState = 'idle' | 'listening' | 'processing' | 'found' | 'not_found' | 'error'
-
-  interface ShazamResult {
-    title: string
-    artist: string
-    album: string
-    cover_url: string
-    shazam_url: string
-    isrc: string
-  }
+  const covers = createBrokenImageTracker()
 
   let recState: ShazamState = $state('idle')
   let result: ShazamResult | null = $state(null)
@@ -24,29 +21,10 @@
   let countdownInterval: ReturnType<typeof setInterval> | null = null
   let isDownloading = $state(false)
   let allTracks: any[] = $state([])
+  let currentAgentSessionId: string | null = null
+  let recognitionSeq = 0
 
-  function normalizeString(str: string): string {
-    return str.toLowerCase()
-      .replace(/&/g, 'and')
-      .replace(/\s*\([^)]*\)/g, '')
-      .replace(/\s*\[[^\]]*\]/g, '')
-      .replace(/[^a-z0-9]/g, '');
-  }
-
-  function isAlreadyDownloaded(res: ShazamResult | null): boolean {
-    if (!res || !allTracks || allTracks.length === 0) return false;
-    
-    const sTitle = normalizeString(res.title);
-    const sArtist = normalizeString(res.artist);
-
-    return allTracks.some(t => {
-      const tTitle = normalizeString(t.title);
-      const tArtist = normalizeString(t.artist);
-      return tTitle === sTitle && tArtist === sArtist;
-    });
-  }
-
-  let downloaded = $derived(isAlreadyDownloaded(result))
+  let downloaded = $derived(isAlreadyDownloaded(result, allTracks))
 
   onMount(() => {
     (async () => {
@@ -62,21 +40,22 @@
 
     // Load history from localStorage
     try {
-      const saved = localStorage.getItem('shazam_history')
+      const saved = safeLocalGet('shazam_history')
       if (saved) history = JSON.parse(saved)
     } catch {}
 
     // Listen for state changes from backend
     const unlisten = subscribe<string>('shazam-state', (event: any) => {
-      if (event.payload === 'processing') {
+      if (event.payload === 'processing' && recState === 'listening') {
         recState = 'processing'
         stopCountdown()
       }
     })
 
-    const triggerHandler = () => {
-      if (recState !== 'listening') {
-        startRecognition()
+    const triggerHandler = (e: Event) => {
+      currentAgentSessionId = (e as CustomEvent)?.detail?.agent_session_id || null
+      if (recState !== 'listening' && recState !== 'processing') {
+        void startRecognition()
       }
     }
     window.addEventListener('shazam-start', triggerHandler)
@@ -104,6 +83,8 @@
   }
 
   async function startRecognition() {
+    if (recState === 'listening' || recState === 'processing') return
+    const seq = ++recognitionSeq
     recState = 'listening'
     result = null
     errorMsg = ''
@@ -111,6 +92,7 @@
 
     try {
       const res = await call('shazam_recognize') as ShazamResult | null
+      if (seq !== recognitionSeq) return
       stopCountdown()
 
       if (res) {
@@ -121,33 +103,43 @@
           res,
           ...history.filter((h) => h.title !== res.title || h.artist !== res.artist).slice(0, 19),
         ]
-        localStorage.setItem('shazam_history', JSON.stringify(history))
+        safeLocalSet('shazam_history', JSON.stringify(history))
         // Notify agent (audio.svelte.ts singleton) of the recognition result
+        const agentSessionIdToReport = currentAgentSessionId
+        currentAgentSessionId = null
         window.dispatchEvent(new CustomEvent('shazam-agent-result', {
-          detail: { found: true, title: res.title, artist: res.artist, album: res.album }
+          detail: { found: true, title: res.title, artist: res.artist, album: res.album, agent_session_id: agentSessionIdToReport }
         }))
       } else {
         recState = 'not_found'
+        const agentSessionIdToReport = currentAgentSessionId
+        currentAgentSessionId = null
         window.dispatchEvent(new CustomEvent('shazam-agent-result', {
-          detail: { found: false }
+          detail: { found: false, agent_session_id: agentSessionIdToReport }
         }))
       }
     } catch (e: any) {
+      if (seq !== recognitionSeq) return
       stopCountdown()
       if (e?.toString().includes('cancelled')) {
+        currentAgentSessionId = null
         recState = 'idle'
       } else {
         errorMsg = e?.toString() || 'Unknown error'
         recState = 'error'
+        const agentSessionIdToReport = currentAgentSessionId
+        currentAgentSessionId = null
         window.dispatchEvent(new CustomEvent('shazam-agent-result', {
-          detail: { found: false, error: errorMsg }
+          detail: { found: false, error: errorMsg, agent_session_id: agentSessionIdToReport }
         }))
       }
     }
   }
 
   async function cancelRecognition() {
+    recognitionSeq += 1
     stopCountdown()
+    currentAgentSessionId = null
     try {
       await call('shazam_stop')
     } catch {}
@@ -164,7 +156,7 @@
       const searchResults = (await call('search_youtube', { query, limit: 1 })) as any[]
       
       if (searchResults.length === 0) {
-        throw new Error("Could not find this track on YouTube to download.")
+        throw new Error(i18n.t('shazam.not_found_youtube'))
       }
       
       const targetUrl = searchResults[0].url
@@ -183,9 +175,12 @@
         audioQuality: getDownloadQuality(),
         autoFixMetadata: getAutoFixMetadata()
       })
+      try {
+        allTracks = await call('get_tracks')
+      } catch {}
       
     } catch (e: any) {
-      errorMsg = e?.toString() || 'Failed to download track'
+      errorMsg = e?.toString() || i18n.t('shazam.download_failed')
       recState = 'error'
     } finally {
       isDownloading = false
@@ -198,14 +193,14 @@
 
   function clearHistory() {
     history = []
-    localStorage.removeItem('shazam_history')
+    safeLocalRemove('shazam_history')
   }
 </script>
 
 <div class="shazam-view">
   <header class="shazam-header">
-    <h1>Song Recognition</h1>
-    <p class="subtitle">Tap the button and hold your device near the music</p>
+    <h1>{i18n.t('shazam.title')}</h1>
+    <p class="subtitle">{i18n.t('shazam.subtitle')}</p>
   </header>
 
   <div class="shazam-main">
@@ -234,22 +229,10 @@
               startRecognition()
             }
           }}
-          aria-label={recState === 'listening' ? 'Cancel recognition' : 'Start song recognition'}
+          aria-label={recState === 'listening' || recState === 'processing' ? i18n.t('shazam.cancel') : i18n.t('shazam.start')}
         >
           {#if recState === 'idle' || recState === 'found' || recState === 'not_found' || recState === 'error'}
-            <svg
-              class="mic-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-              <line x1="12" x2="12" y1="19" y2="22" />
-            </svg>
+            <Mic size={36} aria-hidden="true" />
           {:else if recState === 'listening'}
             <span class="countdown-display">{countdown}</span>
           {:else if recState === 'processing'}
@@ -260,17 +243,17 @@
 
       <p class="state-label">
         {#if recState === 'idle'}
-          Tap to recognize
+          {i18n.t('shazam.tap_to_recognize')}
         {:else if recState === 'listening'}
-          Listening…
+          {i18n.t('shazam.listening')}
         {:else if recState === 'processing'}
-          Identifying song…
+          {i18n.t('shazam.identifying')}
         {:else if recState === 'found'}
-          Song found!
+          {i18n.t('shazam.found')}
         {:else if recState === 'not_found'}
-          No match found
+          {i18n.t('shazam.not_found')}
         {:else if recState === 'error'}
-          Something went wrong
+          {i18n.t('shazam.error')}
         {/if}
       </p>
     </div>
@@ -278,14 +261,11 @@
     <!-- Result card -->
     {#if recState === 'found' && result}
       <div class="result-card fade-in">
-        {#if result.cover_url}
-          <img src={result.cover_url} alt="Cover art" class="result-cover" />
+        {#if covers.usable(resolveCoverUrl(result.cover_url))}
+          <img src={covers.usable(resolveCoverUrl(result.cover_url))} alt={i18n.t('shazam.cover_alt')} class="result-cover" loading="lazy" decoding="async" onerror={covers.handleError} />
         {:else}
           <div class="result-cover-placeholder">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-              <path d="M9 18V5l12-2v13" />
-              <circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" />
-            </svg>
+            <Music size={44} aria-hidden="true" />
           </div>
         {/if}
         <div class="result-info">
@@ -304,25 +284,25 @@
             disabled={downloaded || isDownloading || downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
           >
             {#if downloaded}
-              <Check size={16} /> Downloaded
+              <Check size={16} /> {i18n.t('shazam.downloaded')}
             {:else if isDownloading}
-              <RefreshCw class="spin" size={16} /> Downloading...
+              <RefreshCw class="spin" size={16} /> {i18n.t('shazam.downloading')}
             {:else}
-              <Download size={16} /> Download
+              <Download size={16} /> {i18n.t('shazam.download')}
             {/if}
           </button>
-          {#if result.shazam_url}
+          {#if safeExternalHref(result.shazam_url)}
             <a
-              href={result.shazam_url}
+              href={safeExternalHref(result.shazam_url)}
               target="_blank"
-              rel="noopener"
+              rel="noopener noreferrer"
               class="action-btn shazam-link"
             >
-              Open in Shazam
+              {i18n.t('shazam.open_in_shazam')}
             </a>
           {/if}
           <button type="button" class="action-btn retry-btn" onclick={retry}>
-            Recognize again
+            {i18n.t('shazam.recognize_again')}
           </button>
         </div>
       </div>
@@ -331,16 +311,16 @@
     {#if recState === 'not_found'}
       <div class="empty-state fade-in">
         <p>
-          We couldn't identify this song. Try again with clearer audio or move closer to the source.
+          {i18n.t('shazam.not_found_desc')}
         </p>
-        <button type="button" class="action-btn retry-btn" onclick={retry}>Try again</button>
+        <button type="button" class="action-btn retry-btn" onclick={retry}>{i18n.t('shazam.try_again')}</button>
       </div>
     {/if}
 
     {#if recState === 'error'}
       <div class="empty-state fade-in error-state">
         <p>{errorMsg}</p>
-        <button type="button" class="action-btn retry-btn" onclick={retry}>Try again</button>
+        <button type="button" class="action-btn retry-btn" onclick={retry}>{i18n.t('shazam.try_again')}</button>
       </div>
     {/if}
   </div>
@@ -349,16 +329,16 @@
   {#if history.length > 0}
     <div class="history-section">
       <div class="history-header">
-        <h3>Recent recognitions</h3>
-        <button type="button" class="clear-btn" onclick={clearHistory}>Clear all</button>
+        <h3>{i18n.t('shazam.recent_recognitions')}</h3>
+        <button type="button" class="clear-btn" onclick={clearHistory}>{i18n.t('shazam.clear_all')}</button>
       </div>
       <div class="history-list">
         {#each history as item, i (item.title + item.artist + i)}
           <div class="history-item">
-            {#if item.cover_url}
-              <img src={item.cover_url} alt="" class="history-cover" />
+            {#if covers.usable(resolveCoverUrl(item.cover_url))}
+              <img src={covers.usable(resolveCoverUrl(item.cover_url))} alt="" class="history-cover" loading="lazy" decoding="async" onerror={covers.handleError} />
             {:else}
-              <div class="history-cover-placeholder">♪</div>
+              <div class="history-cover-placeholder"><Music size={18} aria-hidden="true" /></div>
             {/if}
             <div class="history-info">
               <span class="history-title">{item.title}</span>
@@ -375,36 +355,43 @@
   .shazam-view {
     display: flex;
     flex-direction: column;
-    gap: 32px;
-    padding: 32px;
+    gap: 28px;
+    padding: 28px 32px;
     height: 100%;
     overflow-y: auto;
     box-sizing: border-box;
   }
 
   .shazam-header {
-    text-align: center;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
   }
 
   .shazam-header h1 {
-    font-size: 28px;
+    font-size: 30px;
     font-weight: 800;
     color: var(--text-h);
     margin: 0;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
   }
 
   .subtitle {
-    color: var(--text-muted);
-    font-size: 14px;
-    margin: 8px 0 0;
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    margin: 0;
   }
 
   .shazam-main {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 32px;
+    justify-content: center;
+    flex: 1 1 auto;
+    padding: 16px 0;
+    gap: 28px;
   }
 
   .recognition-area {
@@ -502,11 +489,6 @@
       0 0 120px rgba(var(--accent-rgb), 0.1);
   }
 
-  .mic-icon {
-    width: 36px;
-    height: 36px;
-  }
-
   .countdown-display {
     font-size: 36px;
     font-weight: 800;
@@ -584,11 +566,6 @@
     color: var(--text-muted);
   }
 
-  .result-cover-placeholder svg {
-    width: 48px;
-    height: 48px;
-  }
-
   .result-info {
     text-align: center;
   }
@@ -645,7 +622,8 @@
 
   .download-btn {
     background: var(--accent);
-    color: #000;
+    color: #06130b;
+    font-weight: 700;
     border: none;
     gap: 6px;
   }
@@ -801,5 +779,35 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  @container app-main (inline-size < 640px) {
+    .shazam-view {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .shazam-header h1 {
+      font-size: 24px;
+    }
+
+    .result-card {
+      padding: 20px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .shazam-view {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .shazam-header h1 {
+      font-size: 24px;
+    }
+
+    .result-card {
+      padding: 20px;
+    }
   }
 </style>

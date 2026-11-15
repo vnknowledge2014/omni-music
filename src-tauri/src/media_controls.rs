@@ -6,11 +6,23 @@ pub struct OSControlsState {
     pub controls: Mutex<Option<MediaControls>>,
 }
 
+impl OSControlsState {
+    /// Inert placeholder state used if OS media controls initialization fails at startup.
+    pub fn empty() -> Self {
+        Self {
+            controls: Mutex::new(None),
+        }
+    }
+}
+
 pub fn init(app_handle: AppHandle) -> Result<OSControlsState, String> {
     #[cfg(target_os = "windows")]
     let hwnd = {
-        let window = app_handle.get_webview_window("main").unwrap();
-        Some(window.hwnd().unwrap().0 as *mut _)
+        use tauri::Manager;
+        app_handle
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as *mut _)
     };
 
     #[cfg(not(target_os = "windows"))]

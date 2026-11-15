@@ -1,0 +1,18 @@
+Omni Music
+Copyright (c) 2026 Omni Music Contributors
+
+Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only).
+
+This software includes and bundles third-party software components:
+
+1. Obscura Headless Browser Engine
+   Location: src-tauri/crates/obscura/
+   Copyright (c) 2026 Obscura Contributors
+   License: Apache License, Version 2.0 (Apache-2.0)
+   Website: https://github.com/h4ckf0r0day/obscura
+
+2. Inter Typeface
+   Location: public/fonts/
+   Copyright (c) 2016-2024 Rasmus Andersson <https://rsms.me/inter/>
+   License: SIL Open Font License, Version 1.1 (OFL-1.1)
+   Website: https://rsms.me/inter/

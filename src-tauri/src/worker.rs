@@ -246,6 +246,7 @@ fn get_pending_tracks(db_state: &DbState) -> rusqlite::Result<Vec<Track>> {
             genre: None,
             source_type: SourceType::File,
             video_id: None,
+            year: None,
         })
     })?;
 
@@ -553,14 +554,6 @@ pub async fn fingerprint_stream(app: tauri::AppHandle, video_id: String) -> Resu
                     "offset_seconds": match_offset
                 }),
             );
-            crate::emit_all(
-                &app_clone,
-                "omni-agent-system-response",
-                serde_json::json!({
-                    "role": "agent",
-                    "content": "✨ Mình phát hiện bài hát này đã có sẵn trong thư viện nội bộ. Mình đã tự động chuyển sang phát bản Offline (chất lượng cao) cho bạn nhé!"
-                }),
-            );
         } else if let Ok(mut processed) = PROCESSED_STREAMS.lock() {
             // Bound the cache so a long listening session cannot grow it forever.
             if processed.len() >= 512 {
@@ -578,7 +571,7 @@ mod tests {
     use super::*;
 
     fn seed(video_id: &str, track_id: &str, path: &str) {
-        let mut p = PROCESSED_STREAMS.lock().unwrap();
+        let mut p = PROCESSED_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         p.insert(
             video_id.to_string(),
             Some((track_id.to_string(), path.to_string(), 0.0)),
@@ -610,7 +603,7 @@ mod tests {
         assert_eq!(cached_match_from_memory("vid_stale_1"), None);
 
         // The dead entry must be evicted so the next play re-runs the analysis.
-        let p = PROCESSED_STREAMS.lock().unwrap();
+        let p = PROCESSED_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             !p.contains_key("vid_stale_1"),
             "stale entry must be removed so fingerprint_stream runs again"
@@ -625,7 +618,7 @@ mod tests {
     #[test]
     fn test_negative_cache_entry_is_not_a_match() {
         {
-            let mut p = PROCESSED_STREAMS.lock().unwrap();
+            let mut p = PROCESSED_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
             p.insert("vid_no_match_1".to_string(), None);
         }
         assert_eq!(cached_match_from_memory("vid_no_match_1"), None);

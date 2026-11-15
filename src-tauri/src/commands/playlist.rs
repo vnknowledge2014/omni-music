@@ -5,12 +5,16 @@ use crate::error::lock_err;
 
 #[tauri::command]
 pub fn get_playlists(state: tauri::State<'_, db::DbState>) -> Result<Vec<db::Playlist>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_playlists(&conn).map_err(|e| e.to_string())
+}
+
+fn resolve_playlist_cover_input(app: &tauri::AppHandle, cover_url: Option<String>) -> Option<String> {
+    match cover_url {
+        Some(url) if !url.trim().is_empty() => Some(download_and_save_playlist_cover(app, &url)),
+        Some(_) => Some(String::new()),
+        None => None,
+    }
 }
 
 #[tauri::command]
@@ -21,6 +25,10 @@ pub fn create_playlist(
     description: Option<String>,
     cover_url: Option<String>,
 ) -> Result<(), String> {
+    // Download remote cover art BEFORE locking the global DB writer mutex so slow
+    // network I/O never stalls concurrent database readers/writers or tokio workers.
+    let final_cover = resolve_playlist_cover_input(&app, cover_url).unwrap_or_default();
+
     let conn = state
         .conn
         .lock()
@@ -35,10 +43,6 @@ pub fn create_playlist(
     // with the same name produced the same id — and `insert_playlist` uses
     // INSERT OR REPLACE, so the first one was silently destroyed.
     let id = uuid::Uuid::new_v4().to_string();
-    let final_cover = match cover_url {
-        Some(url) if !url.trim().is_empty() => download_and_save_playlist_cover(&app, &url),
-        _ => String::new(),
-    };
 
     let playlist = db::Playlist {
         id,
@@ -61,15 +65,17 @@ pub fn update_playlist(
     description: Option<String>,
     cover_url: Option<String>,
 ) -> Result<(), String> {
+    // Download remote cover art BEFORE acquiring the SQLite connection lock.
+    let resolved_cover = resolve_playlist_cover_input(&app, cover_url);
+
     let conn = state
         .conn
         .lock()
         .map_err(lock_err)
         .map_err(|e| e.to_string())?;
 
-    let final_cover = match cover_url {
-        Some(url) if !url.trim().is_empty() => download_and_save_playlist_cover(&app, &url),
-        Some(_) => String::new(),
+    let final_cover = match resolved_cover {
+        Some(url) => url,
         None => crate::db::get_playlists(&conn)
             .unwrap_or_default()
             .into_iter()
@@ -111,11 +117,7 @@ pub fn get_playlist_tracks(
     state: tauri::State<'_, db::DbState>,
     playlist_id: String,
 ) -> Result<Vec<Track>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_playlist_tracks(&conn, &playlist_id).map_err(|e| e.to_string())
 }
 
@@ -133,6 +135,26 @@ pub fn add_track_to_playlist(
         .map_err(|e| e.to_string())?;
     let res = db::add_track_to_playlist(&conn, &playlist_id, &track_id).map_err(|e| e.to_string());
     if res.is_ok() {
+        crate::emit_all(&app, "playlist-updated", playlist_id);
+    }
+    res
+}
+
+#[allow(dead_code)]
+#[tauri::command]
+pub fn add_track_to_playlist_checked(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, db::DbState>,
+    playlist_id: String,
+    track_id: String,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(lock_err)
+        .map_err(|e| e.to_string())?;
+    let res = db::add_track_to_playlist_checked(&conn, &playlist_id, &track_id).map_err(|e| e.to_string());
+    if let Ok(true) = res {
         crate::emit_all(&app, "playlist-updated", playlist_id);
     }
     res
@@ -189,15 +211,9 @@ pub fn increment_play_count(
 
 #[tauri::command]
 pub fn get_favorite_tracks(state: tauri::State<'_, db::DbState>) -> Result<Vec<Track>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_favorite_tracks(&conn).map_err(|e| e.to_string())
 }
-
-use tauri::Manager;
 
 pub fn download_and_save_playlist_cover(app: &tauri::AppHandle, url: &str) -> String {
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -215,7 +231,7 @@ pub fn download_and_save_playlist_cover(app: &tauri::AppHandle, url: &str) -> St
         }
     };
 
-    let covers_dir = match app.path().app_data_dir() {
+    let covers_dir = match crate::effective_app_data_dir(app) {
         Ok(dir) => dir.join("covers"),
         Err(e) => {
             log::warn!("Cannot resolve app data dir for covers: {}", e);

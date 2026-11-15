@@ -19,6 +19,21 @@ use tauri::AppHandle;
 /// How long a snapshot stays authoritative without a refresh. A device that
 /// disappears (closed tab, sleep) must not hold the session hostage.
 pub const STALE_AFTER_SECONDS: i64 = 30;
+pub const PAUSED_TTL_SECONDS: i64 = 24 * 60 * 60;
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct PlaybackSnapshot {
@@ -42,6 +57,8 @@ pub struct PlaybackSnapshot {
     pub repeat_mode: String,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
     /// The tracks queued after the current one, as the frontend models them.
     ///
     /// `None` means "unchanged" rather than "empty": the active device only
@@ -56,13 +73,9 @@ pub struct PlaybackSnapshot {
 #[derive(Default)]
 pub struct PlaybackSyncState {
     pub snapshot: Mutex<Option<PlaybackSnapshot>>,
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    /// Retained across >30s idle pauses so `queue_manage(show)` and CLI `queue show`
+    /// still return the paused queue even after 1Hz position updates stop.
+    pub last_known_queue: Mutex<Option<Vec<serde_json::Value>>>,
 }
 
 /// A snapshot older than [`STALE_AFTER_SECONDS`] no longer counts as active.
@@ -94,6 +107,8 @@ pub fn carry_queue_forward(current: Option<&PlaybackSnapshot>, incoming: &mut Pl
 /// without this rule that stray snapshot hands the session to a silent device
 /// while another one is still audible. Every other client then stops mirroring
 /// the device it can actually hear.
+pub const MAX_SNAPSHOT_QUEUE_LEN: usize = 500;
+
 pub fn accepts_publish(
     current: Option<&PlaybackSnapshot>,
     incoming: &PlaybackSnapshot,
@@ -104,11 +119,13 @@ pub fn accepts_publish(
     if cur.device_id == incoming.device_id {
         return true;
     }
-    // The owner went away, or is not making sound: the session is up for grabs.
-    if is_stale(cur, now_secs) || !cur.is_playing {
+    // An abandoned owner (>30s stale) relinquishes the session to anyone.
+    if is_stale(cur, now_secs) {
         return true;
     }
-    // Otherwise only a device that is actually starting to play may take over.
+    // Within the 30s lease — whether the current owner is playing OR freshly
+    // paused — only a device that is actively starting to play may take over.
+    // An idle/paused heartbeat from another tab must never clobber a paused owner.
     incoming.is_playing
 }
 
@@ -125,6 +142,10 @@ pub fn publish_playback_state(
 
     let mut stamped = snapshot;
     stamped.updated_at = now();
+    stamped.updated_at_ms = now_ms();
+    if let Some(ref mut q) = stamped.queue {
+        q.truncate(MAX_SNAPSHOT_QUEUE_LEN);
+    }
 
     {
         let mut guard = state.snapshot.lock().map_err(|e| e.to_string())?;
@@ -134,6 +155,14 @@ pub fn publish_playback_state(
             return Ok(());
         }
         carry_queue_forward(guard.as_ref(), &mut stamped);
+        if let Some(ref mut q) = stamped.queue {
+            q.truncate(MAX_SNAPSHOT_QUEUE_LEN);
+        }
+        if let Some(ref q) = stamped.queue {
+            if let Ok(mut lkq) = state.last_known_queue.lock() {
+                *lkq = Some(q.clone());
+            }
+        }
         *guard = Some(stamped.clone());
     }
 
@@ -142,13 +171,61 @@ pub fn publish_playback_state(
     Ok(())
 }
 
-/// Current snapshot, or `null` when nothing is playing anywhere.
+/// Current snapshot, or a paused snapshot retaining `last_known_queue` when paused >30s.
 #[tauri::command]
 pub fn get_playback_state(
     state: tauri::State<'_, PlaybackSyncState>,
 ) -> Result<Option<PlaybackSnapshot>, String> {
     let guard = state.snapshot.lock().map_err(|e| e.to_string())?;
-    Ok(guard.clone().filter(|s| !is_stale(s, now())))
+    let last_q = state
+        .last_known_queue
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let now_secs = now();
+    let now_millis = now_ms();
+    Ok(match guard.clone() {
+        Some(mut s) if !is_stale(&s, now_secs) => {
+            if s.is_playing {
+                let elapsed_secs = if s.updated_at_ms > 0 {
+                    (now_millis - s.updated_at_ms).max(0) as f64 / 1000.0
+                } else {
+                    (now_secs - s.updated_at).max(0) as f64
+                };
+                let mut pos = (s.position_seconds + elapsed_secs).max(0.0);
+                if s.duration_seconds > 0.0 {
+                    pos = pos.min(s.duration_seconds);
+                }
+                s.position_seconds = pos;
+            }
+            if s.queue.is_none() {
+                s.queue = last_q;
+            }
+            Some(s)
+        }
+        Some(mut s) if !s.is_playing && (now_secs - s.updated_at) <= PAUSED_TTL_SECONDS => {
+            if s.queue.is_none() {
+                s.queue = last_q;
+            }
+            Some(s)
+        }
+        _ => None,
+    })
+}
+
+/// Return the live queue if a fresh snapshot exists, or `last_known_queue` when paused >30s.
+pub fn current_or_last_queue(app: &AppHandle) -> Option<Vec<serde_json::Value>> {
+    use tauri::Manager;
+    let state = app.try_state::<PlaybackSyncState>()?;
+    if let Ok(guard) = state.snapshot.lock() {
+        let now_secs = now();
+        if let Some(ref s) = *guard {
+            if (!is_stale(s, now_secs) || !s.is_playing) && s.queue.is_some() {
+                return s.queue.clone();
+            }
+        }
+    }
+    state.last_known_queue.lock().ok().and_then(|g| g.clone())
 }
 
 /// The device currently making sound, if any is fresh.
@@ -176,6 +253,39 @@ pub fn current_snapshot(app: &AppHandle) -> Option<PlaybackSnapshot> {
     guard.clone().filter(|s| !is_stale(s, now_secs))
 }
 
+pub const ALLOWED_REMOTE_COMMANDS: &[&str] = &[
+    "play",
+    "pause",
+    "next",
+    "previous",
+    "prev",
+    "seek",
+    "set_volume",
+    "stop",
+    "mute",
+    "unmute",
+    "set_crossfade",
+    "transfer",
+    "enqueue",
+    "insert_next",
+    "reorder_queue",
+    "clear_queue",
+    "remove_queue_index",
+    "play_track",
+    "set_shuffle",
+    "shuffle_toggle",
+    "set_repeat",
+    "repeat_cycle",
+    "apply_eq_preset",
+    "set_eq_band",
+    "reset_eq",
+    "set_auto_eq",
+];
+
+pub fn is_remote_command_allowed(command: &str) -> bool {
+    ALLOWED_REMOTE_COMMANDS.contains(&command)
+}
+
 /// A control request from a device that is *not* the one playing.
 ///
 /// Broadcast verbatim; only the active device acts on it. Keeping the routing
@@ -195,23 +305,7 @@ pub fn send_remote_command(
     // passive device could only ask for transport changes, so every queue
     // action it took was applied locally and then overwritten by the owner's
     // next snapshot: the click looked like it worked and then undid itself.
-    const ALLOWED: &[&str] = &[
-        "play",
-        "pause",
-        "next",
-        "previous",
-        "seek",
-        "set_volume",
-        "stop",
-        "transfer",
-        "enqueue",
-        "insert_next",
-        "reorder_queue",
-        "play_track",
-        "set_shuffle",
-        "set_repeat",
-    ];
-    if !ALLOWED.contains(&command.as_str()) {
+    if !is_remote_command_allowed(&command) {
         return Err(format!("unsupported remote command: {}", command));
     }
 
@@ -225,10 +319,8 @@ pub fn send_remote_command(
     };
 
     let from = from_device_id.unwrap_or_default();
-    let Some(target) = resolve_remote_target(target_device_id, owner, &from) else {
-        // Nobody to address: no fresh owner, or the only candidate is the
-        // sender itself. Emitting anyway meant an empty target, which every
-        // non-mirroring device treated as "for me".
+    let Some(target) = resolve_remote_target_or_desktop(target_device_id, owner, &from) else {
+        // Nobody to address: the only candidate is the sender itself.
         return Ok(());
     };
 
@@ -266,6 +358,19 @@ pub fn resolve_remote_target(
         return None;
     }
     Some(target)
+}
+
+/// Resolve remote target with idle-desktop fallback when `supplied` is absent
+/// and no active owner exists within the 30s snapshot lease.
+pub fn resolve_remote_target_or_desktop(
+    supplied: Option<String>,
+    owner: Option<String>,
+    from_device_id: &str,
+) -> Option<String> {
+    let effective_owner = owner
+        .filter(|o| !o.trim().is_empty())
+        .or_else(|| Some("desktop".to_string()));
+    resolve_remote_target(supplied, effective_owner, from_device_id)
 }
 
 #[cfg(test)]
@@ -310,6 +415,7 @@ mod tests {
             shuffle: true,
             repeat_mode: "all".into(),
             updated_at: 42,
+            updated_at_ms: 42_000,
             queue: Some(vec![serde_json::json!({ "id": "t2" })]),
         };
         let back: PlaybackSnapshot =
@@ -381,10 +487,24 @@ mod ownership_tests {
     }
 
     #[test]
-    fn a_paused_owner_does_not_hold_the_session() {
+    fn a_fresh_paused_owner_is_not_clobbered_by_idle_heartbeat_from_another_tab() {
         let cur = snap("desktop", false, 0, NOW);
+        // Idle/paused heartbeat from another tab within 30s lease must be rejected
+        assert!(!accepts_publish(
+            Some(&cur),
+            &snap("web", false, 0, NOW),
+            NOW
+        ));
+        // Another tab actively pressing play CAN take over a paused owner
         assert!(accepts_publish(
             Some(&cur),
+            &snap("web", true, 0, NOW),
+            NOW
+        ));
+        // Once the paused owner's 30s lease expires, even an idle snapshot may update
+        let stale_paused = snap("desktop", false, STALE_AFTER_SECONDS + 1, NOW);
+        assert!(accepts_publish(
+            Some(&stale_paused),
             &snap("web", false, 0, NOW),
             NOW
         ));
@@ -475,7 +595,7 @@ mod queue_tests {
 
 #[cfg(test)]
 mod remote_target_tests {
-    use super::resolve_remote_target;
+    use super::{resolve_remote_target, resolve_remote_target_or_desktop};
 
     #[test]
     fn an_explicit_target_wins_over_the_current_owner() {
@@ -513,4 +633,73 @@ mod remote_target_tests {
             None
         );
     }
+
+    #[test]
+    fn idle_desktop_fallback_addresses_desktop_when_owner_absent_and_drops_self() {
+        // Cold-boot / paused >30s: remote CLI/browser omits target_device_id -> falls back to "desktop"
+        assert_eq!(
+            resolve_remote_target_or_desktop(None, None, "cli-paired-1").as_deref(),
+            Some("desktop")
+        );
+        // Active browser owner still wins over idle desktop fallback
+        assert_eq!(
+            resolve_remote_target_or_desktop(None, Some("browser-1".into()), "cli-paired-1")
+                .as_deref(),
+            Some("browser-1")
+        );
+        // Desktop itself does not loop commands back to itself when idle
+        assert_eq!(
+            resolve_remote_target_or_desktop(None, None, "desktop"),
+            None
+        );
+    }
 }
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn test_remote_command_allowlist_accepts_m5_commands() {
+        // M5 required commands: "prev", "shuffle_toggle", "repeat_cycle"
+        assert!(is_remote_command_allowed("prev"));
+        assert!(is_remote_command_allowed("shuffle_toggle"));
+        assert!(is_remote_command_allowed("repeat_cycle"));
+
+        // Pre-existing commands alongside them
+        assert!(is_remote_command_allowed("previous"));
+        assert!(is_remote_command_allowed("set_shuffle"));
+        assert!(is_remote_command_allowed("set_repeat"));
+        assert!(is_remote_command_allowed("play"));
+        assert!(is_remote_command_allowed("pause"));
+        assert!(is_remote_command_allowed("next"));
+        assert!(is_remote_command_allowed("seek"));
+        assert!(is_remote_command_allowed("set_volume"));
+        assert!(is_remote_command_allowed("stop"));
+        assert!(is_remote_command_allowed("transfer"));
+        assert!(is_remote_command_allowed("enqueue"));
+        assert!(is_remote_command_allowed("insert_next"));
+        assert!(is_remote_command_allowed("reorder_queue"));
+        assert!(is_remote_command_allowed("play_track"));
+
+        // Newly added EQ, queue, mute, and crossfade remote commands
+        for cmd in [
+            "apply_eq_preset",
+            "set_eq_band",
+            "reset_eq",
+            "set_auto_eq",
+            "clear_queue",
+            "remove_queue_index",
+            "mute",
+            "unmute",
+            "set_crossfade",
+        ] {
+            assert!(is_remote_command_allowed(cmd), "expected {} to be allowed", cmd);
+        }
+
+        // Unsupported commands must be rejected
+        assert!(!is_remote_command_allowed("unsupported_command"));
+        assert!(!is_remote_command_allowed("drop_database"));
+    }
+}
+

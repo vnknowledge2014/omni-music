@@ -7,11 +7,7 @@ use std::path::PathBuf;
 
 #[tauri::command]
 pub fn get_tracks(state: tauri::State<'_, db::DbState>) -> Result<Vec<Track>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_all_tracks(&conn).map_err(|e| e.to_string())
 }
 
@@ -20,11 +16,7 @@ pub fn search_tracks(
     state: tauri::State<'_, db::DbState>,
     query: String,
 ) -> Result<Vec<Track>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::search_tracks(&conn, &query).map_err(|e| e.to_string())
 }
 
@@ -33,21 +25,13 @@ pub fn get_tracks_by_genre(
     state: tauri::State<'_, db::DbState>,
     genre: String,
 ) -> Result<Vec<Track>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_tracks_by_genre(&conn, &genre).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn get_genres(state: tauri::State<'_, db::DbState>) -> Result<Vec<String>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_genres(&conn).map_err(|e| e.to_string())
 }
 
@@ -114,18 +98,22 @@ pub async fn scan_folder(
             if let Ok(conn) = state.conn.lock() {
                 let _ = db::add_library_folder(&conn, &path.to_string_lossy());
             }
+            crate::invalidate_allowed_roots_cache();
 
-            let mut paths = watcher_state
-                .watched_paths
-                .lock()
-                .map_err(|e| e.to_string())?;
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
+            let updated_paths = {
+                let mut paths = watcher_state
+                    .watched_paths
+                    .lock()
+                    .map_err(|e| e.to_string())?;
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+                paths.clone()
+            };
 
             match crate::scanner::start_library_watcher(
                 app.clone(),
-                paths.clone(),
+                updated_paths,
                 config.db_path.clone(),
             ) {
                 Ok(watcher) => {
@@ -196,7 +184,7 @@ pub fn import_files(
         Ok(count)
     } else {
         Err(
-            "Vui lòng chọn thư mục thư viện trước (Scan Library Folder) để có thể thêm nhạc."
+            "No library folder configured. Please scan a library folder first. (Vui lòng chọn thư mục thư viện trước để có thể thêm nhạc.)"
                 .to_string(),
         )
     }
@@ -206,11 +194,7 @@ pub fn import_files(
 pub fn get_library_folders(
     state: tauri::State<'_, db::DbState>,
 ) -> Result<Vec<(String, String)>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_library_folders(&conn).map_err(|e| e.to_string())
 }
 
@@ -222,30 +206,33 @@ pub fn remove_library_folder(
     watcher_state: tauri::State<'_, WatcherState>,
     folder_id: String,
 ) -> Result<(), String> {
-    if let Ok(conn) = state.conn.lock() {
+    let folders = if let Ok(conn) = state.conn.lock() {
         let _ = db::remove_library_folder(&conn, &folder_id);
-        let folders = db::get_library_folders(&conn).unwrap_or_default();
+        crate::invalidate_allowed_roots_cache();
+        db::get_library_folders(&conn).unwrap_or_default()
+    } else {
+        return Ok(());
+    };
+
+    let new_paths: Vec<PathBuf> = folders
+        .into_iter()
+        .map(|(_, path)| PathBuf::from(path))
+        .collect();
+
+    {
         let mut paths = watcher_state
             .watched_paths
             .lock()
             .map_err(|e| e.to_string())?;
-        paths.clear();
-        for (_, path) in folders {
-            paths.push(PathBuf::from(path));
-        }
-
-        let watcher = if !paths.is_empty() {
-            crate::scanner::start_library_watcher(
-                app.clone(),
-                paths.clone(),
-                config.db_path.clone(),
-            )
-            .ok()
-        } else {
-            None
-        };
-        *watcher_state.watcher.lock().map_err(|e| e.to_string())? = watcher;
+        *paths = new_paths.clone();
     }
+
+    let watcher = if !new_paths.is_empty() {
+        crate::scanner::start_library_watcher(app, new_paths, config.db_path.clone()).ok()
+    } else {
+        None
+    };
+    *watcher_state.watcher.lock().map_err(|e| e.to_string())? = watcher;
     Ok(())
 }
 

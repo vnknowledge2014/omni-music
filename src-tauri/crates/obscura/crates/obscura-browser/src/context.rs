@@ -168,6 +168,7 @@ impl BrowserContext {
             self.proxy_url.as_deref(),
             self.allow_private_network,
         );
+        client.allow_file_access = self.allow_file_access;
         if self.stealth {
             client.block_trackers = true;
         }
@@ -204,6 +205,30 @@ impl BrowserContext {
             } else {
                 tracing::info!("Saved cookies to {}", cookie_path.display());
             }
+        }
+    }
+
+    /// Set allow_file_access and sync it with the HTTP client.
+    pub fn set_allow_file_access(&mut self, allow: bool) {
+        self.allow_file_access = allow;
+        if let Some(client) = Arc::get_mut(&mut self.http_client) {
+            client.allow_file_access = allow;
+        } else {
+            let mut client = ObscuraHttpClient::with_full_options(
+                self.cookie_jar.clone(),
+                self.proxy_url.as_deref(),
+                self.allow_private_network,
+            );
+            client.allow_file_access = allow;
+            if self.stealth {
+                client.block_trackers = true;
+            }
+            if let Ok(guard) = self.http_client.user_agent.try_read() {
+                if let Ok(mut wguard) = client.user_agent.try_write() {
+                    *wguard = guard.clone();
+                }
+            }
+            self.http_client = Arc::new(client);
         }
     }
 }

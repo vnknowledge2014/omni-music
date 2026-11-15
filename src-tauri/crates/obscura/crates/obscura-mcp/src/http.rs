@@ -412,6 +412,7 @@ mod mcp_hardening_tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn body_cap_is_sane() {
         // Far above a real JSON-RPC tool call, far below an OOM-inducing value.
         assert!(MAX_BODY_BYTES >= 1 << 20);

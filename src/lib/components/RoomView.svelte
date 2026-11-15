@@ -1,0 +1,4015 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte'
+  import {
+    ArrowLeft,
+    Crown,
+    Headphones,
+    Users,
+    Lock,
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
+    Volume2,
+    VolumeX,
+    Plus,
+    PlusCircle,
+    Minus,
+    Trash2,
+    GripVertical,
+    ArrowUp,
+    ArrowDown,
+    LogOut,
+    Share2,
+    Check,
+    X,
+    Search,
+    Music,
+    Disc,
+    UserX,
+    User,
+    Heart,
+    Pin,
+    Bookmark,
+    Save,
+    Flag,
+    ShieldAlert,
+    Layers,
+    HardDrive,
+    Cloud,
+    Loader2,
+    Pencil,
+    AlertTriangle,
+  } from '@lucide/svelte'
+  import { call, isTauri } from '../backend'
+  import {
+    roomSync,
+    type QueueEntry,
+    type RoomMember,
+    type RoomRequestEntry,
+    type RoomRepeatMode,
+    type RoomRequestPolicy,
+  } from '../roomSync.svelte'
+  import { deviceId, isGuestMode } from '../deviceSync'
+  import { authState } from '../authState.svelte'
+  import { formatDuration, resolveCoverUrl, mapRustTrack, type Track } from '../audio.svelte'
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
+  import { parseDurationSeconds } from '../trackNormalize'
+  import { askHuman } from '../dialogs.svelte'
+  import { i18n } from '../i18n/index.svelte'
+  import OmniSelect from './OmniSelect.svelte'
+  import { portalToBody } from '../actions/portal'
+
+  const requestPolicyOptions = $derived([
+    { value: 'approval', label: i18n.t('rooms.request_policy_approval') },
+    { value: 'auto', label: i18n.t('rooms.request_policy_auto') },
+    { value: 'off', label: i18n.t('rooms.request_policy_off') },
+  ])
+  import { toasts } from '../toastState.svelte'
+
+  interface Props {
+    onLeave?: () => void
+  }
+
+  const { onLeave }: Props = $props()
+
+  // Navigation tab
+  let activeTab = $state<'queue' | 'requests' | 'members'>('queue')
+
+  // Modals & form state
+  let showAddTrackModal = $state(false)
+  let showAddPlaylistModal = $state(false)
+  let showRequestSongModal = $state(false)
+  let showSavePlaylistModal = $state(false)
+  let showApproveAndSaveModal = $state(false)
+  let targetRequestIdForPlaylist = $state<string | null>(null)
+  let savePlaylistName = $state('')
+  let requestSongNote = $state('')
+  let trackSearchQuery = $state('')
+  const covers = createBrokenImageTracker()
+  let pickerSource = $state<'both' | 'library' | 'youtube'>('both')
+  let remoteSearchTracks = $state<Track[]>([])
+  let searchingRemote = $state(false)
+  let remoteSearchError = $state('')
+  let isComposingSearch = $state(false)
+  let submittingTrackId = $state<string | null>(null)
+  let remoteSearchSeq = 0
+  let libraryTracks = $state<Track[]>([])
+  let libraryPlaylists = $state<any[]>([])
+  let loadingLibrary = $state(false)
+  let copied = $state(false)
+  let draggedIndex = $state<number | null>(null)
+  let dragOverIndex = $state<number | null>(null)
+  let queuePointerActive = false
+  let reportDialogEl = $state<HTMLDialogElement | null>(null)
+  let reportPressedOutside = false
+  let reportReason = $state('')
+  let reportSubmitting = $state(false)
+
+  let editRoomDialogEl = $state<HTMLDialogElement | null>(null)
+  let editRoomPressedOutside = false
+  let editRoomName = $state('')
+  let editRoomDesc = $state('')
+  let editRoomVisibility = $state<'public' | 'private'>('public')
+  let editRoomPlaybackMode = $state<'sync' | 'jukebox'>('sync')
+  let editRoomPassword = $state('')
+  let editRoomMaxMembers = $state(0)
+  let editRoomCoverUrl = $state('')
+  let editRoomError = $state('')
+  let editRoomSubmitting = $state(false)
+
+  function isStreamTrack(t: Track): boolean {
+    return t.source_type === 'stream' || Boolean(t.video_id) || Boolean(t.file_path?.startsWith('yt:'))
+  }
+
+  function mergeUniqueTracks(primary: Track[], secondary: Track[]): Track[] {
+    const seenIds = new Set<string>()
+    const seenVideoIds = new Set<string>()
+    const merged: Track[] = []
+
+    const pushUnique = (t: Track) => {
+      const vid = t.video_id || (t.file_path?.startsWith('yt:') ? t.file_path.slice(3) : '')
+      if (seenIds.has(t.id) || (vid && seenVideoIds.has(vid))) return
+      seenIds.add(t.id)
+      if (vid) seenVideoIds.add(vid)
+      merged.push(t)
+    }
+
+    for (const t of primary) pushUnique(t)
+    for (const t of secondary) pushUnique(t)
+    return merged
+  }
+
+  async function executeRemoteSearch(q: string, source: 'both' | 'youtube', seq: number) {
+    try {
+      const res = (await call('global_search', {
+        query: q,
+        source: source === 'youtube' ? 'youtube' : 'both',
+        ytLimit: 20,
+      })) as {
+        library_tracks?: any[]
+        youtube_tracks?: any[]
+        library?: any[]
+        youtube?: any[]
+      }
+      if (seq !== remoteSearchSeq) return
+      const yt = (res?.youtube_tracks ?? res?.youtube ?? []).map(mapRustTrack)
+      const lib = (res?.library_tracks ?? res?.library ?? []).map(mapRustTrack)
+      remoteSearchTracks = source === 'youtube' ? yt : [...lib, ...yt]
+      remoteSearchError = ''
+    } catch (e) {
+      if (seq === remoteSearchSeq) {
+        console.warn('[RoomView] global_search error:', e)
+        remoteSearchTracks = []
+        const msg = e instanceof Error ? e.message : String(e || '')
+        remoteSearchError = msg || i18n.t('rooms.youtube_search_failed')
+      }
+    } finally {
+      if (seq === remoteSearchSeq) {
+        searchingRemote = false
+      }
+    }
+  }
+
+  function retryRemoteSearch() {
+    const isModalOpen = showAddTrackModal || showRequestSongModal
+    const q = trackSearchQuery.trim()
+    if (!isModalOpen || pickerSource === 'library' || q.length < 2) return
+    const seq = ++remoteSearchSeq
+    remoteSearchError = ''
+    searchingRemote = true
+    void executeRemoteSearch(q, pickerSource, seq)
+  }
+
+  $effect(() => {
+    const isModalOpen = showAddTrackModal || showRequestSongModal
+    const q = trackSearchQuery.trim()
+    const source = pickerSource
+    const composing = isComposingSearch
+    if (!isModalOpen || source === 'library' || q.length < 2) {
+      remoteSearchSeq++
+      remoteSearchTracks = []
+      remoteSearchError = ''
+      searchingRemote = false
+      return
+    }
+    if (composing) {
+      return
+    }
+
+    const seq = ++remoteSearchSeq
+    remoteSearchError = ''
+    searchingRemote = true
+    const timer = setTimeout(() => {
+      void executeRemoteSearch(q, source, seq)
+    }, 320)
+
+    return () => {
+      clearTimeout(timer)
+    }
+  })
+
+  const pickerTracks = $derived.by(() => {
+    const q = trackSearchQuery.trim().toLowerCase()
+    const matchesQuery = (t: Track) =>
+      !q ||
+      t.title.toLowerCase().includes(q) ||
+      t.artist.toLowerCase().includes(q) ||
+      (t.album && t.album.toLowerCase().includes(q))
+
+    if (pickerSource === 'library') {
+      return libraryTracks.filter((t) => !isStreamTrack(t) && matchesQuery(t)).slice(0, 150)
+    }
+    if (pickerSource === 'youtube') {
+      const cachedYoutubeMatches = libraryTracks.filter((t) => isStreamTrack(t) && matchesQuery(t))
+      if (q.length < 2) {
+        return cachedYoutubeMatches.slice(0, 150)
+      }
+      return mergeUniqueTracks(
+        remoteSearchTracks.filter((t) => isStreamTrack(t)),
+        cachedYoutubeMatches,
+      ).slice(0, 150)
+    }
+
+    // 'both': instant local/cached matches first + deduplicated remote matches
+    const localMatches = libraryTracks.filter(matchesQuery)
+    return mergeUniqueTracks(localMatches, remoteSearchTracks).slice(0, 150)
+  })
+
+  const selfDeviceId = deviceId()
+  const requests = $derived(roomSync.requests)
+  const pendingRequestsCount = $derived(roomSync.pendingRequestsCount)
+
+  // Role permissions & Moderation governance
+  const currentRoom = $derived(roomSync.currentRoom)
+  const myRole = $derived(roomSync.myRole)
+  const isAdmin = $derived(isTauri() || (authState.loaded && authState.canWrite && !isGuestMode()))
+  const isCafePinnedAdmin = $derived(isAdmin && Boolean(currentRoom?.meta.is_pinned))
+  const isOwner = $derived(myRole === 'owner' || isCafePinnedAdmin)
+  const isDJ = $derived(myRole === 'dj' || isOwner)
+  const canControlPlayback = $derived(isDJ)
+  const canAddToQueue = $derived(isDJ || currentRoom?.meta.playback_mode === 'jukebox')
+  const canDissolveAsModerator = $derived(
+    isAdmin && Boolean(currentRoom && !currentRoom.meta.is_pinned && myRole !== 'owner')
+  )
+  const canReportRoom = $derived(
+    Boolean(currentRoom && !currentRoom.meta.is_pinned && !isOwner && !isAdmin)
+  )
+  const activeReports = $derived(currentRoom?.reports ?? currentRoom?.meta.reports ?? [])
+
+  // Playback state
+  const playback = $derived(currentRoom?.playback)
+  const track = $derived(playback?.track)
+  const isPlaying = $derived(playback?.is_playing ?? false)
+  const queue = $derived(playback?.queue ?? [])
+  const members = $derived(Object.values(currentRoom?.members ?? {}))
+
+  // Local Scrubbing
+  let isScrubbing = $state(false)
+  let scrubPosition = $state(0)
+  const displayPosition = $derived(
+    isScrubbing
+      ? scrubPosition
+      : roomSync.activePlaybackSource === 'room'
+        ? roomSync.localCurrentTime
+        : (playback?.position_seconds ?? 0)
+  )
+  const duration = $derived(Number(track?.duration) || 0)
+  const progressPct = $derived(
+    duration > 0 ? Math.min(100, (displayPosition / duration) * 100) : 0
+  )
+
+  let roomScrubReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  function clearRoomScrubReleaseTimer() {
+    if (roomScrubReleaseTimer) {
+      clearTimeout(roomScrubReleaseTimer)
+      roomScrubReleaseTimer = null
+    }
+  }
+
+  function beginRoomScrub() {
+    if (!canControlPlayback) return
+    clearRoomScrubReleaseTimer()
+    scrubPosition = displayPosition
+    isScrubbing = true
+  }
+
+  function updateRoomScrub(target: HTMLInputElement) {
+    if (!canControlPlayback) return
+    const pct = Number(target.value)
+    if (!Number.isFinite(pct) || !Number.isFinite(duration)) return
+    scrubPosition = Math.max(0, Math.min(duration, (pct / 100) * duration))
+  }
+
+  function commitRoomScrub(target: HTMLInputElement) {
+    clearRoomScrubReleaseTimer()
+    if (!canControlPlayback) {
+      isScrubbing = false
+      return
+    }
+    const pct = Number(target.value)
+    const targetSec =
+      Number.isFinite(pct) && Number.isFinite(duration)
+        ? Math.max(0, Math.min(duration, (pct / 100) * duration))
+        : scrubPosition
+    scrubPosition = targetSec
+    void roomSync.seek(targetSec)
+    isScrubbing = false
+  }
+
+  $effect(() => {
+    // Reset stale scrub state when track, active source, or control permission changes
+    void track?.id
+    void roomSync.activePlaybackSource
+    void canControlPlayback
+    isScrubbing = false
+  })
+
+  $effect(() => {
+    if (!isScrubbing || typeof window === 'undefined') return
+    const scheduleRelease = () => {
+      clearRoomScrubReleaseTimer()
+      roomScrubReleaseTimer = setTimeout(() => {
+        roomScrubReleaseTimer = null
+        isScrubbing = false
+      }, 50)
+    }
+    const immediateRelease = () => {
+      clearRoomScrubReleaseTimer()
+      isScrubbing = false
+    }
+    window.addEventListener('pointerup', scheduleRelease, true)
+    window.addEventListener('mouseup', scheduleRelease, true)
+    window.addEventListener('touchend', scheduleRelease, true)
+    window.addEventListener('pointercancel', immediateRelease, true)
+    window.addEventListener('blur', immediateRelease)
+    return () => {
+      clearRoomScrubReleaseTimer()
+      window.removeEventListener('pointerup', scheduleRelease, true)
+      window.removeEventListener('mouseup', scheduleRelease, true)
+      window.removeEventListener('touchend', scheduleRelease, true)
+      window.removeEventListener('pointercancel', immediateRelease, true)
+      window.removeEventListener('blur', immediateRelease)
+    }
+  })
+
+  async function handleLeave() {
+    if (
+      !(await askHuman(i18n.t('rooms.leave') + '?', {
+        title: i18n.t('rooms.leave'),
+        okLabel: i18n.t('rooms.leave'),
+      }))
+    ) {
+      return
+    }
+    await roomSync.leaveRoom()
+    onLeave?.()
+  }
+
+  async function handleDelete() {
+    if (!currentRoom) return
+    if (
+      !(await askHuman(i18n.t('rooms.delete_confirm'), {
+        title: i18n.t('rooms.delete'),
+        okLabel: i18n.t('rooms.delete'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
+    await roomSync.deleteRoom(currentRoom.meta.id)
+    onLeave?.()
+  }
+
+  function openReportModal() {
+    reportReason = ''
+    reportDialogEl?.showModal()
+  }
+
+  function closeReportModal() {
+    reportDialogEl?.close()
+  }
+
+  function openEditRoomModal() {
+    if (!currentRoom) return
+    editRoomName = currentRoom.meta.name || ''
+    editRoomDesc = currentRoom.meta.description || ''
+    editRoomVisibility = currentRoom.meta.visibility === 'private' ? 'private' : 'public'
+    editRoomPlaybackMode = currentRoom.meta.playback_mode === 'jukebox' ? 'jukebox' : 'sync'
+    editRoomPassword = ''
+    editRoomMaxMembers = Number(currentRoom.meta.max_members) || 0
+    editRoomCoverUrl = currentRoom.meta.cover_url || ''
+    editRoomError = ''
+    editRoomDialogEl?.showModal()
+  }
+
+  function closeEditRoomModal() {
+    editRoomDialogEl?.close()
+  }
+
+  function handleReportDialogPointerDown(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      reportDialogEl
+    ) {
+      reportPressedOutside = isPointerOutsideDialog(e, reportDialogEl)
+    }
+  }
+
+  function handleReportDialogPointerUp(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      reportDialogEl
+    ) {
+      if (reportPressedOutside && isPointerOutsideDialog(e, reportDialogEl)) {
+        closeReportModal()
+      }
+      reportPressedOutside = false
+    }
+  }
+
+  onDestroy(() => {
+    clearRoomScrubReleaseTimer()
+    queuePointerActive = false
+    draggedIndex = null
+    dragOverIndex = null
+    delete document.documentElement.dataset.internalDrag
+  })
+
+  function isPointerOutsideDialog(e: PointerEvent, dialog: HTMLDialogElement): boolean {
+    const r = dialog.getBoundingClientRect()
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+  }
+
+  function handleEditDialogPointerDown(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      editRoomDialogEl
+    ) {
+      editRoomPressedOutside = isPointerOutsideDialog(e, editRoomDialogEl)
+    }
+  }
+
+  function handleEditDialogPointerUp(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      editRoomDialogEl
+    ) {
+      if (editRoomPressedOutside && isPointerOutsideDialog(e, editRoomDialogEl)) {
+        closeEditRoomModal()
+      }
+      editRoomPressedOutside = false
+    }
+  }
+
+  function validateEditRoomNameOnBlur() {
+    if (!editRoomName.trim()) {
+      editRoomError = i18n.t('rooms.room_name_required')
+    }
+  }
+
+  async function handleEditRoomSubmit(e: SubmitEvent) {
+    e.preventDefault()
+    if (!currentRoom || editRoomSubmitting) return
+    const trimmedName = editRoomName.trim()
+    if (!trimmedName) {
+      editRoomError = i18n.t('rooms.room_name_required')
+      return
+    }
+    const needsNewPassword =
+      editRoomVisibility === 'private' && !currentRoom.meta.has_password && !editRoomPassword.trim()
+    if (needsNewPassword) {
+      editRoomError = i18n.t('rooms.enter_password')
+      return
+    }
+
+    editRoomSubmitting = true
+    editRoomError = ''
+    try {
+      await roomSync.updateRoom(currentRoom.meta.id, {
+        name: trimmedName,
+        description: editRoomDesc.trim(),
+        visibility: editRoomVisibility,
+        password: editRoomPassword.trim() || undefined,
+        maxMembers: Math.max(0, Math.min(100, Number(editRoomMaxMembers) || 0)),
+        playbackMode: editRoomPlaybackMode,
+        coverUrl: editRoomCoverUrl.trim(),
+      })
+      closeEditRoomModal()
+      toasts.success(i18n.t('rooms.room_updated'))
+    } catch (err: any) {
+      editRoomError = String(err?.message || err)
+    } finally {
+      editRoomSubmitting = false
+    }
+  }
+
+  async function handleSubmitReport(e: SubmitEvent) {
+    e.preventDefault()
+    if (!currentRoom || !reportReason.trim() || reportSubmitting) return
+    reportSubmitting = true
+    try {
+      await roomSync.reportRoom(currentRoom.meta.id, reportReason.trim())
+      closeReportModal()
+      reportReason = ''
+      toasts.success(i18n.t('rooms.report_submitted'))
+    } catch (err: any) {
+      toasts.error(String(err?.message || err))
+    } finally {
+      reportSubmitting = false
+    }
+  }
+
+  async function handleAdminDissolve() {
+    if (!currentRoom) return
+    const confirmed = await askHuman(
+      i18n.t('rooms.dissolve_confirm', { name: currentRoom.meta.name }),
+      {
+        title: i18n.t('rooms.dissolve_room'),
+        okLabel: i18n.t('rooms.dissolve_room'),
+        danger: true,
+      },
+    )
+    if (!confirmed) return
+    try {
+      const reason = activeReports[0]?.reason || i18n.t('rooms.inappropriate_content')
+      await roomSync.deleteRoom(currentRoom.meta.id, reason)
+      onLeave?.()
+    } catch (err: any) {
+      toasts.error(String(err?.message || err))
+    }
+  }
+
+  async function handleKick(member: RoomMember) {
+    if (!currentRoom) return
+    const confirmMsg = i18n.t('rooms.kick_confirm', { name: member.device_name })
+    if (
+      !(await askHuman(confirmMsg, {
+        title: i18n.t('rooms.kick'),
+        okLabel: i18n.t('rooms.kick'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
+    try {
+      await roomSync.kickMember(member.device_id)
+      toasts.success(i18n.t('rooms.member_kicked', { name: member.device_name }))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function toggleDJRole(member: RoomMember) {
+    const nextRole = member.role === 'dj' ? 'listener' : 'dj'
+    try {
+      await roomSync.setRole(member.device_id, nextRole)
+      toasts.success(i18n.t('rooms.role_updated'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function copyInvite() {
+    if (!currentRoom) return
+    const text = (await roomSync.buildShareUrl(currentRoom.meta.id)) || currentRoom.meta.id
+    let ok = false
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text)
+        ok = true
+      } catch {
+        ok = false
+      }
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        ta.style.pointerEvents = 'none'
+        document.body.appendChild(ta)
+        ta.select()
+        ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+      } catch {
+        ok = false
+      }
+    }
+    if (ok) {
+      copied = true
+      toasts.success(i18n.t('rooms.link_copied'))
+      setTimeout(() => {
+        copied = false
+      }, 2000)
+    } else {
+      toasts.info(text)
+    }
+  }
+
+  async function ensureTrackPersisted(t: Track): Promise<string> {
+    const vid = t.video_id || (t.file_path?.startsWith('yt:') ? t.file_path.slice(3) : '')
+    if (vid) {
+      try {
+        const insertedId = (await call('insert_stream_track', {
+          track: {
+            video_id: vid,
+            title: t.title,
+            artist: t.artist,
+            duration: Math.round(parseDurationSeconds(t.duration) || 0),
+            thumbnail_url: t.rawCoverUrl || t.cover || '',
+          },
+        })) as string | null
+        if (insertedId) return insertedId
+      } catch {
+        // global_search already inserted the stream track into SQLite; read-only guests safely continue with t.id
+      }
+    }
+    return t.id
+  }
+
+  // Add tracks
+  async function openAddTrackModal() {
+    trackSearchQuery = ''
+    remoteSearchTracks = []
+    remoteSearchError = ''
+    isComposingSearch = false
+    searchingRemote = false
+    covers.reset()
+    showAddTrackModal = true
+    loadingLibrary = true
+    try {
+      const raw = (await call('get_tracks')) as any[]
+      libraryTracks = (raw || []).map(mapRustTrack)
+    } catch (e) {
+      console.error(e)
+    } finally {
+      loadingLibrary = false
+    }
+  }
+
+  async function addTrackToQueue(t: Track) {
+    if (submittingTrackId === t.id) return
+    submittingTrackId = t.id
+    try {
+      const trackId = await ensureTrackPersisted(t)
+      await roomSync.addToQueue(trackId)
+      if (!libraryTracks.some((lt) => lt.id === trackId)) {
+        libraryTracks = [{ ...t, id: trackId }, ...libraryTracks]
+      }
+      toasts.success(`+ ${t.title}`)
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    } finally {
+      submittingTrackId = null
+    }
+  }
+
+  async function openAddPlaylistModal() {
+    showAddPlaylistModal = true
+    try {
+      libraryPlaylists = ((await call('get_playlists')) as any[]) || []
+    } catch (e) {
+      console.error(e)
+    }
+  }
+
+  async function addPlaylistToQueue(playlistId: string) {
+    try {
+      await roomSync.addPlaylistToQueue(playlistId)
+      showAddPlaylistModal = false
+      toasts.success(i18n.t('rooms.add_playlist'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  // Pointer-capture queue reordering (works smoothly in Tauri macOS WKWebView, web & touch without triggering OS file-drop sessions)
+  function onQueuePointerDown(e: PointerEvent, index: number) {
+    if (!canControlPlayback) return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    const targetEl = e.target as HTMLElement | null
+    if (targetEl?.closest('button, input, a, [role="listbox"]')) return
+    const rowEl = e.currentTarget as HTMLElement
+    try {
+      rowEl.setPointerCapture(e.pointerId)
+    } catch {
+      /* synthetic pointer event */
+    }
+    draggedIndex = index
+    dragOverIndex = index
+    queuePointerActive = true
+    document.documentElement.dataset.internalDrag = 'true'
+  }
+
+  function onQueuePointerMove(e: PointerEvent) {
+    if (!queuePointerActive || draggedIndex === null) return
+    const rowEl = e.currentTarget as HTMLElement
+    const listEl = rowEl.parentElement
+    if (!listEl) return
+    const children = Array.from(listEl.children) as HTMLElement[]
+    for (let i = 0; i < children.length; i++) {
+      const rect = children[i].getBoundingClientRect()
+      if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        dragOverIndex = i
+        break
+      }
+    }
+  }
+
+  function finishQueuePointerDrag(e: PointerEvent, commit: boolean) {
+    if (!queuePointerActive) return
+    const rowEl = e.currentTarget as HTMLElement
+    try {
+      rowEl.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore if not captured */
+    }
+    const from = draggedIndex
+    const to = dragOverIndex
+    queuePointerActive = false
+    draggedIndex = null
+    dragOverIndex = null
+    delete document.documentElement.dataset.internalDrag
+    if (commit && canControlPlayback && from !== null && to !== null && from !== to) {
+      void roomSync.reorderQueue(from, to)
+    }
+  }
+
+  async function handleTogglePinned(checked: boolean) {
+    if (!currentRoom || !authState.loaded || !authState.canWrite || isGuestMode()) return
+    try {
+      await roomSync.setPinned(checked)
+      toasts.success(checked ? i18n.t('rooms.pin_room') : i18n.t('rooms.unpinned'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleToggleSyncVolume(checked: boolean) {
+    if (!currentRoom) return
+    try {
+      await roomSync.setSyncVolume(checked)
+      toasts.success(i18n.t('rooms.sync_volume'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleRepeatMode(mode: RoomRepeatMode) {
+    if (!currentRoom) return
+    try {
+      await roomSync.setRepeatMode(mode)
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handlePolicyChange(policy: RoomRequestPolicy) {
+    if (!currentRoom) return
+    try {
+      await roomSync.updateRoom(currentRoom.meta.id, { request_policy: policy, requestPolicy: policy })
+      toasts.success(i18n.t('rooms.request_policy'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleSavePreset() {
+    if (!currentRoom) return
+    try {
+      roomSync.saveCurrentRoomPreset()
+      toasts.success(i18n.t('rooms.preset_saved'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleSavePlaylistSubmit() {
+    if (!currentRoom || !savePlaylistName.trim()) return
+    try {
+      await roomSync.saveAsPlaylist(savePlaylistName.trim())
+      showSavePlaylistModal = false
+      savePlaylistName = ''
+      toasts.success(i18n.t('rooms.playlist_saved'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleTransferHost(member: RoomMember) {
+    if (!currentRoom) return
+    const confirmed = await askHuman(i18n.t('rooms.transfer_host_confirm', { name: member.device_name }), {
+      title: i18n.t('rooms.transfer_host'),
+      okLabel: i18n.t('rooms.transfer_host'),
+      danger: true,
+    })
+    if (!confirmed) return
+    try {
+      await roomSync.transferOwnership(member.device_id)
+      toasts.success(i18n.t('rooms.host_transferred'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function openRequestSongModal() {
+    trackSearchQuery = ''
+    remoteSearchTracks = []
+    remoteSearchError = ''
+    isComposingSearch = false
+    searchingRemote = false
+    covers.reset()
+    showRequestSongModal = true
+    loadingLibrary = true
+    try {
+      const raw = (await call('get_tracks')) as any[]
+      libraryTracks = (raw || []).map(mapRustTrack)
+    } catch (e) {
+      console.error(e)
+    } finally {
+      loadingLibrary = false
+    }
+  }
+
+  async function handleRequestSong(t: Track) {
+    if (submittingTrackId === t.id) return
+    submittingTrackId = t.id
+    try {
+      const trackId = await ensureTrackPersisted(t)
+      await roomSync.requestSong(trackId, requestSongNote.trim())
+      if (!libraryTracks.some((lt) => lt.id === trackId)) {
+        libraryTracks = [{ ...t, id: trackId }, ...libraryTracks]
+      }
+      showRequestSongModal = false
+      requestSongNote = ''
+      toasts.success(i18n.t('rooms.request_submitted'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    } finally {
+      submittingTrackId = null
+    }
+  }
+
+  async function handleVote(requestId: string) {
+    try {
+      await roomSync.voteRequest(requestId)
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleApproveRequest(requestId: string, mode: 'play_next' | 'add_last') {
+    try {
+      await roomSync.approveRequest(requestId, mode)
+      toasts.success(i18n.t('rooms.request_approved'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function openApproveAndSaveModal(requestId: string) {
+    targetRequestIdForPlaylist = requestId
+    showApproveAndSaveModal = true
+    if (libraryPlaylists.length === 0) {
+      try {
+        libraryPlaylists = ((await call('get_playlists')) as any[]) || []
+      } catch (e) {
+        console.error(e)
+      }
+    }
+  }
+
+  async function handleApproveWithPlaylist(playlistId: string) {
+    if (!targetRequestIdForPlaylist) return
+    try {
+      await roomSync.approveRequest(targetRequestIdForPlaylist, 'add_last', playlistId)
+      showApproveAndSaveModal = false
+      targetRequestIdForPlaylist = null
+      toasts.success(i18n.t('rooms.request_approved'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleRejectRequest(requestId: string) {
+    try {
+      await roomSync.rejectRequest(requestId)
+      toasts.success(i18n.t('rooms.request_rejected'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
+  async function handleRemoveOwnRequest(requestId: string) {
+    try {
+      await roomSync.removeRequest(requestId)
+      toasts.success(i18n.t('rooms.cancel_request'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      if (showApproveAndSaveModal) showApproveAndSaveModal = false
+      else if (showSavePlaylistModal) showSavePlaylistModal = false
+      else if (showRequestSongModal) showRequestSongModal = false
+      else if (showAddPlaylistModal) showAddPlaylistModal = false
+      else if (showAddTrackModal) showAddTrackModal = false
+    }
+  }}
+/>
+
+{#if currentRoom}
+  <div class="room-view">
+    <!-- Header -->
+    <header class="room-header glass">
+      <div class="header-left">
+        <button
+          type="button"
+          class="icon-btn hover-scale press"
+          data-no-room-unlock
+          onclick={handleLeave}
+          title={i18n.t('rooms.leave')}
+          aria-label={i18n.t('rooms.leave')}
+        >
+          <ArrowLeft size={22} aria-hidden="true" />
+        </button>
+        <div class="header-titles">
+          <div class="title-row">
+            <h1>{currentRoom.meta.name}</h1>
+            {#if isOwner}
+              <button
+                type="button"
+                class="inline-edit-btn hover-scale press"
+                data-testid="room-inline-edit-btn"
+                onclick={openEditRoomModal}
+                title={i18n.t('rooms.edit_room')}
+                aria-label={i18n.t('rooms.edit_room')}
+              >
+                <Pencil size={14} aria-hidden="true" />
+              </button>
+            {/if}
+            <div class="badges">
+              {#if currentRoom.meta.is_pinned}
+                <span class="badge pinned-badge pin-badge" title={i18n.t('rooms.pinned_tooltip')}>
+                  <Pin size={12} aria-hidden="true" /> {i18n.t('rooms.pinned_badge')}
+                </span>
+              {/if}
+              <span class="badge {currentRoom.meta.playback_mode}">
+                {currentRoom.meta.playback_mode === 'sync' ? i18n.t('rooms.sync_mode') : i18n.t('rooms.jukebox_mode')}
+              </span>
+              {#if currentRoom.meta.visibility === 'private'}
+                <span class="badge private"><Lock size={12} aria-hidden="true" /> {i18n.t('rooms.private')}</span>
+              {:else}
+                <span class="badge public">{i18n.t('rooms.public')}</span>
+              {/if}
+              <span class="badge role-badge {myRole}">
+                {#if myRole === 'owner'}
+                  <Crown size={12} aria-hidden="true" /> {i18n.t('rooms.owner')}
+                {:else if myRole === 'dj'}
+                  <Disc size={12} aria-hidden="true" /> {i18n.t('rooms.dj')}
+                {:else}
+                  <Headphones size={12} aria-hidden="true" /> {i18n.t('rooms.listener')}
+                {/if}
+              </span>
+              <span class="badge count-badge">
+                <Users size={12} aria-hidden="true" />
+                {i18n.t('rooms.member_count', { count: members.length })}
+              </span>
+            </div>
+          </div>
+          {#if currentRoom.meta.description}
+            <p class="description">{currentRoom.meta.description}</p>
+          {:else if isOwner}
+            <button
+              type="button"
+              class="add-desc-btn"
+              data-testid="room-add-desc-btn"
+              onclick={openEditRoomModal}
+            >
+              <Pencil size={12} aria-hidden="true" />
+              <span>{i18n.t('rooms.add_desc_hint')}</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button
+          type="button"
+          class="icon-btn hover-scale press"
+          data-testid="room-share-btn"
+          onclick={copyInvite}
+          title={i18n.t('rooms.share_link')}
+          aria-label={i18n.t('rooms.share_link')}
+        >
+          {#if copied}<Check size={18} color="var(--accent)" aria-hidden="true" />{:else}<Share2 size={18} aria-hidden="true" />{/if}
+        </button>
+        {#if isOwner}
+          <button
+            type="button"
+            class="icon-btn hover-scale press"
+            data-testid="room-edit-btn"
+            onclick={openEditRoomModal}
+            title={i18n.t('rooms.edit_room')}
+            aria-label={i18n.t('rooms.edit_room')}
+          >
+            <Pencil size={18} aria-hidden="true" />
+          </button>
+        {/if}
+        {#if canReportRoom}
+          <button
+            type="button"
+            class="icon-btn danger hover-scale press"
+            data-testid="report-room-btn"
+            onclick={openReportModal}
+            title={i18n.t('rooms.report_room')}
+            aria-label={i18n.t('rooms.report_room')}
+          >
+            <Flag size={18} aria-hidden="true" />
+          </button>
+        {/if}
+        {#if isOwner}
+          <button
+            type="button"
+            class="icon-btn danger hover-scale press"
+            onclick={handleDelete}
+            title={i18n.t('rooms.delete')}
+            aria-label={i18n.t('rooms.delete')}
+          >
+            <Trash2 size={18} aria-hidden="true" />
+          </button>
+        {/if}
+        <button type="button" class="btn-secondary hover-lift press" data-no-room-unlock onclick={handleLeave}>
+          <LogOut size={16} aria-hidden="true" />
+          {i18n.t('rooms.leave')}
+        </button>
+      </div>
+    </header>
+
+    {#if canDissolveAsModerator || (isAdmin && !currentRoom.meta.is_pinned && activeReports.length > 0)}
+      <section class="moderation-banner glass" data-testid="admin-moderation-banner">
+        <div class="moderation-info">
+          <div class="moderation-title-row">
+            <ShieldAlert size={18} aria-hidden="true" />
+            <strong>{i18n.t('rooms.moderation_banner_title')}</strong>
+            {#if activeReports.length > 0}
+              <span class="badge report-count-pill">
+                {i18n.t('rooms.reports_badge', { count: activeReports.length })}
+              </span>
+            {/if}
+          </div>
+          <p class="moderation-desc">{i18n.t('rooms.moderation_banner_desc')}</p>
+          {#if activeReports.length > 0}
+            <ul class="moderation-report-list">
+              {#each activeReports.slice(0, 5) as rep (rep.id)}
+                <li>
+                  <strong>{rep.reporter_name}:</strong> {rep.reason}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+        {#if canDissolveAsModerator}
+          <button
+            type="button"
+            class="btn-danger hover-lift press"
+            data-testid="admin-dissolve-room-btn"
+            onclick={handleAdminDissolve}
+          >
+            <ShieldAlert size={16} aria-hidden="true" />
+            {i18n.t('rooms.dissolve_room')}
+          </button>
+        {/if}
+      </section>
+    {/if}
+
+    <!-- Now Playing Hero Widget -->
+    <div class="now-playing-hero glass-card">
+      <div class="hero-cover-container" class:playing={isPlaying}>
+        {#if covers.usable(resolveCoverUrl(track?.cover_url))}
+          <img
+            src={covers.usable(resolveCoverUrl(track?.cover_url))}
+            alt=""
+            class="hero-cover"
+            loading="lazy"
+            decoding="async"
+            onerror={covers.handleError}
+          />
+        {:else}
+          <div class="hero-cover placeholder">
+            <Music size={54} aria-hidden="true" />
+          </div>
+        {/if}
+      </div>
+
+      <div class="hero-content">
+        <div
+          class="sync-status"
+          class:personal-detached={
+            roomSync.playbackSource === 'personal' ||
+            (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted)
+          }
+        >
+          <span
+            class="pulse-dot"
+            class:paused={
+              !isPlaying ||
+              roomSync.playbackSource === 'personal' ||
+              (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted)
+            }
+          ></span>
+          {#if roomSync.playbackSource === 'personal'}
+            <span>{i18n.t('player.listening_personal_banner')}</span>
+            <button
+              type="button"
+              class="resume-room-pill"
+              onclick={() => roomSync.selectPlaybackSource('room')}
+            >
+              {i18n.t('player.switch_to_room')}
+            </button>
+          {:else if roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted}
+            <span>{i18n.t('rooms.autoplay_blocked_banner')}</span>
+            <button
+              type="button"
+              class="resume-room-pill unlock-audio-pill"
+              data-testid="room-unlock-audio-btn"
+              onclick={() => roomSync.unlockRoomAudio()}
+            >
+              <Volume2 size={13} aria-hidden="true" />
+              <span>{i18n.t('rooms.tap_to_enable_audio')}</span>
+            </button>
+          {:else}
+            <span>{i18n.t('rooms.syncing')}</span>
+          {/if}
+        </div>
+
+        <div class="track-info">
+          <h2 class="track-title">{track?.title || i18n.t('rooms.not_playing')}</h2>
+          <p class="track-artist">{track?.artist || ''}</p>
+        </div>
+
+        <!-- Scrubber -->
+        <div class="scrubber-row">
+          <span class="time">{formatDuration(displayPosition)}</span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="0.1"
+            aria-label={i18n.t('player.playback_progress')}
+            value={progressPct}
+            disabled={!canControlPlayback}
+            onpointerdown={beginRoomScrub}
+            ontouchstart={beginRoomScrub}
+            ontouchmove={(e) => updateRoomScrub(e.currentTarget)}
+            ontouchend={(e) => commitRoomScrub(e.currentTarget)}
+            oninput={(e) => updateRoomScrub(e.currentTarget)}
+            onchange={(e) => commitRoomScrub(e.currentTarget)}
+            onblur={() => {
+              clearRoomScrubReleaseTimer()
+              isScrubbing = false
+            }}
+          />
+          <span class="time">{formatDuration(duration)}</span>
+        </div>
+
+        <!-- Controls -->
+        <div class="controls-row">
+          <button
+            type="button"
+            class="control-btn"
+            disabled={!canControlPlayback}
+            onclick={() => roomSync.previous()}
+            title={canControlPlayback ? i18n.t('player.previous') : i18n.t('rooms.listener_disabled')}
+            aria-label={i18n.t('player.previous')}
+          >
+            <SkipBack size={22} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            class="play-btn hover-scale press"
+            disabled={!canControlPlayback && !(roomSync.autoplayBlocked && isPlaying)}
+            onclick={() => {
+              if (roomSync.autoplayBlocked && isPlaying) {
+                void roomSync.unlockRoomAudio()
+                return
+              }
+              isPlaying ? roomSync.pause() : roomSync.play()
+            }}
+            title={
+              roomSync.autoplayBlocked && isPlaying
+                ? i18n.t('rooms.tap_to_enable_audio')
+                : canControlPlayback
+                  ? isPlaying
+                    ? i18n.t('player.pause')
+                    : i18n.t('player.play')
+                  : i18n.t('rooms.listener_disabled')
+            }
+            aria-label={
+              roomSync.autoplayBlocked && isPlaying
+                ? i18n.t('rooms.tap_to_enable_audio')
+                : isPlaying
+                  ? i18n.t('player.pause')
+                  : i18n.t('player.play')
+            }
+          >
+            {#if isPlaying && !roomSync.autoplayBlocked}
+              <Pause size={24} fill="currentColor" aria-hidden="true" />
+            {:else}
+              <Play size={24} fill="currentColor" style="margin-left: 2px;" aria-hidden="true" />
+            {/if}
+          </button>
+
+          <button
+            type="button"
+            class="control-btn"
+            disabled={!canControlPlayback}
+            onclick={() => roomSync.skip()}
+            title={canControlPlayback ? i18n.t('player.next') : i18n.t('rooms.listener_disabled')}
+            aria-label={i18n.t('player.next')}
+          >
+            <SkipForward size={22} aria-hidden="true" />
+          </button>
+
+          {#if currentRoom.meta.sync_volume}
+            {#if canControlPlayback}
+              <div class="volume-control" title={i18n.t('rooms.sync_volume')}>
+                <button
+                  type="button"
+                  class="icon-btn small"
+                  aria-label={i18n.t('player.volume')}
+                  onclick={() => roomSync.toggleLocalMute()}
+                >
+                  {#if roomSync.localRoomAudioMuted}
+                    <VolumeX size={18} aria-hidden="true" />
+                  {:else}
+                    <Volume2 size={18} aria-hidden="true" />
+                  {/if}
+                </button>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  aria-label={i18n.t('player.volume')}
+                  value={playback?.volume ?? 80}
+                  oninput={(e) => roomSync.setVolume(Number((e.target as HTMLInputElement).value))}
+                />
+              </div>
+            {/if}
+          {:else}
+            <div class="volume-control" title={i18n.t('rooms.sync_volume_desc')}>
+              <button
+                type="button"
+                class="icon-btn small"
+                aria-label={i18n.t('player.volume')}
+                onclick={() => roomSync.toggleLocalMute()}
+              >
+                {#if roomSync.localRoomAudioMuted}
+                  <VolumeX size={18} aria-hidden="true" />
+                {:else}
+                  <Headphones size={18} aria-hidden="true" />
+                {/if}
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                aria-label={i18n.t('player.volume')}
+                value={roomSync.localHeadphoneVolume}
+                oninput={(e) => roomSync.setLocalVolume(Number((e.target as HTMLInputElement).value))}
+              />
+            </div>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <!-- Owner Controls Bar -->
+    {#if isOwner}
+      <div class="owner-controls-bar glass">
+        {#if authState.loaded && authState.canWrite && !isGuestMode()}
+          <label class="control-toggle" title={i18n.t('rooms.pin_room_desc')}>
+            <Pin size={15} aria-hidden="true" />
+            <span>{i18n.t('rooms.pin_room')}</span>
+            <span class="toggle-switch">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={!!currentRoom.meta.is_pinned}
+                onchange={(e) => handleTogglePinned((e.target as HTMLInputElement).checked)}
+              />
+              <span class="toggle-slider"></span>
+            </span>
+          </label>
+        {/if}
+
+        <div class="control-group">
+          <span class="control-label">{i18n.t('rooms.repeat_mode')}:</span>
+          <div class="segmented-control compact" role="group" aria-label={i18n.t('rooms.repeat_mode')}>
+            <button
+              type="button"
+              class:active={(currentRoom.meta.repeat_mode || 'off') === 'off'}
+              onclick={() => handleRepeatMode('off')}
+            >
+              {i18n.t('rooms.repeat_off')}
+            </button>
+            <button
+              type="button"
+              class:active={currentRoom.meta.repeat_mode === 'all'}
+              onclick={() => handleRepeatMode('all')}
+            >
+              {i18n.t('rooms.repeat_all')}
+            </button>
+            <button
+              type="button"
+              class:active={currentRoom.meta.repeat_mode === 'one'}
+              onclick={() => handleRepeatMode('one')}
+            >
+              {i18n.t('rooms.repeat_one')}
+            </button>
+          </div>
+        </div>
+
+        <label class="control-toggle" title={i18n.t('rooms.sync_volume_desc')}>
+          <Volume2 size={15} aria-hidden="true" />
+          <span>{i18n.t('rooms.sync_volume')}</span>
+          <span class="toggle-switch">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={!!currentRoom.meta.sync_volume}
+              onchange={(e) => handleToggleSyncVolume((e.target as HTMLInputElement).checked)}
+            />
+            <span class="toggle-slider"></span>
+          </span>
+        </label>
+
+        <div class="owner-actions-row">
+          {#if authState.loaded && authState.canWrite && !isGuestMode()}
+            <button type="button" class="btn-secondary small hover-lift press" onclick={() => (showSavePlaylistModal = true)}>
+              <Bookmark size={14} />
+              {i18n.t('rooms.save_as_playlist')}
+            </button>
+          {/if}
+          <button type="button" class="btn-secondary small hover-lift press" onclick={handleSavePreset}>
+            <Save size={14} />
+            {i18n.t('rooms.save_as_preset')}
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Tabs Header -->
+    <div class="tabs-bar glass">
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'queue'}
+        onclick={() => (activeTab = 'queue')}
+      >
+        {i18n.t('rooms.queue')} ({queue.length})
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'requests'}
+        onclick={() => (activeTab = 'requests')}
+      >
+        {i18n.t('rooms.requests')}
+        {#if pendingRequestsCount > 0}
+          <span class="tab-badge">{pendingRequestsCount}</span>
+        {/if}
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'members'}
+        onclick={() => (activeTab = 'members')}
+      >
+        {i18n.t('rooms.members')} ({members.length})
+      </button>
+    </div>
+
+    <!-- Tab 1: Queue -->
+    {#if activeTab === 'queue'}
+      <div class="queue-section fade-in">
+        <div class="section-actions">
+          {#if canAddToQueue}
+            <button class="btn-primary hover-lift press" onclick={openAddTrackModal}>
+              <Plus size={16} />
+              {i18n.t('rooms.add_to_queue')}
+            </button>
+          {/if}
+          {#if isDJ}
+            <button class="btn-secondary hover-lift press" onclick={openAddPlaylistModal}>
+              <PlusCircle size={16} />
+              {i18n.t('rooms.add_playlist')}
+            </button>
+            {#if queue.length > 0}
+              <button class="btn-secondary hover-lift press" onclick={() => roomSync.clearQueue()}>
+                <Trash2 size={16} />
+                {i18n.t('rooms.clear_queue')}
+              </button>
+            {/if}
+          {/if}
+        </div>
+
+        {#if queue.length === 0}
+          <div class="empty-state">
+            <Music size={44} />
+            <p>{i18n.t('rooms.empty_queue')}</p>
+          </div>
+        {:else}
+          <div class="queue-list">
+            {#each queue as entry, index (entry.id + '-' + index)}
+              <div
+                class="queue-item hover-lift"
+                class:draggable={canControlPlayback}
+                class:dragging={draggedIndex === index}
+                class:drag-over={dragOverIndex === index && draggedIndex !== null && draggedIndex !== index}
+                onpointerdown={(e) => onQueuePointerDown(e, index)}
+                onpointermove={onQueuePointerMove}
+                onpointerup={(e) => finishQueuePointerDrag(e, true)}
+                onpointercancel={(e) => finishQueuePointerDrag(e, false)}
+                role="listitem"
+              >
+                {#if canControlPlayback}
+                  <div class="drag-handle" aria-hidden="true"><GripVertical size={16} aria-hidden="true" /></div>
+                {/if}
+                <span class="index">{index + 1}</span>
+
+                <div class="track-cover">
+                  {#if covers.usable(resolveCoverUrl(entry.cover_url))}
+                    <img
+                      src={covers.usable(resolveCoverUrl(entry.cover_url))}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      onerror={covers.handleError}
+                    />
+                  {:else}
+                    <div class="placeholder"><Music size={16} aria-hidden="true" /></div>
+                  {/if}
+                </div>
+
+                <div class="track-details">
+                  <span class="title">{entry.title}</span>
+                  <span class="artist">{entry.artist}</span>
+                </div>
+
+                {#if entry.added_by}
+                  <span class="added-by">{i18n.t('rooms.added_by', { name: entry.added_by })}</span>
+                {/if}
+
+                <span class="duration">{formatDuration(entry.duration)}</span>
+
+                {#if canControlPlayback}
+                  <div class="item-actions">
+                    <button
+                      type="button"
+                      class="icon-btn small btn-icon-sm"
+                      disabled={index === 0}
+                      aria-label={i18n.t('settings.move_up')}
+                      onclick={() => roomSync.reorderQueue(index, index - 1)}
+                    >
+                      <ArrowUp size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn small btn-icon-sm"
+                      disabled={index === queue.length - 1}
+                      aria-label={i18n.t('settings.move_down')}
+                      onclick={() => roomSync.reorderQueue(index, index + 1)}
+                    >
+                      <ArrowDown size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn small btn-icon-sm danger"
+                      aria-label={i18n.t('common.delete')}
+                      onclick={() => roomSync.removeFromQueue(index)}
+                    >
+                      <Minus size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+    <!-- Tab 2: Requests -->
+    {:else if activeTab === 'requests'}
+      <div class="requests-section fade-in">
+        <div class="section-actions">
+          <button
+            class="btn-primary hover-lift press"
+            disabled={currentRoom.meta.request_policy === 'off' && !isDJ}
+            onclick={openRequestSongModal}
+          >
+            <Plus size={16} />
+            {i18n.t('rooms.request_song')}
+          </button>
+          {#if isDJ}
+            <div class="policy-wrapper">
+              <span class="policy-label">{i18n.t('rooms.request_policy')}:</span>
+              <OmniSelect
+                size="sm"
+                minMenuWidth={190}
+                ariaLabel={i18n.t('rooms.request_policy')}
+                value={currentRoom.meta.request_policy || 'approval'}
+                options={requestPolicyOptions}
+                onchange={(v) => handlePolicyChange(v as RoomRequestPolicy)}
+                testId="room-policy-select"
+              />
+            </div>
+          {/if}
+        </div>
+
+        {#if requests.length === 0}
+          <div class="empty-state">
+            <Music size={44} />
+            <p>{i18n.t('rooms.no_requests')}</p>
+          </div>
+        {:else}
+          <div class="requests-list">
+            {#each requests as req (req.id)}
+              {@const isPending = !req.status || req.status === 'pending'}
+              <div
+                class="request-item glass hover-lift"
+                class:approved={req.status === 'approved'}
+                class:rejected={req.status === 'rejected'}
+              >
+                <div class="track-cover">
+                  {#if covers.usable(resolveCoverUrl(req.cover_url))}
+                    <img
+                      src={covers.usable(resolveCoverUrl(req.cover_url))}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      onerror={covers.handleError}
+                    />
+                  {:else}
+                    <div class="placeholder"><Music size={16} aria-hidden="true" /></div>
+                  {/if}
+                </div>
+
+                <div class="track-details">
+                  <span class="title">{req.title || req.track_id}</span>
+                  <span class="artist">{req.artist || ''}</span>
+                  <div class="request-sub">
+                    <span class="requester">{i18n.t('rooms.requested_by', { name: req.requester_name || req.requested_by })}</span>
+                    {#if req.note}
+                      <span class="request-note">"{req.note}"</span>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="request-actions">
+                  {#if isPending}
+                    <button
+                      type="button"
+                      class="upvote-btn hover-scale press"
+                      class:upvoted={req.upvotes?.includes(selfDeviceId)}
+                      onclick={() => handleVote(req.id)}
+                      title={i18n.t('rooms.upvote')}
+                      aria-label={i18n.t('rooms.upvote')}
+                    >
+                      <Heart size={16} fill={req.upvotes?.includes(selfDeviceId) ? 'currentColor' : 'none'} aria-hidden="true" />
+                      <span>{req.upvotes?.length || 0}</span>
+                    </button>
+
+                    {#if req.requested_by === selfDeviceId}
+                      <button
+                        type="button"
+                        class="icon-btn small btn-icon-sm danger hover-scale press"
+                        onclick={() => handleRemoveOwnRequest(req.id)}
+                        title={i18n.t('rooms.cancel_request')}
+                        aria-label={i18n.t('rooms.cancel_request')}
+                      >
+                        <X size={16} aria-hidden="true" />
+                      </button>
+                    {/if}
+
+                    {#if isDJ}
+                      <button
+                        type="button"
+                        class="btn-secondary small hover-lift press"
+                        onclick={() => handleApproveRequest(req.id, 'play_next')}
+                        title={i18n.t('rooms.approve_play_next')}
+                      >
+                        {i18n.t('rooms.approve_play_next')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-secondary small hover-lift press"
+                        onclick={() => handleApproveRequest(req.id, 'add_last')}
+                        title={i18n.t('rooms.approve_add_last')}
+                      >
+                        {i18n.t('rooms.approve_add_last')}
+                      </button>
+                      {#if authState.loaded && authState.canWrite && !isGuestMode()}
+                        <button
+                          type="button"
+                          class="btn-secondary small btn-icon-sm hover-lift press"
+                          onclick={() => openApproveAndSaveModal(req.id)}
+                          title={i18n.t('rooms.approve_and_save_playlist')}
+                          aria-label={i18n.t('rooms.approve_and_save_playlist')}
+                        >
+                          <Bookmark size={14} aria-hidden="true" />
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="icon-btn small btn-icon-sm danger hover-scale press"
+                        onclick={() => handleRejectRequest(req.id)}
+                        title={i18n.t('rooms.reject_request')}
+                        aria-label={i18n.t('rooms.reject_request')}
+                      >
+                        <X size={16} aria-hidden="true" />
+                      </button>
+                    {/if}
+                  {:else}
+                    <span
+                      class="request-status-tag"
+                      class:approved={req.status === 'approved'}
+                      class:rejected={req.status === 'rejected'}
+                    >
+                      {req.status === 'approved' ? i18n.t('rooms.request_approved') : i18n.t('rooms.request_rejected')}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+    <!-- Tab 3: Members -->
+    {:else if activeTab === 'members'}
+      <div class="members-section fade-in">
+        <div class="members-grid">
+          {#each members as member (member.device_id)}
+            <div class="member-card glass">
+              <div class="member-avatar">
+                <User size={24} aria-hidden="true" />
+              </div>
+              <div class="member-info">
+                <span class="device-name">{member.device_name}</span>
+                <span class="role-badge role-{member.role} {member.role}">
+                  {#if member.role === 'owner'}
+                    <Crown size={12} aria-hidden="true" /> {i18n.t('rooms.owner')}
+                  {:else if member.role === 'dj'}
+                    <Headphones size={12} aria-hidden="true" /> {i18n.t('rooms.dj')}
+                  {:else}
+                    <Users size={12} aria-hidden="true" /> {i18n.t('rooms.listener')}
+                  {/if}
+                </span>
+              </div>
+
+              {#if isOwner && member.device_id !== selfDeviceId}
+                <div class="member-actions">
+                  {#if member.role !== 'owner'}
+                    <button
+                      type="button"
+                      class="btn-secondary small"
+                      onclick={() => toggleDJRole(member)}
+                    >
+                      {member.role === 'dj' ? i18n.t('rooms.remove_dj') : i18n.t('rooms.set_dj')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary small transfer-btn hover-lift press"
+                      onclick={() => handleTransferHost(member)}
+                      title={i18n.t('rooms.transfer_host')}
+                    >
+                      <Crown size={13} aria-hidden="true" /> {i18n.t('rooms.transfer_host')}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn small btn-icon-sm danger"
+                      title={i18n.t('rooms.kick')}
+                      aria-label={i18n.t('rooms.kick')}
+                      onclick={() => handleKick(member)}
+                    >
+                      <UserX size={16} aria-hidden="true" />
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <!-- Modal: Add Track to Queue -->
+    {#if showAddTrackModal}
+      <div
+        use:portalToBody
+        class="modal-backdrop fade-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-add-track-modal-title"
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) showAddTrackModal = false }}
+        onkeydown={(e) => { if (e.key === 'Escape') showAddTrackModal = false }}
+      >
+        <div class="modal-content pop-in track-picker-modal">
+          <div class="modal-head">
+            <h2 id="room-add-track-modal-title">{i18n.t('rooms.add_to_queue')}</h2>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={i18n.t('common.close')}
+              onclick={() => (showAddTrackModal = false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="picker-source-pills" role="group" aria-label={i18n.t('search.source_label')}>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'both'}
+              aria-pressed={pickerSource === 'both'}
+              data-testid="room-picker-source-both"
+              onclick={() => (pickerSource = 'both')}
+            >
+              <Layers size={14} aria-hidden="true" />
+              {i18n.t('search.source_both')}
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'library'}
+              aria-pressed={pickerSource === 'library'}
+              data-testid="room-picker-source-library"
+              onclick={() => (pickerSource = 'library')}
+            >
+              <HardDrive size={14} aria-hidden="true" />
+              {i18n.t('search.source_library')}
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'youtube'}
+              aria-pressed={pickerSource === 'youtube'}
+              data-testid="room-picker-source-youtube"
+              onclick={() => (pickerSource = 'youtube')}
+            >
+              <Cloud size={14} aria-hidden="true" />
+              {i18n.t('search.source_youtube')}
+            </button>
+          </div>
+
+          <div class="search-box">
+            <label class="visually-hidden" for="room-add-track-search-input">
+              {i18n.t('rooms.search_tracks_both_placeholder')}
+            </label>
+            <Search size={18} aria-hidden="true" />
+            <input
+              id="room-add-track-search-input"
+              data-testid="room-add-track-search-input"
+              type="text"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder={i18n.t('rooms.search_tracks_both_placeholder')}
+              bind:value={trackSearchQuery}
+              oncompositionstart={() => (isComposingSearch = true)}
+              oncompositionend={() => (isComposingSearch = false)}
+              onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  isComposingSearch = false
+                  retryRemoteSearch()
+                }
+              }}
+            />
+            {#if trackSearchQuery}
+              <button
+                type="button"
+                class="picker-clear-btn"
+                aria-label={i18n.t('common.close')}
+                onclick={() => {
+                  isComposingSearch = false
+                  remoteSearchError = ''
+                  trackSearchQuery = ''
+                }}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
+
+          {#if searchingRemote}
+            <div class="picker-searching-banner" data-testid="room-picker-searching">
+              <span class="spin-icon"><Loader2 size={14} aria-hidden="true" /></span>
+              <span>{i18n.t('rooms.searching_youtube')}</span>
+            </div>
+          {:else if remoteSearchError}
+            <div class="picker-error-banner" role="alert" data-testid="room-picker-error">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>{i18n.t('rooms.youtube_search_failed')}</span>
+              <button
+                type="button"
+                class="btn-secondary picker-retry-btn"
+                data-testid="room-picker-retry"
+                onclick={retryRemoteSearch}
+              >
+                {i18n.t('common.retry')}
+              </button>
+            </div>
+          {/if}
+
+          <div class="picker-list">
+            {#if loadingLibrary && pickerTracks.length === 0}
+              <div class="loading">{i18n.t('rooms.connecting')}</div>
+            {:else if pickerTracks.length === 0 && !searchingRemote && !remoteSearchError}
+              <div class="empty-state picker-empty">{i18n.t('rooms.no_matching_tracks')}</div>
+            {:else}
+              {#each pickerTracks as trk (trk.id)}
+                <div class="picker-row">
+                  <div class="picker-track-main">
+                    {#if covers.usable(trk.cover)}
+                      <img
+                        src={covers.usable(trk.cover)}
+                        alt=""
+                        class="picker-cover"
+                        loading="lazy"
+                        decoding="async"
+                        onerror={covers.handleError}
+                      />
+                    {:else}
+                      <div class="picker-cover picker-cover-placeholder">
+                        <Music size={16} aria-hidden="true" />
+                      </div>
+                    {/if}
+                    <div class="track-details">
+                      <span class="title">{trk.title}</span>
+                      <span class="picker-meta-row">
+                        <span class="picker-source-badge" class:youtube={isStreamTrack(trk)}>
+                          {#if isStreamTrack(trk)}
+                            <Cloud size={11} aria-hidden="true" /> YouTube
+                          {:else}
+                            <HardDrive size={11} aria-hidden="true" /> {i18n.t('search.source_library')}
+                          {/if}
+                        </span>
+                        <span class="artist">{trk.artist}</span>
+                        {#if trk.duration && trk.duration !== '0:00'}
+                          <span class="picker-duration">· {trk.duration}</span>
+                        {/if}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-primary small"
+                    disabled={submittingTrackId === trk.id}
+                    onclick={() => addTrackToQueue(trk)}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    {i18n.t('rooms.add_to_queue')}
+                  </button>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Modal: Add Playlist to Queue -->
+    {#if showAddPlaylistModal}
+      <div
+        use:portalToBody
+        class="modal-backdrop fade-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-add-playlist-modal-title"
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) showAddPlaylistModal = false }}
+        onkeydown={(e) => { if (e.key === 'Escape') showAddPlaylistModal = false }}
+      >
+        <div class="modal-content pop-in playlist-picker-modal">
+          <div class="modal-head">
+            <h2 id="room-add-playlist-modal-title">{i18n.t('rooms.add_playlist')}</h2>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={i18n.t('common.close')}
+              onclick={() => (showAddPlaylistModal = false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="picker-list">
+            {#each libraryPlaylists as pl}
+              <div class="picker-row">
+                <span class="title">{pl.name}</span>
+                <button type="button" class="btn-primary small" onclick={() => addPlaylistToQueue(pl.id)}>
+                  <Plus size={14} aria-hidden="true" />
+                  {i18n.t('rooms.add_playlist')}
+                </button>
+              </div>
+            {/each}
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Modal: Request Song -->
+    {#if showRequestSongModal}
+      <div
+        use:portalToBody
+        class="modal-backdrop fade-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-request-song-modal-title"
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) showRequestSongModal = false }}
+        onkeydown={(e) => { if (e.key === 'Escape') showRequestSongModal = false }}
+      >
+        <div class="modal-content pop-in track-picker-modal">
+          <div class="modal-head">
+            <h2 id="room-request-song-modal-title">{i18n.t('rooms.request_song')}</h2>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={i18n.t('common.close')}
+              onclick={() => (showRequestSongModal = false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="picker-source-pills" role="group" aria-label={i18n.t('search.source_label')}>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'both'}
+              aria-pressed={pickerSource === 'both'}
+              data-testid="room-request-source-both"
+              onclick={() => (pickerSource = 'both')}
+            >
+              <Layers size={14} aria-hidden="true" />
+              {i18n.t('search.source_both')}
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'library'}
+              aria-pressed={pickerSource === 'library'}
+              data-testid="room-request-source-library"
+              onclick={() => (pickerSource = 'library')}
+            >
+              <HardDrive size={14} aria-hidden="true" />
+              {i18n.t('search.source_library')}
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={pickerSource === 'youtube'}
+              aria-pressed={pickerSource === 'youtube'}
+              data-testid="room-request-source-youtube"
+              onclick={() => (pickerSource = 'youtube')}
+            >
+              <Cloud size={14} aria-hidden="true" />
+              {i18n.t('search.source_youtube')}
+            </button>
+          </div>
+
+          <div class="search-box">
+            <label class="visually-hidden" for="room-request-song-search-input">
+              {i18n.t('rooms.search_tracks_both_placeholder')}
+            </label>
+            <Search size={18} aria-hidden="true" />
+            <input
+              id="room-request-song-search-input"
+              data-testid="room-request-song-search-input"
+              type="text"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder={i18n.t('rooms.search_tracks_both_placeholder')}
+              bind:value={trackSearchQuery}
+              oncompositionstart={() => (isComposingSearch = true)}
+              oncompositionend={() => (isComposingSearch = false)}
+              onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  isComposingSearch = false
+                  retryRemoteSearch()
+                }
+              }}
+            />
+            {#if trackSearchQuery}
+              <button
+                type="button"
+                class="picker-clear-btn"
+                aria-label={i18n.t('common.close')}
+                onclick={() => {
+                  isComposingSearch = false
+                  remoteSearchError = ''
+                  trackSearchQuery = ''
+                }}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
+
+          <div class="form-group">
+            <label for="request-note-input" class="form-label">{i18n.t('rooms.request_note')}</label>
+            <input
+              id="request-note-input"
+              type="text"
+              class="form-input"
+              placeholder={i18n.t('rooms.request_note_placeholder')}
+              bind:value={requestSongNote}
+              onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                }
+              }}
+            />
+          </div>
+
+          {#if searchingRemote}
+            <div class="picker-searching-banner" data-testid="room-request-searching">
+              <span class="spin-icon"><Loader2 size={14} aria-hidden="true" /></span>
+              <span>{i18n.t('rooms.searching_youtube')}</span>
+            </div>
+          {:else if remoteSearchError}
+            <div class="picker-error-banner" role="alert" data-testid="room-request-error">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>{i18n.t('rooms.youtube_search_failed')}</span>
+              <button
+                type="button"
+                class="btn-secondary picker-retry-btn"
+                data-testid="room-request-retry"
+                onclick={retryRemoteSearch}
+              >
+                {i18n.t('common.retry')}
+              </button>
+            </div>
+          {/if}
+
+          <div class="picker-list">
+            {#if loadingLibrary && pickerTracks.length === 0}
+              <div class="loading">{i18n.t('rooms.connecting')}</div>
+            {:else if pickerTracks.length === 0 && !searchingRemote && !remoteSearchError}
+              <div class="empty-state picker-empty">{i18n.t('rooms.no_matching_tracks')}</div>
+            {:else}
+              {#each pickerTracks as trk (trk.id)}
+                <div class="picker-row">
+                  <div class="picker-track-main">
+                    {#if covers.usable(trk.cover)}
+                      <img
+                        src={covers.usable(trk.cover)}
+                        alt=""
+                        class="picker-cover"
+                        loading="lazy"
+                        decoding="async"
+                        onerror={covers.handleError}
+                      />
+                    {:else}
+                      <div class="picker-cover picker-cover-placeholder">
+                        <Music size={16} aria-hidden="true" />
+                      </div>
+                    {/if}
+                    <div class="track-details">
+                      <span class="title">{trk.title}</span>
+                      <span class="picker-meta-row">
+                        <span class="picker-source-badge" class:youtube={isStreamTrack(trk)}>
+                          {#if isStreamTrack(trk)}
+                            <Cloud size={11} aria-hidden="true" /> YouTube
+                          {:else}
+                            <HardDrive size={11} aria-hidden="true" /> {i18n.t('search.source_library')}
+                          {/if}
+                        </span>
+                        <span class="artist">{trk.artist}</span>
+                        {#if trk.duration && trk.duration !== '0:00'}
+                          <span class="picker-duration">· {trk.duration}</span>
+                        {/if}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-primary small"
+                    disabled={submittingTrackId === trk.id}
+                    onclick={() => handleRequestSong(trk)}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    {i18n.t('rooms.request_song')}
+                  </button>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Modal: Save Room as Playlist -->
+    {#if showSavePlaylistModal}
+      <div
+        use:portalToBody
+        class="modal-backdrop fade-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-save-playlist-modal-title"
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) showSavePlaylistModal = false }}
+        onkeydown={(e) => { if (e.key === 'Escape') showSavePlaylistModal = false }}
+      >
+        <div class="modal-content pop-in small-modal">
+          <div class="modal-head">
+            <h2 id="room-save-playlist-modal-title">{i18n.t('rooms.save_as_playlist')}</h2>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={i18n.t('common.close')}
+              onclick={() => (showSavePlaylistModal = false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="form-group">
+            <label for="playlist-name-input" class="form-label">{i18n.t('rooms.playlist_name')}</label>
+            <input
+              id="playlist-name-input"
+              type="text"
+              class="form-input"
+              placeholder={currentRoom?.meta.name || ''}
+              bind:value={savePlaylistName}
+              onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  handleSavePlaylistSubmit()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  showSavePlaylistModal = false
+                }
+              }}
+            />
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn-secondary" onclick={() => (showSavePlaylistModal = false)}>
+              {i18n.t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              class="btn-primary hover-lift press"
+              disabled={!savePlaylistName.trim()}
+              onclick={handleSavePlaylistSubmit}
+            >
+              {i18n.t('common.save')}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Modal: Approve & Save to Playlist -->
+    {#if showApproveAndSaveModal}
+      <div
+        use:portalToBody
+        class="modal-backdrop fade-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-approve-playlist-modal-title"
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) showApproveAndSaveModal = false }}
+        onkeydown={(e) => { if (e.key === 'Escape') showApproveAndSaveModal = false }}
+      >
+        <div class="modal-content pop-in playlist-picker-modal">
+          <div class="modal-head">
+            <h2 id="room-approve-playlist-modal-title">{i18n.t('rooms.approve_and_save_playlist')}</h2>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={i18n.t('common.close')}
+              onclick={() => (showApproveAndSaveModal = false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="picker-list">
+            {#if libraryPlaylists.length === 0}
+              <div class="empty-state">
+                <p>{i18n.t('main.no_playlists')}</p>
+              </div>
+            {:else}
+              {#each libraryPlaylists as pl}
+                <div class="picker-row">
+                  <span class="title">{pl.name}</span>
+                  <button type="button" class="btn-primary small" onclick={() => handleApproveWithPlaylist(pl.id)}>
+                    <Check size={14} aria-hidden="true" />
+                    {i18n.t('views.select')}
+                  </button>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Native Modal Dialog: Report Room -->
+    <dialog
+      bind:this={reportDialogEl}
+      {...({ closedby: 'any' } as any)}
+      aria-labelledby="report-room-dialog-title"
+      class="report-room-dialog"
+      data-testid="report-room-dialog"
+      onpointerdown={handleReportDialogPointerDown}
+      onpointerup={handleReportDialogPointerUp}
+    >
+      <div class="report-dialog-inner">
+        <div class="modal-head">
+          <h2 id="report-room-dialog-title">{i18n.t('rooms.report_room_title')}</h2>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={i18n.t('common.close')}
+            onclick={closeReportModal}
+          >
+            <X size={20} aria-hidden="true" />
+          </button>
+        </div>
+
+        <form onsubmit={handleSubmitReport}>
+          <div class="form-group">
+            <label for="report-room-reason" class="form-label">{i18n.t('rooms.report_reason_label')}</label>
+            <textarea
+              id="report-room-reason"
+              class="form-textarea report-textarea"
+              rows={3}
+              maxlength={300}
+              required
+              placeholder={i18n.t('rooms.report_reason_placeholder')}
+              bind:value={reportReason}
+            ></textarea>
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn-secondary" onclick={closeReportModal}>
+              {i18n.t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              class="btn-danger hover-lift press"
+              data-testid="submit-room-report-btn"
+              disabled={reportSubmitting || !reportReason.trim()}
+            >
+              <Flag size={15} aria-hidden="true" />
+              {i18n.t('rooms.report_submit')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Native Modal Dialog: Edit Room Details (Owner / Café Admin) -->
+    <dialog
+      bind:this={editRoomDialogEl}
+      {...({ closedby: 'any' } as any)}
+      aria-labelledby="edit-room-dialog-title"
+      class="edit-room-dialog"
+      data-testid="edit-room-dialog"
+      onpointerdown={handleEditDialogPointerDown}
+      onpointerup={handleEditDialogPointerUp}
+    >
+      <div class="edit-dialog-inner">
+        <div class="modal-head">
+          <h2 id="edit-room-dialog-title">{i18n.t('rooms.edit_room_title')}</h2>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={i18n.t('common.close')}
+            onclick={closeEditRoomModal}
+          >
+            <X size={20} aria-hidden="true" />
+          </button>
+        </div>
+
+        {#if editRoomError}
+          <div class="edit-room-error" role="alert" aria-live="polite" data-testid="edit-room-error">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>{editRoomError}</span>
+          </div>
+        {/if}
+
+        <form onsubmit={handleEditRoomSubmit} novalidate>
+          <div class="form-group">
+            <label for="edit-room-name" class="form-label">{i18n.t('rooms.room_name')} *</label>
+            <input
+              id="edit-room-name"
+              name="name"
+              data-testid="edit-room-name-input"
+              type="text"
+              class="form-input"
+              maxlength={80}
+              required
+              placeholder={i18n.t('rooms.room_name_placeholder')}
+              bind:value={editRoomName}
+              oninput={() => {
+                if (editRoomError) editRoomError = ''
+              }}
+              onblur={validateEditRoomNameOnBlur}
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="edit-room-desc" class="form-label">{i18n.t('rooms.room_desc')}</label>
+            <textarea
+              id="edit-room-desc"
+              name="description"
+              data-testid="edit-room-desc-input"
+              class="form-textarea"
+              rows={3}
+              maxlength={300}
+              placeholder={i18n.t('rooms.room_desc_placeholder')}
+              bind:value={editRoomDesc}
+            ></textarea>
+          </div>
+
+          <div class="edit-form-row">
+            <div class="form-group">
+              <span class="form-label">{i18n.t('rooms.public')} / {i18n.t('rooms.private')}</span>
+              <div class="segmented-control">
+                <button
+                  type="button"
+                  class:active={editRoomVisibility === 'public'}
+                  onclick={() => {
+                    editRoomVisibility = 'public'
+                    if (editRoomError) editRoomError = ''
+                  }}
+                >
+                  {i18n.t('rooms.public')}
+                </button>
+                <button
+                  type="button"
+                  class:active={editRoomVisibility === 'private'}
+                  onclick={() => {
+                    editRoomVisibility = 'private'
+                    if (editRoomError) editRoomError = ''
+                  }}
+                >
+                  <Lock size={14} aria-hidden="true" />
+                  {i18n.t('rooms.private')}
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <span class="form-label">{i18n.t('rooms.playback_mode')}</span>
+              <div class="segmented-control">
+                <button
+                  type="button"
+                  class:active={editRoomPlaybackMode === 'sync'}
+                  onclick={() => (editRoomPlaybackMode = 'sync')}
+                >
+                  {i18n.t('rooms.sync_mode')}
+                </button>
+                <button
+                  type="button"
+                  class:active={editRoomPlaybackMode === 'jukebox'}
+                  onclick={() => (editRoomPlaybackMode = 'jukebox')}
+                >
+                  {i18n.t('rooms.jukebox_mode')}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {#if editRoomVisibility === 'private'}
+            <div class="form-group">
+              <label for="edit-room-pwd" class="form-label">
+                {i18n.t('rooms.password')}
+                {#if !currentRoom.meta.has_password}*{/if}
+              </label>
+              <input
+                id="edit-room-pwd"
+                name="password"
+                data-testid="edit-room-password-input"
+                type="password"
+                autocomplete="new-password"
+                class="form-input"
+                placeholder={
+                  currentRoom.meta.has_password
+                    ? i18n.t('rooms.password_keep_placeholder')
+                    : i18n.t('rooms.password_placeholder')
+                }
+                bind:value={editRoomPassword}
+                oninput={() => {
+                  if (editRoomError) editRoomError = ''
+                }}
+              />
+            </div>
+          {/if}
+
+          <div class="edit-form-row">
+            <div class="form-group">
+              <label for="edit-room-max" class="form-label">{i18n.t('rooms.max_members')}</label>
+              <input
+                id="edit-room-max"
+                name="max_members"
+                type="number"
+                min="0"
+                max="100"
+                class="form-input"
+                placeholder={i18n.t('rooms.max_members_desc')}
+                bind:value={editRoomMaxMembers}
+              />
+            </div>
+
+            <div class="form-group">
+              <label for="edit-room-cover" class="form-label">{i18n.t('rooms.cover_url')}</label>
+              <input
+                id="edit-room-cover"
+                name="cover_url"
+                type="url"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                class="form-input"
+                placeholder="https://..."
+                bind:value={editRoomCoverUrl}
+              />
+            </div>
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn-secondary" onclick={closeEditRoomModal}>
+              {i18n.t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              class="btn-primary hover-lift press"
+              data-testid="edit-room-save-btn"
+              disabled={editRoomSubmitting}
+            >
+              <Save size={15} aria-hidden="true" />
+              {i18n.t('common.save')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+  </div>
+{/if}
+
+<style>
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(8px);
+  }
+
+  .report-room-dialog,
+  .edit-room-dialog {
+    margin: auto;
+    border: 1px solid var(--glass-border-strong);
+    border-radius: 18px;
+    padding: 0;
+    inline-size: min(440px, calc(100% - 32px));
+    max-inline-size: none;
+    max-height: calc(100vh - 32px);
+    max-block-size: calc(100dvh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--text-h);
+    background: rgba(20, 22, 28, 0.97);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  }
+
+  .edit-room-dialog {
+    inline-size: min(520px, calc(100% - 32px));
+  }
+
+  .report-dialog-inner,
+  .edit-dialog-inner {
+    padding: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .report-dialog-inner form,
+  .edit-dialog-inner form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .edit-form-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+  }
+
+  .edit-room-error {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+    color: #ff8787;
+    background: rgba(255, 69, 58, 0.14);
+    border: 1px solid rgba(255, 69, 58, 0.35);
+  }
+
+  .report-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    min-height: 76px;
+    font-family: inherit;
+  }
+
+  .moderation-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 69, 58, 0.45);
+    background: rgba(255, 69, 58, 0.1);
+    flex-wrap: wrap;
+  }
+
+  .moderation-info {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+    min-inline-size: min(220px, 100%);
+  }
+
+  .moderation-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #ff6b6b;
+  }
+
+  .report-count-pill {
+    background: rgba(255, 69, 58, 0.25);
+    color: #ff8787;
+    border: 1px solid rgba(255, 69, 58, 0.45);
+  }
+
+  .moderation-desc {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .moderation-report-list {
+    margin: 4px 0 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--text-h);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .btn-danger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 9px 16px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 69, 58, 0.6);
+    background: rgba(255, 69, 58, 0.85);
+    color: #fff;
+    font-weight: 700;
+    font-size: 13px;
+    cursor: pointer;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+  }
+
+  .btn-danger:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .room-view {
+    container: room-main / inline-size;
+    padding: 28px 32px;
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .room-header {
+    display: flex;
+    align-items: center;
+    align-items: safe center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding: 16px 20px;
+    border-radius: 16px;
+    gap: 12px 16px;
+  }
+
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex: 1 1 280px;
+    min-inline-size: 0;
+  }
+
+  .header-titles {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .header-titles h1 {
+    font-size: 24px;
+    font-weight: 800;
+    margin: 0;
+    color: var(--text-h);
+    overflow-wrap: anywhere;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+  }
+
+  .badges {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 6px;
+    text-transform: uppercase;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .badge.sync { background: rgba(0, 150, 255, 0.2); color: #4da6ff; }
+  .badge.jukebox { background: rgba(180, 100, 255, 0.2); color: #c285ff; }
+  .badge.public { background: rgba(30, 215, 96, 0.2); color: #2bf07a; }
+  .badge.private { background: rgba(255, 170, 0, 0.2); color: #ffaa00; }
+  .badge.count-badge { background: rgba(255, 255, 255, 0.08); color: var(--text-secondary); }
+  .badge.role-badge.owner { background: rgba(255, 215, 0, 0.25); color: #ffd700; }
+  .badge.role-badge.dj { background: rgba(0, 210, 255, 0.25); color: #00d2ff; }
+  .badge.role-badge.listener { background: rgba(255, 255, 255, 0.1); color: var(--text-secondary); }
+
+  .inline-edit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.18s ease;
+  }
+
+  .inline-edit-btn:hover {
+    color: var(--accent);
+    border-color: rgba(30, 215, 96, 0.45);
+    background: rgba(30, 215, 96, 0.12);
+  }
+
+  .description {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin: 4px 0 0;
+  }
+
+  .add-desc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 4px;
+    padding: 2px 8px;
+    margin-inline-start: -8px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    cursor: pointer;
+    width: fit-content;
+    transition: color 0.18s ease, background 0.18s ease;
+  }
+
+  .add-desc-btn:hover {
+    color: var(--accent);
+    background: rgba(30, 215, 96, 0.08);
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+    margin-inline-start: auto;
+    gap: 10px;
+  }
+
+  /* Hero Now Playing */
+  .now-playing-hero {
+    display: flex;
+    gap: 24px;
+    padding: 24px;
+    border-radius: 16px;
+    align-items: center;
+  }
+
+  .hero-cover-container {
+    width: 150px;
+    height: 150px;
+    border-radius: 12px;
+    overflow: hidden;
+    flex-shrink: 0;
+    box-shadow: var(--shadow-glass);
+    position: relative;
+  }
+
+  .hero-cover {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .hero-cover.placeholder {
+    background: rgba(255, 255, 255, 0.05);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .hero-content {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .sync-status {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .sync-status.personal-detached {
+    color: #fbbf24;
+  }
+
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+    animation: pulse 1.5s infinite;
+  }
+
+  .pulse-dot.paused {
+    background: #fbbf24;
+    box-shadow: none;
+    animation: none;
+  }
+
+  .resume-room-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border: 1px solid rgba(29, 185, 84, 0.4);
+    border-radius: 999px;
+    background: rgba(29, 185, 84, 0.16);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.2s ease;
+  }
+
+  .resume-room-pill:hover {
+    background: rgba(29, 185, 84, 0.28);
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.85); }
+  }
+
+  .track-title {
+    font-size: 22px;
+    font-weight: 800;
+    color: var(--text-h);
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .track-artist {
+    font-size: 15px;
+    color: var(--text-secondary);
+    margin: 2px 0 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .scrubber-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .scrubber-row input {
+    flex: 1;
+    accent-color: var(--accent);
+  }
+
+  .time {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .controls-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .control-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: transparent;
+    border: none;
+    color: var(--text-h);
+    cursor: pointer;
+    transition: background 0.2s ease, opacity 0.2s ease;
+  }
+
+  .control-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .control-btn:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+  }
+
+  .play-btn {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #000;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .play-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .volume-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    color: var(--text-secondary);
+  }
+
+  .volume-control input {
+    width: 80px;
+    accent-color: var(--accent);
+  }
+
+  /* Tabs */
+  .tabs-bar {
+    display: flex;
+    border-radius: 12px;
+    padding: 4px;
+    gap: 6px;
+  }
+
+  .tab-btn {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 14px;
+    font-weight: 700;
+    padding: 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+
+  .tab-btn.active {
+    background: var(--glass-raised);
+    color: var(--text-h);
+  }
+
+  /* Queue */
+  .section-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .queue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .queue-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    transition:
+      background 0.16s ease,
+      border-color 0.16s ease,
+      opacity 0.16s ease;
+  }
+
+  .queue-item.draggable {
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+  }
+
+  .queue-item.dragging {
+    opacity: 0.55;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    cursor: grabbing;
+  }
+
+  .queue-item.drag-over {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.45);
+  }
+
+  .drag-handle {
+    color: var(--text-muted);
+    cursor: grab;
+  }
+
+  .index {
+    width: 20px;
+    font-size: 13px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .track-cover {
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .track-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .track-cover .placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-muted);
+  }
+
+  .track-details {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .track-details .title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-h);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .track-details .artist {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .added-by {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .duration {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .item-actions {
+    display: flex;
+    gap: 4px;
+  }
+
+  .icon-btn.small {
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Members */
+  .members-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+    gap: 16px;
+  }
+
+  .member-card {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 12px;
+  }
+
+  .member-avatar {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-h);
+    flex-shrink: 0;
+  }
+
+  .member-info {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 140px;
+    min-inline-size: 0;
+  }
+
+  .device-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-h);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .member-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+    gap: 6px;
+  }
+
+  .member-actions .btn-secondary.small {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+
+  .btn-secondary.small {
+    padding: 6px 12px;
+    font-size: 12px;
+  }
+
+  .btn-primary.small {
+    padding: 6px 14px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* Picker Modals */
+  .track-picker-modal,
+  .playlist-picker-modal {
+    max-width: 560px;
+    max-height: min(84vh, 100%);
+    max-block-size: min(84dvh, 100%);
+  }
+
+  .picker-source-pills {
+    display: flex;
+    align-items: center;
+    align-items: center;
+    align-items: safe center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .picker-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+  }
+
+  .picker-clear-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: var(--text-h);
+  }
+
+  .picker-searching-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--accent);
+    padding: 4px 8px;
+  }
+
+  .picker-error-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    border-radius: 10px;
+    padding: 8px 12px;
+  }
+
+  .picker-error-banner span {
+    flex: 1 1 auto;
+    min-width: 140px;
+  }
+
+  .picker-retry-btn {
+    padding: 4px 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .spin-icon {
+    display: inline-flex;
+    animation: room-picker-spin 0.9s linear infinite;
+  }
+
+  @keyframes room-picker-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .picker-track-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .picker-cover {
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .picker-cover-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .picker-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .picker-source-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .picker-source-badge.youtube {
+    background: rgba(56, 189, 248, 0.16);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+
+  .picker-duration {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .picker-empty {
+    padding: 28px 16px;
+  }
+
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 6px 14px;
+  }
+
+  .search-box input {
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-h);
+    font-size: 14px;
+    width: 100%;
+  }
+
+  .picker-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-height: 120px;
+    max-height: 400px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .picker-row {
+    display: flex;
+    align-items: center;
+    align-items: safe center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .picker-row > button {
+    flex-shrink: 0;
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.7);
+    backdrop-filter: blur(8px);
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    align-items: safe center;
+    justify-content: center;
+    padding: 24px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .modal-content {
+    border-radius: 16px;
+    padding: 28px;
+    width: 100%;
+    max-inline-size: 100%;
+    max-height: min(88vh, 100%);
+    max-block-size: min(88dvh, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    background: rgba(20, 22, 28, 0.96);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .modal-head h2 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text-h);
+  }
+
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 40px;
+    color: var(--text-secondary);
+  }
+
+  .loading {
+    padding: 20px;
+    text-align: center;
+    color: var(--text-secondary);
+  }
+
+  .badge.pinned-badge {
+    background: rgba(255, 140, 0, 0.25);
+    color: #ff9d2e;
+    border: 1px solid rgba(255, 140, 0, 0.4);
+  }
+
+  .owner-controls-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px 16px;
+    padding: 12px 20px;
+    border-radius: 12px;
+    flex-wrap: wrap;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .owner-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+  }
+
+  .control-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-h);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .control-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .control-label {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .tab-badge {
+    background: var(--accent);
+    color: #06130b;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 1px 6px;
+    border-radius: 10px;
+    margin-left: 4px;
+  }
+
+  /* Song requests tab */
+  .requests-section {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .requests-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .requests-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .policy-wrapper {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .policy-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .requests-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .request-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    transition: background 0.2s;
+  }
+
+  .request-item:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .request-item.approved {
+    border-color: rgba(30, 215, 96, 0.25);
+  }
+
+  .request-item.rejected {
+    opacity: 0.6;
+    border-color: rgba(255, 70, 70, 0.2);
+  }
+
+  .request-main {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .upvote-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--text-secondary);
+    padding: 6px 12px;
+    border-radius: 20px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .upvote-btn:hover {
+    border-color: #ff477e;
+    color: #ff477e;
+  }
+
+  .upvote-btn.upvoted {
+    background: rgba(255, 71, 126, 0.2);
+    border-color: #ff477e;
+    color: #ff477e;
+  }
+
+  .request-info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .request-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-h);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .request-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .requester {
+    color: var(--text-muted);
+  }
+
+  .request-note {
+    font-style: italic;
+    color: var(--text-muted);
+  }
+
+  .request-status-tag {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 6px;
+    text-transform: uppercase;
+  }
+
+  .request-status-tag.approved {
+    background: rgba(30, 215, 96, 0.2);
+    color: #2bf07a;
+  }
+
+  .request-status-tag.rejected {
+    background: rgba(255, 70, 70, 0.2);
+    color: #ff6b6b;
+  }
+
+  .request-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .btn-mini {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    border: none;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+
+  .btn-mini.approve {
+    background: var(--accent);
+    color: #000;
+  }
+
+  .btn-mini.reject {
+    background: rgba(255, 70, 70, 0.15);
+    color: #ff6b6b;
+  }
+
+  .btn-mini.cancel {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+  }
+
+  .transfer-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    white-space: nowrap;
+    background: rgba(255, 215, 0, 0.12);
+    border: 1px solid rgba(255, 215, 0, 0.3);
+    color: #ffd700;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+
+  .member-info .role-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+
+  .btn-icon-sm {
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  .transfer-btn:hover {
+    background: rgba(255, 215, 0, 0.25);
+  }
+
+  /* Modals & Forms */
+  .small-modal {
+    max-width: 440px;
+  }
+
+  .form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .form-group label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .form-input,
+  .form-textarea,
+  .form-select {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 14px;
+    color: var(--text-h);
+    outline: none;
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  .form-input:focus,
+  .form-textarea:focus,
+  .form-select:focus {
+    border-color: var(--accent);
+  }
+
+  .form-textarea {
+    resize: vertical;
+    min-height: 60px;
+  }
+
+  .modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  @container room-main (inline-size < 720px) {
+    .room-header {
+      padding: 14px 16px;
+      gap: 12px;
+    }
+
+    .header-left {
+      flex: 1 1 100%;
+    }
+
+    .header-right {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .now-playing-hero {
+      flex-direction: column;
+      text-align: center;
+      padding: 18px 16px;
+      gap: 16px;
+    }
+
+    .hero-cover-container {
+      width: 136px;
+      height: 136px;
+      margin: 0 auto;
+    }
+
+    .hero-content {
+      width: 100%;
+    }
+
+    .sync-status {
+      justify-content: center;
+    }
+
+    .controls-row {
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .volume-control {
+      margin-left: 0;
+    }
+
+    .request-item {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .request-actions {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .added-by {
+      display: none;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .room-view {
+      padding: 16px;
+      gap: 16px;
+    }
+
+    .room-header {
+      flex-wrap: wrap;
+      padding: 14px 16px;
+      gap: 12px;
+    }
+
+    .header-left {
+      min-width: 0;
+      flex: 1 1 100%;
+    }
+
+    .header-titles {
+      min-width: 0;
+    }
+
+    .header-titles h1 {
+      font-size: 20px;
+    }
+
+    .badges {
+      flex-wrap: wrap;
+    }
+
+    .header-right {
+      flex-wrap: wrap;
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .now-playing-hero {
+      flex-direction: column;
+      text-align: center;
+      padding: 18px 16px;
+      gap: 16px;
+    }
+
+    .hero-cover-container {
+      width: 136px;
+      height: 136px;
+      margin: 0 auto;
+    }
+
+    .hero-content {
+      width: 100%;
+    }
+
+    .sync-status {
+      justify-content: center;
+    }
+
+    .controls-row {
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .volume-control {
+      margin-left: 0;
+    }
+
+    .section-actions {
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .queue-item {
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      gap: 8px;
+    }
+
+    .added-by {
+      display: none;
+    }
+
+    .request-item {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .request-actions {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .member-card {
+      flex-wrap: wrap;
+    }
+
+    .member-actions {
+      flex-wrap: wrap;
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .icon-btn.small,
+    .btn-icon-sm {
+      min-width: 28px;
+      min-height: 28px;
+    }
+
+    .modal-backdrop {
+      padding: 12px;
+    }
+
+    .modal-content {
+      padding: 16px;
+      gap: 12px;
+    }
+
+    .picker-row {
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      gap: 8px;
+    }
+
+    .picker-track-main {
+      flex: 1 1 100%;
+    }
+
+    .picker-row > button {
+      margin-inline-start: auto;
+    }
+
+    .picker-cover {
+      width: 36px;
+      height: 36px;
+    }
+
+    .picker-source-pills .filter-pill {
+      padding: 6px 11px;
+      font-size: 12px;
+    }
+  }
+
+  @media (max-width: 400px) {
+    .room-view {
+      padding: 12px;
+      gap: 12px;
+    }
+
+    .room-header {
+      padding: 12px;
+      gap: 10px;
+    }
+
+    .owner-controls-bar {
+      padding: 10px 12px;
+      gap: 10px;
+    }
+
+    .tabs-bar {
+      padding: 3px;
+      gap: 4px;
+    }
+
+    .tab-btn {
+      padding: 8px 6px;
+      font-size: 12.5px;
+    }
+
+    .modal-backdrop {
+      padding: 8px;
+    }
+
+    .modal-content {
+      padding: 14px;
+      gap: 10px;
+    }
+  }
+
+  @container room-main (inline-size < 480px) {
+    .picker-row {
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      gap: 8px;
+    }
+
+    .picker-track-main {
+      flex: 1 1 100%;
+    }
+
+    .picker-row > button {
+      margin-inline-start: auto;
+    }
+  }
+</style>

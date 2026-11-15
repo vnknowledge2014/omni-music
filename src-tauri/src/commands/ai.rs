@@ -1,9 +1,11 @@
-//! AI analysis commands using the unified LLM client.
+//! AI analysis commands using the unified LLM client + System-1 Decision Engine.
 
+use tauri::Manager;
 use crate::llm_client::{parse_json_from_response, LlmClient};
 
-/// AI track analysis: measures real audio BPM via DSP / tags and generates
-/// suggestion, vibe, and sentiment.
+/// AI track analysis: measures real audio BPM via DSP / tags, computes System-1
+/// multi-dimensional rubrics (`mood`, `focus_fit`, `workout_energy`, `relax_calmness`),
+/// and generates suggestion, vibe, and sentiment.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn analyze_track(
@@ -20,6 +22,15 @@ pub async fn analyze_track(
     let api_key = crate::secrets::resolve_api_key(&api_key);
     let model = crate::app_settings::resolve_model(&app, &model);
     let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
+    let settings = crate::app_settings::load(&app);
+    let sys1_url = if settings.use_system_one {
+        Some(crate::app_settings::resolve_system_one_url(
+            &app,
+            settings.system_one_url.as_deref(),
+        ))
+    } else {
+        None
+    };
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
 
     let detected_bpm = crate::bpm::resolve_and_detect_bpm(
@@ -32,12 +43,38 @@ pub async fn analyze_track(
     )
     .await;
 
+    let title_for_s1 = title.clone();
+    let artist_for_s1 = artist.clone();
+    let sys1_profile = tokio::task::spawn_blocking(move || {
+        crate::system_one::evaluate_track_profile(
+            &title_for_s1,
+            &artist_for_s1,
+            "",
+            "",
+            detected_bpm,
+            210.0,
+            sys1_url.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::system_one::evaluate_track_profile(&title, &artist, "", "", detected_bpm, 210.0, None)
+    });
+
     let bpm_instruction = match detected_bpm {
         Some(bpm) => format!(
-            "Measured audio tempo from the signal is exactly {} BPM. For 'vibe', start with '{} BPM • ' followed by 2-3 mood/genre words (e.g. '{} BPM • Dreamy • Synth-Pop'). Do NOT change the BPM number.",
-            bpm, bpm, bpm
+            "Measured audio tempo from the signal is exactly {} BPM. System-1 calibrated mood is '{}' (confidence {:.0}%). For 'vibe', start with '{} BPM • ' followed by 2-3 mood/genre words (e.g. '{} BPM • {} • Synth-Pop'). Do NOT change the BPM number.",
+            bpm,
+            sys1_profile.mood,
+            sys1_profile.mood_confidence * 100.0,
+            bpm,
+            bpm,
+            sys1_profile.mood
         ),
-        None => "For 'vibe', provide 3-4 words describing the tempo and mood (like '115 BPM • Chilled • Lo-Fi').".to_string(),
+        None => format!(
+            "System-1 calibrated mood is '{}'. For 'vibe', provide 3-4 words describing the tempo and mood (like '110 BPM • {} • Pop').",
+            sys1_profile.mood, sys1_profile.mood
+        ),
     };
 
     let prompt = format!(
@@ -45,25 +82,50 @@ pub async fn analyze_track(
         title, artist, bpm_instruction
     );
 
-    let response_text = client
+    let mut parsed = match client
         .send_prompt(&prompt)
         .await
-        .map_err(|e| e.to_string())?;
+        .and_then(|text| parse_json_from_response(&text))
+    {
+        Ok(val) => val,
+        Err(e) => {
+            log::warn!(
+                "System-2 LLM unavailable for analyze_track ({}); using System-1 profile directly",
+                e
+            );
+            serde_json::json!({
+                "suggestion": sys1_profile.suggestion_vi,
+                "vibe": sys1_profile.vibe_summary,
+                "sentiment": sys1_profile.sentiment_vi,
+            })
+        }
+    };
 
-    let mut parsed = parse_json_from_response(&response_text).map_err(|e| e.to_string())?;
-    if let Some(bpm) = detected_bpm {
-        if let Some(obj) = parsed.as_object_mut() {
+    if let Some(obj) = parsed.as_object_mut() {
+        if let Some(bpm) = detected_bpm {
             let current_vibe = obj.get("vibe").and_then(|v| v.as_str()).unwrap_or("");
             let fixed_vibe = crate::bpm::enforce_bpm_in_vibe(current_vibe, bpm);
             obj.insert("vibe".to_string(), serde_json::Value::String(fixed_vibe));
             obj.insert("bpm".to_string(), serde_json::json!(bpm));
         }
+        obj.insert(
+            "system_one".to_string(),
+            serde_json::json!({
+                "mood": sys1_profile.mood,
+                "mood_confidence": sys1_profile.mood_confidence,
+                "focus_fit": sys1_profile.focus_fit,
+                "workout_energy": sys1_profile.workout_energy,
+                "relax_calmness": sys1_profile.relax_calmness,
+                "is_instrumental_prob": sys1_profile.is_instrumental_prob,
+                "backend": sys1_profile.backend,
+            }),
+        );
     }
     Ok(parsed)
 }
 
-/// AI EQ: Uses LLM with professional mastering engineer knowledge to suggest
-/// optimal 10-band EQ settings for a specific track.
+/// AI EQ: Combines System-1 expected-value acoustic rubrics ($\mathbb{E}[\text{score}]$)
+/// with System-2 mastering engineer recommendations to produce optimal 10-band EQ settings.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // each parameter is a distinct IPC argument
 pub async fn analyze_eq(
@@ -75,11 +137,33 @@ pub async fn analyze_eq(
     model: String,
     api_key: String,
     api_base_url: String,
+    track_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
     let model = crate::app_settings::resolve_model(&app, &model);
     let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
+    let sys1_url = crate::app_settings::load(&app).system_one_url;
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
+
+    let sys1_eq = tokio::task::spawn_blocking({
+        let title = title.clone();
+        let artist = artist.clone();
+        let album = album.clone();
+        let genre = genre.clone();
+        let sys1_url = sys1_url.clone();
+        move || {
+            crate::system_one::compute_smart_eq_profile(
+                &title,
+                &artist,
+                &album,
+                &genre,
+                None,
+                sys1_url.as_deref(),
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("System-1 EQ profile task failed: {}", e))?;
 
     let prompt = format!(
         r#"You are a professional mastering engineer with 20+ years of experience in studio mixing.
@@ -119,19 +203,58 @@ Example: {{"bands": [2, 1.5, 0, -1, 0, 1.5, 2, 3, 2.5, 1], "reason": "Tăng bass
         title, artist, album, genre
     );
 
-    let response_text = client
-        .send_prompt(&prompt)
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Ok(response_text) = client.send_prompt(&prompt).await {
+        if let Ok(mut parsed) = parse_json_from_response(&response_text) {
+            if let Some(bands) = parsed["bands"].as_array() {
+                if bands.len() == 10 && bands.iter().all(|v| v.as_f64().is_some()) {
+                    // Blend 70% System-2 LLM curve + 30% System-1 expected-value rubric curve
+                    // to guarantee smooth, clipping-safe transitions across adjacent bands.
+                    let blended: Vec<f64> = bands
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, v)| {
+                            let llm_db = v.as_f64().unwrap_or(0.0).clamp(-9.0, 9.0);
+                            let s1_db = sys1_eq.bands[idx];
+                            (((0.7 * llm_db + 0.3 * s1_db) * 10.0).round()) / 10.0
+                        })
+                        .collect();
 
-    let parsed = parse_json_from_response(&response_text).map_err(|e| e.to_string())?;
+                    if let Some(ref tid) = track_id {
+                        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                            if let Ok(conn) = db_state.conn.lock() {
+                                let bands_f32: Vec<f32> = blended.iter().map(|&b| b as f32).collect();
+                                let _ = crate::db::cache_track_eq(&conn, tid, &bands_f32);
+                            }
+                        }
+                    }
 
-    // Validate the bands array
-    if let Some(bands) = parsed["bands"].as_array() {
-        if bands.len() == 10 && bands.iter().all(|v| v.as_f64().is_some()) {
-            return Ok(parsed);
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("bands".to_string(), serde_json::json!(blended));
+                        obj.insert(
+                            "system_one_confidence".to_string(),
+                            serde_json::json!(sys1_eq.confidence),
+                        );
+                    }
+                    return Ok(parsed);
+                }
+            }
         }
     }
 
-    Err("AI EQ: invalid response format".to_string())
+    if let Some(ref tid) = track_id {
+        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+            if let Ok(conn) = db_state.conn.lock() {
+                let bands_f32: Vec<f32> = sys1_eq.bands.iter().map(|&b| b as f32).collect();
+                let _ = crate::db::cache_track_eq(&conn, tid, &bands_f32);
+            }
+        }
+    }
+
+    // Fallback to System-1 expected-value curve when System-2 LLM is offline or off-schema
+    Ok(serde_json::json!({
+        "bands": sys1_eq.bands,
+        "reason": sys1_eq.reason,
+        "system_one_confidence": sys1_eq.confidence,
+        "backend": sys1_eq.backend,
+    }))
 }

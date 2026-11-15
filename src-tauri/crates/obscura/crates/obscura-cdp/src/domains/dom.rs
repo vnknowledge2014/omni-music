@@ -35,7 +35,7 @@ fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
 /// DOM.setFileInputFiles without pulling in a dependency.
 fn encode_base64(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -163,9 +163,10 @@ pub async fn handle(
             {
                 nid
             } else if let Some(oid) = params.get("objectId").and_then(|v| v.as_str()) {
+                let oid_json = serde_json::to_string(oid).unwrap_or_else(|_| "\"\"".to_string());
                 let code = format!(
-                    "(function() {{ var o = globalThis.__obscura_objects['{}']; return (o && typeof o._nid === 'number') ? o._nid : -1; }})()",
-                    oid
+                    "(function() {{ var o = globalThis.__obscura_objects[{}]; return (o && typeof o._nid === 'number') ? o._nid : -1; }})()",
+                    oid_json
                 );
                 let result = page.evaluate(&code);
                 result.as_f64().map(|n| n as u64).unwrap_or(0)
@@ -243,6 +244,9 @@ pub async fn handle(
             // builds real File objects and fires input+change like a real
             // selection so page code can read/upload them.
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
+            if !page.context.allow_file_access {
+                return Err("DOM.setFileInputFiles is disabled: allow_file_access is false for this context".to_string());
+            }
             let node_id = resolve_node_id(page, params)?;
             let paths: Vec<String> = params
                 .get("files")

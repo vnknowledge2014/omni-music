@@ -3,7 +3,16 @@
  * Tauri WebView and in a plain browser.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { isTauri, apiBaseUrl, fileUrl, call, setAuthToken, BackendError } from '../lib/backend'
+import {
+  isTauri,
+  apiBaseUrl,
+  fileUrl,
+  call,
+  subscribe,
+  setAuthToken,
+  AUTH_FAILED_EVENT,
+  BackendError,
+} from '../lib/backend'
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 
 const g = globalThis as any
@@ -93,11 +102,29 @@ describe('call()', () => {
     g.fetch = fetchMock
     setAuthToken('abc123')
     try {
-      await call('audio_pause')
+      await call('audio_stop')
       expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer abc123')
     } finally {
       localStorage.removeItem('omni_server_token')
     }
+  })
+
+  it('blocks desktop-only commands client-side in browser mode with BackendError 403', async () => {
+    const fetchMock = vi.fn()
+    g.fetch = fetchMock
+    await expect(call('audio_pause')).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+    await expect(call('clear_api_key')).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+    await expect(call('stream_youtube_search')).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('surfaces the server error message, mirroring Tauri Err(String)', async () => {
@@ -123,7 +150,7 @@ describe('call()', () => {
 
   it('treats 204 as an empty result', async () => {
     g.fetch = vi.fn().mockResolvedValue({ ok: true, status: 204, json: async () => null })
-    await expect(call('audio_pause')).resolves.toBeUndefined()
+    await expect(call('audio_stop')).resolves.toBeUndefined()
   })
 
   it('still rejects when the error body is not JSON', async () => {
@@ -136,6 +163,51 @@ describe('call()', () => {
     })
     await expect(call('get_tracks')).rejects.toThrow('HTTP 500')
   })
+
+  it('exempts global_search from the 12s default HTTP AbortController timeout', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ library_tracks: [], youtube_tracks: [] }),
+    })
+    g.fetch = fetchMock
+
+    await call('global_search', { query: 'chuc be ngu ngon', source: 'youtube', yt_limit: 20 })
+    await call('get_tracks')
+
+    const globalSearchInit = fetchMock.mock.calls[0]?.[1]
+    const getTracksInit = fetchMock.mock.calls[1]?.[1]
+    expect(globalSearchInit.signal).toBeUndefined()
+    expect(getTracksInit.signal).toBeDefined()
+  })
+})
+
+describe('authState RBAC pre-load and read-only guest guards', () => {
+  it('stays fail-closed in browser mode before get_auth_info loads and for read-only guests', async () => {
+    const { authState } = await import('../lib/authState.svelte')
+    authState.reset()
+
+    expect(authState.loaded).toBe(false)
+    expect(authState.canPlayback).toBe(false)
+    expect(authState.canWrite).toBe(false)
+
+    authState.setAuthInfo({ permission: 'read', is_guest: true })
+    expect(authState.loaded).toBe(true)
+    expect(authState.isGuest).toBe(true)
+    expect(authState.canPlayback).toBe(false)
+    expect(authState.canWrite).toBe(false)
+
+    authState.setAuthInfo({ permission: 'playback', is_guest: true })
+    expect(authState.canPlayback).toBe(true)
+    expect(authState.canWrite).toBe(false)
+
+    withTauri(() => {
+      expect(authState.canPlayback).toBe(true)
+      expect(authState.canWrite).toBe(true)
+    })
+
+    authState.reset()
+  })
 })
 
 describe('BackendError', () => {
@@ -143,5 +215,56 @@ describe('BackendError', () => {
     const e = new BackendError('boom', 500)
     expect(e).toBeInstanceOf(Error)
     expect(e.status).toBe(500)
+  })
+})
+
+describe('SSE onerror 401 auth probe', () => {
+  it('probes get_auth_info on SSE error and fires AUTH_FAILED_EVENT when token was rotated (401)', async () => {
+    const origEventSource = g.EventSource
+    const hadWindow = 'window' in g
+    const origWindow = g.window
+    const mockWindow = origWindow ?? new EventTarget()
+    g.window = mockWindow
+    let createdInstance: any = null
+
+    class MockEventSource {
+      url: string
+      onopen: (() => void) | null = null
+      onmessage: ((ev: any) => void) | null = null
+      onerror: (() => void) | null = null
+      close = vi.fn()
+      constructor(url: string) {
+        this.url = url
+        createdInstance = this
+      }
+    }
+
+    g.EventSource = MockEventSource
+    g.fetch = vi.fn().mockResolvedValue({ status: 401, ok: false })
+
+    let authFailedFired = false
+    const onAuthFailed = () => {
+      authFailedFired = true
+    }
+    mockWindow.addEventListener(AUTH_FAILED_EVENT, onAuthFailed)
+
+    try {
+      setAuthToken('stale-guest-token')
+      const unlisten = await subscribe('room-state', () => {})
+      expect(createdInstance).not.toBeNull()
+
+      createdInstance.onerror?.()
+      await new Promise((r) => setTimeout(r, 20))
+
+      expect(authFailedFired).toBe(true)
+      expect(localStorage.getItem('omni_server_token')).toBeNull()
+      unlisten()
+    } finally {
+      mockWindow.removeEventListener(AUTH_FAILED_EVENT, onAuthFailed)
+      localStorage.removeItem('omni_server_token')
+      g.EventSource = origEventSource
+      if (hadWindow) g.window = origWindow
+      else delete g.window
+    }
   })
 })

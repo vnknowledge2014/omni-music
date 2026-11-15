@@ -5,11 +5,7 @@ use crate::error::lock_err;
 pub fn get_agent_memories(
     state: tauri::State<'_, db::DbState>,
 ) -> Result<Vec<db::AgentMemory>, String> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(lock_err)
-        .map_err(|e| e.to_string())?;
+    let conn = state.reader().map_err(|e| e.to_string())?;
     db::get_all_agent_memories(&conn).map_err(|e| e.to_string())
 }
 

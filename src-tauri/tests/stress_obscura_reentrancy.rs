@@ -2,6 +2,8 @@
 //! Validates that `setTimeout`, `op_sleep`, DOM operations, and microtasks
 //! under `debug_assertions` do NOT trigger deno_core reentrancy panics or SIGABRT.
 
+#![allow(clippy::assertions_on_constants, clippy::bool_assert_comparison)]
+
 use base64::Engine as _;
 
 fn make_data_url(html: &str) -> String {

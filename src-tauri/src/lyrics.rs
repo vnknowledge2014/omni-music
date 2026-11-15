@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Command;
+use tauri::Manager;
 
 /// Ordered list of candidate Python interpreters, as ABSOLUTE paths.
 ///
@@ -9,6 +10,13 @@ use std::process::Command;
 /// "python3.13" resolved fine in a terminal and then failed to spawn in the
 /// shipped app. asdf/pyenv/uv installs also live outside that PATH, so their
 /// directories are enumerated explicitly.
+fn is_version_manager_shim(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized.contains("/.asdf/shims/")
+        || normalized.contains("/.pyenv/shims/")
+        || normalized.contains("/pyenv-win/shims/")
+}
+
 fn python_candidates() -> Vec<String> {
     // Windows sets USERPROFILE rather than HOME.
     let home = std::env::var("HOME")
@@ -85,7 +93,7 @@ fn python_candidates() -> Vec<String> {
                 // `where` can print several matches; take the first line.
                 let raw = String::from_utf8_lossy(&o.stdout);
                 let resolved = raw.lines().next().unwrap_or("").trim().to_string();
-                if !resolved.is_empty() {
+                if !resolved.is_empty() && !is_version_manager_shim(&resolved) {
                     push(&mut out, resolved);
                 }
             }
@@ -127,29 +135,48 @@ pub fn find_python_for_ai_sync() -> Option<String> {
 /// A successful probe is cached; a failure is re-probed so installing the
 /// packages takes effect without restarting the app.
 pub fn check_ai_sync_available() -> Result<(), String> {
+    const ERR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
     static OK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    static LAST_ERR: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, String)>>> =
+        std::sync::OnceLock::new();
+
     if OK.get().is_some() {
         return Ok(());
     }
 
+    let err_cache = LAST_ERR.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = err_cache.lock() {
+        if let Some((checked_at, ref msg)) = *guard {
+            if checked_at.elapsed() < ERR_CACHE_TTL {
+                return Err(msg.clone());
+            }
+        }
+    }
+
     if find_python_for_ai_sync().is_some() {
+        if let Ok(mut guard) = err_cache.lock() {
+            *guard = None;
+        }
         let _ = OK.set(());
         return Ok(());
     }
 
-    match find_python() {
-        Some(py) => Err(format!(
+    let err_msg = match find_python() {
+        Some(py) => format!(
             "Thiếu thư viện AI (stable-ts/torch). Cài bằng: {} -m pip install stable-ts torch. \
              Lưu ý macOS Intel (x86_64): torch chỉ có bản cho Python 3.8-3.12 (torch 2.2.2 là \
              bản cuối cùng), Python 3.13/3.14 không có wheel torch nào",
             py
-        )),
-        None => Err(
-            "Không tìm thấy Python 3. Cài đặt tại https://python.org rồi chạy: \
-             pip3 install stable-ts torch"
-                .to_string(),
         ),
+        None => "Không tìm thấy Python 3. Cài đặt tại https://python.org rồi chạy: \
+                 pip3 install stable-ts torch"
+            .to_string(),
+    };
+
+    if let Ok(mut guard) = err_cache.lock() {
+        *guard = Some((std::time::Instant::now(), err_msg.clone()));
     }
+    Err(err_msg)
 }
 
 // ── Lyrics candidate structures ────────────────────────────────────────
@@ -359,6 +386,28 @@ pub fn ai_pick_lyrics(
         return Ok(Some(candidates[0].id));
     }
 
+    // Fast Path: System-1 Decision Model (`@receptron/laya` / `openjev` / calibrated estimator)
+    // Evaluates all candidates in a single forward pass with calibrated probabilities and entropy confidence.
+    let sys1 = crate::system_one::pick_best_lyrics_candidate(
+        candidates,
+        local_title,
+        local_artist,
+        local_duration,
+        None,
+    );
+    if sys1.valid_match_probability >= 0.68 && sys1.choice_confidence >= 0.35 {
+        if let Some(picked_id) = sys1.picked_id {
+            log::info!(
+                "System-1 lyrics picker selected candidate {} (conf={:.3}, valid_prob={:.3}, backend={})",
+                picked_id,
+                sys1.choice_confidence,
+                sys1.valid_match_probability,
+                sys1.backend
+            );
+            return Ok(Some(picked_id));
+        }
+    }
+
     let mut list = String::new();
     for (i, c) in candidates.iter().enumerate() {
         let dur_min = (c.duration as u32) / 60;
@@ -411,36 +460,52 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
         .build()
         .map_err(|e| e.to_string())?;
 
-    let base = api_base_url.trim_end_matches('/');
-    let is_openai_compat = model.starts_with("openai/");
+    let base = api_base_url.trim().trim_end_matches('/');
+    let is_ollama_cloud = crate::llm_client::is_ollama_cloud_url(base);
+    let is_openai_compat = model.starts_with("openai/") || is_ollama_cloud;
 
     let url = if is_openai_compat {
-        if base.ends_with("/v1") {
-            format!("{}/chat/completions", base)
-        } else {
-            format!("{}/v1/chat/completions", base)
-        }
+        crate::llm_client::normalize_openai_chat_completions_url(base)
     } else {
-        format!("{}/api/chat", base)
+        format!(
+            "{}/api/chat",
+            if base.is_empty() {
+                "http://127.0.0.1:11434"
+            } else {
+                base
+            }
+        )
     };
 
-    let actual_model = if model.starts_with("ollama/") {
-        model.strip_prefix("ollama/").unwrap_or(model)
-    } else if model.starts_with("openai/") {
-        model.strip_prefix("openai/").unwrap_or(model)
+    let actual_model = if let Some(stripped) = model.strip_prefix("ollama/") {
+        stripped
+    } else if let Some(stripped) = model.strip_prefix("openai/") {
+        stripped
     } else {
         model
     };
 
-    let req_body = serde_json::json!({
-        "model": actual_model,
-        "messages": [
-            { "role": "system", "content": "You are a precise lyrics matching assistant. Respond with only an ID number or 'none'." },
-            { "role": "user", "content": prompt }
-        ],
-        "stream": false,
-        "options": { "temperature": 0.0 }
-    });
+    let req_body = if is_openai_compat {
+        serde_json::json!({
+            "model": actual_model,
+            "messages": [
+                { "role": "system", "content": "You are a precise lyrics matching assistant. Respond with only an ID number or 'none'." },
+                { "role": "user", "content": prompt }
+            ],
+            "stream": false,
+            "temperature": 0.0
+        })
+    } else {
+        serde_json::json!({
+            "model": actual_model,
+            "messages": [
+                { "role": "system", "content": "You are a precise lyrics matching assistant. Respond with only an ID number or 'none'." },
+                { "role": "user", "content": prompt }
+            ],
+            "stream": false,
+            "options": { "temperature": 0.0 }
+        })
+    };
 
     let mut req_builder = client.post(&url).json(&req_body);
     if !api_key.trim().is_empty() {
@@ -449,9 +514,11 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
 
     let res = req_builder.send().map_err(|e| e.to_string())?;
     if !res.status().is_success() {
-        // LLM unavailable → fall back to heuristic
-        log::warn!("AI lyrics picker unavailable, falling back to heuristic");
-        return Ok(heuristic_pick(candidates, local_title, local_duration));
+        // LLM unavailable → fall back to System-1 / heuristic
+        log::warn!("AI lyrics picker unavailable, falling back to System-1 / heuristic");
+        return Ok(sys1
+            .picked_id
+            .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
     }
 
     let raw_body = res.text().map_err(|e| e.to_string())?;
@@ -462,11 +529,15 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
         Ok((_, content)) => content.trim().to_string(),
         Err(e) => {
             log::warn!("AI lyrics picker returned an unparseable body: {}", e);
-            return Ok(heuristic_pick(candidates, local_title, local_duration));
+            return Ok(sys1
+                .picked_id
+                .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
         }
     };
     if response_text.is_empty() {
-        return Ok(heuristic_pick(candidates, local_title, local_duration));
+        return Ok(sys1
+            .picked_id
+            .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
     }
 
     if response_text.to_lowercase() == "none" {
@@ -487,8 +558,10 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
         }
     }
 
-    // If AI returned garbage, fall back to heuristic
-    Ok(heuristic_pick(candidates, local_title, local_duration))
+    // If AI returned garbage, fall back to System-1 / heuristic
+    Ok(sys1
+        .picked_id
+        .or_else(|| heuristic_pick(candidates, local_title, local_duration)))
 }
 
 /// Simple heuristic: pick candidate with synced lyrics + closest duration.
@@ -547,22 +620,300 @@ fn heuristic_pick(
     best.map(|(id, _, _)| id)
 }
 
-// ── Main fetch_lyrics (Tầng 1 — deterministic, called by frontend) ─────
+// ── Local Sidecar .lrc Reader & Parser (Read-only!) ─────────────────────
+
+pub fn read_sidecar_lrc(raw_path: &str) -> Option<String> {
+    if raw_path.trim().is_empty() {
+        return None;
+    }
+    if raw_path.starts_with("yt:") || raw_path.starts_with("http://") || raw_path.starts_with("https://") {
+        return None;
+    }
+
+    let mut cleaned = raw_path.trim().to_string();
+    for prefix in &[
+        "asset://localhost",
+        "http://asset.localhost",
+        "omni://localhost",
+        "http://omni.localhost",
+    ] {
+        if cleaned.starts_with(prefix) {
+            cleaned = cleaned.replace(prefix, "");
+            break;
+        }
+    }
+    cleaned = urlencoding::decode(&cleaned)
+        .unwrap_or(std::borrow::Cow::Borrowed(&cleaned))
+        .into_owned();
+
+    #[cfg(target_os = "windows")]
+    if cleaned.starts_with('/') && cleaned.chars().nth(2) == Some(':') {
+        cleaned = cleaned[1..].to_string();
+    }
+
+    let path = std::path::Path::new(&cleaned);
+    let lrc_path = path.with_extension("lrc");
+    let target = if lrc_path.is_file() {
+        Some(lrc_path)
+    } else {
+        let lrc_upper = path.with_extension("LRC");
+        if lrc_upper.is_file() {
+            Some(lrc_upper)
+        } else {
+            None
+        }
+    };
+
+    if let Some(p) = target {
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_lrc_content(content: &str) -> (Option<String>, Option<String>) {
+    let has_synced = content.lines().any(|line| {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(colon) = rest.find(':') {
+                if colon >= 1 && rest[..colon].chars().all(|c| c.is_ascii_digit()) {
+                    if let Some(bracket) = rest[colon + 1..].find(']') {
+                        let sec = &rest[colon + 1..colon + 1 + bracket];
+                        return sec.chars().all(|c| c.is_ascii_digit() || c == '.');
+                    }
+                }
+            }
+        }
+        false
+    });
+
+    if has_synced {
+        let plain_lines: Vec<&str> = content
+            .lines()
+            .map(|l| {
+                let mut s = l.trim();
+                while let Some(start) = s.find('[') {
+                    if let Some(end) = s[start..].find(']') {
+                        s = s[start + end + 1..].trim();
+                    } else {
+                        break;
+                    }
+                }
+                s
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let plain = if plain_lines.is_empty() {
+            None
+        } else {
+            Some(plain_lines.join("\n"))
+        };
+        (Some(content.to_string()), plain)
+    } else {
+        (None, Some(content.to_string()))
+    }
+}
+
+// ── Main fetch_lyrics (3-Tier Priority Waterfall) ───────────────────────
+
+fn strip_local_media_uri_prefix(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("yt:")
+        || trimmed.starts_with("http://") && !trimmed.starts_with("http://asset.localhost") && !trimmed.starts_with("http://omni.localhost")
+        || trimmed.starts_with("https://")
+    {
+        return None;
+    }
+
+    let mut cleaned = trimmed.to_string();
+    for prefix in [
+        "asset://localhost",
+        "http://asset.localhost",
+        "file://",
+        "omni://localhost",
+        "http://omni.localhost",
+    ] {
+        if cleaned.starts_with(prefix) {
+            cleaned = cleaned.replacen(prefix, "", 1);
+            break;
+        }
+    }
+    cleaned = urlencoding::decode(&cleaned)
+        .unwrap_or(std::borrow::Cow::Borrowed(&cleaned))
+        .into_owned();
+
+    #[cfg(target_os = "windows")]
+    if cleaned.starts_with('/') && cleaned.chars().nth(2) == Some(':') {
+        cleaned = cleaned[1..].to_string();
+    }
+
+    Some(cleaned)
+}
+
+/// Read sidecar `.lrc` / `.LRC` strictly confined to `omni_resolve_path` allowed roots.
+fn read_sidecar_lrc_scoped(app: &tauri::AppHandle, audio_path: &str) -> Option<String> {
+    let cleaned = strip_local_media_uri_prefix(audio_path)?;
+    // Verify the audio file itself (or its canonicalized path) lies within allowed roots.
+    let canon_audio = crate::omni_resolve_path(app, &cleaned)?;
+    for ext in ["lrc", "LRC"] {
+        let candidate = canon_audio.with_extension(ext);
+        if let Some(canon_str) = candidate.to_str() {
+            if let Some(safe_lrc) = crate::omni_resolve_path(app, canon_str) {
+                if let Ok(content) = std::fs::read_to_string(&safe_lrc) {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 #[tauri::command]
 pub async fn fetch_lyrics(
+    app: tauri::AppHandle,
     title: String,
     artist: String,
     duration: Option<f64>,
+    track_id: Option<String>,
+    file_path: Option<String>,
 ) -> Result<Option<Value>, String> {
-    let client = reqwest::Client::new();
-
     let clean_title = clean_title_smart(&title, &artist);
 
     let clean_artist = if artist.to_lowercase() == "unknown artist" {
         ""
     } else {
         artist.trim()
+    };
+
+    // Only trust caller-supplied `file_path` if it canonicalizes inside allowed library/app roots;
+    // otherwise resolve strictly from SQLite `tracks` via `track_id`.
+    let trusted_caller_path = file_path
+        .as_deref()
+        .and_then(strip_local_media_uri_prefix)
+        .and_then(|cleaned| crate::omni_resolve_path(&app, &cleaned))
+        .and_then(|p| p.to_str().map(String::from));
+
+    let resolved_path = match trusted_caller_path {
+        Some(fp) => Some(fp),
+        None => {
+            if let Some(ref tid) = track_id {
+                let tid_clean = tid.trim();
+                if !tid_clean.is_empty() {
+                    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                        if let Ok(conn) = db_state.reader() {
+                            crate::db::get_track_by_id(&conn, tid_clean)
+                                .ok()
+                                .flatten()
+                                .map(|t| t.file_path)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    // ── Tier 1: Local sidecar .lrc read (Strictly Read-Only & Root-Scoped!) ─
+    if let Some(ref p) = resolved_path {
+        if let Some(sidecar_content) = read_sidecar_lrc_scoped(&app, p) {
+            let (synced, plain) = parse_lrc_content(&sidecar_content);
+            return Ok(Some(serde_json::json!({
+                "id": 0,
+                "trackName": title,
+                "artistName": artist,
+                "syncedLyrics": synced,
+                "plainLyrics": plain,
+                "source": "local_sidecar"
+            })));
+        }
+    }
+
+    // ── Tier 2: SQLite track_lyrics table ───────────────────────────────
+    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        if let Ok(conn) = db_state.reader() {
+            let db_lyrics = if let Some(ref tid) = track_id {
+                let tid_clean = tid.trim();
+                if !tid_clean.is_empty() {
+                    crate::db::get_track_lyrics(&conn, tid_clean).ok().flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let db_lyrics = match db_lyrics {
+                Some(rec) => Some(rec),
+                None => {
+                    if !clean_title.is_empty() && !clean_artist.is_empty() {
+                        crate::db::get_track_lyrics_by_title_artist(&conn, &clean_title, clean_artist)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(rec) = db_lyrics {
+                let (synced, plain) = parse_lrc_content(&rec.lrc_content);
+                return Ok(Some(serde_json::json!({
+                    "id": 0,
+                    "trackName": rec.title.unwrap_or_else(|| title.clone()),
+                    "artistName": rec.artist.unwrap_or_else(|| artist.clone()),
+                    "syncedLyrics": synced,
+                    "plainLyrics": plain,
+                    "source": rec.source
+                })));
+            }
+        }
+    }
+
+    // ── Tier 3: LRCLIB API fetch with Auto-Caching into SQLite ──────────
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let cache_to_db = |lyrics_val: &Value| {
+        if let Some(ref tid) = track_id {
+            let tid_clean = tid.trim();
+            if !tid_clean.is_empty() {
+                let lrc_content = lyrics_val
+                    .get("syncedLyrics")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| lyrics_val.get("plainLyrics").and_then(|v| v.as_str()));
+                if let Some(content) = lrc_content {
+                    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                        if let Ok(conn) = db_state.writer() {
+                            let _ = crate::db::save_track_lyrics(
+                                &conn,
+                                tid_clean,
+                                Some(&title),
+                                Some(&artist),
+                                content,
+                                "lrclib",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     };
 
     // 1. Exact match with duration (most accurate — lrclib matches ±2s)
@@ -590,6 +941,7 @@ pub async fn fetch_lyrics(
                         .is_some()
                         || lyrics.get("plainLyrics").and_then(|v| v.as_str()).is_some()
                     {
+                        cache_to_db(&lyrics);
                         return Ok(Some(lyrics));
                     }
                 }
@@ -597,7 +949,7 @@ pub async fn fetch_lyrics(
         }
     }
 
-    // 2. Fuzzy search + heuristic selection (duration-aware)
+    // 2. Fuzzy search + System-1 / heuristic selection (duration-aware)
     let search_query = if clean_artist.is_empty() {
         clean_title.clone()
     } else {
@@ -624,11 +976,32 @@ pub async fn fetch_lyrics(
                     .collect();
 
                 if let Some(dur) = duration {
-                    // Use heuristic to pick best match by duration
-                    if let Some(best_id) = heuristic_pick(&candidates, &title, dur) {
+                    // Use System-1 calibrated decision first, falling back to heuristic.
+                    // Offload onto blocking pool because System-1 remote probing uses a
+                    // synchronous client that must not park tokio HTTP workers.
+                    let sys1_candidates = candidates.clone();
+                    let sys1_title = clean_title.clone();
+                    let sys1_artist = clean_artist.to_string();
+                    let best_id = tokio::task::spawn_blocking(move || {
+                        crate::system_one::pick_best_lyrics_candidate(
+                            &sys1_candidates,
+                            &sys1_title,
+                            &sys1_artist,
+                            dur,
+                            None,
+                        )
+                        .picked_id
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| heuristic_pick(&candidates, &title, dur));
+
+                    if let Some(best_id) = best_id {
                         // Find the original Value for this ID
                         for v in &results {
                             if v.get("id").and_then(|i| i.as_i64()) == Some(best_id) {
+                                cache_to_db(v);
                                 return Ok(Some(v.clone()));
                             }
                         }
@@ -640,6 +1013,7 @@ pub async fn fetch_lyrics(
                     if v.get("syncedLyrics").and_then(|s| s.as_str()).is_some()
                         || v.get("plainLyrics").and_then(|s| s.as_str()).is_some()
                     {
+                        cache_to_db(v);
                         return Ok(Some(v.clone()));
                     }
                 }
@@ -669,6 +1043,7 @@ pub async fn fetch_lyrics(
                             .is_some()
                             || lyrics.get("plainLyrics").and_then(|v| v.as_str()).is_some()
                         {
+                            cache_to_db(&lyrics);
                             return Ok(Some(lyrics));
                         }
                     }
@@ -681,6 +1056,138 @@ pub async fn fetch_lyrics(
 }
 
 #[tauri::command]
+pub async fn save_track_lyrics(
+    app: tauri::AppHandle,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    lrc_content: String,
+    source: Option<String>,
+) -> Result<(), String> {
+    let tid = track_id.trim();
+    if tid.is_empty() {
+        return Err("track_id cannot be empty".to_string());
+    }
+    let content = lrc_content.trim();
+    if content.is_empty() {
+        return Err("lrc_content cannot be empty".to_string());
+    }
+
+    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        let conn = db_state.writer().map_err(|e| e.to_string())?;
+
+        let src = source.as_deref().unwrap_or("user");
+
+        crate::db::save_track_lyrics(
+            &conn,
+            tid,
+            title.as_deref(),
+            artist.as_deref(),
+            content,
+            src,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Broadcast to desktop windows and LAN browser SSE subscribers
+        crate::emit_all(
+            &app,
+            "lyrics-updated",
+            serde_json::json!({ "track_id": tid }),
+        );
+
+        Ok(())
+    } else {
+        Err("Database not ready".to_string())
+    }
+}
+
+/// Normalize an incoming `audio_path` (which may be a local file path, an
+/// `asset://` / `omni://` URL, or a virtual YouTube stream URI `yt:<video_id>`)
+/// into a physical audio file on disk suitable for `ai_lyrics_aligner.py`.
+pub async fn resolve_audio_path_for_alignment(
+    app: &tauri::AppHandle,
+    raw_audio_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut cleaned = raw_audio_path.trim().to_string();
+    for prefix in &[
+        "asset://localhost",
+        "http://asset.localhost",
+        "omni://localhost",
+        "http://omni.localhost",
+    ] {
+        if cleaned.starts_with(prefix) {
+            cleaned = cleaned.replace(prefix, "");
+            break;
+        }
+    }
+    cleaned = urlencoding::decode(&cleaned)
+        .unwrap_or(std::borrow::Cow::Borrowed(&cleaned))
+        .into_owned();
+
+    if cfg!(windows) && cleaned.starts_with('/') && cleaned.chars().nth(2) == Some(':') {
+        cleaned = cleaned[1..].to_string();
+    }
+
+    if let Some(vid_raw) = cleaned.strip_prefix("yt:") {
+        let vid = vid_raw.trim();
+        if vid.is_empty() {
+            return Err("Mã video YouTube trống, không thể đồng bộ lời bài hát.".to_string());
+        }
+
+        // 1. Check if this YouTube stream is already fingerprinted and matched to a local library file
+        if let Some((_, local_match)) = crate::worker::get_cached_stream_match(app, vid) {
+            if let Some(safe_match) = crate::omni_resolve_path(app, &local_match) {
+                return Ok(safe_match);
+            }
+        }
+
+        // 2. Check if the stream temp file ($TMPDIR/omni_stream_<vid>.*) is already on disk
+        for _ in 0..48 {
+            if let Some(p) = crate::streamer::find_temp_stream(vid) {
+                let still_writing = crate::stream_buffer::lookup(&p).is_some();
+                let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if (!still_writing && len > 64 * 1024) || len >= 2_500_000 {
+                    return Ok(p);
+                }
+            } else {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+
+        if let Some(p) = crate::streamer::find_temp_stream(vid) {
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+
+        // 3. Download temp stream on demand if not cached yet
+        use tauri::Manager;
+        if let Some(streamer_state) = app.try_state::<crate::streamer::StreamerState>() {
+            let _ = crate::streamer::download_temp_stream(streamer_state, app.clone(), vid)
+                .await
+                .map_err(|e| format!("Không tải được âm thanh tạm cho '{}': {}", vid, e))?;
+            if let Some(p) = crate::streamer::find_temp_stream(vid) {
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+        }
+        return Err(format!(
+            "Không tìm thấy hoặc không tải được file âm thanh tạm cho video YouTube '{}'.",
+            vid
+        ));
+    }
+
+    // Verify local path against `omni_allowed_roots` (library folders + app_data_dir + temp_dir)
+    // BEFORE any `.exists()` oracle check or passing the path to Whisper.
+    crate::omni_resolve_path(app, &cleaned).ok_or_else(|| {
+        "Không tìm thấy hoặc không có quyền truy cập file âm thanh trong thư mục thư viện."
+            .to_string()
+    })
+}
+
+#[tauri::command]
 pub async fn align_lyrics_with_ai(
     app: tauri::AppHandle,
     audio_path: String,
@@ -690,37 +1197,10 @@ pub async fn align_lyrics_with_ai(
     use std::process::Command;
     use tauri::Manager;
 
-    // Convert asset URL to local path if necessary
-    let mut local_audio_path = audio_path.clone();
-    for prefix in &[
-        "asset://localhost",
-        "http://asset.localhost",
-        "omni://localhost",
-        "http://omni.localhost",
-    ] {
-        if local_audio_path.starts_with(prefix) {
-            local_audio_path = local_audio_path.replace(prefix, "");
-            break;
-        }
-    }
-    // Decode URL encoding (convertFileSrc might encode it)
-    local_audio_path = urlencoding::decode(&local_audio_path)
-        .unwrap_or(std::borrow::Cow::Borrowed(&local_audio_path))
-        .into_owned();
-
-    // On Windows, the path might start with /C:/..., strip the leading slash
-    if cfg!(windows)
-        && local_audio_path.starts_with('/')
-        && local_audio_path.chars().nth(2) == Some(':')
-    {
-        local_audio_path = local_audio_path[1..].to_string();
-    }
-
     // Fail fast with an actionable message instead of spawning the whole script.
     check_ai_sync_available()?;
 
-    let mut temp_lyrics_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    write!(temp_lyrics_file, "{}", plain_lyrics).map_err(|e| e.to_string())?;
+    let resolved_audio_path = resolve_audio_path_for_alignment(&app, &audio_path).await?;
 
     // BUG-11: try python3.11, python3.12, python3, python in order.
     // Must be the interpreter that HAS stable-ts, not merely the first python.
@@ -744,32 +1224,41 @@ pub async fn align_lyrics_with_ai(
         .ok_or_else(|| {
             "Khong tim thay script ai_lyrics_aligner.py trong goi ung dung.".to_string()
         })?;
-    let output = Command::new(python_bin)
-        .arg(&script_path)
-        .arg(local_audio_path)
-        .arg(temp_lyrics_file.path())
-        .output()
-        .map_err(|e| format!("Failed to execute python3: {}", e))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // Run Whisper forced-alignment on a blocking thread so we never stall Tauri's async executor.
+    tokio::task::spawn_blocking(move || {
+        let mut temp_lyrics_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        write!(temp_lyrics_file, "{}", plain_lyrics).map_err(|e| e.to_string())?;
 
-    if output.status.success() {
-        let trimmed = stdout.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(format!(
-                "AI Alignment thất bại: Kết quả trả về trống.\n{}",
-                stderr
-            ));
+        let output = Command::new(python_bin)
+            .arg(&script_path)
+            .arg(&resolved_audio_path)
+            .arg(temp_lyrics_file.path())
+            .output()
+            .map_err(|e| format!("Failed to execute python3: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if output.status.success() {
+            let trimmed = stdout.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "AI Alignment thất bại: Kết quả trả về trống.\n{}",
+                    stderr
+                ));
+            }
+            return Ok(trimmed);
         }
-        return Ok(trimmed);
-    }
 
-    if stderr.contains("Missing stable-ts") || stdout.contains("Missing stable-ts") {
-        return Err("Thiếu thư viện AI. Vui lòng mở Terminal và chạy lệnh: pip3.11 install stable-ts torch --break-system-packages".to_string());
-    }
+        if stderr.contains("Missing stable-ts") || stdout.contains("Missing stable-ts") {
+            return Err("Thiếu thư viện AI. Vui lòng mở Terminal và chạy lệnh: pip3.11 install stable-ts torch --break-system-packages".to_string());
+        }
 
-    Err(format!("AI Alignment thất bại: {}\n{}", stdout, stderr))
+        Err(format!("AI Alignment thất bại: {}\n{}", stdout, stderr))
+    })
+    .await
+    .map_err(|e| format!("AI Alignment task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -1078,5 +1567,93 @@ mod tests {
         let a = check_ai_sync_available().is_ok();
         let b = check_ai_sync_available().is_ok();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_is_version_manager_shim_filters_shims_only() {
+        assert!(is_version_manager_shim("/Users/dev/.asdf/shims/python3"));
+        assert!(is_version_manager_shim("/Users/dev/.pyenv/shims/python"));
+        assert!(!is_version_manager_shim(
+            "/Users/dev/.asdf/installs/python/3.12.7/bin/python3"
+        ));
+        assert!(!is_version_manager_shim("/opt/homebrew/bin/python3"));
+    }
+
+    #[test]
+    fn test_yt_uri_resolves_to_temp_stream_file() {
+        let vid = "testAIalign1";
+        let temp_path = crate::streamer::temp_stream_path(vid).expect("valid video id");
+        std::fs::write(&temp_path, vec![0u8; 128 * 1024]).expect("write dummy stream");
+
+        let found = crate::streamer::find_temp_stream(vid);
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(
+            found.as_deref(),
+            Some(temp_path.as_path()),
+            "yt:<video_id> must resolve to $TMPDIR/omni_stream_<video_id>.mp3"
+        );
+    }
+
+    // ── Local sidecar and LRC parsing tests ──────────────────────────
+
+    #[test]
+    fn test_read_sidecar_lrc_finds_file() {
+        let temp_dir = std::env::temp_dir().join(format!("omni_sidecar_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let audio_path = temp_dir.join("song.mp3");
+        let lrc_path = temp_dir.join("song.lrc");
+
+        std::fs::write(&audio_path, b"dummy audio").unwrap();
+        std::fs::write(&lrc_path, "[00:10.00]Line 1\n[00:20.00]Line 2").unwrap();
+
+        let read = read_sidecar_lrc(audio_path.to_str().unwrap());
+        assert_eq!(read.as_deref(), Some("[00:10.00]Line 1\n[00:20.00]Line 2"));
+
+        let _ = std::fs::remove_file(&audio_path);
+        let _ = std::fs::remove_file(&lrc_path);
+        let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_read_sidecar_lrc_case_insensitive() {
+        let temp_dir = std::env::temp_dir().join(format!("omni_sidecar_upper_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let audio_path = temp_dir.join("track.flac");
+        let lrc_path = temp_dir.join("track.LRC");
+
+        std::fs::write(&audio_path, b"dummy flac").unwrap();
+        std::fs::write(&lrc_path, "[00:05.00]Upper case ext").unwrap();
+
+        let read = read_sidecar_lrc(audio_path.to_str().unwrap());
+        assert_eq!(read.as_deref(), Some("[00:05.00]Upper case ext"));
+
+        let _ = std::fs::remove_file(&audio_path);
+        let _ = std::fs::remove_file(&lrc_path);
+        let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_read_sidecar_lrc_ignores_streams_and_empty() {
+        assert_eq!(read_sidecar_lrc(""), None);
+        assert_eq!(read_sidecar_lrc("   "), None);
+        assert_eq!(read_sidecar_lrc("yt:dQw4w9WgXcQ"), None);
+        assert_eq!(read_sidecar_lrc("https://example.com/audio.mp3"), None);
+    }
+
+    #[test]
+    fn test_parse_lrc_content_synced() {
+        let content = "[ar:Singer]\n[ti:Song Title]\n[00:12.34]First lyric line\n[00:15.50]Second lyric line";
+        let (synced, plain) = parse_lrc_content(content);
+        assert_eq!(synced.as_deref(), Some(content));
+        assert_eq!(plain.as_deref(), Some("First lyric line\nSecond lyric line"));
+    }
+
+    #[test]
+    fn test_parse_lrc_content_plain() {
+        let content = "Just some plain text lyrics\nWithout timestamps\nAnother line";
+        let (synced, plain) = parse_lrc_content(content);
+        assert_eq!(synced, None);
+        assert_eq!(plain.as_deref(), Some(content));
     }
 }

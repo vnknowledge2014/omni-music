@@ -12,6 +12,9 @@
  */
 import { invoke as tauriInvoke, convertFileSrc as tauriConvertFileSrc } from '@tauri-apps/api/core'
 import { listen as tauriListen } from '@tauri-apps/api/event'
+import { isDesktopOnly, getDesktopOnlyMessage } from './hostCapabilities'
+import { safeLocalGet, safeLocalRemove, safeLocalSet } from './storage'
+import { safeRandomUuid } from './uuid'
 
 export type UnlistenFn = () => void | Promise<void>
 export interface BackendEvent<T> {
@@ -35,46 +38,154 @@ export function isTauri(): boolean {
  * dev server on :5173 can talk to the desktop app on another port.
  */
 export function apiBaseUrl(): string {
-  if (typeof localStorage !== 'undefined') {
-    const override = localStorage.getItem('omni_server_url')
-    if (override) return override.replace(/\/$/, '')
-  }
+  const override = safeLocalGet('omni_server_url')
+  if (override) return override.replace(/\/$/, '')
   if (typeof location !== 'undefined') return location.origin
   return 'http://127.0.0.1:37711'
 }
 
-/** Bearer token for the HTTP API. Never needed in the Tauri host. */
-export function authToken(): string {
-  if (typeof localStorage === 'undefined') return ''
+const PENDING_ROOM_KEY = 'omni_pending_room_id'
+const FALLBACK_INVITE_TOKEN_KEY = 'omni_fallback_invite_token'
+let memPendingRoomId: string | null = null
 
-  // First load in a browser arrives as `?token=...` (the pattern Jupyter uses).
-  // Persist it and strip it from the address bar so it is not left in history
-  // or copied along when the user shares the URL.
-  if (typeof location !== 'undefined' && location.search) {
-    const fromUrl = new URLSearchParams(location.search).get('token')
-    if (fromUrl) {
-      localStorage.setItem('omni_server_token', fromUrl)
-      try {
-        const clean = new URL(location.href)
-        clean.searchParams.delete('token')
-        history.replaceState(null, '', clean.toString())
-      } catch {
-        /* history API unavailable — the token is stored either way */
-      }
-      return fromUrl
+function readSessionValue(key: string): string | null {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      return sessionStorage.getItem(key)
+    }
+  } catch {}
+  return key === PENDING_ROOM_KEY ? memPendingRoomId : null
+}
+
+function writeSessionValue(key: string, val: string | null) {
+  if (key === PENDING_ROOM_KEY) memPendingRoomId = val
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (val) sessionStorage.setItem(key, val)
+      else sessionStorage.removeItem(key)
+    }
+  } catch {}
+}
+
+/**
+ * Capture `?token=` and `?room=` query parameters from the browser address bar
+ * on initial load before stripping them from `location.href`.
+ *
+ * When a room invite URL carries BOTH `?token=<guestToken>&room=<roomId>` and
+ * the browser already holds an admin/paired `omni_server_token`, we preserve the
+ * existing higher-privilege token and keep `guestToken` only as a one-shot
+ * fallback if the existing token 401s.
+ */
+function captureUrlInviteParams() {
+  if (typeof location === 'undefined' || !location.search) return
+  const params = new URLSearchParams(location.search)
+  const fromToken = params.get('token')?.trim() || ''
+  const fromRoom = params.get('room')?.trim() || ''
+  if (!fromToken && !fromRoom) return
+
+  if (fromRoom) {
+    writeSessionValue(PENDING_ROOM_KEY, fromRoom)
+  }
+
+  if (fromToken) {
+    const existing = safeLocalGet('omni_server_token')
+    if (fromRoom && existing && existing !== fromToken) {
+      writeSessionValue(FALLBACK_INVITE_TOKEN_KEY, fromToken)
+    } else {
+      safeLocalSet('omni_server_token', fromToken)
+      writeSessionValue(FALLBACK_INVITE_TOKEN_KEY, null)
     }
   }
 
-  return localStorage.getItem('omni_server_token') || ''
+  try {
+    const clean = new URL(location.href)
+    clean.searchParams.delete('token')
+    clean.searchParams.delete('room')
+    history.replaceState(null, '', clean.toString())
+  } catch {
+    /* history API unavailable — parameters are captured either way */
+  }
+}
+
+export function peekPendingRoomId(): string | null {
+  captureUrlInviteParams()
+  const v = readSessionValue(PENDING_ROOM_KEY)?.trim()
+  return v || null
+}
+
+export function consumePendingRoomId(): string | null {
+  const v = peekPendingRoomId()
+  writeSessionValue(PENDING_ROOM_KEY, null)
+  return v
+}
+
+export function setPendingRoomId(roomId: string | null) {
+  const trimmed = roomId?.trim() || null
+  writeSessionValue(PENDING_ROOM_KEY, trimmed)
+}
+
+/**
+ * Extract a room ID from a pasted share URL (`https://.../?room=<id>`,
+ * `omnimusic://room/<id>`, `omnimusic://?room=<id>`) or return `null` when the
+ * input is not a room link.
+ */
+export function parseRoomIdFromInput(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/^(https?:\/\/|omnimusic:\/\/)/i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed)
+      const qRoom = url.searchParams.get('room')?.trim()
+      if (qRoom) return qRoom
+      if (url.protocol.startsWith('omnimusic')) {
+        const hostPart = url.hostname?.trim()
+        const pathParts = url.pathname.split('/').filter(Boolean)
+        if (hostPart === 'room' && pathParts[0]) return decodeURIComponent(pathParts[0])
+        if (pathParts[0] === 'room' && pathParts[1]) return decodeURIComponent(pathParts[1])
+      } else {
+        const pathParts = url.pathname.split('/').filter(Boolean)
+        const roomIdx = pathParts.indexOf('room')
+        if (roomIdx >= 0 && pathParts[roomIdx + 1]) {
+          return decodeURIComponent(pathParts[roomIdx + 1])
+        }
+      }
+      if (url.hash) {
+        const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''))
+        const hRoom = hashParams.get('room')?.trim()
+        if (hRoom) return hRoom
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** Bearer token for the HTTP API. Never needed in the Tauri host. */
+export function authToken(): string {
+  captureUrlInviteParams()
+  return safeLocalGet('omni_server_token') || ''
 }
 
 export function setAuthToken(token: string) {
-  localStorage.setItem('omni_server_token', token)
+  const prev = safeLocalGet('omni_server_token') || ''
+  safeLocalSet('omni_server_token', token)
+  authFailurePending = false
   sseFailures = 0
+  if (prev !== token) {
+    sseHasOpenedOnce = false
+    resignLeadershipAndClose()
+    if (handlers.size > 0 && !isTauri()) {
+      ensureSse()
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_TOKEN_CHANGED_EVENT))
+  }
 }
 
 export function clearAuthToken() {
-  localStorage.removeItem('omni_server_token')
+  safeLocalRemove('omni_server_token')
 }
 
 /** True when this host still needs a token before it can reach the API. */
@@ -87,16 +198,54 @@ export function needsToken(): boolean {
  * screen instead of an empty library plus a cryptic error.
  */
 export const AUTH_FAILED_EVENT = 'omni-auth-failed'
+export const AUTH_TOKEN_CHANGED_EVENT = 'omni-auth-token-changed'
+let authFailurePending = false
 
-function signalAuthFailure() {
+/**
+ * Consume an unacknowledged auth failure that fired before `App.svelte` mounted
+ * its `AUTH_FAILED_EVENT` listener (e.g. if a sibling startup call hit 401 first).
+ */
+export function consumePendingAuthFailure(): boolean {
+  const pending = authFailurePending
+  authFailurePending = false
+  return pending
+}
+
+function signalAuthFailure(failedToken?: string, broadcastToPeers = true): boolean {
+  const current = authToken()
+  // If a sibling concurrent request already promoted a newer token while
+  // `failedToken` was in flight, keep the newer token and let the caller retry.
+  if (failedToken !== undefined && current && current !== failedToken) {
+    return true
+  }
+  const fallbackInvite = readSessionValue(FALLBACK_INVITE_TOKEN_KEY)
+  if (fallbackInvite && fallbackInvite !== current) {
+    writeSessionValue(FALLBACK_INVITE_TOKEN_KEY, null)
+    safeLocalSet('omni_server_token', fallbackInvite)
+    authFailurePending = false
+    sseFailures = 0
+    sseHasOpenedOnce = false
+    closeSse()
+    ensureSse()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(AUTH_TOKEN_CHANGED_EVENT))
+    }
+    return true
+  }
   clearAuthToken()
+  authFailurePending = true
+  sseHasOpenedOnce = false
   closeSse()
+  if (broadcastToPeers && current) {
+    postSseChannelMessage({ type: 'auth-failed', sender: tabId, token: current })
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(AUTH_FAILED_EVENT))
   }
+  return false
 }
 
-/** Raised when the HTTP transport gets a non-2xx response. */
+/** Raised when the HTTP transport gets a non-2xx response or times out. */
 export class BackendError extends Error {
   constructor(
     message: string,
@@ -106,6 +255,21 @@ export class BackendError extends Error {
     this.name = 'BackendError'
   }
 }
+
+const DEFAULT_HTTP_COMMAND_TIMEOUT_MS = 12_000
+const LONG_RUNNING_HTTP_COMMANDS = new Set([
+  'agent_chat',
+  'analyze_track',
+  'analyze_eq',
+  'download_youtube',
+  'fetch_lyrics',
+  'fix_metadata',
+  'global_search',
+  'insert_stream_track',
+  'scan_folder',
+  'search_youtube',
+  'youtube_mix',
+])
 
 /**
  * Invoke a backend command. Mirrors Tauri's `invoke` signature so call sites
@@ -119,14 +283,54 @@ export async function call<T = unknown>(
     return tauriInvoke<T>(cmd, args)
   }
 
-  const res = await fetch(`${apiBaseUrl()}/api/command/${encodeURIComponent(cmd)}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(authToken() ? { Authorization: `Bearer ${authToken()}` } : {}),
-    },
-    body: JSON.stringify(args ?? {}),
-  })
+  if (isDesktopOnly(cmd)) {
+    throw new BackendError(getDesktopOnlyMessage(), 403)
+  }
+
+  const timeoutMs = LONG_RUNNING_HTTP_COMMANDS.has(cmd) ? 0 : DEFAULT_HTTP_COMMAND_TIMEOUT_MS
+
+  const executeAttempt = async (): Promise<{ usedToken: string; res: Response }> => {
+    const usedToken = authToken()
+    const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
+    let didTimeout = false
+    const timer =
+      controller !== null
+        ? setTimeout(() => {
+            didTimeout = true
+            controller.abort()
+          }, timeoutMs)
+        : null
+
+    try {
+      const res = await fetch(`${apiBaseUrl()}/api/command/${encodeURIComponent(cmd)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(usedToken ? { Authorization: `Bearer ${usedToken}` } : {}),
+        },
+        body: JSON.stringify(args ?? {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      })
+      return { usedToken, res }
+    } catch (err: any) {
+      if (didTimeout || err?.name === 'AbortError') {
+        throw new BackendError(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for host`,
+          408,
+        )
+      }
+      throw err
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  let { usedToken, res } = await executeAttempt()
+  if (res.status === 401 && signalAuthFailure(usedToken)) {
+    // Either a stale local token was swapped for the shared room invite's fallback `?token=`,
+    // or a sibling concurrent request already promoted a newer token while in flight.
+    ;({ usedToken, res } = await executeAttempt())
+  }
 
   if (!res.ok) {
     // The server returns { error: "..." } to mirror Tauri's Err(String).
@@ -139,9 +343,14 @@ export async function call<T = unknown>(
     }
     if (res.status === 401) {
       // A stale or absent token must not surface as "0 tracks" — tell the app.
-      signalAuthFailure()
+      signalAuthFailure(usedToken)
     }
     throw new BackendError(detail, res.status)
+  }
+
+  sseFailures = 0
+  if (!isTauri()) {
+    ensureSse()
   }
 
   if (res.status === 204) return undefined as T
@@ -150,54 +359,531 @@ export async function call<T = unknown>(
 
 // ── Events ───────────────────────────────────────────────────────────
 
-/** Shared SSE connection, opened lazily and reused by every subscriber. */
+const SSE_CHANNEL_NAME = 'omni_sse_v1'
+const SSE_LEADER_KEY = 'omni_sse_leader_v1'
+const SSE_LEADER_LEASE_MS = 4_000
+const SSE_LEADER_RENEW_MS = 1_500
+const SSE_HIDDEN_GRACE_MS = 1_000
+
+interface SseLeaderLease {
+  tabId: string
+  url: string
+  hidden: boolean
+  expiresAt: number
+}
+
+type SseChannelMessage =
+  | { type: 'sse-event'; sender: string; url: string; event: string; payload: unknown }
+  | { type: 'leader-hello'; sender: string; url: string; hidden: boolean }
+  | { type: 'leader-bye'; sender: string; url: string }
+  | { type: 'auth-failed'; sender: string; token: string }
+
+/** Shared SSE connection, held by at most one elected browser tab per origin. */
+let tabId = safeRandomUuid()
 let sse: EventSource | null = null
+let sseActiveUrl: string | null = null
+let sseChannel: BroadcastChannel | null = null
+let sseLeaderTimer: ReturnType<typeof setInterval> | null = null
+let sseFollowerElectionTimer: ReturnType<typeof setTimeout> | null = null
+let sseTieCheckTimer: ReturnType<typeof setTimeout> | null = null
+let sseHideTimer: ReturnType<typeof setTimeout> | null = null
+let sseSuspendedWhileHidden = false
+const sseKeepAliveSources = new Set<string>()
 const handlers = new Map<string, Set<(e: BackendEvent<unknown>) => void>>()
 
-/** Consecutive failed SSE connections; used to stop a reconnect storm. */
+/** Consecutive failed SSE connections; used for exponential backoff. */
 let sseFailures = 0
-const MAX_SSE_FAILURES = 3
+let sseHasOpenedOnce = false
+let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let sseRecoveryAttached = false
+
+function isPageHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
+
+function shouldHoldSse(): boolean {
+  return !isPageHidden() || sseKeepAliveSources.size > 0
+}
+
+function currentSseUrl(): string | null {
+  const token = authToken()
+  if (!token) return null
+  return `${apiBaseUrl()}/api/events?token=${encodeURIComponent(token)}`
+}
+
+function emitLocalEvent(event: string, payload: unknown) {
+  const set = handlers.get(event)
+  if (set) {
+    for (const h of set) h({ payload })
+  }
+  if (event === 'sse-lagged') {
+    const resyncSet = handlers.get('sse-resync')
+    if (resyncSet) {
+      for (const h of resyncSet) h({ payload: payload ?? { reason: 'lagged' } })
+    }
+  }
+}
+
+function readLeaderLease(): SseLeaderLease | null {
+  const raw = safeLocalGet(SSE_LEADER_KEY)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<SseLeaderLease>
+    if (
+      typeof parsed.tabId === 'string' &&
+      typeof parsed.url === 'string' &&
+      typeof parsed.expiresAt === 'number'
+    ) {
+      return {
+        tabId: parsed.tabId,
+        url: parsed.url,
+        hidden: Boolean(parsed.hidden),
+        expiresAt: parsed.expiresAt,
+      }
+    }
+  } catch {
+    /* ignore malformed lease */
+  }
+  return null
+}
+
+function writeLeaderLease(url: string) {
+  const lease: SseLeaderLease = {
+    tabId,
+    url,
+    hidden: isPageHidden(),
+    expiresAt: Date.now() + SSE_LEADER_LEASE_MS,
+  }
+  safeLocalSet(SSE_LEADER_KEY, JSON.stringify(lease))
+}
+
+function clearOwnLeaderLease() {
+  const lease = readLeaderLease()
+  if (lease && lease.tabId === tabId) {
+    safeLocalRemove(SSE_LEADER_KEY)
+  }
+}
+
+function isForeignActiveLeader(lease: SseLeaderLease | null, url: string, now = Date.now()): boolean {
+  if (!lease || lease.tabId === tabId || lease.url !== url || lease.expiresAt <= now) {
+    return false
+  }
+  // An active visible tab always supersedes a hidden background-playing leader so
+  // the user's foreground tab holds the canonical SSE socket.
+  if (lease.hidden && !isPageHidden()) {
+    return false
+  }
+  return true
+}
+
+function clearSseTimers() {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
+  }
+  if (sseFollowerElectionTimer) {
+    clearTimeout(sseFollowerElectionTimer)
+    sseFollowerElectionTimer = null
+  }
+  if (sseTieCheckTimer) {
+    clearTimeout(sseTieCheckTimer)
+    sseTieCheckTimer = null
+  }
+  if (sseLeaderTimer) {
+    clearInterval(sseLeaderTimer)
+    sseLeaderTimer = null
+  }
+}
+
+function closeLocalSseOnly() {
+  if (sseTieCheckTimer) {
+    clearTimeout(sseTieCheckTimer)
+    sseTieCheckTimer = null
+  }
+  sse?.close()
+  sse = null
+  sseActiveUrl = null
+}
+
+function postSseChannelMessage(msg: SseChannelMessage) {
+  const ch = sseChannel
+  if (!ch) return
+  try {
+    ch.postMessage(msg)
+  } catch {
+    /* channel already closed or non-cloneable payload */
+  }
+}
+
+function closeSseChannel() {
+  if (!sseChannel) return
+  try {
+    sseChannel.close()
+  } catch {
+    /* ignore */
+  }
+  sseChannel = null
+}
+
+function scheduleJitteredFollowerElection() {
+  if (sseFollowerElectionTimer || sse || !shouldHoldSse()) return
+  const delay = 15 + Math.floor(Math.random() * 35)
+  sseFollowerElectionTimer = setTimeout(() => {
+    sseFollowerElectionTimer = null
+    if (!sse && shouldHoldSse()) {
+      ensureSse()
+    }
+  }, delay)
+}
+
+function ensureSseChannel() {
+  if (sseChannel || isTauri() || typeof BroadcastChannel === 'undefined') return
+  try {
+    const ch = new BroadcastChannel(SSE_CHANNEL_NAME)
+    ch.onmessage = (ev: MessageEvent<SseChannelMessage>) => {
+      const msg = ev.data
+      if (!msg || typeof msg !== 'object' || msg.sender === tabId) return
+      const url = currentSseUrl()
+      if (msg.type === 'sse-event') {
+        if (url && msg.url === url) {
+          sseHasOpenedOnce = true
+          emitLocalEvent(msg.event, msg.payload)
+        }
+      } else if (msg.type === 'leader-hello') {
+        if (sse && url && msg.url === url && isForeignActiveLeader(readLeaderLease(), url)) {
+          closeLocalSseOnly()
+        }
+      } else if (msg.type === 'leader-bye') {
+        if (url && msg.url === url && !sse && shouldHoldSse() && (handlers.size > 0 || sseHasOpenedOnce)) {
+          scheduleJitteredFollowerElection()
+        }
+      } else if (msg.type === 'auth-failed') {
+        if (msg.token && msg.token === authToken()) {
+          signalAuthFailure(msg.token, false)
+        }
+      }
+    }
+    sseChannel = ch
+  } catch {
+    /* BroadcastChannel blocked or unavailable */
+  }
+}
+
+function startLeaderTimer(url: string) {
+  if (sseLeaderTimer) return
+  // Only run lease maintenance when tab coordination storage/channel exists and we
+  // actually have active listeners or an open socket.
+  if (typeof localStorage === 'undefined' && typeof BroadcastChannel === 'undefined') return
+  sseLeaderTimer = setInterval(() => {
+    const activeUrl = currentSseUrl()
+    if (!activeUrl || activeUrl !== url || (!sse && handlers.size === 0)) {
+      clearSseTimers()
+      return
+    }
+    if (sse) {
+      if (!shouldHoldSse()) {
+        suspendSseForBackground(true)
+        return
+      }
+      const lease = readLeaderLease()
+      if (isForeignActiveLeader(lease, activeUrl)) {
+        closeLocalSseOnly()
+        return
+      }
+      writeLeaderLease(activeUrl)
+    } else if (shouldHoldSse() && handlers.size > 0) {
+      const lease = readLeaderLease()
+      if (!isForeignActiveLeader(lease, activeUrl)) {
+        ensureSse()
+      }
+    }
+  }, SSE_LEADER_RENEW_MS)
+}
+
+function resignLeadershipAndClose() {
+  const prevUrl = sseActiveUrl ?? currentSseUrl()
+  clearSseTimers()
+  closeLocalSseOnly()
+  const hadLease = readLeaderLease()?.tabId === tabId
+  clearOwnLeaderLease()
+  if (hadLease && prevUrl) {
+    postSseChannelMessage({ type: 'leader-bye', sender: tabId, url: prevUrl })
+  }
+}
+
+function suspendSseForBackground(force = false) {
+  if (sseHideTimer) {
+    clearTimeout(sseHideTimer)
+    sseHideTimer = null
+  }
+  if (!force && (sseKeepAliveSources.size > 0 || !isPageHidden())) {
+    return
+  }
+  if (sse || sseLeaderTimer || readLeaderLease()?.tabId === tabId) {
+    sseSuspendedWhileHidden = true
+    resignLeadershipAndClose()
+  }
+}
+
+function handleWakeFromBackgroundOrOffline() {
+  if (isPageHidden() && sseKeepAliveSources.size === 0) return
+  if (sseHideTimer) {
+    clearTimeout(sseHideTimer)
+    sseHideTimer = null
+  }
+  const wasSuspended = sseSuspendedWhileHidden
+  sseSuspendedWhileHidden = false
+  reconnectSseNow()
+  if (wasSuspended && handlers.size > 0 && authToken()) {
+    emitLocalEvent('sse-resync', { reason: 'visible' })
+  }
+}
+
+function handleVisibilityChange() {
+  if (isPageHidden()) {
+    if (sseKeepAliveSources.size > 0) return
+    if (sseHideTimer) clearTimeout(sseHideTimer)
+    sseHideTimer = setTimeout(() => {
+      sseHideTimer = null
+      suspendSseForBackground(false)
+    }, SSE_HIDDEN_GRACE_MS)
+  } else {
+    handleWakeFromBackgroundOrOffline()
+  }
+}
+
+function handleFreeze() {
+  sseSuspendedWhileHidden = true
+  resignLeadershipAndClose()
+}
+
+function handlePageHide(ev?: Event) {
+  sseSuspendedWhileHidden = true
+  resignLeadershipAndClose()
+  const persisted = Boolean((ev as PageTransitionEvent | undefined)?.persisted)
+  if (!persisted) {
+    closeSseChannel()
+  }
+}
+
+function handleStorageLeaseChange(ev: StorageEvent) {
+  if (ev.key !== SSE_LEADER_KEY) return
+  const url = currentSseUrl()
+  if (!url) return
+  if (sse && isForeignActiveLeader(readLeaderLease(), url)) {
+    closeLocalSseOnly()
+  } else if (!ev.newValue && !sse && shouldHoldSse() && (handlers.size > 0 || sseHasOpenedOnce)) {
+    scheduleJitteredFollowerElection()
+  }
+}
+
+export function reconnectSseNow() {
+  if (isTauri() || !authToken()) return
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
+  }
+  sseFailures = 0
+  if (sse && typeof EventSource !== 'undefined' && sse.readyState === EventSource.CLOSED) {
+    closeLocalSseOnly()
+  }
+  if (!sse && (handlers.size > 0 || sseSuspendedWhileHidden)) {
+    ensureSse()
+  }
+}
+
+/** Keep SSE alive while the tab is hidden (used during active background playback). */
+export function setSseBackgroundKeepAlive(sourceId: string, active: boolean) {
+  if (active) {
+    sseKeepAliveSources.add(sourceId)
+    if (sseHideTimer) {
+      clearTimeout(sseHideTimer)
+      sseHideTimer = null
+    }
+    if (!isTauri() && (sseSuspendedWhileHidden || (!sse && handlers.size > 0))) {
+      sseSuspendedWhileHidden = false
+      ensureSse()
+    }
+  } else {
+    sseKeepAliveSources.delete(sourceId)
+    if (isPageHidden() && sseKeepAliveSources.size === 0) {
+      if (sseHideTimer) clearTimeout(sseHideTimer)
+      sseHideTimer = setTimeout(() => {
+        sseHideTimer = null
+        suspendSseForBackground(false)
+      }, SSE_HIDDEN_GRACE_MS)
+    }
+  }
+}
+
+/** Diagnostic/test helper: true when this tab currently holds an open EventSource. */
+export function hasActiveSseConnection(): boolean {
+  return sse !== null
+}
+
+function attachSseRecoveryListeners() {
+  if (sseRecoveryAttached || isTauri()) return
+  sseRecoveryAttached = true
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', handleWakeFromBackgroundOrOffline)
+    window.addEventListener('pageshow', handleWakeFromBackgroundOrOffline)
+    window.addEventListener('focus', handleWakeFromBackgroundOrOffline)
+    window.addEventListener('pagehide', handlePageHide)
+    window.addEventListener('beforeunload', handlePageHide)
+    window.addEventListener('storage', handleStorageLeaseChange)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    document.addEventListener('freeze', handleFreeze)
+    document.addEventListener('resume', handleWakeFromBackgroundOrOffline)
+  }
+}
+
+function detachSseRecoveryListeners() {
+  if (!sseRecoveryAttached) return
+  sseRecoveryAttached = false
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('online', handleWakeFromBackgroundOrOffline)
+    window.removeEventListener('pageshow', handleWakeFromBackgroundOrOffline)
+    window.removeEventListener('focus', handleWakeFromBackgroundOrOffline)
+    window.removeEventListener('pagehide', handlePageHide)
+    window.removeEventListener('beforeunload', handlePageHide)
+    window.removeEventListener('storage', handleStorageLeaseChange)
+  }
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+    document.removeEventListener('freeze', handleFreeze)
+    document.removeEventListener('resume', handleWakeFromBackgroundOrOffline)
+  }
+}
 
 function ensureSse() {
-  if (sse) return
+  if (isTauri() || typeof EventSource === 'undefined') return
 
   const token = authToken()
   // Without a token /api/events answers 401 — and EventSource retries a failed
   // connection FOREVER, which floods the server with sockets until it stops
   // answering anything. Never open the stream unauthenticated.
   if (!token) return
-  if (sseFailures >= MAX_SSE_FAILURES) return
+  attachSseRecoveryListeners()
 
-  const url = `${apiBaseUrl()}/api/events?token=${encodeURIComponent(token)}`
-  sse = new EventSource(url)
-
-  sse.onopen = () => {
-    sseFailures = 0
+  if (!shouldHoldSse()) {
+    sseSuspendedWhileHidden = true
+    return
   }
-  sse.onmessage = (ev) => {
+
+  ensureSseChannel()
+  const url = `${apiBaseUrl()}/api/events?token=${encodeURIComponent(token)}`
+
+  if (sse) {
+    if (sseActiveUrl === url && sse.readyState !== EventSource.CLOSED) {
+      return
+    }
+    resignLeadershipAndClose()
+  }
+
+  // Shared-SSE leader election across same-origin tabs/Spaces: if another active
+  // tab holds a valid lease for this URL, stay as a BroadcastChannel follower
+  // instead of opening another persistent HTTP/1.1 connection.
+  if (typeof localStorage !== 'undefined') {
+    const existing = readLeaderLease()
+    if (isForeignActiveLeader(existing, url)) {
+      startLeaderTimer(url)
+      return
+    }
+    writeLeaderLease(url)
+    postSseChannelMessage({ type: 'leader-hello', sender: tabId, url, hidden: isPageHidden() })
+  }
+
+  let instance: EventSource
+  try {
+    instance = new EventSource(url)
+    sse = instance
+    sseActiveUrl = url
+  } catch {
+    clearOwnLeaderLease()
+    return
+  }
+
+  startLeaderTimer(url)
+  if (sseChannel || typeof localStorage !== 'undefined') {
+    if (sseTieCheckTimer) clearTimeout(sseTieCheckTimer)
+    sseTieCheckTimer = setTimeout(() => {
+      sseTieCheckTimer = null
+      if (sse === instance && isForeignActiveLeader(readLeaderLease(), url)) {
+        closeLocalSseOnly()
+      }
+    }, 45)
+  }
+
+  instance.onopen = () => {
+    if (sse !== instance) return
+    if (isForeignActiveLeader(readLeaderLease(), url)) {
+      closeLocalSseOnly()
+      return
+    }
+    sseFailures = 0
+    writeLeaderLease(url)
+    if (sseHasOpenedOnce) {
+      emitLocalEvent('sse-resync', { reason: 'reconnect' })
+    } else {
+      sseHasOpenedOnce = true
+    }
+  }
+  instance.onmessage = (ev) => {
+    if (sse !== instance) return
     try {
       const { event, payload } = JSON.parse(ev.data)
-      const set = handlers.get(event)
-      if (set) for (const h of set) h({ payload })
+      emitLocalEvent(event, payload)
+      postSseChannelMessage({ type: 'sse-event', sender: tabId, url, event, payload })
     } catch {
       /* ignore malformed frames */
     }
   }
-  sse.onerror = () => {
+  instance.onerror = () => {
+    if (sse !== instance) return
     sseFailures += 1
-    if (sseFailures >= MAX_SSE_FAILURES || !authToken()) {
-      // Give up rather than reconnect endlessly; a later successful `call()`
-      // (or a fresh token) reopens it via subscribe().
-      sse?.close()
-      sse = null
+    closeLocalSseOnly()
+    const hadLease = readLeaderLease()?.tabId === tabId
+    clearOwnLeaderLease()
+    if (hadLease) {
+      postSseChannelMessage({ type: 'leader-bye', sender: tabId, url })
+    }
+    const token = authToken()
+    if (!token) return
+    if (shouldHoldSse() && handlers.size > 0) {
+      const delay = Math.min(1000 * Math.pow(2, sseFailures - 1), 30000)
+      if (sseReconnectTimer) clearTimeout(sseReconnectTimer)
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null
+        ensureSse()
+      }, delay)
+    }
+
+    if (typeof fetch === 'function') {
+      void Promise.resolve(
+        fetch(`${apiBaseUrl()}/api/command/get_auth_info`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: '{}',
+        }),
+      )
+        .then((res) => {
+          if (res && res.status === 401) {
+            signalAuthFailure(token)
+          }
+        })
+        .catch(() => {})
     }
   }
 }
 
 /** Drop the event stream, e.g. after the server rejected our token. */
 function closeSse() {
-  sse?.close()
-  sse = null
+  resignLeadershipAndClose()
 }
 
 /**
@@ -226,9 +912,8 @@ export async function subscribe<T = unknown>(
     if (!s) return
     s.delete(typed)
     if (s.size === 0) handlers.delete(event)
-    if (handlers.size === 0 && sse) {
-      sse.close()
-      sse = null
+    if (handlers.size === 0) {
+      resignLeadershipAndClose()
     }
   }
 }
@@ -269,9 +954,20 @@ export function youtubeIdFromPath(path: string): string {
   return typeof path === 'string' && path.startsWith('yt:') ? path.slice(3) : ''
 }
 
-/** Test seam: drop any cached SSE connection. */
+/** Test seam: drop any cached SSE connection and cross-tab lease state. */
 export function __resetTransport() {
+  if (sseHideTimer) {
+    clearTimeout(sseHideTimer)
+    sseHideTimer = null
+  }
   closeSse()
+  closeSseChannel()
+  detachSseRecoveryListeners()
   handlers.clear()
+  sseKeepAliveSources.clear()
   sseFailures = 0
+  sseHasOpenedOnce = false
+  sseSuspendedWhileHidden = false
+  authFailurePending = false
+  tabId = safeRandomUuid()
 }

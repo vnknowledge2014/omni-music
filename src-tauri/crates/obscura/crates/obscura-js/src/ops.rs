@@ -103,7 +103,13 @@ pub struct ObscuraState {
     // drained by the Page into its network_events so the CDP layer emits
     // Network.requestWillBeSent / responseReceived for them (issue #406).
     pub js_network_events: Vec<JsNetworkEvent>,
+    /// Bounded ring buffer of `[level] msg` console entries captured from JS.
+    pub console_messages: Vec<String>,
+    /// Whether the owning BrowserContext allows private/loopback network fetches.
+    pub allow_private_network: bool,
 }
+
+pub const MAX_CONSOLE_MESSAGES: usize = 500;
 
 impl ObscuraState {
     pub fn new() -> Self {
@@ -128,7 +134,15 @@ impl ObscuraState {
             network_response_body_counter: 0,
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
+            console_messages: Vec::new(),
+            allow_private_network: false,
         }
+    }
+}
+
+impl Default for ObscuraState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -570,10 +584,19 @@ fn compare_node_order(dom: &DomTree, a: NodeId, b: NodeId) -> i32 {
 
 #[op2(fast)]
 fn op_console_msg(state: &OpState, #[string] level: &str, #[string] msg: &str) {
-    let _ = state;
+    if let Some(shared) = state.try_borrow::<SharedState>() {
+        if let Ok(mut gs) = shared.try_borrow_mut() {
+            if gs.console_messages.len() >= MAX_CONSOLE_MESSAGES {
+                let overflow = gs.console_messages.len() + 1 - MAX_CONSOLE_MESSAGES;
+                gs.console_messages.drain(0..overflow);
+            }
+            gs.console_messages.push(format!("[{level}] {msg}"));
+        }
+    }
     match level {
         "warn" => tracing::warn!(target: "obscura::console", "{}", msg),
         "error" => tracing::error!(target: "obscura::console", "{}", msg),
+        "debug" => tracing::debug!(target: "obscura::console", "{}", msg),
         _ => tracing::info!(target: "obscura::console", "{}", msg),
     }
 }
@@ -582,16 +605,19 @@ fn op_console_msg(state: &OpState, #[string] level: &str, #[string] msg: &str) {
 // a standalone module loader. Browser pages use their context-scoped client
 // below so sequential V8 runtimes never share an async network pool (#453).
 static FETCH_CLIENT_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<std::collections::HashMap<String, reqwest::Client>>,
+    std::sync::RwLock<std::collections::HashMap<(String, bool), reqwest::Client>>,
 > = std::sync::OnceLock::new();
 
 /// Shared HTTP client cache for any code in obscura-js that needs a
 /// reqwest::Client (op_fetch_url for JS-side fetch/XHR, the ES module
-/// loader for dynamic imports). Keyed by proxy URL ("" = direct).
-/// One client per distinct proxy, reused for every request, so the
-/// connection pool actually warms up.
-pub fn cached_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
-    let key = proxy_url.unwrap_or("").to_string();
+/// loader for dynamic imports). Keyed by `(proxy_url, allow_private_network)`.
+/// One client per distinct `(proxy, policy)` pair, reused for every request,
+/// so the connection pool warms up while honoring SSRF private-network policy.
+pub fn cached_request_client(
+    proxy_url: Option<&str>,
+    allow_private_network: bool,
+) -> Result<reqwest::Client, String> {
+    let key = (proxy_url.unwrap_or("").to_string(), allow_private_network);
     let cache = FETCH_CLIENT_CACHE
         .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(read) = cache.read() {
@@ -599,14 +625,17 @@ pub fn cached_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client,
             return Ok(client.clone());
         }
     }
-    let client = build_request_client(proxy_url)?;
+    let client = build_request_client(proxy_url, allow_private_network)?;
     if let Ok(mut write) = cache.write() {
         write.entry(key).or_insert_with(|| client.clone());
     }
     Ok(client)
 }
 
-fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+fn build_request_client(
+    proxy_url: Option<&str>,
+    allow_private_network: bool,
+) -> Result<reqwest::Client, String> {
     // Redirects are followed manually below so each hop can be re-validated
     // against the same SSRF policy as the initial URL (GHSA-8v6v-g4rh-jmcm).
     // With reqwest's default auto-follow, an attacker-controlled origin can
@@ -622,8 +651,11 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(fetch_timeout())
-        // SSRF guard: also reject hostnames that resolve to a private/loopback IP.
-        .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(false)))
+        // SSRF guard: also reject hostnames that resolve to a private/loopback IP
+        // unless `allow_private_network` was explicitly enabled.
+        .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(
+            allow_private_network,
+        )))
         // Be explicit about pool size: default is unbounded which is fine,
         // but pool_idle_timeout default (90s) is short for SPA-heavy
         // workloads where the same origin is hit dozens of times across
@@ -665,8 +697,15 @@ async fn op_fetch_url(
 ) -> Result<String, deno_error::JsErrorBox> {
     tracing::debug!("op_fetch_url called: {} {} (intercept check pending)", method, url);
 
+    let allow_private_network = {
+        let state_borrow = state.borrow();
+        let gs = state_borrow.borrow::<SharedState>().clone();
+        let allow = gs.borrow().allow_private_network;
+        allow
+    };
+
     if let Ok(parsed_url) = url::Url::parse(&url) {
-        if let Err(e) = validate_fetch_url(&parsed_url) {
+        if let Err(e) = validate_fetch_url(&parsed_url, allow_private_network) {
             return Ok(serde_json::json!({
                 "status": 0,
                 "body": "",
@@ -783,7 +822,7 @@ async fn op_fetch_url(
     // bypass validate_fetch_url entirely.
     let url = if let Some(new_url) = override_url {
         if let Ok(parsed) = url::Url::parse(&new_url) {
-            if let Err(reason) = validate_fetch_url(&parsed) {
+            if let Err(reason) = validate_fetch_url(&parsed, allow_private_network) {
                 return Ok(serde_json::json!({
                     "status": 0,
                     "body": "",
@@ -802,7 +841,7 @@ async fn op_fetch_url(
 
     let client = match &http_client {
         Some(client) => client.request_client().await,
-        None => cached_request_client(proxy_url.as_deref())
+        None => cached_request_client(proxy_url.as_deref(), allow_private_network)
             .map_err(deno_error::JsErrorBox::generic)?,
     };
 
@@ -866,6 +905,7 @@ async fn op_fetch_url(
                 is_cross_origin,
                 mode.clone(),
                 callbacks.clone(),
+                allow_private_network,
             )
             .await;
         }
@@ -1005,7 +1045,7 @@ async fn op_fetch_url(
         };
 
         // Re-validate every redirect target against the SSRF policy.
-        if let Err(reason) = validate_fetch_url(&next_url) {
+        if let Err(reason) = validate_fetch_url(&next_url, allow_private_network) {
             return Ok(serde_json::json!({
                 "status": 0,
                 "body": "",
@@ -1177,6 +1217,7 @@ async fn stealth_fetch_all(
     is_cross_origin: bool,
     mode: String,
     callbacks: Option<Arc<CallbackRegistry>>,
+    allow_private_network: bool,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -1219,7 +1260,7 @@ async fn stealth_fetch_all(
         };
         // Re-validate every redirect target against the SSRF policy, matching
         // op_fetch_url (GHSA-8v6v-g4rh-jmcm).
-        if let Err(reason) = validate_fetch_url(&next_url) {
+        if let Err(reason) = validate_fetch_url(&next_url, allow_private_network) {
             return Ok(serde_json::json!({
                 "status": 0, "body": "", "url": next_url.to_string(), "headers": {},
                 "blocked": true,
@@ -1343,7 +1384,7 @@ mod tests {
     }
 }
 
-fn validate_fetch_url(url: &url::Url) -> Result<(), String> {
+fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(), String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" && scheme != "file" {
         return Err(format!(
@@ -1352,7 +1393,7 @@ fn validate_fetch_url(url: &url::Url) -> Result<(), String> {
         ));
     }
 
-    if scheme == "file" || obscura_net::env_allows_private_network() {
+    if scheme == "file" || allow_private_network || obscura_net::env_allows_private_network() {
         return Ok(());
     }
 

@@ -1,3 +1,5 @@
+import { safeLocalGet, safeLocalSet } from './storage';
+
 type SearchSource = 'library' | 'youtube' | 'both'
 
 class SearchState {
@@ -7,7 +9,7 @@ class SearchState {
   #searchSource = $state<SearchSource>('library');
   
   constructor() {
-    const saved = localStorage.getItem('omni_search_source') as SearchSource | null;
+    const saved = safeLocalGet('omni_search_source') as SearchSource | null;
     if (saved === 'library' || saved === 'youtube' || saved === 'both') {
       this.#searchSource = saved;
     }
@@ -19,7 +21,7 @@ class SearchState {
 
   set searchSource(value: SearchSource) {
     this.#searchSource = value;
-    localStorage.setItem('omni_search_source', value);
+    safeLocalSet('omni_search_source', value);
   }
 }
 

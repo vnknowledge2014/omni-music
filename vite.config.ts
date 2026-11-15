@@ -9,4 +9,21 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('@lucide/svelte') || id.includes('lucide')) {
+            return 'lucide'
+          }
+          if (id.includes('/marked') || id.includes('/dompurify')) {
+            return 'markdown'
+          }
+          if (id.includes('/qrcode') || id.includes('/dijkstrajs') || id.includes('/pngjs')) {
+            return 'qrcode'
+          }
+        },
+      },
+    },
+  },
 })

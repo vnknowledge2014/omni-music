@@ -1,6 +1,7 @@
 <script lang="ts">
   import { setAuthToken, apiBaseUrl } from '../backend'
   import { KeyRound, TriangleAlert } from '@lucide/svelte'
+  import { i18n } from '../i18n/index.svelte.ts'
 
   let { onAuthorised }: { onAuthorised: () => void } = $props()
 
@@ -12,7 +13,7 @@
     e?.preventDefault()
     const value = token.trim()
     if (!value) {
-      error = 'Hãy dán token vào ô bên trên.'
+      error = i18n.t('token_gate.error_empty')
       return
     }
     checking = true
@@ -26,17 +27,17 @@
         body: '{}',
       })
       if (res.status === 401) {
-        error = 'Token không đúng. Kiểm tra lại rồi thử tiếp.'
+        error = i18n.t('token_gate.error_invalid')
         return
       }
       if (!res.ok) {
-        error = `Máy chủ trả về lỗi ${res.status}.`
+        error = i18n.t('token_gate.error_server', { status: res.status })
         return
       }
       setAuthToken(value)
       onAuthorised()
     } catch (err) {
-      error = `Không kết nối được tới ứng dụng desktop: ${err}`
+      error = i18n.t('token_gate.error_connect', { error: String(err) })
     } finally {
       checking = false
     }
@@ -46,22 +47,21 @@
 <div class="gate">
   <div class="card">
     <div class="icon"><KeyRound size={28} /></div>
-    <h1>Cần token để kết nối</h1>
+    <h1>{i18n.t('token_gate.title')}</h1>
     <p class="lead">
-      Bản web lấy dữ liệu từ ứng dụng Omni Music đang chạy trên máy bạn. Vì cổng này có
-      thể sửa và xoá thư viện, mỗi trình duyệt cần một token.
+      {i18n.t('token_gate.lead')}
     </p>
 
     <form onsubmit={submit}>
       <input
         type="password"
         bind:value={token}
-        placeholder="Dán token vào đây"
+        placeholder={i18n.t('token_gate.placeholder')}
         autocomplete="off"
         spellcheck="false"
       />
       <button type="submit" disabled={checking}>
-        {checking ? 'Đang kiểm tra…' : 'Kết nối'}
+        {checking ? i18n.t('token_gate.checking') : i18n.t('token_gate.connect')}
       </button>
     </form>
 
@@ -70,12 +70,12 @@
     {/if}
 
     <div class="how">
-      <h2>Lấy token ở đâu?</h2>
+      <h2>{i18n.t('token_gate.where_title')}</h2>
       <ol>
-        <li>Mở ứng dụng <strong>Omni Music</strong> trên máy tính.</li>
-        <li>Vào <strong>Cài đặt → Bản web</strong>, bấm <strong>Mở trong trình duyệt</strong>.</li>
+        <li>{@html i18n.t('token_gate.step_1')}</li>
+        <li>{@html i18n.t('token_gate.step_2')}</li>
       </ol>
-      <p class="alt">Hoặc chạy lệnh sau trong Terminal rồi dán kết quả:</p>
+      <p class="alt">{i18n.t('token_gate.terminal_hint')}</p>
       <code>cat "$HOME/Library/Application Support/com.omnimusic.desktop/server_token"</code>
     </div>
   </div>
@@ -88,39 +88,97 @@
     display: grid;
     place-items: center;
     padding: 24px;
-    background: #121214;
+    background: var(--bg-gradient);
     z-index: 10001;
     overflow: auto;
   }
   .card {
     width: min(560px, 100%);
     padding: 32px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--glass-border);
+    border-radius: 18px;
+    background: var(--surface-modal);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
   }
-  .icon { color: var(--accent); margin-bottom: 12px; }
-  h1 { margin: 0 0 8px; font-size: 22px; }
-  .lead { margin: 0 0 20px; color: var(--text-secondary); line-height: 1.55; }
-  form { display: flex; gap: 8px; }
+  .icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    margin-bottom: 14px;
+  }
+  h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: var(--text-h);
+  }
+  .lead {
+    margin: 0 0 20px;
+    color: var(--text-secondary);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+  form {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
   input {
-    flex: 1;
-    padding: 11px 14px;
-    border-radius: 8px;
-    border: 1px solid var(--glass-border);
-    background: rgba(0, 0, 0, 0.35);
-    color: inherit;
+    flex: 1 1 220px;
+    padding: 11px 16px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border-strong);
+    background: var(--surface-input);
+    color: var(--text-h);
     font-family: inherit;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
   }
   button {
-    padding: 11px 20px;
+    flex: 0 0 auto;
+    padding: 11px 22px;
     border: none;
-    border-radius: 8px;
+    border-radius: 999px;
     background: var(--accent);
-    color: #000;
+    color: #06130b;
     font-weight: 700;
+    font-size: 14px;
     cursor: pointer;
     white-space: nowrap;
+    box-shadow: var(--shadow-soft);
+    transition: background 0.2s ease, transform 0.2s ease;
+  }
+
+  @media (max-width: 480px) {
+    .gate {
+      padding: 14px;
+    }
+
+    .card {
+      padding: 22px 18px;
+    }
+
+    form button {
+      flex: 1 1 auto;
+    }
+  }
+  button:hover:not(:disabled) {
+    background: var(--accent-bright);
+    transform: translateY(-1px);
   }
   button:disabled { opacity: 0.6; cursor: default; }
   .error {
@@ -136,14 +194,15 @@
     padding-top: 20px;
     border-top: 1px solid var(--glass-border);
   }
-  .how h2 { font-size: 14px; margin: 0 0 10px; }
-  .how ol { margin: 0 0 14px; padding-left: 20px; color: var(--text-secondary); line-height: 1.8; }
+  .how h2 { font-size: 14px; margin: 0 0 10px; color: var(--text-h); }
+  .how ol { margin: 0 0 14px; padding-left: 20px; color: var(--text-secondary); line-height: 1.8; font-size: 13.5px; }
   .alt { margin: 0 0 8px; font-size: 13px; color: var(--text-muted); }
   code {
     display: block;
     padding: 10px 12px;
-    border-radius: 6px;
+    border-radius: 8px;
     background: rgba(0, 0, 0, 0.45);
+    border: 1px solid var(--glass-border);
     font-size: 12px;
     overflow-x: auto;
     white-space: nowrap;

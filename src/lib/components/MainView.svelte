@@ -1,12 +1,17 @@
 <script lang="ts">
   import { askHuman } from '../dialogs.svelte.ts'
+  import { portalToBody } from '../actions/portal'
   import { call, isTauri, subscribe } from '../backend'
+  import { authState } from '../authState.svelte.ts'
   import { toasts } from '../toastState.svelte.ts';
   import { onMount } from 'svelte'
-  import { audioState, formatDuration, parseDurationString, type Track } from '../audio.svelte.ts'
+  import { audioState, formatDuration, type Track } from '../audio.svelte.ts'
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
+  import { parseDurationSeconds } from '../trackNormalize'
   import { openContextMenu } from '../contextMenu.svelte.ts'
   import VirtualList from './VirtualList.svelte'
   import MarqueeText from './MarqueeText.svelte'
+  import OmniSelect from './OmniSelect.svelte'
   import { columnState } from '../columnState.svelte.ts'
   import { resizer } from '../actions/resizer.ts'
   import { i18n } from '../i18n/index.svelte.ts'
@@ -21,20 +26,34 @@
     Loader2,
     Check,
     AlertCircle,
-    SearchIcon,
     Cloud,
+    ArrowUp,
+    ArrowDown,
+    Music,
+    Sparkles,
+    FolderOpen,
   } from '@lucide/svelte'
   import { stopListening } from '../events'
 
   interface MainViewProps {
     title?: string
     tracks?: Track[]
+    showSparkles?: boolean
+    onScan?: () => void
   }
 
-  let { title = 'Tracks', tracks = [] }: MainViewProps = $props()
+  let { title = 'Tracks', tracks = [], showSparkles = false, onScan }: MainViewProps = $props()
+  const covers = createBrokenImageTracker()
 
   type SortMode = 'title' | 'artist' | 'album' | 'duration' | 'play_count'
   let sortMode: SortMode = $state('title')
+  const sortOptions = $derived<Array<{ value: SortMode; label: string }>>([
+    { value: 'title', label: i18n.t('main.sort_title') },
+    { value: 'artist', label: i18n.t('main.sort_artist') },
+    { value: 'album', label: i18n.t('main.sort_album') },
+    { value: 'duration', label: i18n.t('main.sort_duration') },
+    { value: 'play_count', label: i18n.t('main.sort_play_count') },
+  ])
   let sortDesc = $state(false)
 
   let search = $state('')
@@ -44,9 +63,9 @@
       let result = normalizedSearch
         ? tracks.filter(
             (t) =>
-              t.title.toLowerCase().includes(normalizedSearch) ||
-              t.artist.toLowerCase().includes(normalizedSearch) ||
-              t.album.toLowerCase().includes(normalizedSearch),
+              (t.title ?? '').toLowerCase().includes(normalizedSearch) ||
+              (t.artist ?? '').toLowerCase().includes(normalizedSearch) ||
+              (t.album ?? '').toLowerCase().includes(normalizedSearch),
           )
         : tracks
 
@@ -54,16 +73,16 @@
         let cmp = 0
         switch (sortMode) {
           case 'title':
-            cmp = a.title.localeCompare(b.title)
+            cmp = (a.title ?? '').localeCompare(b.title ?? '')
             break
           case 'artist':
-            cmp = a.artist.localeCompare(b.artist)
+            cmp = (a.artist ?? '').localeCompare(b.artist ?? '')
             break
           case 'album':
-            cmp = a.album.localeCompare(b.album)
+            cmp = (a.album ?? '').localeCompare(b.album ?? '')
             break
           case 'duration':
-            cmp = parseDurationString(a.duration) - parseDurationString(b.duration)
+            cmp = (parseDurationSeconds(a.duration) ?? 0) - (parseDurationSeconds(b.duration) ?? 0)
             break
           case 'play_count':
             cmp = (a.play_count || 0) - (b.play_count || 0)
@@ -75,7 +94,7 @@
     })(),
   )
   let totalDuration = $derived(
-    filteredTracks.reduce((sum, t) => sum + parseDurationString(t.duration), 0),
+    filteredTracks.reduce((sum, t) => sum + (parseDurationSeconds(t.duration) ?? 0), 0),
   )
 
   const playTrack = (track: Track, list?: Track[]) => {
@@ -87,6 +106,7 @@
   let isBatchMode = $derived(selectedTrackIds.size > 0)
 
   function toggleSelection(track: Track) {
+    if (!authState.canWrite) return
     if (selectedTrackIds.has(track.id)) {
       selectedTrackIds.delete(track.id)
     } else {
@@ -96,6 +116,7 @@
   }
 
   function toggleAll() {
+    if (!authState.canWrite) return
     if (selectedTrackIds.size === filteredTracks.length && filteredTracks.length > 0) {
       selectedTrackIds.clear()
     } else {
@@ -105,11 +126,12 @@
   }
 
   async function toggleFav(track: Track) {
+    if (!authState.canWrite) return
     try {
       await call('toggle_favorite', { trackId: track.id })
       track.is_favorite = !track.is_favorite
     } catch (err) {
-      toasts.error(`Không đổi được yêu thích: ${err}`)
+      toasts.error(i18n.t('main.fav_error', { error: err }))
     }
   }
 
@@ -119,22 +141,23 @@
 
   async function openAddToPlaylist(e: Event, track: Track) {
     e.stopPropagation()
+    if (!authState.canWrite) return
     playlistModalTrack = track
     try {
       availablePlaylists = await call('get_playlists')
       showPlaylistModal = true
     } catch (err) {
-      toasts.error(`Không tải được danh sách playlist: ${err}`)
+      toasts.error(i18n.t('main.load_playlists_error', { error: err }))
     }
   }
 
   async function addToPlaylist(playlistId: string) {
-    if (!playlistModalTrack) return
+    if (!authState.canWrite || !playlistModalTrack) return
     try {
       await call('add_track_to_playlist', { playlistId, trackId: playlistModalTrack.id })
       showPlaylistModal = false
     } catch (err) {
-      toasts.error(`Không thêm được vào playlist: ${err}`)
+      toasts.error(i18n.t('main.add_playlist_error', { error: err }))
     }
   }
 
@@ -144,6 +167,7 @@
   let batchGenre = $state('')
 
   function openBatchEditModal() {
+    if (!authState.canWrite) return
     showBatchModal = true
     batchArtist = ''
     batchAlbum = ''
@@ -152,6 +176,7 @@
 
   async function handleBatchSubmit(e: Event) {
     e.preventDefault()
+    if (!authState.canWrite) return
     try {
       await call('batch_edit_metadata', {
         trackIds: Array.from(selectedTrackIds),
@@ -159,20 +184,27 @@
         album: batchAlbum.trim() || null,
         genre: batchGenre.trim() || null,
       })
-      toasts.success('Đã cập nhật metadata.')
+      toasts.success(i18n.t('main.meta_updated'))
       showBatchModal = false
       // Reassign: a plain Set is not deeply reactive in Svelte 5, so .clear()
       // alone left isBatchMode true and the batch toolbar stuck on screen.
       selectedTrackIds = new Set()
       window.dispatchEvent(new CustomEvent('reloadTracks'))
     } catch (err) {
-      toasts.error(`Không cập nhật được metadata: ${err}`)
+      toasts.error(i18n.t('main.meta_error', { error: err }))
     }
   }
 
   async function handleDeleteTrack(e: Event, track: Track) {
     e.stopPropagation()
-    if (!(await askHuman(`Xoá vĩnh viễn "${track.title}"? Không thể hoàn tác.`, { title: 'Xoá bài hát', okLabel: 'Xoá', danger: true }))) return
+    if (
+      !(await askHuman(i18n.t('main.delete_single_confirm', { title: track.title }), {
+        title: i18n.t('main.delete_single_title'),
+        okLabel: i18n.t('main.delete_btn'),
+        danger: true,
+      }))
+    )
+      return
 
     try {
       await call('delete_track', { filePath: track.file_path })
@@ -181,7 +213,7 @@
       // next scan/reload.
       window.dispatchEvent(new CustomEvent('reloadTracks'))
     } catch (err) {
-      toasts.error(`Không xoá được bài hát: ${err}`)
+      toasts.error(i18n.t('main.delete_error', { error: err }))
     }
   }
 
@@ -307,18 +339,31 @@
   }
 
   async function batchDelete() {
-    if (!(await askHuman(`Xoá vĩnh viễn ${selectedTrackIds.size} bài hát? Không thể hoàn tác.`, { title: 'Xoá nhiều bài hát', okLabel: 'Xoá hết', danger: true }))) return
+    if (!isTauri()) return
+    if (
+      !(await askHuman(i18n.t('main.delete_batch_confirm', { count: selectedTrackIds.size }), {
+        title: i18n.t('main.delete_batch_title'),
+        okLabel: i18n.t('main.delete_all_btn'),
+        danger: true,
+      }))
+    )
+      return
 
     const pathsToDelete = tracks
-      .filter((t) => selectedTrackIds.has(t.id) && t.file_path)
+      .filter((t) => selectedTrackIds.has(t.id) && t.file_path && t.source_type !== 'stream')
       .map((t) => t.file_path as string)
 
+    let failCount = 0
     for (const path of pathsToDelete) {
       try {
         await call('delete_track', { filePath: path })
       } catch (err) {
+        failCount++
         console.error(`Error deleting track ${path}: ${err}`)
       }
+    }
+    if (failCount > 0) {
+      toasts.error(i18n.t('main.delete_batch_fail', { count: failCount }))
     }
     selectedTrackIds = new Set()
     // Same as single delete — force a refresh so removed tracks disappear
@@ -327,99 +372,135 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      if (showBatchModal) showBatchModal = false
+      else if (showPlaylistModal) showPlaylistModal = false
+    }
+  }}
+/>
+
 <main
   class="main-view"
   style="--title-width: {columnState.titleWidth}fr; --album-width: {columnState.albumWidth}fr;"
 >
   <header class="header">
     <div class="header-titles">
-      <h1 class="text-gradient">{title}</h1>
+      <h1>
+        {#if showSparkles}
+          <Sparkles size={20} class="title-sparkles" aria-hidden="true" />
+        {/if}
+        {title}
+      </h1>
       <span class="track-count">
-        {filteredTracks.length.toLocaleString()} track{filteredTracks.length === 1 ? '' : 's'}
+        {filteredTracks.length === 1
+          ? i18n.t('main.single_track_count')
+          : i18n.t('main.track_count', { count: filteredTracks.length.toLocaleString() })}
         {#if totalDuration > 0}
           <span class="duration-bullet">•</span>
-          {formatDuration(totalDuration)} total
+          {i18n.t('main.total_duration', { duration: formatDuration(totalDuration) })}
         {/if}
       </span>
     </div>
 
-    <div class="search">
-      <span class="search-icon" aria-hidden="true"><Search size="16" /></span>
-      <input
-        type="search"
-        bind:value={search}
-        placeholder="Search tracks, artists, albums..."
-        aria-label="Search tracks"
-      />
-      {#if search}
+    <div class="header-controls">
+      <div class="search">
+        <span class="search-icon" aria-hidden="true"><Search size="16" /></span>
+        <input
+          type="search"
+          bind:value={search}
+          placeholder={i18n.t('main.search_placeholder')}
+          aria-label={i18n.t('main.search_aria')}
+        />
+        {#if search}
+          <button
+            type="button"
+            class="search-clear"
+            aria-label={i18n.t('main.clear_search')}
+            onclick={() => (search = '')}
+          >
+            <X size="14" />
+          </button>
+        {/if}
+      </div>
+
+      <div class="sort-controls">
+        <OmniSelect
+          size="sm"
+          minMenuWidth={176}
+          bind:value={sortMode}
+          ariaLabel={i18n.t('main.sort_by')}
+          options={sortOptions}
+          testId="library-sort-select"
+        />
         <button
           type="button"
-          class="search-clear"
-          aria-label="Clear search"
-          onclick={() => (search = '')}
+          class="icon-btn hover-lift press"
+          aria-label={sortDesc ? i18n.t('main.sort_desc') : i18n.t('main.sort_asc')}
+          onclick={() => (sortDesc = !sortDesc)}
+          title={sortDesc ? i18n.t('main.sort_desc') : i18n.t('main.sort_asc')}
         >
-          <X size="14" />
+          {#if sortDesc}
+            <ArrowDown size={16} aria-hidden="true" />
+          {:else}
+            <ArrowUp size={16} aria-hidden="true" />
+          {/if}
         </button>
-      {/if}
-    </div>
-
-    <div class="sort-controls">
-      <select bind:value={sortMode} class="sort-select glass" aria-label="Sort by">
-        <option value="title">Title</option>
-        <option value="artist">Artist</option>
-        <option value="album">Album</option>
-        <option value="duration">Duration</option>
-        <option value="play_count">Play Count</option>
-      </select>
-      <button
-        class="icon-btn hover-lift press"
-        aria-label="Toggle sort order"
-        onclick={() => (sortDesc = !sortDesc)}
-        title={sortDesc ? 'Descending' : 'Ascending'}
-      >
-        {sortDesc ? '↓' : '↑'}
-      </button>
-      {#if isBatchMode}
-        <button class="batch-edit-btn press" onclick={openBatchEditModal}>
-          Batch Edit ({selectedTrackIds.size})
-        </button>
-        <button
-          class="batch-delete-btn press"
-          onclick={batchDelete}
-          style="background: rgba(255,59,48,0.2); color: #ff3b30; border: 1px solid rgba(255,59,48,0.3); padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer;"
-        >
-          Delete ({selectedTrackIds.size})
-        </button>
-      {/if}
+        {#if isBatchMode && authState.canWrite}
+          <button type="button" class="btn-secondary small batch-edit-btn press" onclick={openBatchEditModal}>
+            {i18n.t('main.batch_edit', { count: selectedTrackIds.size })}
+          </button>
+          {#if isTauri()}
+            <button
+              type="button"
+              class="btn-danger small batch-delete-btn press"
+              onclick={batchDelete}
+            >
+              {i18n.t('main.batch_delete', { count: selectedTrackIds.size })}
+            </button>
+          {/if}
+        {/if}
+        {#if onScan}
+          <button type="button" onclick={onScan} class="btn-primary small hover-lift press">
+            <FolderOpen size={15} aria-hidden="true" />
+            <span>{i18n.t('views.scan_folder')}</span>
+          </button>
+        {/if}
+      </div>
     </div>
   </header>
 
-  <section class="track-table" aria-label="Track listing">
+  <section class="track-table" aria-label={i18n.t('main.track_listing')}>
     <div class="track-row track-head">
       <span class="col-select">
-        <input
-          type="checkbox"
-          checked={filteredTracks.length > 0 && selectedTrackIds.size === filteredTracks.length}
-          onchange={toggleAll}
-        />
+        {#if authState.canWrite}
+          <input
+            type="checkbox"
+            aria-label={i18n.t('views.select')}
+            checked={filteredTracks.length > 0 && selectedTrackIds.size === filteredTracks.length}
+            indeterminate={selectedTrackIds.size > 0 && selectedTrackIds.size < filteredTracks.length}
+            onchange={toggleAll}
+          />
+        {/if}
       </span>
       <span class="col-index">#</span>
       <span class="col-title">
-        Title
+        {i18n.t('favorites.col_title')}
         <div class="resizer" use:resizer role="separator" aria-orientation="vertical"></div>
       </span>
-      <span class="col-album">Album</span>
-      <span class="col-duration">Duration</span>
+      <span class="col-album">{i18n.t('favorites.col_album')}</span>
+      <span class="col-duration">{i18n.t('favorites.col_duration')}</span>
       <span class="col-actions"></span>
     </div>
 
     <div class="track-rows">
       {#if filteredTracks.length === 0}
         <div class="empty-state">
-          <p>No tracks found.</p>
+          <p>{i18n.t('main.no_tracks')}</p>
           {#if tracks.length > 0}
-            <p class="empty-hint">Try a different search term.</p>
-            <p class="empty-hint">Download some music to get started!</p>
+            <p class="empty-hint">{i18n.t('main.search_different')}</p>
+            <p class="empty-hint">{i18n.t('main.download_hint')}</p>
           {/if}
         </div>
       {:else}
@@ -430,21 +511,31 @@
               tabindex="0"
               class="track-row hover-lift press"
               class:playing={audioState.currentTrack?.id === track.id}
-              aria-label="Play {track.title} by {track.artist}"
+              aria-label={i18n.t('main.play_track_aria', { title: track.title, artist: track.artist })}
               onclick={() => playTrack(track)}
               oncontextmenu={(e) => openContextMenu(e, track)}
-              onkeydown={(e) => e.key === 'Enter' && playTrack(track)}
+              onkeydown={(e) => {
+                if (e.target !== e.currentTarget) return
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  playTrack(track)
+                }
+              }}
             >
               <span class="col-select">
-                <input
-                  type="checkbox"
-                  checked={selectedTrackIds.has(track.id)}
-                  onclick={(e) => e.stopPropagation()}
-                  onchange={(e) => {
-                    e.stopPropagation()
-                    toggleSelection(track)
-                  }}
-                />
+                {#if authState.canWrite}
+                  <input
+                    type="checkbox"
+                    aria-label={i18n.t('views.select')}
+                    checked={selectedTrackIds.has(track.id)}
+                    onclick={(e) => e.stopPropagation()}
+                    onchange={(e) => {
+                      e.stopPropagation()
+                      toggleSelection(track)
+                    }}
+                  />
+                {/if}
               </span>
               <span class="col-index">
                 {#if audioState.currentTrack?.id === track.id && audioState.isPlaying}
@@ -459,18 +550,18 @@
                 {/if}
               </span>
               <span class="col-title">
-                {#if track.cover}
-                  <img src={track.cover} alt="" class="track-cover-small" loading="lazy" />
+                {#if covers.usable(track.cover)}
+                  <img src={covers.usable(track.cover)} alt="" class="track-cover-small" loading="lazy" decoding="async" onerror={covers.handleError} />
                 {:else}
-                  <div class="track-cover-fallback">♪</div>
+                  <div class="track-cover-fallback"><Music size={18} aria-hidden="true" /></div>
                 {/if}
                 <div class="title-meta">
                   <MarqueeText className="track-title" text={track.title} hoverOnly={true}>
                     {#if track.source_type === 'stream'}
-                      <!-- A Lucide glyph, not the ☁️ emoji it used to be: the
+                      <!-- A Lucide glyph instead of the old emoji: an
                            emoji renders in the system colour font and stood out
                            against the monochrome icons around it. -->
-                      <span class="stream-badge" title="Đang phát trực tuyến từ YouTube">
+                      <span class="stream-badge" title={i18n.t('player.streaming_from_yt')}>
                         <Cloud size="12" />
                       </span>
                     {/if}
@@ -482,53 +573,55 @@
               <MarqueeText className="col-album" text={track.album} hoverOnly={true} />
               <span class="col-duration">{track.duration}</span>
               <span class="col-actions">
-                <button
-                  type="button"
-                  class="fav-btn"
-                  aria-label="Toggle favorite"
-                  onclick={(e) => {
-                    e.stopPropagation()
-                    toggleFav(track)
-                  }}
-                  title="Toggle Favorite"
-                >
-                  <Heart
-                    size="14"
-                    fill={track.is_favorite ? 'currentColor' : 'none'}
-                    color={track.is_favorite ? '#1ed760' : 'currentColor'}
-                  />
-                </button>
-                <button
-                  type="button"
-                  class="playlist-btn"
-                  aria-label="Add to Playlist"
-                  onclick={(e) => {
-                    e.stopPropagation()
-                    openAddToPlaylist(e, track)
-                  }}
-                  title="Add to Playlist"
-                >
-                  <ListPlus size="14" />
-                </button>
+                {#if authState.canWrite}
+                  <button
+                    type="button"
+                    class="fav-btn"
+                    aria-label={i18n.t('main.toggle_fav')}
+                    onclick={(e) => {
+                      e.stopPropagation()
+                      toggleFav(track)
+                    }}
+                    title={i18n.t('main.toggle_fav')}
+                  >
+                    <Heart
+                      size="14"
+                      fill={track.is_favorite ? 'currentColor' : 'none'}
+                      color={track.is_favorite ? '#1ed760' : 'currentColor'}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    class="playlist-btn"
+                    aria-label={i18n.t('main.add_to_playlist')}
+                    onclick={(e) => {
+                      e.stopPropagation()
+                      openAddToPlaylist(e, track)
+                    }}
+                    title={i18n.t('main.add_to_playlist')}
+                  >
+                    <ListPlus size="14" />
+                  </button>
+                {/if}
                 <!-- Both write to the library on this machine: the commands are
                      desktop-only, and in a browser the buttons only produced a
                      raw "not exposed over HTTP" toast. -->
-                {#if isTauri() && track.source_type !== 'stream'}
+                {#if isTauri() && authState.canWrite && track.source_type !== 'stream'}
                   <button
                     type="button"
                     class="fix-btn"
-                    aria-label="Fix metadata"
+                    aria-label={i18n.t('main.fix_metadata')}
                     onclick={(e) => handleFixMetadata(e, track)}
-                    title="AI Fix Cover & Metadata"
+                    title={i18n.t('main.fix_metadata')}
                   >
                     <Wand2 size="14" />
                   </button>
                   <button
                     type="button"
                     class="delete-btn"
-                    aria-label="Delete track"
+                    aria-label={i18n.t('main.delete_track')}
                     onclick={(e) => handleDeleteTrack(e, track)}
-                    title="Delete track"
+                    title={i18n.t('main.delete_track')}
                   >
                     <Trash2 size="14" />
                   </button>
@@ -587,50 +680,78 @@
 
 {#if showBatchModal}
   <div
+    use:portalToBody
     class="modal-backdrop"
     onclick={() => (showBatchModal = false)}
     onkeydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') showBatchModal = false
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') showBatchModal = false
     }}
     role="button"
     tabindex="-1"
-    aria-label="Close modal"
+    aria-label={i18n.t('common.close')}
   >
     <div
       class="modal glass"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') showBatchModal = false
+        e.stopPropagation()
+      }}
       role="dialog"
       aria-modal="true"
+      aria-labelledby="main-batch-modal-title"
       tabindex="-1"
     >
-      <h2>Batch Edit Metadata</h2>
+      <div class="modal-head">
+        <h2 id="main-batch-modal-title">{i18n.t('main.batch_modal_title')}</h2>
+        <button
+          type="button"
+          class="icon-btn small ghost"
+          onclick={() => (showBatchModal = false)}
+          aria-label={i18n.t('common.close')}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
       <p class="modal-subtitle">
-        Editing {selectedTrackIds.size} tracks. Leave fields blank to keep original values.
+        {i18n.t('main.batch_modal_desc', { count: selectedTrackIds.size })}
       </p>
       <form onsubmit={handleBatchSubmit}>
         <div class="form-group">
-          <label for="batchArtist">Artist</label>
+          <label for="batchArtist">{i18n.t('main.artist_label')}</label>
           <input
             type="text"
             id="batchArtist"
+            class="form-input"
             bind:value={batchArtist}
-            placeholder="New Artist Name"
+            placeholder={i18n.t('main.new_artist')}
           />
         </div>
         <div class="form-group">
-          <label for="batchAlbum">Album</label>
-          <input type="text" id="batchAlbum" bind:value={batchAlbum} placeholder="New Album Name" />
+          <label for="batchAlbum">{i18n.t('main.album_label')}</label>
+          <input
+            type="text"
+            id="batchAlbum"
+            class="form-input"
+            bind:value={batchAlbum}
+            placeholder={i18n.t('main.new_album')}
+          />
         </div>
         <div class="form-group">
-          <label for="batchGenre">Genre</label>
-          <input type="text" id="batchGenre" bind:value={batchGenre} placeholder="New Genre" />
+          <label for="batchGenre">{i18n.t('main.genre_label')}</label>
+          <input
+            type="text"
+            id="batchGenre"
+            class="form-input"
+            bind:value={batchGenre}
+            placeholder={i18n.t('main.new_genre')}
+          />
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn-cancel" onclick={() => (showBatchModal = false)}
-            >Cancel</button
+          <button type="button" class="btn-secondary" onclick={() => (showBatchModal = false)}
+            >{i18n.t('common.cancel')}</button
           >
-          <button type="submit" class="btn-primary">Save Changes</button>
+          <button type="submit" class="btn-primary">{i18n.t('main.save_changes')}</button>
         </div>
       </form>
     </div>
@@ -639,25 +760,40 @@
 
 {#if showPlaylistModal}
   <div
+    use:portalToBody
     class="modal-backdrop"
     onclick={() => (showPlaylistModal = false)}
     onkeydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') showPlaylistModal = false
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') showPlaylistModal = false
     }}
     role="button"
     tabindex="-1"
-    aria-label="Close modal"
+    aria-label={i18n.t('common.close')}
   >
     <div
       class="modal glass"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') showPlaylistModal = false
+        e.stopPropagation()
+      }}
       role="dialog"
       aria-modal="true"
+      aria-labelledby="main-playlist-modal-title"
       tabindex="-1"
     >
-      <h2>Add to Playlist</h2>
-      <p class="modal-subtitle">Select a playlist to add "{playlistModalTrack?.title}" to.</p>
+      <div class="modal-head">
+        <h2 id="main-playlist-modal-title">{i18n.t('main.add_to_playlist')}</h2>
+        <button
+          type="button"
+          class="icon-btn small ghost"
+          onclick={() => (showPlaylistModal = false)}
+          aria-label={i18n.t('common.close')}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+      <p class="modal-subtitle">{i18n.t('main.add_playlist_desc', { title: playlistModalTrack?.title })}</p>
       <div class="playlist-list">
         {#each availablePlaylists as pl}
           <button class="playlist-item hover-lift press" onclick={() => addToPlaylist(pl.id)}>
@@ -666,12 +802,12 @@
           </button>
         {/each}
         {#if availablePlaylists.length === 0}
-          <p class="empty-hint">No playlists available. Create one first from the sidebar.</p>
+          <p class="empty-hint">{i18n.t('main.no_playlists')}</p>
         {/if}
       </div>
       <div class="modal-actions">
-        <button type="button" class="btn-cancel" onclick={() => (showPlaylistModal = false)}
-          >Cancel</button
+        <button type="button" class="btn-secondary" onclick={() => (showPlaylistModal = false)}
+          >{i18n.t('common.cancel')}</button
         >
       </div>
     </div>
@@ -685,14 +821,15 @@
     flex: 1 1 auto;
     min-width: 0;
     height: 100%;
-    padding: 24px 32px;
+    padding: 28px 32px;
     overflow: hidden;
     box-sizing: border-box;
   }
 
   .header {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
+    align-items: safe center;
     justify-content: space-between;
     gap: 16px;
     flex-wrap: wrap;
@@ -702,15 +839,33 @@
   .header-titles {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
   }
 
   .header h1 {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
     margin: 0;
-    font-size: 34px;
-    letter-spacing: -0.04em;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
     color: var(--text-h);
+  }
+
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+  }
+
+  :global(.title-sparkles) {
+    color: var(--accent);
+    flex-shrink: 0;
   }
 
   .track-count {
@@ -728,19 +883,20 @@
     position: relative;
     display: flex;
     align-items: center;
-    width: 100%;
-    max-width: 360px;
+    width: 280px;
+    max-width: 100%;
   }
 
   .search input {
     width: 100%;
-    padding: 10px 34px 10px 38px;
-    border: 1px solid var(--glass-border);
+    height: 38px;
+    padding: 0 34px 0 38px;
+    border: 1px solid var(--glass-border-strong);
     border-radius: 999px;
-    background: var(--glass-raised);
+    background: var(--surface-input);
     color: var(--text-h);
     font: inherit;
-    font-size: 14px;
+    font-size: 13.5px;
     outline: none;
     transition:
       border-color 0.2s ease,
@@ -749,9 +905,9 @@
   }
 
   .search input:focus {
-    border-color: var(--accent-border);
-    background: var(--glass-hover);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: var(--accent);
+    background: rgba(255, 255, 255, 0.07);
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
   }
 
   .search-icon {
@@ -792,44 +948,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-  }
-
-  .sort-select {
-    padding: 8px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-raised);
-    color: var(--text-h);
-    font-size: 13px;
-    outline: none;
-    cursor: pointer;
-    appearance: none;
-  }
-
-  .sort-select:focus {
-    border-color: var(--accent-border);
-  }
-
-  .icon-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-raised);
-    color: var(--text-h);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    font-size: 14px;
-    transition:
-      background 0.2s,
-      border-color 0.2s;
-  }
-
-  .icon-btn:hover {
-    background: var(--glass-hover);
-    border-color: var(--accent-border);
+    flex-wrap: wrap;
   }
 
   .track-table {
@@ -888,7 +1007,6 @@
       background 0.2s ease,
       border-color 0.2s ease,
       transform 0.15s ease;
-    will-change: transform;
   }
 
   .track-row:hover:not(.track-head) {
@@ -951,7 +1069,7 @@
   .track-cover-small {
     width: 40px;
     height: 40px;
-    border-radius: 4px;
+    border-radius: 6px;
     object-fit: cover;
     flex-shrink: 0;
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
@@ -960,8 +1078,9 @@
   .track-cover-fallback {
     width: 40px;
     height: 40px;
-    border-radius: 4px;
-    background: var(--glass);
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1085,7 +1204,8 @@
     justify-content: flex-end;
   }
 
-  .track-row:hover:not(.track-head) .col-duration {
+  .track-row:hover:not(.track-head) .col-duration,
+  .track-row:focus-within:not(.track-head) .col-duration {
     display: none;
   }
 
@@ -1096,7 +1216,8 @@
     gap: 4px;
   }
 
-  .track-row:hover:not(.track-head) .col-actions {
+  .track-row:hover:not(.track-head) .col-actions,
+  .track-row:focus-within:not(.track-head) .col-actions {
     display: flex;
   }
 
@@ -1153,50 +1274,56 @@
     accent-color: var(--accent);
   }
 
-  .batch-edit-btn {
-    padding: 8px 16px;
-    border-radius: 8px;
-    background: var(--accent);
-    color: var(--bg);
-    border: none;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: transform 0.2s;
-  }
-
   .modal-backdrop {
     position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    z-index: 1000;
+    inset: 0;
+    background: rgba(5, 6, 9, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    z-index: 9500;
     display: flex;
     align-items: center;
+    align-items: safe center;
     justify-content: center;
+    padding: 20px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .modal {
-    width: 400px;
+    width: 420px;
+    max-inline-size: 100%;
+    max-height: min(88vh, 100%);
+    max-block-size: min(88dvh, 100%);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 24px;
     border-radius: 16px;
+    background: var(--surface-modal);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
+  }
+
+  .modal-head {
+    margin-bottom: 0;
   }
 
   .modal h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: 18px;
+    font-weight: 700;
     color: var(--text-h);
   }
 
   .modal-subtitle {
     margin: 0;
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .form-group {
@@ -1207,48 +1334,16 @@
   }
 
   .form-group label {
-    font-size: 13px;
+    font-size: 12.5px;
+    font-weight: 600;
     color: var(--text-secondary);
-  }
-
-  .form-group input {
-    background: var(--glass-hover);
-    border: 1px solid var(--glass-border);
-    color: var(--text-h);
-    padding: 10px 12px;
-    border-radius: 8px;
-    font-size: 14px;
-    outline: none;
   }
 
   .modal-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 12px;
-    margin-top: 12px;
-  }
-
-  .btn-cancel {
-    background: transparent;
-    border: none;
-    color: var(--text-secondary);
-    padding: 8px 16px;
-    cursor: pointer;
-    border-radius: 8px;
-  }
-
-  .btn-cancel:hover {
-    background: var(--glass-hover);
-  }
-
-  .btn-primary {
-    background: var(--accent);
-    color: var(--bg);
-    border: none;
-    padding: 8px 16px;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
+    gap: 10px;
+    margin-top: 8px;
   }
 
   .playlist-list {
@@ -1257,7 +1352,7 @@
     gap: 8px;
     max-height: 250px;
     overflow-y: auto;
-    margin: 12px 0;
+    margin: 8px 0;
     padding-right: 4px;
   }
 
@@ -1265,14 +1360,18 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    background: var(--glass-hover);
+    background: rgba(255, 255, 255, 0.04);
     border: 1px solid var(--glass-border);
     color: var(--text-h);
-    padding: 12px 16px;
-    border-radius: 8px;
+    padding: 11px 14px;
+    border-radius: 10px;
     font-size: 14px;
+    font-weight: 500;
     cursor: pointer;
     text-align: left;
+    transition:
+      background 0.18s ease,
+      border-color 0.18s ease;
   }
 
   .playlist-item:hover {
@@ -1283,14 +1382,19 @@
   /* Fix Metadata Toast */
   .fix-toast {
     position: fixed;
-    bottom: 100px;
+    bottom: 112px;
     right: 24px;
     width: 360px;
+    max-inline-size: calc(100dvw - 32px);
     padding: 16px;
-    border-radius: 16px;
-    z-index: 900;
+    border-radius: 14px;
+    background: var(--surface-modal);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    z-index: 9000;
     animation: slideInRight 0.3s ease-out;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
   }
 
   @keyframes slideInRight {
@@ -1420,6 +1524,156 @@
     }
     to {
       transform: rotate(360deg);
+    }
+  }
+
+  @container app-main (inline-size < 640px) {
+    .main-view {
+      padding: 18px 16px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .header-controls {
+      width: 100%;
+      margin-inline-start: 0;
+    }
+
+    .search {
+      flex: 1 1 180px;
+      width: auto;
+    }
+
+    .track-head {
+      padding: 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 20px 26px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 0 12px;
+    }
+
+    .col-album,
+    .resizer {
+      display: none;
+    }
+
+    .track-cover-small,
+    .track-cover-fallback {
+      width: 36px;
+      height: 36px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .main-view {
+      padding: 18px 16px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .header-controls {
+      width: 100%;
+      margin-inline-start: 0;
+    }
+
+    .search {
+      flex: 1 1 180px;
+      width: auto;
+    }
+
+    .track-head {
+      padding: 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 20px 26px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 0 12px;
+    }
+
+    .col-album,
+    .resizer {
+      display: none;
+    }
+
+    .track-cover-small,
+    .track-cover-fallback {
+      width: 36px;
+      height: 36px;
+    }
+
+    .modal-backdrop {
+      padding: 12px;
+    }
+
+    .modal {
+      padding: 18px;
+    }
+  }
+
+  @container app-main (inline-size < 400px) {
+    .main-view {
+      padding: 14px 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 18px minmax(0, 1fr) auto;
+      gap: 8px;
+      padding: 0 8px;
+    }
+
+    .col-index {
+      display: none;
+    }
+
+    .col-title {
+      gap: 8px;
+    }
+
+    .track-cover-small,
+    .track-cover-fallback {
+      width: 32px;
+      height: 32px;
+    }
+  }
+
+  @media (max-width: 400px) {
+    .main-view {
+      padding: 14px 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 18px minmax(0, 1fr) auto;
+      gap: 8px;
+      padding: 0 8px;
+    }
+
+    .col-index {
+      display: none;
+    }
+
+    .col-title {
+      gap: 8px;
+    }
+
+    .track-cover-small,
+    .track-cover-fallback {
+      width: 32px;
+      height: 32px;
+    }
+
+    .modal-backdrop {
+      padding: 8px;
+    }
+
+    .modal {
+      padding: 14px;
     }
   }
 </style>

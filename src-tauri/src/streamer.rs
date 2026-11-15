@@ -5,6 +5,7 @@
 //! the audio engine for non-seekable HTTP streams.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rodio::{Decoder, Source};
 use tokio::sync::Mutex;
@@ -24,41 +25,117 @@ pub struct StreamTrack {
     pub thumbnail_url: String,
 }
 
-/// Global state holding the active yt-dlp download process. Stored in Tauri
-/// managed state so commands can abort an in-flight download when the user
-/// switches tracks or closes the app.
+/// Global state holding the active yt-dlp download process per audio channel
+/// (Personal vs Room). Stored in Tauri managed state so commands can abort an
+/// in-flight download on one channel without killing the other channel's stream.
 pub struct StreamerState {
     pub active_child: Mutex<Option<tokio::process::Child>>,
+    pub active_ffmpeg: Arc<std::sync::Mutex<Option<std::process::Child>>>,
     pub cancel_tx: tokio::sync::broadcast::Sender<()>,
+    pub room_active_child: Mutex<Option<tokio::process::Child>>,
+    pub room_active_ffmpeg: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    pub room_cancel_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 impl StreamerState {
     pub fn new() -> Self {
         let (cancel_tx, _) = tokio::sync::broadcast::channel(1);
+        let (room_cancel_tx, _) = tokio::sync::broadcast::channel(1);
         Self {
             active_child: Mutex::new(None),
+            active_ffmpeg: Arc::new(std::sync::Mutex::new(None)),
             cancel_tx,
+            room_active_child: Mutex::new(None),
+            room_active_ffmpeg: Arc::new(std::sync::Mutex::new(None)),
+            room_cancel_tx,
         }
     }
 
-    /// Kill any running yt-dlp download and clear the slot.
-    pub async fn abort_active_download(&self) {
-        let mut guard = self.active_child.lock().await;
+    pub fn ffmpeg_slot(&self, is_room: bool) -> Arc<std::sync::Mutex<Option<std::process::Child>>> {
+        if is_room {
+            self.room_active_ffmpeg.clone()
+        } else {
+            self.active_ffmpeg.clone()
+        }
+    }
+
+    pub fn subscribe_cancel(&self, is_room: bool) -> tokio::sync::broadcast::Receiver<()> {
+        if is_room {
+            self.room_cancel_tx.subscribe()
+        } else {
+            self.cancel_tx.subscribe()
+        }
+    }
+
+    /// Kill and reap any active ffmpeg transcoding process for the requested channel.
+    pub fn abort_ffmpeg_for(&self, is_room: bool) {
+        let slot = if is_room {
+            &self.room_active_ffmpeg
+        } else {
+            &self.active_ffmpeg
+        };
+        let child = slot.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Kill and reap active ffmpeg transcoding processes across Personal and Room channels.
+    pub fn abort_all_ffmpeg(&self) {
+        self.abort_ffmpeg_for(false);
+        self.abort_ffmpeg_for(true);
+    }
+
+    /// Kill any running yt-dlp download and ffmpeg transcode for a specific channel.
+    pub async fn abort_channel_download(&self, is_room: bool) {
+        let child_mutex = if is_room {
+            &self.room_active_child
+        } else {
+            &self.active_child
+        };
+        let mut guard = child_mutex.lock().await;
         if let Some(mut child) = guard.take() {
             let _ = child.start_kill();
             let _ = child.try_wait();
         }
-        let _ = self.cancel_tx.send(());
+        drop(guard);
+
+        self.abort_ffmpeg_for(is_room);
+
+        let tx = if is_room {
+            &self.room_cancel_tx
+        } else {
+            &self.cancel_tx
+        };
+        let _ = tx.send(());
     }
 
-    async fn set_active(&self, child: tokio::process::Child) {
-        let mut guard = self.active_child.lock().await;
+    async fn set_active_for(&self, is_room: bool, child: tokio::process::Child) {
+        let child_mutex = if is_room {
+            &self.room_active_child
+        } else {
+            &self.active_child
+        };
+        let mut guard = child_mutex.lock().await;
         *guard = Some(child);
     }
 
-    async fn clear_active(&self) {
-        let mut guard = self.active_child.lock().await;
+    async fn clear_active_for(&self, is_room: bool) {
+        let child_mutex = if is_room {
+            &self.room_active_child
+        } else {
+            &self.active_child
+        };
+        let mut guard = child_mutex.lock().await;
         guard.take();
+    }
+}
+
+impl Drop for StreamerState {
+    fn drop(&mut self) {
+        self.abort_ffmpeg_for(false);
+        self.abort_ffmpeg_for(true);
     }
 }
 
@@ -91,18 +168,76 @@ pub fn temp_stream_path(video_id: &str) -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("omni_stream_{}.mp3", video_id)))
 }
 
-/// Remove all `omni_stream_*` temp files from the OS temp directory.
+/// Per-channel `.part` staging path so Personal & Room progressive transcodes
+/// never clobber one another or pollute the completed `omni_stream_<id>.mp3` cache.
+pub fn temp_stream_staging_path(video_id: &str, is_room: bool) -> Option<PathBuf> {
+    if !is_valid_video_id(video_id) {
+        log::warn!("Rejected unsafe stream video id: {:?}", video_id);
+        return None;
+    }
+    let ch = if is_room { "room" } else { "personal" };
+    Some(std::env::temp_dir().join(format!("omni_stream_stage_{}_{}.mp3.part", ch, video_id)))
+}
+
+/// Remove incomplete per-channel temp files without disturbing the other channel
+/// or an already-valid completed cache file.
+pub fn cleanup_channel_temp_stream(video_id: &str, is_room: bool) {
+    if !is_valid_video_id(video_id) {
+        return;
+    }
+    if let Some(staging) = temp_stream_staging_path(video_id, is_room) {
+        crate::stream_buffer::forget(&staging);
+        let _ = std::fs::remove_file(staging);
+    }
+    let ch = if is_room { "room" } else { "personal" };
+    let dl_prefix = format!("omni_stream_dl_{}_{}.", ch, video_id);
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&dl_prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Remove all `omni_stream_*` and `omni_cookies_*` temp files from the OS temp directory.
 pub fn cleanup_temp_streams() {
+    crate::stream_buffer::forget_all();
     let tmp = std::env::temp_dir();
     if let Ok(entries) = std::fs::read_dir(&tmp) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with("omni_stream_") {
+            if name_str.starts_with("omni_stream_") || name_str.starts_with("omni_cookies_") {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+}
+
+struct TempCookieGuard(PathBuf);
+
+impl Drop for TempCookieGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_cookie_file(path: &std::path::Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Resolved media URLs, so the next play of the same track skips extraction.
@@ -239,6 +374,33 @@ pub fn invalidate_stream_url(video_id: &str) {
     }
 }
 
+type StreamInflightMap = std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+fn stream_inflight_map() -> &'static std::sync::Mutex<StreamInflightMap> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<StreamInflightMap>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct StreamSingleflightGuard {
+    video_id: String,
+    key_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for StreamSingleflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = stream_inflight_map().lock() {
+            if let Some(existing) = map.get(&self.video_id) {
+                // Only remove the entry if it still points to our lock and no other waiter
+                // is queued on this Arc (1 strong ref in map + 1 in `self.key_lock` == 2).
+                if Arc::ptr_eq(existing, &self.key_lock) && Arc::strong_count(existing) <= 2 {
+                    map.remove(&self.video_id);
+                }
+            }
+        }
+    }
+}
+
 /// Ask yt-dlp where the audio actually lives, and remember the answer.
 ///
 /// On a slow link it asks for a smaller rendition — the same idea as adaptive
@@ -250,6 +412,28 @@ pub async fn resolve_stream_url(video_id: &str) -> Result<String, String> {
     if let Some(url) = cached_stream_url(video_id) {
         return Ok(url);
     }
+
+    // Singleflight coalescing per `video_id`: concurrent requests for the same
+    // track wait on one yt-dlp extraction instead of spawning N duplicate processes.
+    let key_lock = {
+        let mut map = stream_inflight_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(video_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _cleanup = StreamSingleflightGuard {
+        video_id: video_id.to_string(),
+        key_lock: Arc::clone(&key_lock),
+    };
+    let _flight_guard = key_lock.lock().await;
+
+    // Re-check cache in case an earlier singleflight leader just populated it.
+    if let Some(url) = cached_stream_url(video_id) {
+        return Ok(url);
+    }
+
     let ytdlp_bin = find_command("yt-dlp")
         .ok_or_else(|| "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)".to_string())?;
 
@@ -264,17 +448,26 @@ pub async fn resolve_stream_url(video_id: &str) -> Result<String, String> {
         "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio"
     };
 
-    let output = tokio::process::Command::new(&ytdlp_bin)
+    let mut resolve_cmd = tokio::process::Command::new(&ytdlp_bin);
+    resolve_cmd
         .arg("-f")
         .arg(format_selector)
         .arg("--get-url")
         .arg("--no-playlist")
         .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg("15")
         .arg(format!("https://www.youtube.com/watch?v={}", video_id))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        resolve_cmd.output(),
+    )
+    .await
+    .map_err(|_| "yt-dlp timed out while resolving stream URL".to_string())?
+    .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -291,6 +484,21 @@ pub async fn resolve_stream_url(video_id: &str) -> Result<String, String> {
 
     if let Ok(mut cache) = url_cache().lock() {
         cache.insert(video_id.to_string(), (url.clone(), url_expiry(&url)));
+        if cache.len() > 256 {
+            let now = std::time::SystemTime::now();
+            cache.retain(|_, (_, exp)| *exp > now);
+            while cache.len() > 256 {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
     }
     save_url_cache();
     Ok(url)
@@ -350,22 +558,6 @@ fn parse_progress_percent(line: &str) -> Option<f64> {
     token.trim_end_matches('%').parse::<f64>().ok()
 }
 
-/// Delete the temp file for a specific video ID.
-pub fn cleanup_temp_stream(video_id: &str) {
-    if !is_valid_video_id(video_id) {
-        return;
-    }
-    // The extension depends on what YouTube served, so sweep by prefix.
-    let prefix = format!("omni_stream_{}.", video_id);
-    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
 /// Download the best audio stream for `video_id` into a temp file.
 ///
 /// Returns the accurate duration (seconds) parsed from the downloaded file.
@@ -375,6 +567,15 @@ pub async fn download_temp_stream(
     app: tauri::AppHandle,
     video_id: &str,
 ) -> Result<f64, String> {
+    download_temp_stream_for_channel(&streamer, app, video_id, false).await
+}
+
+pub async fn download_temp_stream_for_channel(
+    streamer: &StreamerState,
+    app: tauri::AppHandle,
+    video_id: &str,
+    is_room: bool,
+) -> Result<f64, String> {
     if !is_valid_video_id(video_id) {
         return Err(format!("Invalid YouTube video id: {:?}", video_id));
     }
@@ -383,12 +584,14 @@ pub async fn download_temp_stream(
         .ok_or_else(|| "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)".to_string())?;
 
     let tmp = std::env::temp_dir();
-    let output_template = tmp.join(format!("omni_stream_{}.%(ext)s", video_id));
+    let ch_tag = if is_room { "room" } else { "personal" };
+    let dl_prefix = format!("omni_stream_dl_{}_{}.", ch_tag, video_id);
+    let output_template = tmp.join(format!("{}%(ext)s", dl_prefix));
     let output_template_str = output_template.to_string_lossy().to_string();
     let url = format!("https://www.youtube.com/watch?v={}", video_id);
 
-    streamer.abort_active_download().await;
-    cleanup_temp_stream(video_id);
+    streamer.abort_channel_download(is_room).await;
+    cleanup_channel_temp_stream(video_id, is_room);
 
     // Resolve ffmpeg path for GUI apps that lack shell PATH.
     let ffmpeg_dir = find_command("ffmpeg").map(|p| {
@@ -417,19 +620,22 @@ pub async fn download_temp_stream(
     for (attempt, (strat_name, browser)) in strategies.iter().enumerate() {
         // Clean up any partial file from previous attempt
         if attempt > 0 {
-            cleanup_temp_stream(video_id);
+            cleanup_channel_temp_stream(video_id, is_room);
         }
 
+        let mut rx = streamer.subscribe_cancel(is_room);
         let mut cmd = tokio::process::Command::new(&ytdlp_bin);
 
         // For android client, bestaudio might not exist (only format 18 mp4),
         // so we allow 'best' which contains aac audio, which ffmpeg extracts.
         if *strat_name == "android" {
-            cmd.arg("-f").arg("bestaudio[ext=m4a]/bestaudio/18/best");
+            cmd.arg("-f")
+                .arg("bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/18/best");
             cmd.arg("--extractor-args")
                 .arg("youtube:player_client=android");
         } else {
-            cmd.arg("-f").arg("bestaudio[ext=m4a]/bestaudio");
+            cmd.arg("-f")
+                .arg("bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio");
         }
 
         // mp3, not the m4a YouTube serves: rodio panics inside Symphonia's
@@ -469,13 +675,24 @@ pub async fn download_temp_stream(
             cmd.arg("--ffmpeg-location").arg(dir);
         }
 
-        // Add browser cookies if this strategy specifies a browser
+        // Add browser cookies if this strategy specifies a browser.
+        // Hold `_cookie_guard` across the entire `yt-dlp` execution so the
+        // `0600` temp cookie file is guaranteed to be deleted on exit/drop.
+        let mut _cookie_guard: Option<TempCookieGuard> = None;
         if !browser.is_empty() {
             log::info!("yt-dlp retry #{attempt} with cookies from {browser}");
 
-            let cookies_file =
-                std::env::temp_dir().join(format!("omni_cookies_{}.txt", std::process::id()));
-            let export_cmd = tokio::process::Command::new(&ytdlp_bin)
+            let cookies_file = std::env::temp_dir().join(format!(
+                "omni_cookies_{}_{}_{}.txt",
+                std::process::id(),
+                video_id,
+                attempt
+            ));
+            let _ = create_private_cookie_file(&cookies_file);
+            _cookie_guard = Some(TempCookieGuard(cookies_file.clone()));
+
+            let mut export_cmd = tokio::process::Command::new(&ytdlp_bin);
+            export_cmd
                 .arg("--cookies-from-browser")
                 .arg(browser)
                 .arg("--cookies")
@@ -487,12 +704,26 @@ pub async fn download_temp_stream(
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .await;
+                .stderr(std::process::Stdio::null());
 
-            match export_cmd {
+            let export_res = tokio::select! {
+                res = export_cmd.output() => res,
+                _ = rx.recv() => {
+                    cleanup_channel_temp_stream(video_id, is_room);
+                    return Err("yt-dlp download aborted".to_string());
+                }
+            };
+
+            match export_res {
                 Ok(out) if out.status.success() && cookies_file.exists() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &cookies_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
                     log::info!("Cookies exported to {}", cookies_file.display());
                     cmd.arg("--cookies")
                         .arg(cookies_file.to_string_lossy().as_ref());
@@ -555,10 +786,7 @@ pub async fn download_temp_stream(
             });
         }
 
-        // Subscribe BEFORE registering the child so a cancel that races with
-        // startup is still observed.
-        let mut rx = streamer.cancel_tx.subscribe();
-        streamer.set_active(child).await;
+        streamer.set_active_for(is_room, child).await;
 
         // Take the child back out and release the mutex immediately. Awaiting
         // `wait_with_output()` while still holding `active_child` made
@@ -566,24 +794,41 @@ pub async fn download_temp_stream(
         // switching tracks mid-stream hung until the download finished and the
         // cancel branch below could never fire.
         let child = {
-            let mut guard = streamer.active_child.lock().await;
+            let child_mutex = if is_room {
+                &streamer.room_active_child
+            } else {
+                &streamer.active_child
+            };
+            let mut guard = child_mutex.lock().await;
             match guard.take() {
                 Some(c) => c,
                 // Already aborted by another task while we were spawning.
-                None => return Err("yt-dlp download aborted".to_string()),
+                None => {
+                    cleanup_channel_temp_stream(video_id, is_room);
+                    return Err("yt-dlp download aborted".to_string());
+                }
             }
         };
 
         let output = tokio::select! {
             res = child.wait_with_output() => {
-                res.map_err(|e| format!("yt-dlp download failed: {}", e))?
+                match res {
+                    Ok(out) => out,
+                    Err(e) => {
+                        streamer.clear_active_for(is_room).await;
+                        cleanup_channel_temp_stream(video_id, is_room);
+                        return Err(format!("yt-dlp download failed: {}", e));
+                    }
+                }
             }
             _ = rx.recv() => {
+                streamer.clear_active_for(is_room).await;
+                cleanup_channel_temp_stream(video_id, is_room);
                 return Err("yt-dlp download aborted".to_string());
             }
         };
 
-        streamer.clear_active().await;
+        streamer.clear_active_for(is_room).await;
 
         log::info!(
             "yt-dlp attempt #{attempt} exit code: {:?}",
@@ -622,25 +867,50 @@ pub async fn download_temp_stream(
     }
 
     if !last_error.is_empty() {
+        cleanup_channel_temp_stream(video_id, is_room);
         return Err(last_error);
     }
 
-    // Whatever container came down is fine as long as Symphonia decodes it;
-    // only Opus/WebM still needs ffmpeg, and that is the rare fallback branch
-    // rather than the default path every track used to take.
-    let downloaded =
-        find_temp_stream(video_id).ok_or_else(|| "Downloaded stream file not found".to_string())?;
-    let playable = downloaded
+    // Whatever container came down from this channel's download dir is promoted
+    // atomically into `omni_stream_<id>.<ext>` ONLY once complete so partial
+    // files are never picked up as complete cache hits.
+    let downloaded = match std::fs::read_dir(&tmp).ok().and_then(|entries| {
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.starts_with(&dl_prefix) && !name.ends_with(".part")
+            })
+    }) {
+        Some(p) => p,
+        None => {
+            cleanup_channel_temp_stream(video_id, is_room);
+            return Err("Downloaded stream file not found".to_string());
+        }
+    };
+    let dl_ext = downloaded
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| PLAYABLE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .map(|e| e.to_ascii_lowercase());
+    let playable = dl_ext
+        .as_deref()
+        .map(|e| PLAYABLE_EXTS.contains(&e))
         .unwrap_or(false);
 
     let final_path = if playable {
-        downloaded
+        let ext = dl_ext.unwrap_or_else(|| "mp3".to_string());
+        let dest = tmp.join(format!("omni_stream_{}.{}", video_id, ext));
+        if std::fs::rename(&downloaded, &dest).is_ok() {
+            dest
+        } else {
+            downloaded
+        }
     } else {
         let target =
             temp_stream_path(video_id).ok_or_else(|| "Invalid YouTube video id".to_string())?;
+        let staging = temp_stream_staging_path(video_id, is_room)
+            .ok_or_else(|| "Invalid YouTube video id".to_string())?;
         crate::emit_all(
             &app,
             "stream-progress",
@@ -648,7 +918,9 @@ pub async fn download_temp_stream(
         );
         let ffmpeg_bin = find_command("ffmpeg");
         let converted = if let Some(ref ffmpeg) = ffmpeg_bin {
-            let conv_status = tokio::process::Command::new(ffmpeg)
+            let mut cancel_rx = streamer.subscribe_cancel(is_room);
+            let mut ff_cmd = tokio::process::Command::new(ffmpeg);
+            ff_cmd
                 .arg("-y")
                 .arg("-i")
                 .arg(&downloaded)
@@ -657,22 +929,30 @@ pub async fn download_temp_stream(
                 .arg("libmp3lame")
                 .arg("-b:a")
                 .arg("192k")
-                .arg(&target)
+                .arg("-f")
+                .arg("mp3")
+                .arg(&staging)
+                .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
-            matches!(conv_status, Ok(s) if s.success())
+                .stderr(std::process::Stdio::null());
+            tokio::select! {
+                conv_status = ff_cmd.status() => matches!(conv_status, Ok(s) if s.success()),
+                _ = cancel_rx.recv() => {
+                    cleanup_channel_temp_stream(video_id, is_room);
+                    return Err("ffmpeg conversion aborted".to_string());
+                }
+            }
         } else {
             false
         };
-        if converted {
+        if converted && std::fs::rename(&staging, &target).is_ok() {
             let _ = std::fs::remove_file(&downloaded);
             target
         } else {
-            // Better to hand the engine the original bytes and let it fail
-            // loudly than to claim a file that was never written.
+            let _ = std::fs::remove_file(&staging);
+            // Only keep non-playable if nothing else, or move/clean staging
+            cleanup_channel_temp_stream(video_id, is_room);
             downloaded
         }
     };
@@ -745,6 +1025,7 @@ pub fn stream_track_to_db_track(st: &StreamTrack) -> Track {
         genre: None,
         source_type: SourceType::Stream,
         video_id: Some(st.video_id.clone()),
+        year: None,
     }
 }
 
@@ -811,16 +1092,36 @@ pub async fn stream_youtube_search(
 /// Returns full `Track`s rather than `StreamTrack`s — the same shape
 /// `global_search` hands back for YouTube hits — so the queue can play an entry
 /// straight away via its stable `id` and `yt:<video_id>` path.
+/// Persist stream tracks returned by YouTube Mix into SQLite so foreign-keyed
+/// features (`playback_history`, `favorites`, `playlist_tracks`, `convert_stream_to_download`)
+/// work identically to `global_search` stream hits.
+pub fn persist_mix_tracks(conn: &rusqlite::Connection, tracks: &[Track]) {
+    for track in tracks {
+        let _ = db::insert_track(conn, track);
+    }
+}
+
 #[tauri::command]
-pub async fn youtube_mix(video_id: String, limit: Option<u32>) -> Result<Vec<Track>, String> {
+pub async fn youtube_mix(
+    app: tauri::AppHandle,
+    video_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<Track>, String> {
+    use tauri::Manager;
     let results =
         tokio::task::spawn_blocking(move || crate::downloader::fetch_youtube_mix(&video_id, limit))
             .await
             .map_err(|e| format!("Mix task failed: {}", e))??;
-    Ok(results
+    let tracks: Vec<Track> = results
         .iter()
         .map(|r| stream_track_to_db_track(&search_result_to_stream(r)))
-        .collect())
+        .collect();
+    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        if let Ok(conn) = db_state.conn.lock() {
+            persist_mix_tracks(&conn, &tracks);
+        }
+    }
+    Ok(tracks)
 }
 
 #[tauri::command]
@@ -910,5 +1211,117 @@ mod tests {
         assert_eq!(parse_duration_string("3:45"), Some(225));
         assert_eq!(parse_duration_string("1:02:03"), Some(3723));
         assert_eq!(parse_duration_string("bogus"), None);
+    }
+
+    #[test]
+    fn test_persist_mix_tracks_enables_history_and_favorites_fk() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::init_db(&conn).unwrap();
+
+        let st = StreamTrack {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Why Do I Love You".to_string(),
+            artist: "Westlife".to_string(),
+            duration: 220,
+            thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
+        };
+        let track = stream_track_to_db_track(&st);
+        persist_mix_tracks(&conn, std::slice::from_ref(&track));
+
+        // Both increment_play_count (playback_history FK) and toggle_favorite must succeed
+        crate::db::increment_play_count(&conn, &track.id).unwrap();
+        crate::db::toggle_favorite(&conn, &track.id).unwrap();
+        let favs = crate::db::get_favorite_tracks(&conn).unwrap();
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].id, track.id);
+    }
+
+    #[tokio::test]
+    async fn test_streamer_aborts_ffmpeg_on_skip() {
+        let streamer = StreamerState::new();
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("should spawn sleep");
+        let pid = child.id();
+        {
+            let mut guard = streamer.active_ffmpeg.lock().unwrap();
+            *guard = Some(child);
+        }
+
+        // Aborting Room channel must NOT kill Personal's ffmpeg process
+        streamer.abort_channel_download(true).await;
+        assert!(streamer.active_ffmpeg.lock().unwrap().is_some());
+
+        streamer.abort_channel_download(false).await;
+
+        let guard = streamer.active_ffmpeg.lock().unwrap();
+        assert!(guard.is_none());
+
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .status();
+            assert!(
+                status.is_err() || !status.unwrap().success(),
+                "child process should be terminated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_temp_stream_staging_path_isolated_per_channel() {
+        let personal = temp_stream_staging_path("dQw4w9WgXcQ", false).unwrap();
+        let room = temp_stream_staging_path("dQw4w9WgXcQ", true).unwrap();
+        assert_ne!(personal, room);
+        assert!(personal
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".mp3.part")));
+        assert!(room
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".mp3.part")));
+        assert!(temp_stream_staging_path("../../evil", true).is_none());
+    }
+
+    #[test]
+    fn test_streamer_abort_all_ffmpeg_kills_both_personal_and_room() {
+        let streamer = StreamerState::new();
+        let personal_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn personal dummy sleep process");
+        let room_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn room dummy sleep process");
+
+        let personal_pid = personal_child.id();
+        let room_pid = room_child.id();
+
+        *streamer.active_ffmpeg.lock().unwrap() = Some(personal_child);
+        *streamer.room_active_ffmpeg.lock().unwrap() = Some(room_child);
+
+        streamer.abort_all_ffmpeg();
+
+        assert!(streamer.active_ffmpeg.lock().unwrap().is_none());
+        assert!(streamer.room_active_ffmpeg.lock().unwrap().is_none());
+
+        #[cfg(unix)]
+        for pid in [personal_pid, room_pid] {
+            let status = std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .status();
+            assert!(
+                !status.map(|s| s.success()).unwrap_or(false),
+                "reaped child pid {} should no longer exist",
+                pid
+            );
+        }
     }
 }

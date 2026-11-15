@@ -1,7 +1,10 @@
 <script lang="ts">
   import { call, subscribe } from '../backend'
+  import { portalToBody } from '../actions/portal'
   import { toasts } from '../toastState.svelte.ts';
-  import { audioState, mapRustTrack, parseDurationString, type Track } from '../audio.svelte.ts'
+  import { audioState, mapRustTrack, type Track } from '../audio.svelte.ts'
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
+  import { parseDurationSeconds } from '../trackNormalize'
   import VirtualList from './VirtualList.svelte'
   import MarqueeText from './MarqueeText.svelte'
   import { columnState } from '../columnState.svelte.ts'
@@ -20,9 +23,12 @@
     ListPlus,
     Radio,
   } from '@lucide/svelte'
-  import { onMount } from 'svelte'
+  import { onMount, onDestroy } from 'svelte'
   import { searchState } from '../searchState.svelte.ts'
+  import { authState } from '../authState.svelte'
+  import { openContextMenu } from '../contextMenu.svelte.ts'
   import { getDownloadQuality, getAutoFixMetadata } from '../settingsState.svelte.ts'
+  import { i18n } from '../i18n/index.svelte.ts'
 
   type SearchSource = 'library' | 'youtube' | 'both'
 
@@ -31,18 +37,25 @@
   let activeGenre = $derived(searchState.activeGenre)
   let filteredTracks: Track[] = $state([])
   let youtubeResults: any[] = $state([])
+  let isLoadingMore = $state(false)
   let isSearching = $state(false)
   let isSearchingYoutube = $state(false)
   let searchError: string | null = $state(null)
   let youtubeError: string | null = $state(null)
   let dbGenres: string[] = $state([])
   let addedStreams = $state<Record<string, boolean>>({})
+  const covers = createBrokenImageTracker()
 
   let showPlaylistModal = $state(false)
   let playlistModalStream: any = $state(null)
   let availablePlaylists: any[] = $state([])
+  let isComposing = $state(false)
 
-  let searchTimeout: ReturnType<typeof setTimeout>
+  let searchTimeout: ReturnType<typeof setTimeout> | null = null
+  let searchReqSeq = 0
+  let ytLimit = $state(20)
+  let hasMoreYoutube = $state(false)
+  const addedStreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   // Refs to the 3 source-tab buttons so the sliding indicator can
   // size itself to the active tab (the 3 labels have different widths).
@@ -60,13 +73,18 @@
           ? youtubeTabEl
           : bothTabEl
     if (!el) return
-    // Read after the browser has applied the latest style so we get
-    // the correct post-transition position.
-    requestAnimationFrame(() => {
+    const syncIndicator = () => {
       if (!el) return
       indicatorX = el.offsetLeft
       indicatorW = el.offsetWidth
-    })
+    }
+    requestAnimationFrame(syncIndicator)
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncIndicator)
+      ro.observe(el)
+      if (el.parentElement) ro.observe(el.parentElement)
+      return () => ro.disconnect()
+    }
   })
 
   /** Library rows: queue the other library results. */
@@ -106,7 +124,7 @@
     } catch (e) {
       // Offline, or yt-dlp unavailable. Play the clicked track on its own
       // rather than refusing to play anything at all.
-      toasts.error(`Không tải được Mix, chỉ phát bài này: ${e}`)
+      toasts.error(i18n.t('search.mix_failed', { error: String(e) }))
       audioState.playTrack(result, [result])
     } finally {
       mixLoadingId = ''
@@ -130,15 +148,13 @@
       video_id: videoId,
       title: result?.title ?? '',
       artist: result?.artist ?? '',
-      duration:
-        typeof result?.duration === 'number'
-          ? Math.max(0, Math.round(result.duration))
-          : parseDurationString(result?.duration ?? '0:00'),
+      duration: parseDurationSeconds(result?.duration) ?? 0,
       thumbnail_url: result?.rawCoverUrl ?? result?.cover ?? '',
     }
   }
 
   async function downloadYoutubeResult(result: any) {
+    if (!authState.canWrite) return
     try {
       await call('download_youtube', {
         url: `https://www.youtube.com/watch?v=${result.video_id}`,
@@ -153,11 +169,12 @@
       })
     } catch (e) {
       console.error('Download failed:', e)
-      youtubeError = String(e)
+      toasts.error(String(e))
     }
   }
 
   async function addStreamToPlaylist(result: any) {
+    if (!authState.canPlayback && !authState.isGuest) return
     try {
       await call('insert_stream_track', { track: toStreamTrack(result) })
       window.dispatchEvent(new CustomEvent('reloadTracks'))
@@ -167,12 +184,13 @@
       }, 2000)
     } catch (e) {
       console.error('Failed to add stream track:', e)
-      youtubeError = String(e)
+      toasts.error(String(e))
     }
   }
 
   async function openAddToPlaylist(e: Event, result: any) {
     e.stopPropagation()
+    if (!authState.canWrite) return
     playlistModalStream = result
     try {
       availablePlaylists = await call('get_playlists')
@@ -183,7 +201,7 @@
   }
 
   async function addStreamToSpecificPlaylist(playlistId: string) {
-    if (!playlistModalStream) return
+    if (!playlistModalStream || !authState.canWrite) return
     try {
       const trackId = (await call('insert_stream_track', {
         track: toStreamTrack(playlistModalStream),
@@ -191,16 +209,28 @@
       await call('add_track_to_playlist', { playlistId, trackId })
       window.dispatchEvent(new CustomEvent('reloadTracks'))
       showPlaylistModal = false
-      addedStreams[playlistModalStream.video_id] = true
-      setTimeout(() => {
-        addedStreams[playlistModalStream.video_id] = false
-      }, 2000)
+      const vid = playlistModalStream.video_id
+      addedStreams[vid] = true
+      const prevTimer = addedStreamTimers.get(vid)
+      if (prevTimer) clearTimeout(prevTimer)
+      addedStreamTimers.set(
+        vid,
+        setTimeout(() => {
+          addedStreams[vid] = false
+          addedStreamTimers.delete(vid)
+        }, 2000),
+      )
     } catch (err) {
-      toasts.error(`Không thêm được vào playlist: ${err}`)
+      toasts.error(i18n.t('search.add_playlist_error', { error: String(err) }))
     }
   }
 
   async function searchByGenre(genre: string) {
+    const reqSeq = ++searchReqSeq
+    if (searchTimeout) {
+      clearTimeout(searchTimeout)
+      searchTimeout = null
+    }
     searchState.activeGenre = genre
     searchState.searchQuery = genre
     youtubeResults = []
@@ -209,11 +239,15 @@
     searchError = null
     try {
       const raw = (await call('get_tracks_by_genre', { genre })) as any[]
+      if (reqSeq !== searchReqSeq) return
       filteredTracks = raw.map(mapRustTrack)
     } catch (err) {
+      if (reqSeq !== searchReqSeq) return
       searchError = String(err)
     } finally {
-      isSearching = false
+      if (reqSeq === searchReqSeq) {
+        isSearching = false
+      }
     }
   }
 
@@ -235,6 +269,16 @@
     }
   })
 
+  onDestroy(() => {
+    ++searchReqSeq
+    if (searchTimeout) {
+      clearTimeout(searchTimeout)
+      searchTimeout = null
+    }
+    for (const timer of addedStreamTimers.values()) clearTimeout(timer)
+    addedStreamTimers.clear()
+  })
+
   function stringToGradient(str: string): string {
     let hash = 0
     for (let i = 0; i < str.length; i++) {
@@ -248,42 +292,57 @@
   // Effect to debounce search input and call the Rust backend
   $effect(() => {
     const query = search.trim()
+    const currentSource = searchSource
+    if (isComposing) return
 
     if (!query) {
+      ++searchReqSeq
       filteredTracks = []
       youtubeResults = []
+      ytLimit = 20
+      hasMoreYoutube = false
       isSearching = false
       isSearchingYoutube = false
       searchError = null
       youtubeError = null
       searchState.activeGenre = ''
-      clearTimeout(searchTimeout)
+      if (searchTimeout) {
+        clearTimeout(searchTimeout)
+        searchTimeout = null
+      }
       return
     }
 
     // Skip if this search was triggered by a genre card click
     if (activeGenre && query === activeGenre) return
 
+    const reqSeq = ++searchReqSeq
     searchState.activeGenre = ''
+    ytLimit = 20
+    hasMoreYoutube = false
     isSearching = true
-    isSearchingYoutube = searchSource !== 'library'
+    isSearchingYoutube = currentSource !== 'library'
     searchError = null
     youtubeError = null
 
-    clearTimeout(searchTimeout)
+    if (searchTimeout) clearTimeout(searchTimeout)
     searchTimeout = setTimeout(async () => {
+      searchTimeout = null
       try {
-        const result = (await call('global_search', { query, source: searchSource })) as {
+        const result = (await call('global_search', { query, source: currentSource, ytLimit: 20 })) as {
           library_tracks: any[]
           youtube_tracks: any[]
         }
+        if (reqSeq !== searchReqSeq) return
         filteredTracks = result.library_tracks.map(mapRustTrack)
         youtubeResults = result.youtube_tracks.map(mapRustTrack)
+        hasMoreYoutube = currentSource !== 'library' && result.youtube_tracks.length >= 10
       } catch (err) {
+        if (reqSeq !== searchReqSeq) return
         const message = String(err)
-        if (searchSource === 'youtube') {
+        if (currentSource === 'youtube') {
           youtubeError = message
-        } else if (searchSource === 'library') {
+        } else if (currentSource === 'library') {
           searchError = message
         } else {
           // 'both': try to separate library and YouTube errors. The backend returns
@@ -296,12 +355,52 @@
         }
         console.error('Search failed:', err)
       } finally {
-        isSearching = false
-        isSearchingYoutube = false
+        if (reqSeq === searchReqSeq) {
+          isSearching = false
+          isSearchingYoutube = false
+        }
       }
     }, 300) // 300ms debounce
   })
+
+  async function loadMoreYoutube() {
+    const query = searchState.searchQuery?.trim()
+    if (isLoadingMore || !query) return
+    const reqSeq = searchReqSeq
+    const nextLimit = Math.min(ytLimit + 20, 100)
+    isLoadingMore = true
+    try {
+      const result = (await call('global_search', {
+        query,
+        source: 'youtube',
+        ytLimit: nextLimit,
+      })) as { library_tracks: any[]; youtube_tracks: any[] }
+      if (reqSeq !== searchReqSeq) return
+      ytLimit = nextLimit
+      const newTracks = result.youtube_tracks.map(mapRustTrack)
+      // Deduplicate by video_id
+      const existing = new Set(youtubeResults.map((r: any) => r.video_id))
+      const added = newTracks.filter((t: any) => !existing.has(t.video_id))
+      youtubeResults = [...youtubeResults, ...added]
+      hasMoreYoutube = added.length > 0 && nextLimit < 100
+    } catch (e) {
+      if (reqSeq !== searchReqSeq) return
+      console.error('Load more YouTube failed:', e)
+    } finally {
+      if (reqSeq === searchReqSeq) {
+        isLoadingMore = false
+      }
+    }
+  }
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && showPlaylistModal) {
+      showPlaylistModal = false
+    }
+  }}
+/>
 
 <main
   class="main-view"
@@ -309,21 +408,19 @@
 >
   <header class="header">
     <div class="header-titles">
-      <h1 class="text-gradient">Search</h1>
+      <h1>{i18n.t('search.title')}</h1>
       <span class="track-count">
         {#if search.trim().length > 0}
           {#if isSearching || isSearchingYoutube}
-            Searching...
+            {i18n.t('search.searching')}
           {:else}
-            {filteredTracks.length.toLocaleString()} library result{filteredTracks.length === 1
-              ? ''
-              : 's'}
+            {i18n.t('search.library_result_count', { count: filteredTracks.length.toLocaleString() })}
             {#if youtubeResults.length > 0}
-              • {youtubeResults.length} YouTube result{youtubeResults.length === 1 ? '' : 's'}
+              • {i18n.t('search.youtube_result_count', { count: youtubeResults.length.toLocaleString() })}
             {/if}
           {/if}
         {:else}
-          Find your favorite tracks
+          {i18n.t('search.subtitle')}
         {/if}
       </span>
     </div>
@@ -333,17 +430,24 @@
       <input
         type="search"
         value={searchState.searchQuery}
+        oncompositionstart={() => {
+          isComposing = true
+        }}
+        oncompositionend={(e) => {
+          isComposing = false
+          searchState.searchQuery = e.currentTarget.value
+        }}
         oninput={(e) => (searchState.searchQuery = e.currentTarget.value)}
         placeholder={searchSource === 'youtube'
-          ? 'Search YouTube...'
-          : 'What do you want to listen to?'}
-        aria-label="Search"
+          ? i18n.t('search.placeholder_yt')
+          : i18n.t('search.placeholder_listen')}
+        aria-label={i18n.t('search.title')}
       />
       {#if search}
         <button
           type="button"
           class="search-clear"
-          aria-label="Clear search"
+          aria-label={i18n.t('main.clear_search')}
           onclick={() => (searchState.searchQuery = '')}
         >
           <X size="16" />
@@ -351,7 +455,7 @@
       {/if}
     </div>
 
-    <div class="source-tabs" role="tablist" aria-label="Search source">
+    <div class="source-tabs" role="tablist" aria-label={i18n.t('search.source_label')}>
       <button
         type="button"
         role="tab"
@@ -362,7 +466,7 @@
         onclick={() => (searchState.searchSource = 'library')}
       >
         <Disc3 size="14" />
-        <span>Library</span>
+        <span>{i18n.t('search.source_library')}</span>
       </button>
       <button
         type="button"
@@ -374,7 +478,7 @@
         onclick={() => (searchState.searchSource = 'youtube')}
       >
         <Video size="14" />
-        <span>YouTube</span>
+        <span>{i18n.t('search.source_youtube')}</span>
       </button>
       <button
         type="button"
@@ -386,7 +490,7 @@
         onclick={() => (searchState.searchSource = 'both')}
       >
         <Layers size="14" />
-        <span>Both</span>
+        <span>{i18n.t('search.source_both')}</span>
       </button>
       <span
         class="source-tab-indicator"
@@ -398,11 +502,11 @@
 
   {#if searchError}
     <div class="empty-state">
-      <p style="color: var(--text-error);">Error: {searchError}</p>
+      <p style="color: var(--text-error);">{i18n.t('search.error_prefix', { error: searchError })}</p>
     </div>
   {:else if search.trim().length === 0}
     <div class="browse-section">
-      <h2>Browse All</h2>
+      <h2>{i18n.t('search.browse_all')}</h2>
       <div class="category-grid">
         {#each dbGenres as genre}
           <div
@@ -418,29 +522,41 @@
             }}
             role="button"
             tabindex="0"
-            onkeydown={(e) => e.key === 'Enter' && searchByGenre(genre)}
+            onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                e.stopPropagation()
+                if (searchState.activeGenre === genre) {
+                  searchState.activeGenre = ''
+                  searchState.searchQuery = ''
+                } else {
+                  searchByGenre(genre)
+                }
+              }
+            }}
           >
             <h3>{genre}</h3>
           </div>
         {/each}
         {#if dbGenres.length === 0}
           <p style="color: var(--text-secondary); font-size: 14px;">
-            No genres found. Add some music or let AI fix your metadata!
+            {i18n.t('search.no_genres')}
           </p>
         {/if}
       </div>
     </div>
   {:else}
     {#if filteredTracks.length > 0}
-      <section class="track-table" aria-label="Library results">
+      <section class="track-table" aria-label={i18n.t('search.library_results')}>
         <div class="track-row track-head">
           <span class="col-index">#</span>
           <span class="col-title">
-            Title
+            {i18n.t('favorites.col_title')}
             <div class="resizer" use:resizer role="separator" aria-orientation="vertical"></div>
           </span>
-          <span class="col-album">Album</span>
-          <span class="col-duration">Duration</span>
+          <span class="col-album">{i18n.t('favorites.col_album')}</span>
+          <span class="col-duration">{i18n.t('favorites.col_duration')}</span>
         </div>
 
         <div class="track-rows">
@@ -451,9 +567,17 @@
                 tabindex="0"
                 class="track-row hover-lift press"
                 class:playing={audioState.currentTrack?.id === track.id}
-                aria-label="Play {track.title} by {track.artist}"
+                aria-label={i18n.t('search.play_track_aria', { title: track.title, artist: track.artist })}
                 onclick={() => playTrack(track)}
-                onkeydown={(e) => e.key === 'Enter' && playTrack(track)}
+                onkeydown={(e) => {
+                  if (e.target !== e.currentTarget) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    playTrack(track)
+                  }
+                }}
+                oncontextmenu={(e) => openContextMenu(e, track)}
               >
                 <span class="col-index">
                   {#if audioState.currentTrack?.id === track.id && audioState.isPlaying}
@@ -482,16 +606,33 @@
 
     {#if youtubeError}
       <div class="empty-state">
-        <p style="color: var(--text-error);">YouTube error: {youtubeError}</p>
-        <p class="empty-hint">Check that yt-dlp is installed and reachable from PATH.</p>
+        <p style="color: var(--text-error);">{i18n.t('search.youtube_error', { error: youtubeError })}</p>
+        <p class="empty-hint">{i18n.t('search.ytdlp_hint')}</p>
       </div>
     {:else if youtubeResults.length > 0}
-      <section class="youtube-section" aria-label="YouTube results">
-        <h2 class="youtube-heading"><Video size="18" /> YouTube Results</h2>
+      <section class="youtube-section" aria-label={i18n.t('search.youtube_results')}>
+        <h2 class="youtube-heading"><Video size="18" /> {i18n.t('search.youtube_results')}</h2>
         <div class="youtube-grid">
-          {#each youtubeResults as result, index}
-            <div class="youtube-card hover-lift press">
-              <img src={result.cover} alt={result.title} class="youtube-thumb" />
+          {#each youtubeResults as result}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="youtube-card hover-lift press"
+              oncontextmenu={(e) => openContextMenu(e, result)}
+            >
+              {#if covers.usable(result.cover)}
+                <img
+                  src={covers.usable(result.cover)}
+                  alt={result.title}
+                  class="youtube-thumb"
+                  loading="lazy"
+                  decoding="async"
+                  onerror={covers.handleError}
+                />
+              {:else}
+                <div class="youtube-thumb youtube-thumb-placeholder" aria-hidden="true">
+                  <Video size="32" aria-hidden="true" />
+                </div>
+              {/if}
               <div class="youtube-info">
                 <div class="youtube-title" title={result.title}>{result.title}</div>
                 <div class="youtube-meta">
@@ -501,54 +642,77 @@
                   <!-- One button, because Play now *is* the mix: a separate
                        "Mix" control would have done exactly the same thing. -->
                   <button
+                    type="button"
                     class="yt-action primary"
                     onclick={() => playYoutubeResult(result)}
                     disabled={mixLoadingId === result.video_id}
-                    aria-label="Play {result.title} and continue with its YouTube mix"
+                    aria-label={i18n.t('search.play_mix_aria', { title: result.title })}
                   >
                     {#if mixLoadingId === result.video_id}
-                      <Radio size="14" /> Đang tải…
+                      <Radio size="14" /> {i18n.t('search.loading_mix')}
                     {:else}
-                      <Play size="14" fill="currentColor" /> Play
+                      <Play size="14" fill="currentColor" /> {i18n.t('search.play')}
                     {/if}
                   </button>
-                  <button
-                    class="yt-action"
-                    onclick={() => addStreamToPlaylist(result)}
-                    aria-label="Add {result.title} to library"
-                  >
-                    {#if addedStreams[result.video_id]}
-                      <Check size="14" /> Added
-                    {:else}
-                      <Plus size="14" /> Library
-                    {/if}
-                  </button>
-                  <button
-                    class="yt-action"
-                    onclick={(e) => openAddToPlaylist(e, result)}
-                    aria-label="Add {result.title} to playlist"
-                  >
-                    <ListPlus size="14" /> Playlist
-                  </button>
-                  <button
-                    class="yt-action"
-                    onclick={() => downloadYoutubeResult(result)}
-                    aria-label="Download {result.title}"
-                  >
-                    <Download size="14" /> Download
-                  </button>
+                  {#if authState.canPlayback || authState.isGuest}
+                    <button
+                      type="button"
+                      class="yt-action"
+                      onclick={() => addStreamToPlaylist(result)}
+                      aria-label={i18n.t('search.add_library_aria', { title: result.title })}
+                    >
+                      {#if addedStreams[result.video_id]}
+                        <Check size="14" /> {i18n.t('search.added')}
+                      {:else}
+                        <Plus size="14" /> {i18n.t('search.library')}
+                      {/if}
+                    </button>
+                  {/if}
+                  {#if authState.canWrite}
+                    <button
+                      type="button"
+                      class="yt-action"
+                      onclick={(e) => openAddToPlaylist(e, result)}
+                      aria-label={i18n.t('search.add_playlist_aria', { title: result.title })}
+                    >
+                      <ListPlus size="14" /> {i18n.t('search.playlist')}
+                    </button>
+                    <button
+                      type="button"
+                      class="yt-action"
+                      onclick={() => downloadYoutubeResult(result)}
+                      aria-label={i18n.t('search.download_aria', { title: result.title })}
+                    >
+                      <Download size="14" /> {i18n.t('search.download')}
+                    </button>
+                  {/if}
                 </div>
               </div>
             </div>
           {/each}
         </div>
+        {#if youtubeResults.length > 0 && hasMoreYoutube && !isSearchingYoutube}
+          <div class="load-more-row">
+            <button
+              type="button"
+              class="btn-load-more"
+              disabled={isLoadingMore}
+              onclick={loadMoreYoutube}
+            >
+              {#if isLoadingMore}
+                <span class="spinner-sm" aria-hidden="true"></span>
+              {/if}
+              {i18n.t('search.load_more_youtube')}
+            </button>
+          </div>
+        {/if}
       </section>
     {/if}
 
     {#if filteredTracks.length === 0 && youtubeResults.length === 0 && !youtubeError && !isSearching && !isSearchingYoutube}
       <div class="empty-state">
-        <p>No results found.</p>
-        <p class="empty-hint">Try a different search term or switch to YouTube.</p>
+        <p>{i18n.t('search.no_results')}</p>
+        <p class="empty-hint">{i18n.t('search.no_results_hint')}</p>
       </div>
     {/if}
   {/if}
@@ -556,25 +720,40 @@
 
 {#if showPlaylistModal}
   <div
+    use:portalToBody
     class="modal-backdrop"
     onclick={() => (showPlaylistModal = false)}
     onkeydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') showPlaylistModal = false
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') showPlaylistModal = false
     }}
     role="button"
     tabindex="-1"
-    aria-label="Close modal"
+    aria-label={i18n.t('common.close')}
   >
     <div
       class="modal glass"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') showPlaylistModal = false
+        e.stopPropagation()
+      }}
       role="dialog"
       aria-modal="true"
+      aria-labelledby="search-playlist-modal-title"
       tabindex="-1"
     >
-      <h2>Add to Playlist</h2>
-      <p class="modal-subtitle">Select a playlist to add "{playlistModalStream?.title}" to.</p>
+      <div class="modal-head">
+        <h2 id="search-playlist-modal-title">{i18n.t('main.add_to_playlist')}</h2>
+        <button
+          type="button"
+          class="icon-btn small ghost"
+          onclick={() => (showPlaylistModal = false)}
+          aria-label={i18n.t('common.close')}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+      <p class="modal-subtitle">{i18n.t('main.add_playlist_desc', { title: playlistModalStream?.title })}</p>
       <div class="playlist-list">
         {#each availablePlaylists as pl}
           <button
@@ -586,12 +765,12 @@
           </button>
         {/each}
         {#if availablePlaylists.length === 0}
-          <p class="empty-hint">No playlists available. Create one first from the sidebar.</p>
+          <p class="empty-hint">{i18n.t('main.no_playlists')}</p>
         {/if}
       </div>
       <div class="modal-actions">
-        <button type="button" class="btn-cancel" onclick={() => (showPlaylistModal = false)}
-          >Cancel</button
+        <button type="button" class="btn-secondary" onclick={() => (showPlaylistModal = false)}
+          >{i18n.t('common.cancel')}</button
         >
       </div>
     </div>
@@ -601,56 +780,61 @@
 <style>
   .modal-backdrop {
     position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    z-index: 1000;
+    inset: 0;
+    background: rgba(5, 6, 9, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    z-index: 9500;
     display: flex;
     align-items: center;
+    align-items: safe center;
     justify-content: center;
+    padding: 20px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .modal {
-    width: 400px;
+    width: 420px;
+    max-inline-size: 100%;
+    max-height: min(88vh, 100%);
+    max-block-size: min(88dvh, 100%);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 24px;
     border-radius: 16px;
+    background: var(--surface-modal);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
+  }
+
+  .modal-head {
+    margin-bottom: 0;
   }
 
   .modal h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: 18px;
+    font-weight: 700;
     color: var(--text-h);
   }
 
   .modal-subtitle {
     margin: 0;
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .modal-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 12px;
-    margin-top: 12px;
-  }
-
-  .btn-cancel {
-    background: transparent;
-    border: none;
-    color: var(--text-secondary);
-    padding: 8px 16px;
-    cursor: pointer;
-    border-radius: 8px;
-  }
-
-  .btn-cancel:hover {
-    background: var(--glass-hover);
+    gap: 10px;
+    margin-top: 8px;
   }
 
   .playlist-list {
@@ -659,7 +843,7 @@
     gap: 8px;
     max-height: 250px;
     overflow-y: auto;
-    margin: 12px 0;
+    margin: 8px 0;
     padding-right: 4px;
   }
 
@@ -667,14 +851,18 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    background: var(--glass-hover);
+    background: rgba(255, 255, 255, 0.04);
     border: 1px solid var(--glass-border);
     color: var(--text-h);
-    padding: 12px 16px;
-    border-radius: 8px;
+    padding: 11px 14px;
+    border-radius: 10px;
     font-size: 14px;
+    font-weight: 500;
     cursor: pointer;
     text-align: left;
+    transition:
+      background 0.18s ease,
+      border-color 0.18s ease;
   }
 
   .playlist-item:hover {
@@ -688,14 +876,15 @@
     flex: 1 1 auto;
     min-width: 0;
     height: 100%;
-    padding: 24px 32px;
+    padding: 28px 32px;
     overflow: hidden;
     box-sizing: border-box;
   }
 
   .header {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
+    align-items: safe center;
     justify-content: space-between;
     gap: 16px;
     flex-wrap: wrap;
@@ -705,14 +894,16 @@
   .header-titles {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
   }
 
   .header h1 {
     margin: 0;
-    font-size: 34px;
-    letter-spacing: -0.04em;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
     color: var(--text-h);
   }
 
@@ -727,18 +918,19 @@
     display: flex;
     align-items: center;
     width: 100%;
-    max-width: 440px;
+    max-width: 400px;
   }
 
   .search input {
     width: 100%;
-    padding: 12px 44px 12px 42px;
-    border: 1px solid var(--glass-border);
+    height: 40px;
+    padding: 0 38px 0 40px;
+    border: 1px solid var(--glass-border-strong);
     border-radius: 999px;
-    background: var(--glass-surface);
+    background: var(--surface-input);
     color: var(--text-h);
     font: inherit;
-    font-size: 15px;
+    font-size: 14px;
     outline: none;
     transition:
       border-color 0.2s ease,
@@ -747,9 +939,9 @@
   }
 
   .search input:focus {
-    border-color: var(--accent-border);
-    background: var(--glass-hover);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: var(--accent);
+    background: rgba(255, 255, 255, 0.07);
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
   }
 
   .search input[type='search']::-webkit-search-cancel-button {
@@ -825,7 +1017,7 @@
 
   .track-row {
     display: grid;
-    grid-template-columns: 48px minmax(100px, var(--title-width)) minmax(100px, var(--album-width)) 80px;
+    grid-template-columns: 48px minmax(100px, var(--title-width)) minmax(100px, var(--album-width)) 104px;
     align-items: center;
     gap: 16px;
     width: 100%;
@@ -844,7 +1036,6 @@
       background 0.2s ease,
       border-color 0.2s ease,
       transform 0.15s ease;
-    will-change: transform;
   }
 
   .track-row:hover:not(.track-head) {
@@ -903,6 +1094,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .col-duration {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .track-artist {
@@ -1003,23 +1199,25 @@
   }
 
   .browse-section h2 {
-    font-size: 24px;
+    font-size: 20px;
     font-weight: 700;
-    margin: 0 0 10px 0;
+    letter-spacing: -0.02em;
+    margin: 0 0 8px 0;
     color: var(--text-h);
   }
 
   .category-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    gap: 24px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 154px), 1fr));
+    gap: 18px;
     padding-bottom: 40px;
   }
 
   .category-card {
-    height: 180px;
-    border-radius: 12px;
-    padding: 16px;
+    height: 156px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 18px;
     position: relative;
     overflow: hidden;
     cursor: pointer;
@@ -1087,7 +1285,8 @@
   }
 
   .source-tab.active {
-    color: var(--text-h);
+    color: #06130b;
+    font-weight: 700;
   }
 
   .source-tab-indicator {
@@ -1098,14 +1297,8 @@
     left: 0;
     width: 0;
     border-radius: 999px;
-    background: linear-gradient(
-      135deg,
-      rgba(var(--accent-rgb), 0.95),
-      rgba(var(--accent-rgb), 0.7)
-    );
-    box-shadow:
-      0 6px 18px var(--accent-glow),
-      0 0 0 1px rgba(var(--accent-rgb), 0.45) inset;
+    background: var(--accent);
+    box-shadow: 0 4px 14px var(--accent-glow);
     transition:
       transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
       width 0.32s cubic-bezier(0.22, 1, 0.36, 1),
@@ -1136,10 +1329,55 @@
 
   .youtube-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
     gap: 16px;
     overflow-y: auto;
     padding-bottom: 24px;
+  }
+
+  .load-more-row {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0 16px;
+  }
+
+  .btn-load-more {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 22px;
+    border-radius: 20px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-raised);
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .btn-load-more:hover:not(:disabled) {
+    background: var(--glass-hover);
+    color: var(--text-h);
+  }
+
+  .btn-load-more:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .spinner-sm {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--text-muted);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
   }
 
   .youtube-card {
@@ -1159,6 +1397,15 @@
     object-fit: cover;
     border-radius: 10px;
     background: var(--glass-surface);
+  }
+
+  .youtube-thumb-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    background: linear-gradient(135deg, rgba(30, 215, 96, 0.12) 0%, rgba(255, 255, 255, 0.04) 100%);
+    border: 1px solid var(--glass-border);
   }
 
   .youtube-info {
@@ -1196,10 +1443,10 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 10px;
-    border: 1px solid var(--glass-border);
-    border-radius: 8px;
-    background: var(--glass-surface);
+    padding: 6px 12px;
+    border: 1px solid var(--glass-border-strong);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
     color: var(--text-h);
     font: inherit;
     font-size: 12px;
@@ -1218,11 +1465,136 @@
   .yt-action.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: #06130b;
+    font-weight: 700;
   }
 
   .yt-action.primary:hover {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
+    background: var(--accent-bright);
+    border-color: var(--accent-bright);
+  }
+
+  @container app-main (inline-size < 640px) {
+    .main-view {
+      padding: 18px 16px;
+    }
+
+    .header {
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .search {
+      max-width: 100%;
+    }
+
+    .source-tabs {
+      max-inline-size: 100%;
+      overflow-x: auto;
+    }
+
+    .source-tab {
+      padding: 7px 11px;
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+
+    .track-head {
+      padding: 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 28px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 0 12px;
+    }
+
+    .col-album,
+    .resizer {
+      display: none;
+    }
+
+    .category-grid {
+      gap: 12px;
+    }
+
+    .category-card {
+      height: 124px;
+      padding: 14px;
+    }
+
+    .category-card h3 {
+      font-size: 17px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .main-view {
+      padding: 18px 16px;
+    }
+
+    .header {
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .search {
+      max-width: 100%;
+    }
+
+    .source-tabs {
+      max-inline-size: 100%;
+      overflow-x: auto;
+    }
+
+    .source-tab {
+      padding: 7px 11px;
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+
+    .track-head {
+      padding: 12px;
+    }
+
+    .track-row {
+      grid-template-columns: 28px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 0 12px;
+    }
+
+    .col-album,
+    .resizer {
+      display: none;
+    }
+
+    .category-grid {
+      gap: 12px;
+    }
+
+    .category-card {
+      height: 124px;
+      padding: 14px;
+    }
+
+    .category-card h3 {
+      font-size: 17px;
+    }
+
+    .modal-backdrop {
+      padding: 12px;
+    }
+
+    .modal {
+      padding: 18px;
+    }
   }
 </style>

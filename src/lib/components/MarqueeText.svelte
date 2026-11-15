@@ -76,16 +76,26 @@
     display: flex;
     gap: 3rem; /* ~48px spacing between original and duplicate */
     white-space: nowrap;
-    will-change: transform;
   }
 
   .is-overflowing:not(.hover-only) {
+    will-change: transform;
     animation: marquee-scroll 12s linear infinite;
   }
 
   :global(.track-row:hover) .hover-only.is-overflowing,
   .marquee-container:hover .hover-only.is-overflowing {
+    will-change: transform;
     animation: marquee-scroll 12s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .is-overflowing:not(.hover-only),
+    :global(.track-row:hover) .hover-only.is-overflowing,
+    .marquee-container:hover .hover-only.is-overflowing {
+      will-change: auto;
+      animation: none;
+    }
   }
 
   .text {

@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, beforeEach } from 'vitest'
 import { i18n } from '../lib/i18n/index.svelte'
+import { getDesktopOnlyMessage } from '../lib/hostCapabilities'
 
 describe('i18n', () => {
   beforeEach(() => {
@@ -104,5 +105,48 @@ describe('i18n', () => {
       const vi = i18n.t(`sidebar.${key}`)
       expect(vi).not.toBe(`sidebar.${key}`)
     }
+  })
+
+  // ── Recursive Key Parity (100% across all locales) ──────────────────
+
+  it('guarantees 100% recursive key parity between en, vi, and zh', async () => {
+    const en = (await import('../lib/i18n/locales/en.json')).default
+    const vi = (await import('../lib/i18n/locales/vi.json')).default
+    const zh = (await import('../lib/i18n/locales/zh.json')).default
+
+    function extractKeys(obj: Record<string, unknown>, prefix = ''): string[] {
+      let keys: string[] = []
+      for (const [k, v] of Object.entries(obj)) {
+        const full = prefix ? `${prefix}.${k}` : k
+        if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+          keys = keys.concat(extractKeys(v as Record<string, unknown>, full))
+        } else {
+          keys.push(full)
+        }
+      }
+      return keys.sort()
+    }
+
+    const enKeys = extractKeys(en)
+    const viKeys = extractKeys(vi)
+    const zhKeys = extractKeys(zh)
+
+    expect(viKeys).toEqual(enKeys)
+    expect(zhKeys).toEqual(enKeys)
+    expect(zhKeys).toEqual(viKeys)
+  })
+
+  it('desktop-only helper reflects active locale and optional feature name', () => {
+    i18n.setLocale('en')
+    expect(getDesktopOnlyMessage()).toBe('This feature is only available in the desktop application.')
+    expect(getDesktopOnlyMessage('Equalizer')).toBe('Equalizer: This feature is only available in the desktop application.')
+
+    i18n.setLocale('vi')
+    expect(getDesktopOnlyMessage()).toBe('Tính năng này chỉ dùng được trên ứng dụng máy tính.')
+    expect(getDesktopOnlyMessage('Equalizer')).toBe('Equalizer: Tính năng này chỉ dùng được trên ứng dụng máy tính.')
+
+    i18n.setLocale('zh')
+    expect(getDesktopOnlyMessage()).toBe('此功能仅在桌面应用程序中可用。')
+    expect(getDesktopOnlyMessage('Equalizer')).toBe('Equalizer: 此功能仅在桌面应用程序中可用。')
   })
 })

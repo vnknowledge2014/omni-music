@@ -20,23 +20,65 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    /// Parse a model string like `"ollama/llama3"` or `"openai/gpt-4o"` into
-    /// a `(LlmProvider, model_name)` tuple. Pure function — no side effects.
+    /// Parse a model string like `"ollama/llama3"`, `"openai/gpt-4o"`, or bare `"qwen2.5:7b"`
+    /// into a `(LlmProvider, model_name)` tuple. Pure function — no side effects.
     pub fn from_model_string(model: &str, api_key: &str, api_base_url: &str) -> (Self, String) {
-        let parts: Vec<&str> = model.splitn(2, '/').collect();
-        let provider_name = parts.first().copied().unwrap_or("ollama");
-        let model_name = parts.get(1).copied().unwrap_or("llama3").to_string();
+        let trimmed_model = model.trim();
+        let (provider_name, model_name) = if trimmed_model.is_empty() {
+            ("ollama", "llama3".to_string())
+        } else if let Some((prefix, rest)) = trimmed_model.split_once('/') {
+            let p_low = prefix.trim().to_ascii_lowercase();
+            match p_low.as_str() {
+                "ollama" | "openai" | "anthropic" | "litellm" | "openrouter" | "groq"
+                | "deepseek" | "vllm" => {
+                    let clean_rest = rest.trim();
+                    let m = if clean_rest.is_empty() {
+                        "llama3".to_string()
+                    } else {
+                        clean_rest.to_string()
+                    };
+                    let mapped = if p_low == "ollama" || p_low == "anthropic" {
+                        p_low
+                    } else {
+                        "openai".to_string()
+                    };
+                    (
+                        match mapped.as_str() {
+                            "openai" => "openai",
+                            "anthropic" => "anthropic",
+                            _ => "ollama",
+                        },
+                        m,
+                    )
+                }
+                // Bare org/model identifier (e.g. `meta-llama/Llama-3.3-70B`) — preserve full ID.
+                _ => ("ollama", trimmed_model.to_string()),
+            }
+        } else {
+            ("ollama", trimmed_model.to_string())
+        };
+
+        let trimmed_base = api_base_url.trim().trim_end_matches('/');
+        let ollama_cloud = is_ollama_cloud_url(trimmed_base);
 
         let provider = match provider_name {
-            "openai" => LlmProvider::OpenAi {
-                base_url: api_base_url.trim_end_matches('/').to_string(),
-                api_key: api_key.to_string(),
-            },
             "anthropic" => LlmProvider::Anthropic {
                 api_key: api_key.to_string(),
             },
+            "openai" => LlmProvider::OpenAi {
+                base_url: trimmed_base.to_string(),
+                api_key: api_key.to_string(),
+            },
+            _ if ollama_cloud => LlmProvider::OpenAi {
+                base_url: trimmed_base.to_string(),
+                api_key: api_key.to_string(),
+            },
             _ => LlmProvider::Ollama {
-                base_url: api_base_url.trim_end_matches('/').to_string(),
+                base_url: if trimmed_base.is_empty() {
+                    "http://127.0.0.1:11434".to_string()
+                } else {
+                    trimmed_base.to_string()
+                },
                 api_key: api_key.to_string(),
             },
         };
@@ -74,6 +116,67 @@ impl LlmProvider {
     }
 }
 
+fn extract_url_host(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host_port.strip_prefix('[') {
+        Some(after) => after.split(']').next().unwrap_or(after),
+        None => host_port.split(':').next().unwrap_or(host_port),
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Whether `base_url` targets Ollama Cloud (`ollama.com`, `api.ollama.ai`, `ollama.cloud`),
+/// which speaks the OpenAI-compatible `/v1/chat/completions` API with Bearer auth.
+pub fn is_ollama_cloud_url(base_url: &str) -> bool {
+    let Some(host) = extract_url_host(base_url) else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "ollama.com" | "www.ollama.com" | "api.ollama.ai" | "ollama.cloud"
+    ) || host.ends_with(".ollama.com")
+        || host.ends_with(".ollama.ai")
+        || host.ends_with(".ollama.cloud")
+}
+
+/// Normalize a base URL into a valid OpenAI-compatible `/v1/chat/completions` endpoint,
+/// preventing `/v1/v1/chat/completions` or `/api/v1/chat/completions` duplication.
+pub fn normalize_openai_chat_completions_url(base_url: &str) -> String {
+    let mut base = base_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty()
+        || base == "http://localhost:11434"
+        || base == "http://127.0.0.1:11434"
+    {
+        return "https://api.openai.com/v1/chat/completions".to_string();
+    }
+    if base.ends_with("/chat/completions") {
+        return base;
+    }
+    if is_ollama_cloud_url(&base) {
+        if let Some(stripped) = base.strip_suffix("/api") {
+            base = stripped.trim_end_matches('/').to_string();
+        }
+    }
+    if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    }
+}
+
 /// Whether a base URL points at this machine, where no key is expected.
 ///
 /// Matches on the host alone: a path or query containing the word "localhost"
@@ -84,24 +187,12 @@ fn is_local_endpoint(base_url: &str) -> bool {
         // Empty means "the built-in local Ollama default".
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = match lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    {
-        Some(r) => r,
+    let Some(host) = extract_url_host(trimmed) else {
         // Not an absolute URL — treat as local rather than block a local setup.
-        None => return true,
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    // `[::1]:11434` keeps its brackets; a bare `::1` has no port to strip.
-    let host = match host_port.strip_prefix('[') {
-        Some(after) => after.split(']').next().unwrap_or(after),
-        None => host_port.split(':').next().unwrap_or(host_port),
+        return true;
     };
 
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
 }
 
 /// HTTP client for LLM API calls.
@@ -139,19 +230,25 @@ impl LlmClient {
         }
         let request_builder = match &self.provider {
             LlmProvider::OpenAi { base_url, api_key } => {
-                let endpoint = if base_url.is_empty() || base_url == "http://localhost:11434" {
-                    "https://api.openai.com/v1/chat/completions".to_string()
-                } else if base_url.ends_with("/v1") {
-                    format!("{}/chat/completions", base_url)
+                let endpoint = normalize_openai_chat_completions_url(base_url);
+                let body = if is_ollama_cloud_url(base_url) {
+                    serde_json::json!({
+                        "model": self.model_name,
+                        "messages": [{ "role": "user", "content": prompt }],
+                        "stream": false
+                    })
                 } else {
-                    format!("{}/v1/chat/completions", base_url)
+                    serde_json::json!({
+                        "model": self.model_name,
+                        "response_format": { "type": "json_object" },
+                        "messages": [{ "role": "user", "content": prompt }]
+                    })
                 };
-                let body = serde_json::json!({
-                    "model": self.model_name,
-                    "response_format": { "type": "json_object" },
-                    "messages": [{ "role": "user", "content": prompt }]
-                });
-                self.client.post(&endpoint).bearer_auth(api_key).json(&body)
+                let mut req = self.client.post(&endpoint).json(&body);
+                if !api_key.trim().is_empty() {
+                    req = req.bearer_auth(api_key.trim());
+                }
+                req
             }
             LlmProvider::Anthropic { api_key } => {
                 let body = serde_json::json!({
@@ -226,19 +323,25 @@ impl LlmClient {
 
         let request_builder = match &self.provider {
             LlmProvider::OpenAi { base_url, api_key } => {
-                let endpoint = if base_url.is_empty() || base_url == "http://localhost:11434" {
-                    "https://api.openai.com/v1/chat/completions".to_string()
-                } else if base_url.ends_with("/v1") {
-                    format!("{}/chat/completions", base_url)
+                let endpoint = normalize_openai_chat_completions_url(base_url);
+                let body = if is_ollama_cloud_url(base_url) {
+                    serde_json::json!({
+                        "model": self.model_name,
+                        "messages": [{ "role": "user", "content": prompt }],
+                        "stream": false
+                    })
                 } else {
-                    format!("{}/v1/chat/completions", base_url)
+                    serde_json::json!({
+                        "model": self.model_name,
+                        "response_format": { "type": "json_object" },
+                        "messages": [{ "role": "user", "content": prompt }]
+                    })
                 };
-                let body = serde_json::json!({
-                    "model": self.model_name,
-                    "response_format": { "type": "json_object" },
-                    "messages": [{ "role": "user", "content": prompt }]
-                });
-                client.post(&endpoint).bearer_auth(api_key).json(&body)
+                let mut req = client.post(&endpoint).json(&body);
+                if !api_key.trim().is_empty() {
+                    req = req.bearer_auth(api_key.trim());
+                }
+                req
             }
             LlmProvider::Anthropic { api_key } => {
                 let body = serde_json::json!({
@@ -508,5 +611,32 @@ mod tests {
             api_key: String::new(),
         };
         assert!(provider.auth_error().is_some());
+    }
+
+    #[test]
+    fn test_bare_model_and_ollama_cloud_routing() {
+        let (prov1, m1) = LlmProvider::from_model_string("qwen2.5:7b", "", "");
+        assert_eq!(m1, "qwen2.5:7b");
+        assert!(matches!(
+            prov1,
+            LlmProvider::Ollama { ref base_url, .. } if base_url == "http://127.0.0.1:11434"
+        ));
+
+        let (prov2, m2) = LlmProvider::from_model_string(
+            "ollama/kimi-k2.5:cloud",
+            "sk-ollama",
+            "https://ollama.com/api",
+        );
+        assert_eq!(m2, "kimi-k2.5:cloud");
+        assert!(matches!(prov2, LlmProvider::OpenAi { .. }));
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://ollama.com/api"),
+            "https://ollama.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://ollama.com/v1"),
+            "https://ollama.com/v1/chat/completions"
+        );
+        assert!(!is_ollama_cloud_url("https://evil.example.com/ollama.com"));
     }
 }

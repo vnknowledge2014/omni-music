@@ -21,6 +21,7 @@ pub struct CookieJar {
     /// (name, domain, path); the outer map scopes by domain and the inner key
     /// carries name+path so same-name cookies on different paths coexist
     /// instead of clobbering each other.
+    #[allow(clippy::type_complexity)]
     cookies: RwLock<HashMap<String, HashMap<(String, String), CookieEntry>>>,
 }
 
@@ -325,11 +326,8 @@ impl CookieJar {
                         }
                         _ => {}
                     }
-                } else {
-                    match attr.to_lowercase().as_str() {
-                        "secure" => secure = true,
-                        _ => {}
-                    }
+                } else if attr.eq_ignore_ascii_case("secure") {
+                    secure = true;
                 }
             }
         }
@@ -505,6 +503,7 @@ pub struct CookieInfo {
     pub expires: Option<i64>,
 }
 
+#[allow(clippy::manual_is_multiple_of)]
 fn parse_http_date(s: &str) -> Result<u64, ()> {
     let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
@@ -514,9 +513,18 @@ fn parse_http_date(s: &str) -> Result<u64, ()> {
     if parts.len() < 5 { return Err(()); }
 
     let day: u64 = parts[1].parse().map_err(|_| ())?;
+    if day == 0 { return Err(()); }
+
     let month = months.iter().position(|m| parts[2].to_lowercase().starts_with(m))
         .ok_or(())? as u64 + 1;
     let year: u64 = parts[3].parse().map_err(|_| ())?;
+
+    // Pre-1970 dates represent timestamps before Unix epoch.
+    // In HTTP cookie expiration, any date prior to 1970 is immediately expired.
+    // Return 0 (Unix Epoch) without running arithmetic loops or underflowing.
+    if year.checked_sub(1970).is_none() {
+        return Ok(0);
+    }
 
     let time_parts: Vec<&str> = parts[4].split(':').collect();
     let hour: u64 = time_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -943,7 +951,6 @@ mod tests {
     #[test]
     fn test_cookie_from_file_load_then_send_in_request() {
         // Simulate what happens: load cookies from file → navigate → cookie should be in request
-        use std::io::Write;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cookies.json");
         

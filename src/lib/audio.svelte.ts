@@ -1,5 +1,8 @@
 import { call, subscribe, fileUrl, isTauri } from './backend'
+import * as backendMod from './backend'
+import { safeLocalGet, safeLocalSet } from './storage'
 import { WebAudioPlayer, isAbortError } from './webAudio'
+import * as webAudioMod from './webAudio'
 import { askHuman } from './dialogs.svelte.ts'
 import {
   deviceId,
@@ -13,8 +16,64 @@ import {
   TAKEOVER_GRACE_MS,
   toWireTrack,
   fromWireTrack,
+  isRoomSyncActive,
+  notifyPersonalPlaybackStarted,
+  isGuestMode,
+  setGuestMode,
 } from './deviceSync'
+import * as deviceSyncMod from './deviceSync'
+
+type RoomMediaKeyAction = 'play' | 'pause' | 'toggle' | 'next' | 'previous'
+
+function optionalExport<T>(mod: unknown, key: string): T | undefined {
+  try {
+    return (mod as Record<string, unknown>)?.[key] as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isInRoomMembership(): boolean {
+  const fn = optionalExport<() => boolean>(deviceSyncMod, 'isRoomMembershipActive')
+  if (typeof fn === 'function') return fn()
+  const getCoord = optionalExport<() => { isRoomMember?: () => boolean } | null>(
+    deviceSyncMod,
+    'getRoomPlaybackCoordinator',
+  )
+  try {
+    return Boolean(getCoord?.()?.isRoomMember?.())
+  } catch {
+    return false
+  }
+}
+
+function hasPendingRoomInvite(): boolean {
+  const fn = optionalExport<() => string | null>(backendMod, 'peekPendingRoomId')
+  if (typeof fn !== 'function') return false
+  try {
+    return Boolean(fn())
+  } catch {
+    return false
+  }
+}
+
+function dispatchRoomMedia(action: RoomMediaKeyAction): boolean {
+  const fn = optionalExport<(a: RoomMediaKeyAction) => boolean>(
+    deviceSyncMod,
+    'dispatchRoomMediaAction',
+  )
+  if (typeof fn === 'function') return fn(action)
+  const getCoord = optionalExport<
+    () => { onMediaAction?: (a: RoomMediaKeyAction) => boolean } | null
+  >(deviceSyncMod, 'getRoomPlaybackCoordinator')
+  try {
+    return Boolean(getCoord?.()?.onMediaAction?.(action))
+  } catch {
+    return false
+  }
+}
 import { getDownloadQuality, getAutoFixMetadata } from './settingsState.svelte.ts'
+import { authState } from './authState.svelte'
 import {
   dedupeByRecording,
   recordingKey,
@@ -33,60 +92,69 @@ const QUEUE_SYNC_LIMIT = 50
 import { i18n } from './i18n/index.svelte.ts'
 import { toasts } from './toastState.svelte.ts'
 
+import {
+  formatDuration,
+  parseDurationSeconds,
+  normalizeTrack,
+  plausibleDuration,
+  stripHostCoverPrefix,
+  type Track,
+} from './trackNormalize'
+
+export {
+  formatDuration,
+  parseDurationSeconds,
+  normalizeTrack,
+  plausibleDuration,
+  type Track,
+}
+
 /**
- * Track payload shared between the Tauri backend and the Svelte frontend.
- * `duration` is formatted as "m:ss" for display; the backend sends seconds,
- * and App.svelte maps it before passing tracks around.
+ * Pure, testable decision for whether an agent action addressed to `target`
+ * belongs to this device. Exported so the routing rule is covered by unit
+ * tests and cannot drift when `selfDeviceId` changes between Tauri (`desktop`)
+ * and browser (`deviceId()`) hosts.
  */
-export interface Track {
-  id: string
-  title: string
-  artist: string
-  album: string
-  duration: string
-  cover?: string
-  file_path?: string
-  source_type?: 'file' | 'stream'
-  video_id?: string
-  is_favorite?: boolean
-  play_count?: number
-  genre?: string
-  rawCoverUrl?: string
+export function isAgentActionForSelf(
+  selfDeviceId: string,
+  target?: string | null,
+  isMirroring = false,
+): boolean {
+  if (target) return target === selfDeviceId
+  return !isMirroring
 }
 
 export function resolveCoverUrl(coverUrl?: string | null): string | undefined {
-  if (!coverUrl) return undefined;
-  if (coverUrl.startsWith('http://') || coverUrl.startsWith('https://') || coverUrl.startsWith('data:')) {
-    return coverUrl;
-  }
-  let path = coverUrl;
-  if (path.startsWith('asset://localhost')) {
-    path = path.substring('asset://localhost'.length);
+  const normalized = stripHostCoverPrefix(coverUrl);
+  if (!normalized) return undefined;
+  if (
+    normalized.startsWith('http://') ||
+    normalized.startsWith('https://') ||
+    normalized.startsWith('data:') ||
+    normalized.startsWith('blob:')
+  ) {
+    return normalized;
   }
   try {
-    return fileUrl(path);
+    return fileUrl(normalized);
   } catch (e) {
-    return coverUrl;
+    return normalized;
   }
 }
 
 export function mapRustTrack(t: any): Track {
-  const rawCover = t.cover || t.cover_url || t.coverUrl;
-  return {
-    id: t.id,
-    title: t.title,
-    artist: t.artist,
-    album: t.album,
-    duration: t.duration !== undefined && typeof t.duration === 'number' ? formatDuration(t.duration) : (t.duration || '0:00'),
+  const rawCover = stripHostCoverPrefix(t.cover || t.cover_url || t.coverUrl);
+  return normalizeTrack({
+    ...t,
     cover: resolveCoverUrl(rawCover),
+    rawCoverUrl: rawCover,
     file_path: t.file_path || t.filePath,
     source_type: t.source_type || t.sourceType || 'file',
     video_id: t.video_id || t.videoId,
     is_favorite: t.is_favorite || t.isFavorite || false,
     play_count: t.play_count || t.playCount || 0,
     genre: t.genre,
-    rawCoverUrl: rawCover
-  };
+  }) as Track;
 }
 
 
@@ -104,7 +172,7 @@ export function mapRustTrack(t: any): Track {
 function reportAudioError(action: string) {
   return (e: unknown) => {
     console.warn(`Audio command failed (${action}):`, e)
-    toasts.error(`Không thực hiện được: ${action}`)
+    toasts.error(i18n.t('player.action_failed', { action }))
   }
 }
 
@@ -124,19 +192,32 @@ function silentAudioError(what: string) {
  * Both expose the same command names, so the state machine above does not
  * need to know which host it is running in.
  */
+function isAutoplayBlockedSafe(err: unknown): boolean {
+  const fn = optionalExport<(e: unknown) => boolean>(webAudioMod, 'isAutoplayBlockedError')
+  if (typeof fn === 'function') return fn(err)
+  if (!err) return false
+  if (typeof err === 'object' && (err as { name?: string }).name === 'NotAllowedError') return true
+  const msg = String((err as { message?: string })?.message || err).toLowerCase()
+  return msg.includes('notallowederror') || msg.includes('user gesture')
+}
+
 function createAudioBridge(cb: {
   onPosition: (s: number, playing: boolean) => void
   onDuration: (s: number) => void
   onEnded: () => void
   onError: (m: string) => void
+  onAutoplayBlocked?: (m: string) => void
 }) {
   const web = isTauri() ? null : new WebAudioPlayer(cb)
 
   return {
     /** True when playback happens in this browser rather than on the desktop. */
     isLocalWeb: web !== null,
+    unlockSync() {
+      ;(web as { unlockSync?: () => void } | null)?.unlockSync?.()
+    },
     /** `startAt` starts the track there instead of at 0:00. */
-    async play(filePath: string, crossfadeDuration: number, startAt = 0) {
+    async play(filePath: string, crossfadeDuration: number, startAt = 0, playGen?: number) {
       if (web) {
         await web.play(filePath, startAt)
         return null
@@ -145,14 +226,22 @@ function createAudioBridge(cb: {
         filePath,
         crossfadeDuration,
         startOffset: startAt,
+        ...(playGen !== undefined ? { playGen } : {}),
       })
     },
     pause() {
       if (web) return web.pause()
       return call('audio_pause')
     },
+    stop() {
+      if (web) return web.stop()
+      return call('audio_stop')
+    },
     resume() {
-      if (web) return web.resume()
+      if (web) {
+        if (!web.hasLoadedSource()) return Promise.reject(new Error('No audio source loaded'))
+        return web.resume()
+      }
       return call('audio_resume')
     },
     seek(seconds: number) {
@@ -178,13 +267,15 @@ function createAudioState() {
   let pendingAudioPlay: Promise<void> | null = null
   /** Monotonic token bumped on every new play/pause/transfer so stale play() promises cannot overwrite state. */
   let playGeneration = 0
+  /** Minimum native engine playGen still accepted for `audio-position` updates. */
+  let minAcceptedPlayGen = 0
   /** Volume level from 0–100. */
   let volume = $state(80)
   /** Saved volume to restore after unmuting. */
-  let previousVolume = $state<number>(1.0)
+  let previousVolume = $state<number>(80)
   let upgradeToastMessage = $state<string | null>(null)
   /** Crossfade duration in seconds. */
-  let crossfadeDuration = $state(parseInt(localStorage.getItem('crossfadeDuration') || '0', 10))
+  let crossfadeDuration = $state(parseInt(safeLocalGet('crossfadeDuration') || '0', 10))
   /** Flag to prevent multiple auto-advances per track. */
   let hasAutoAdvanced = $state(false)
   /** Whether the current playback has already been counted in play history. */
@@ -195,6 +286,8 @@ function createAudioState() {
   let duration = $state(0)
   /** Original sequence of tracks. */
   let baseQueue: Track[] = $state([])
+  /** In-memory reference to loaded library tracks so roomSync avoids redundant get_tracks RPCs. */
+  let libraryTracks: Track[] = $state([])
   /** Tracks that have been played recently (for Previous navigation). */
   let playbackHistory: Track[] = $state([])
   /** Tracks that are coming up next. */
@@ -234,8 +327,13 @@ function createAudioState() {
   let isEngineLoaded = $state(false)
   /** Last playback error message, or null when healthy. */
   let error: string | null = $state(null)
+  /** True when Web Audio / browser autoplay blocked Personal playback until next user gesture. */
+  let autoplayBlocked = $state(false)
+  let removePersonalUnlockListeners: (() => void) | null = null
   /** One-shot resume position (seconds) set only during session restore. */
   let pendingResumePos: number | null = $state(null)
+  /** Remembers whether Personal playback was actively playing right before switching to Room. */
+  let wasPlayingBeforeRoom = $state(false)
 
   // EQ state (kept in frontend for UI reactivity; actual processing is in Rust)
   const eqFrequencies = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -256,6 +354,8 @@ function createAudioState() {
   // ── Cross-device playback (Spotify-Connect style) ───────────────────
   /** Snapshot of whichever device is currently making sound. */
   let remoteSnapshot: PlaybackSnapshot | null = $state(null)
+  /** Monotonic counter invalidating in-flight fetchSnapshot() calls superseded by newer SSE/state transitions. */
+  let remoteSnapshotEpoch = 0
   /** True when ANOTHER device is playing, so this one only mirrors. */
   let isMirroring = $state(false)
   /** When this device last claimed playback, for the in-flight-snapshot grace window. */
@@ -294,9 +394,60 @@ function createAudioState() {
     }
     return `${unplayed.length}:${(h >>> 0).toString(16)}`
   }
-  const selfDeviceId = deviceId()
+  const selfDeviceId = isTauri() ? 'desktop' : deviceId()
   const selfDeviceName = deviceName()
   let lastPublishAt = 0
+
+  function disarmPersonalGestureUnlock() {
+    if (removePersonalUnlockListeners) {
+      try {
+        removePersonalUnlockListeners()
+      } catch {}
+      removePersonalUnlockListeners = null
+    }
+  }
+
+  function armPersonalGestureUnlock() {
+    if (isTauri() || typeof window === 'undefined' || removePersonalUnlockListeners) return
+    const onGesture = (event: Event) => {
+      const target = event.target as { closest?: (sel: string) => unknown } | null
+      if (target && typeof target.closest === 'function' && target.closest('[data-no-room-unlock]')) {
+        return
+      }
+      if (!autoplayBlocked) {
+        disarmPersonalGestureUnlock()
+        return
+      }
+      void unlockPersonalAudio()
+    }
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'touchstart']
+    for (const ev of events) {
+      window.addEventListener(ev, onGesture, { capture: true })
+    }
+    removePersonalUnlockListeners = () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, onGesture, { capture: true })
+      }
+    }
+  }
+
+  async function unlockPersonalAudio(): Promise<boolean> {
+    disarmPersonalGestureUnlock()
+    audio.unlockSync()
+    autoplayBlocked = false
+    error = null
+    if (isRoomSyncActive() || isMirroring || !currentTrack?.file_path) {
+      return false
+    }
+    if (currentTime > 0 && pendingResumePos == null) {
+      pendingResumePos = currentTime
+    }
+    isPlaying = true
+    startedByAutoAdvance = false
+    applyTrackAndPlayState()
+    publishState(true)
+    return true
+  }
 
   /**
    * In browser mode the position/duration/ended signals come from the local
@@ -304,9 +455,17 @@ function createAudioState() {
    */
   const audio = createAudioBridge({
     onPosition: (pos, playing) => {
+      if (isRoomSyncActive()) return
+      if (pendingAudioPlay && !playing) return
       currentTime = pos
       if (currentTrack) isPlaying = playing
-      if (playing && error) error = null
+      if (playing) {
+        if (error) error = null
+        if (autoplayBlocked) {
+          autoplayBlocked = false
+          disarmPersonalGestureUnlock()
+        }
+      }
       // Only the WebAudioPlayer reaches this callback, and publishState is
       // throttled to 1/s. Without it a browser that owns playback never
       // refreshes its snapshot, which goes stale after 30s and drops every
@@ -314,6 +473,7 @@ function createAudioState() {
       publishState()
     },
     onDuration: (d) => {
+      if (isRoomSyncActive()) return
       const plausible = plausibleDuration(d)
       if (plausible > 0) {
         duration = plausible
@@ -325,8 +485,8 @@ function createAudioState() {
       publishState(true)
     },
     onEnded: () => {
-      // A mirroring device renders someone else's session; it must not advance.
-      if (isMirroring) return
+      // A mirroring device or active Room source must not advance Personal's queue.
+      if (isRoomSyncActive() || isMirroring) return
       if (!currentTrack) return
       markCurrentPlayed()
       playNext(true)
@@ -336,6 +496,14 @@ function createAudioState() {
       isBuffering = false
       isPlaying = false
     },
+    onAutoplayBlocked: () => {
+      if (isRoomSyncActive() || isMirroring) return
+      isBuffering = false
+      isPlaying = false
+      autoplayBlocked = true
+      error = null
+      armPersonalGestureUnlock()
+    },
   })
 
   /**
@@ -343,7 +511,9 @@ function createAudioState() {
    * ~4x/second and every push is a broadcast to every connected client.
    */
   function publishState(force = false) {
-    if (isMirroring) return
+    if (isGuestMode() || !authState.canPlayback) return
+    if (isMirroring || isRoomSyncActive()) return
+    if (isInRoomMembership()) return
     const now = Date.now()
     if (!force && now - lastPublishAt < 1000) return
     lastPublishAt = now
@@ -387,9 +557,21 @@ function createAudioState() {
    * claimed to be playing, and a Play that restarted the track from 0:00.
    */
   function releaseMirror(last: PlaybackSnapshot | null) {
+    remoteSnapshotEpoch++
     isMirroring = false
     isPlaying = false
     isEngineLoaded = false
+    const isUnplayableStub =
+      Boolean(currentTrack) && !currentTrack?.file_path && !currentTrack?.video_id
+    if ((last && last.track === null) || isUnplayableStub) {
+      currentTrack = null
+      currentTime = 0
+      duration = 0
+      isReady = false
+      pendingResumePos = null
+      persistState()
+      return
+    }
     if (last) {
       currentTime = last.position_seconds
       const lastDuration = plausibleDuration(last.duration_seconds)
@@ -417,6 +599,11 @@ function createAudioState() {
   // A browser ignores this; under Node (the test runner imports this module and
   // builds the singleton) an un-unref'd interval keeps the process alive forever.
   ;(mirrorWatchdog as unknown as { unref?: () => void })?.unref?.()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', () => {
+      clearInterval(mirrorWatchdog)
+    }, { once: true })
+  }
 
   /**
    * Tell the OS this device is no longer the player.
@@ -436,8 +623,36 @@ function createAudioState() {
     }
   }
 
+  function isStaleOutOfOrderSnapshot(
+    incoming: PlaybackSnapshot,
+    current: PlaybackSnapshot | null,
+  ): boolean {
+    if (!current) return false
+    const inMs = typeof incoming.updated_at_ms === 'number' ? incoming.updated_at_ms : 0
+    const curMs = typeof current.updated_at_ms === 'number' ? current.updated_at_ms : 0
+    if (inMs > 0 && curMs > 0) {
+      return inMs < curMs
+    }
+    if (
+      typeof incoming.updated_at === 'number' &&
+      typeof current.updated_at === 'number' &&
+      incoming.updated_at > 0 &&
+      current.updated_at > 0
+    ) {
+      return incoming.updated_at < current.updated_at
+    }
+    return false
+  }
+
   /** Adopt another device's state for display without starting local audio. */
   function applyRemoteSnapshot(snap: PlaybackSnapshot) {
+    if (isGuestMode()) return
+    if (isRoomSyncActive()) return
+    if (isInRoomMembership()) return
+    if (hasPendingRoomInvite()) return
+    if (isStaleOutOfOrderSnapshot(snap, remoteSnapshot)) {
+      return
+    }
     // A snapshot the other device sent before it heard our `transfer` would
     // otherwise pull us straight back into mirroring. Only *that* device is
     // muted, though: the window used to drop every snapshot, so a third device
@@ -461,6 +676,7 @@ function createAudioState() {
       }
     }
     const previousOwner = isMirroring ? remoteSnapshot?.device_id : undefined
+    remoteSnapshotEpoch++
     remoteSnapshot = snap
     const mirroring = shouldMirror(snap, selfDeviceId)
     // Only transitions: a snapshot lands once a second and logging every one
@@ -487,25 +703,30 @@ function createAudioState() {
     // devices never produce sound at once.
     if (!isMirroring) {
       isMirroring = true
-      ++playGeneration
+      minAcceptedPlayGen = ++playGeneration
       // Our own engine no longer holds what this player is showing, so the next
       // Play must reload the track rather than resume() whatever is still
       // loaded — that used to start a different song than the one on screen.
       isEngineLoaded = false
-      Promise.resolve(audio.pause()).catch(() => {})
+      audio.stop()
       // Hand Now Playing back to the OS. A device that still claims it keeps
       // receiving the media keys and macOS's own arbitration pauses — which is
       // how a passive device ended up telling the active one to stop.
       releaseOsPlayback()
     }
     // The sending device's cover URL is meaningless here; rebuild it locally.
-    if (snap.track) currentTrack = fromWireTrack(snap.track as Track, resolveCoverUrl) as Track
+    if (snap.track) {
+      currentTrack = normalizeTrack(
+        fromWireTrack(snap.track as Track, resolveCoverUrl),
+        snap.duration_seconds,
+      ) as Track
+    }
     // Adopt the owner's queue so the up-next list is truthful, and so this
     // device continues the same session however it later becomes active.
     // Only on a real array: `undefined` means "unchanged", not "empty".
     if (Array.isArray(snap.queue)) {
       unplayed = snap.queue
-        .map((t) => fromWireTrack(t as Track, resolveCoverUrl))
+        .map((t) => normalizeTrack(fromWireTrack(t as Track, resolveCoverUrl)))
         .filter(Boolean) as Track[]
       baseQueue = currentTrack ? [currentTrack, ...unplayed] : unplayed
       publishedQueueSig = ''
@@ -525,7 +746,7 @@ function createAudioState() {
   }
 
   subscribe<PlaybackSnapshot>('playback-state', (e) => {
-    if (!e.payload || e.payload.device_id === selfDeviceId) return
+    if (isGuestMode() || !e.payload || e.payload.device_id === selfDeviceId) return
     applyRemoteSnapshot(e.payload)
   })
 
@@ -533,7 +754,19 @@ function createAudioState() {
   subscribe<{
     command: string
     value: number | null
-    payload: { track?: unknown; ids?: string[]; mode?: string } | null
+    payload: {
+      track?: unknown
+      ids?: string[]
+      mode?: string
+      preset?: string
+      name?: string
+      band?: number
+      index?: number
+      gain?: number
+      enabled?: boolean
+      seconds?: number
+      value?: number
+    } | null
     target_device_id: string
     from_device_id: string
   }>(
@@ -560,7 +793,7 @@ function createAudioState() {
       // won the race this device had already become a mirror — so the hand-off
       // was dropped here, leaving it convinced it was still playing.
       if (command === 'transfer') {
-        ++playGeneration
+        minAcceptedPlayGen = ++playGeneration
         isPlaying = false
         // Whatever our engine holds is no longer what this player shows.
         isEngineLoaded = false
@@ -570,7 +803,7 @@ function createAudioState() {
         // restarted the song. `releaseMirror` does the same for the other way
         // out of passive mode.
         pendingResumePos = currentTime > 0 ? currentTime : null
-        Promise.resolve(audio.pause()).catch(() => {})
+        audio.stop()
         if (isTauri()) {
           call('update_os_playback_state', { playing: false }).catch(silentAudioError('OS playback state'))
         }
@@ -588,6 +821,7 @@ function createAudioState() {
         case 'next':
           playNext()
           break
+        case 'prev':
         case 'previous':
           playPrevious()
           break
@@ -599,7 +833,25 @@ function createAudioState() {
           break
         case 'stop':
           if (isPlaying) togglePlay()
+          seek(0)
           break
+        case 'mute':
+          if (volume > 0) toggleMute()
+          break
+        case 'unmute':
+          if (volume === 0) toggleMute()
+          break
+        case 'set_crossfade': {
+          const cf =
+            value ??
+            (typeof payload?.seconds === 'number'
+              ? payload.seconds
+              : typeof payload?.value === 'number'
+                ? payload.value
+                : null)
+          if (cf != null) setCrossfadeDuration(cf)
+          break
+        }
         // ── queue and mode changes from a passive device ──────────────
         case 'enqueue': {
           const t = wireTrack(payload?.track)
@@ -614,6 +866,24 @@ function createAudioState() {
         case 'reorder_queue':
           if (payload?.ids) applyQueueOrder(payload.ids)
           break
+        case 'clear_queue':
+          unplayed = []
+          baseQueue = currentTrack ? [currentTrack] : []
+          persistState()
+          break
+        case 'remove_queue_index': {
+          const rawIdx = value ?? (typeof payload?.index === 'number' ? payload.index : null)
+          if (rawIdx != null) {
+            const idx = Math.trunc(rawIdx)
+            if (idx >= 0 && idx < unplayed.length) {
+              const dropped = unplayed[idx]
+              unplayed = unplayed.filter((_, i) => i !== idx)
+              if (dropped) baseQueue = baseQueue.filter((t) => t !== dropped)
+              persistState()
+            }
+          }
+          break
+        }
         case 'play_track': {
           const t = wireTrack(payload?.track)
           if (t) jumpToLocal(t)
@@ -622,20 +892,197 @@ function createAudioState() {
         case 'set_shuffle':
           if (value != null) applyShuffle(value !== 0)
           break
+        case 'shuffle_toggle':
+          toggleShuffle()
+          break
         case 'set_repeat':
           if (payload?.mode === 'none' || payload?.mode === 'all' || payload?.mode === 'one') {
             repeatMode = payload.mode
           }
           break
+        case 'repeat_cycle':
+          toggleRepeat()
+          break
+        case 'apply_eq_preset': {
+          const presetName =
+            typeof payload?.preset === 'string'
+              ? payload.preset
+              : typeof payload?.name === 'string'
+                ? payload.name
+                : typeof payload === 'string'
+                  ? payload
+                  : null
+          if (presetName) {
+            const matchedKey = Object.keys(eqPresets).find(
+              (k) => k.toLowerCase() === presetName.toLowerCase(),
+            )
+            if (matchedKey) {
+              applyEqPreset(matchedKey)
+            } else {
+              call('get_eq_presets')
+                .then((dbPresets: any) => {
+                  if (Array.isArray(dbPresets)) {
+                    const found = dbPresets.find(
+                      (p: any) => String(p.name || '').toLowerCase() === presetName.toLowerCase(),
+                    )
+                    if (found && Array.isArray(found.gains)) {
+                      found.gains.forEach((val: number, i: number) => {
+                        if (i < eqBands.length) setEqBand(i, Math.max(-12, Math.min(12, val)))
+                      })
+                      activePreset = found.name
+                    }
+                  }
+                })
+                .catch(reportAudioError('tải preset tuỳ chỉnh'))
+            }
+          }
+          break
+        }
+        case 'set_eq_band': {
+          const bandIdx =
+            typeof payload?.band === 'number'
+              ? payload.band
+              : typeof payload?.index === 'number'
+                ? payload.index
+                : null
+          const bandGain = typeof payload?.gain === 'number' ? payload.gain : value
+          if (bandIdx != null && bandGain != null && bandIdx >= 0 && bandIdx < eqBands.length) {
+            setEqBand(bandIdx, Math.max(-12, Math.min(12, bandGain)))
+            activePreset = null
+          }
+          break
+        }
+        case 'reset_eq':
+          state.resetAudioPipeline()
+          applyEqPreset('Flat')
+          break
+        case 'set_auto_eq': {
+          const enabled =
+            typeof payload?.enabled === 'boolean'
+              ? payload.enabled
+              : value != null
+                ? value !== 0
+                : !autoEqEnabled
+          state.setAutoEqEnabled(enabled)
+          break
+        }
       }
       publishState(true)
     },
   )
 
-  // On startup, adopt whatever is already playing elsewhere.
-  fetchSnapshot().then((snap) => {
-    if (snap) applyRemoteSnapshot(snap)
-  })
+  // On startup, query auth info FIRST on Web to detect guest mode before fetching snapshot,
+  // preventing a guest browser from momentarily mirroring the café host's speaker.
+  const runInitialSnapshotFetch = () => {
+    if (isGuestMode() || !authState.canPlayback || hasPendingRoomInvite()) {
+      remoteSnapshotEpoch++
+      remoteSnapshot = null
+      return
+    }
+    const fetchEpoch = remoteSnapshotEpoch
+      try {
+        const snapPromise = fetchSnapshot()
+        if (snapPromise && typeof snapPromise.then === 'function') {
+          snapPromise
+            .then((snap) => {
+              if (remoteSnapshotEpoch !== fetchEpoch) {
+                return
+              }
+              if (
+                isGuestMode() ||
+                !authState.canPlayback ||
+                isRoomSyncActive() ||
+                isInRoomMembership() ||
+                hasPendingRoomInvite()
+              ) {
+                return
+              }
+              if (snap && snap.device_id !== selfDeviceId) {
+                applyRemoteSnapshot(snap)
+              } else if (!snap && isMirroring) {
+                releaseMirror(remoteSnapshot)
+              }
+            })
+            .catch((e) => console.warn('[omni-sync] fetchSnapshot error:', e))
+        }
+      } catch (e) {
+        console.warn('[omni-sync] fetchSnapshot exception:', e)
+      }
+    }
+
+  let cleanupAutoResync: () => void = () => {}
+  try {
+    if (typeof deviceSyncMod.registerAutoResync === 'function') {
+      cleanupAutoResync = deviceSyncMod.registerAutoResync(() => runInitialSnapshotFetch())
+    }
+  } catch {}
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('omni-refresh-playback-snapshot', runInitialSnapshotFetch)
+  }
+
+  let cleanupAuthTokenListener: () => void = () => {}
+  if (!isTauri()) {
+    const authTokenFn = optionalExport<() => string>(backendMod, 'authToken')
+    const authTokenChangedEvent = optionalExport<string>(backendMod, 'AUTH_TOKEN_CHANGED_EVENT')
+    const hasConfiguredBrowserToken = () =>
+      typeof authTokenFn !== 'function' || Boolean(authTokenFn().trim())
+
+    const runBrowserSyncInit = async () => {
+      if (!hasConfiguredBrowserToken()) return
+      try {
+        const authPromise = call<{ permission: string; is_guest: boolean }>('get_auth_info')
+        if (authPromise && typeof authPromise.then === 'function') {
+          const info = await authPromise
+          if (info && typeof info === 'object') {
+            authState.setAuthInfo(info)
+          }
+          if (info?.is_guest) {
+            setGuestMode(true)
+            remoteSnapshotEpoch++
+            remoteSnapshot = null
+            if (isMirroring) {
+              isMirroring = false
+              isPlaying = false
+              isEngineLoaded = false
+              currentTrack = null
+              unplayed = []
+              baseQueue = []
+              currentTime = 0
+              duration = 0
+              isReady = false
+              audio.stop()
+            }
+            return
+          }
+        }
+      } catch (e) {
+        console.warn('[omni-sync] get_auth_info failed:', e)
+        if ((e as { status?: number })?.status === 401) {
+          return
+        }
+      }
+      runInitialSnapshotFetch()
+    }
+
+    void runBrowserSyncInit()
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function' &&
+      authTokenChangedEvent
+    ) {
+      const handleAuthTokenChanged = () => {
+        if (hasConfiguredBrowserToken()) {
+          void runBrowserSyncInit()
+        }
+      }
+      window.addEventListener(authTokenChangedEvent, handleAuthTokenChanged)
+      cleanupAuthTokenListener = () => {
+        window.removeEventListener(authTokenChangedEvent, handleAuthTokenChanged)
+      }
+    }
+  } else {
+    runInitialSnapshotFetch()
+  }
 
   // ── Session persistence (survives WebView reload) ───────────────────
 
@@ -659,26 +1106,34 @@ function createAudioState() {
         eqBands,
         activePreset
       }
-      localStorage.setItem('omni_player_state', JSON.stringify(data))
+      safeLocalSet('omni_player_state', JSON.stringify(data))
     } catch { /* quota exceeded — non-critical */ }
   }
 
   function restoreState(): boolean {
     try {
-      const raw = localStorage.getItem('omni_player_state')
+      const raw = safeLocalGet('omni_player_state')
       if (!raw) return false
       const data = JSON.parse(raw)
       if (data.currentTrack) {
         // Rebuild every cover URL for *this* run, not just the playing track.
-        const rehydrate = (t: Track) => fromWireTrack(t, resolveCoverUrl) as Track
+        const savedDurationSec = plausibleDuration(data.duration)
+        const rehydrate = (t: Track) =>
+          normalizeTrack(fromWireTrack(t, resolveCoverUrl), savedDurationSec) as Track
         currentTrack = rehydrate(data.currentTrack)
-        baseQueue = (data.baseQueue ?? []).map(rehydrate)
-        unplayed = (data.unplayed ?? []).map(rehydrate)
-        playbackHistory = (data.playbackHistory ?? []).map(rehydrate)
+        baseQueue = (data.baseQueue ?? []).map((t: Track) =>
+          normalizeTrack(fromWireTrack(t, resolveCoverUrl)) as Track,
+        )
+        unplayed = (data.unplayed ?? []).map((t: Track) =>
+          normalizeTrack(fromWireTrack(t, resolveCoverUrl)) as Track,
+        )
+        playbackHistory = (data.playbackHistory ?? []).map((t: Track) =>
+          normalizeTrack(fromWireTrack(t, resolveCoverUrl)) as Track,
+        )
         isShuffle = data.isShuffle ?? false
         repeatMode = data.repeatMode ?? 'none'
         volume = data.volume ?? 80
-        duration = plausibleDuration(data.duration)
+        duration = savedDurationSec
         isPlaying = false // Engine not running at startup — user must press Play
         currentTime = data.currentTime ?? 0
         pendingResumePos = currentTime > 0 ? currentTime : null
@@ -689,7 +1144,8 @@ function createAudioState() {
         eqBands.forEach((gain, i) => {
           Promise.resolve(audio.setEqBand(i, gain)).catch(reportAudioError('áp dụng EQ'))
         })
-        
+        // Self-healing: persist clean state immediately
+        persistState()
         return true
       }
     } catch { /* corrupted — ignore */ }
@@ -724,26 +1180,39 @@ function createAudioState() {
    * validTracks list (e.g., deleted from disk/database).
    */
   function purgeMissingTracks(validTracks: Track[]) {
+    libraryTracks = validTracks
     const validIds = new Set(validTracks.map(t => t.id))
+    let changed = false
 
-    // If current track is missing, stop playback and clear it
+    // If current track is missing (e.g. deleted from DB or synthetic test row), stop & clear immediately
     if (currentTrack && !validIds.has(currentTrack.id)) {
-      if (isPlaying) {
-        togglePlay()
-      }
+      minAcceptedPlayGen = ++playGeneration
+      pendingAudioPlay = null
+      wasPlayingBeforeRoom = false
+      isPlaying = false
+      isBuffering = false
+      isEngineLoaded = false
+      pendingResumePos = null
       currentTrack = null
       duration = 0
       currentTime = 0
       isReady = false
+      Promise.resolve(audio.stop()).catch(() => {})
+      releaseOsPlayback()
+      changed = true
     }
 
-    // Filter missing tracks from queues
-    const beforeCount = baseQueue.length + unplayed.length
+    // Filter missing tracks from queues & history
+    const beforeCount = baseQueue.length + unplayed.length + playbackHistory.length
     baseQueue = baseQueue.filter(t => validIds.has(t.id))
     unplayed = unplayed.filter(t => validIds.has(t.id))
     playbackHistory = playbackHistory.filter(t => validIds.has(t.id))
 
-    if (baseQueue.length + unplayed.length < beforeCount) {
+    if (baseQueue.length + unplayed.length + playbackHistory.length < beforeCount) {
+      changed = true
+    }
+
+    if (changed) {
       persistState()
     }
   }
@@ -760,12 +1229,15 @@ function createAudioState() {
   // doing. Rust no longer broadcasts these; this guard keeps an older client
   // honest too.
   subscribe<[number, boolean]>('audio-position', (event) => {
+    if (isRoomSyncActive()) return
     if (!isTauri()) return
     // Guard on role as well as host: a mirroring desktop still has a paused
     // sink ticking, which froze its UI and could even trip the crossfade
     // auto-advance below.
     if (isMirroring) return
     const [pos, playing] = event.payload
+    const eventGen = (event.payload as unknown as [number, boolean, number?])[2]
+    if (typeof eventGen === 'number' && eventGen > 0 && eventGen < minAcceptedPlayGen) return
     // A `play` request is still travelling to the engine thread, so these ticks
     // still describe the OUTGOING sink — which is paused whenever this device
     // was mirroring. Believing it would flip `isPlaying` back to false (and
@@ -773,6 +1245,10 @@ function createAudioState() {
     // playback over. A tick that says "playing" is safe: only the new sink can
     // produce one.
     if (pendingAudioPlay && !playing) return
+    if (playing) {
+      pendingAudioPlay = null
+      isEngineLoaded = true
+    }
     currentTime = pos
     
     // Auto-advance for crossfade
@@ -807,6 +1283,7 @@ function createAudioState() {
 
   // Duration emitted when a new track starts
   subscribe<number>('audio-duration', (event) => {
+    if (isRoomSyncActive()) return
     if (!isTauri()) return
     const reported = plausibleDuration(event.payload)
     if (reported > 0) {
@@ -855,6 +1332,25 @@ function createAudioState() {
         })
         .catch(reportAudioError('chuyển sang bản offline'))
         
+      const oldTrackId = currentTrack.id
+      const upgradeQueueEntry = (t: Track): Track => {
+        if (
+          t.id === oldTrackId ||
+          videoIdOf(t) === stream_video_id ||
+          (t.file_path && t.file_path.endsWith(stream_video_id))
+        ) {
+          return {
+            ...t,
+            id: local_track_id,
+            file_path: local_file_path,
+            source_type: 'file',
+          }
+        }
+        return t
+      }
+      baseQueue = baseQueue.map(upgradeQueueEntry)
+      unplayed = unplayed.map(upgradeQueueEntry)
+
       // Update our local state to point to the new track so UI reflects the change immediately
       currentTrack.id = local_track_id
       currentTrack.file_path = local_file_path
@@ -874,6 +1370,7 @@ function createAudioState() {
   function markCurrentPlayed() {
     if (!currentTrack || hasCountedPlay) return
     hasCountedPlay = true
+    if (!authState.canWrite) return
     call('increment_play_count', { trackId: currentTrack.id }).catch(silentAudioError('play count'))
   }
 
@@ -883,6 +1380,7 @@ function createAudioState() {
   // fired on every host, each one advanced its *own* queue and the devices
   // ended up playing different songs.
   subscribe('audio-ended', () => {
+    if (isRoomSyncActive()) return
     if (!isTauri()) return
     if (isMirroring) return
     if (!currentTrack) return
@@ -894,6 +1392,7 @@ function createAudioState() {
 
   // Error from engine
   subscribe<string>('audio-error', (event) => {
+    if (isRoomSyncActive()) return
     if (!isTauri()) return
     error = event.payload
     isBuffering = false
@@ -964,8 +1463,10 @@ function createAudioState() {
    * competing session.
    */
   function agentActionIsForUs(target?: string | null): boolean {
-    if (target) return target === selfDeviceId
-    return !isMirroring
+    if (isGuestMode()) {
+      return Boolean(target && target === selfDeviceId)
+    }
+    return isAgentActionForSelf(selfDeviceId, target, isMirroring)
   }
 
   // ── Queue changes asked for in chat ──────────────────────────────────
@@ -1041,7 +1542,7 @@ function createAudioState() {
   })
 
   // Agent download — triggered when AI agent initiates a download via download_track tool
-  subscribe<{ url: string, playlist_limit?: number, target_playlist?: string }>('agent-download', (event) => {
+  subscribe<{ url: string, playlist_limit?: number, target_playlist?: string, agent_session_id?: string }>('agent-download', (event) => {
     // One chat message reached every client; each starting the same download
     // meant duplicate work writing to the same library.
     if (!isTauri()) return
@@ -1060,15 +1561,14 @@ function createAudioState() {
   // Agent download finished — MUST live in this singleton (not OmniContextPane)
   // because OmniContextPane unmounts when the chat panel is closed, causing the
   // listener to be destroyed and the follow-up agent call to never fire.
-  subscribe<{ url: string, successCount: number, successTracks: string[], errors: string[], targetPlaylist?: string }>('agent-download-finished', async (event) => {
+  subscribe<{ url: string, successCount: number, successTracks: string[], errors: string[], targetPlaylist?: string, agent_session_id?: string | null, agentSessionId?: string | null }>('agent-download-finished', async (event) => {
     if (!isTauri()) return
     const { url, successCount, successTracks, errors, targetPlaylist } = event.payload;
     
-    const sessionId = localStorage.getItem('omni_chat_session_id') || '';
-    if (!sessionId) {
-      console.warn('No chat session ID found, cannot send system event to agent');
-      return;
-    }
+    // CRITICAL: Exit immediately if not initiated by an AI agent session!
+    const agentSessionId = event.payload.agent_session_id || event.payload.agentSessionId;
+    if (!agentSessionId || !agentSessionId.trim()) return;
+    const sessionId = agentSessionId.trim();
 
     if (targetPlaylist && successTracks.length > 0) {
       // The track is downloaded. Wait a moment for file watcher to insert it into DB
@@ -1094,13 +1594,24 @@ function createAudioState() {
         const apiBaseUrl = /* resolved by the backend from shared settings */ '';
         const apiKey = /* API key lives in the OS keychain; Rust resolves it. */ '';
         try {
-          const result: string = await call('agent_chat', {
-            deviceId: deviceId(),
+          const reply = await call<string>('agent_chat', {
+            deviceId: selfDeviceId,
             sessionId, prompt: systemPrompt, contextJson: '', agentModel: model, apiBaseUrl, apiKey
           });
-          window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
-            detail: { role: 'agent', content: result }
-          }));
+          if (typeof reply === 'string' && reply.trim()) {
+            window.dispatchEvent(
+              new CustomEvent('omni-agent-system-response', {
+                detail: {
+                  message: reply,
+                  content: reply,
+                  role: 'agent',
+                  source: 'llm',
+                  sessionId,
+                  session_id: sessionId,
+                },
+              }),
+            );
+          }
         } catch (err: any) {
           console.error('Download followup agent error:', err);
         }
@@ -1116,12 +1627,14 @@ function createAudioState() {
       const apiKey = /* API key lives in the OS keychain; Rust resolves it. */ '';
       try {
         const result: string = await call('agent_chat', {
-          deviceId: deviceId(),
+          deviceId: selfDeviceId,
           sessionId, prompt: systemPrompt, contextJson: '', agentModel: model, apiBaseUrl, apiKey
         });
-        window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
-          detail: { role: 'agent', content: result }
-        }));
+        if (typeof result === 'string' && result.trim()) {
+          window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
+            detail: { message: result, content: result, role: 'agent', source: 'llm', sessionId, session_id: sessionId }
+          }));
+        }
       } catch (err: any) {
         console.error('Download followup agent error:', err);
       }
@@ -1134,17 +1647,29 @@ function createAudioState() {
   // *requests* a deletion, and it lands here where a real human has to click.
   // This is the capability-reduction half of the prompt-injection defence —
   // even a fully hijacked model cannot destroy the user's library.
-  subscribe<{ kind: string; track_id?: string; file_path?: string; title?: string; artist?: string; playlist_id?: string; folder_id?: string; name?: string }>(
+  subscribe<{
+    kind: string;
+    track_id?: string;
+    file_path?: string;
+    title?: string;
+    artist?: string;
+    playlist_id?: string;
+    folder_id?: string;
+    name?: string;
+    agent_session_id?: string;
+    agentSessionId?: string;
+  }>(
     'agent-confirm-destructive',
     async (event) => {
+      if (!isTauri()) return // G4: Destructive confirmations only execute on Desktop WebView
       const p = event.payload
       let approved = false
       let outcome = ''
 
       if (p.kind === 'delete_track') {
         approved = await askHuman(
-          `Trợ lý AI muốn xoá vĩnh viễn bài hát:\n\n"${p.title}" — ${p.artist}\n\nHành động này không thể hoàn tác.`,
-          { title: 'Trợ lý AI yêu cầu xoá', okLabel: 'Xoá', danger: true },
+          i18n.t('dialogs.delete_track_prompt', { title: p.title, artist: p.artist }),
+          { title: i18n.t('dialogs.delete_track_title'), okLabel: i18n.t('dialogs.delete_btn'), danger: true },
         )
         if (approved) {
           try {
@@ -1159,8 +1684,8 @@ function createAudioState() {
         }
       } else if (p.kind === 'delete_playlist') {
         approved = await askHuman(
-          `Trợ lý AI muốn xoá playlist:\n\n"${p.name}"`,
-          { title: 'Trợ lý AI yêu cầu xoá', okLabel: 'Xoá', danger: true },
+          i18n.t('dialogs.delete_playlist_prompt', { name: p.name }),
+          { title: i18n.t('dialogs.delete_track_title'), okLabel: i18n.t('dialogs.delete_btn'), danger: true },
         )
         if (approved) {
           try {
@@ -1175,8 +1700,8 @@ function createAudioState() {
         }
       } else if (p.kind === 'clear_memories') {
         approved = await askHuman(
-          'Trợ lý AI muốn xoá TOÀN BỘ những gì đã ghi nhớ về bạn.',
-          { title: 'Xoá bộ nhớ trợ lý', okLabel: 'Xoá hết', danger: true },
+          i18n.t('dialogs.delete_memory_prompt'),
+          { title: i18n.t('dialogs.delete_memory_title'), okLabel: i18n.t('dialogs.delete_all_btn'), danger: true },
         )
         if (approved) {
           try {
@@ -1190,8 +1715,8 @@ function createAudioState() {
         }
       } else if (p.kind === 'remove_folder') {
         approved = await askHuman(
-          `Trợ lý AI muốn gỡ thư mục nhạc:\n\n"${p.name}"\n\nCác bài trong thư mục sẽ biến mất khỏi thư viện.`,
-          { title: 'Gỡ thư mục nhạc', okLabel: 'Gỡ', danger: true },
+          i18n.t('dialogs.remove_folder_prompt', { name: p.name }),
+          { title: i18n.t('dialogs.remove_folder_title'), okLabel: i18n.t('dialogs.remove_btn'), danger: true },
         )
         if (approved) {
           try {
@@ -1209,16 +1734,21 @@ function createAudioState() {
       }
 
       // Report the outcome back into the conversation.
-      const sessionId = localStorage.getItem('omni_chat_session_id') || ''
+      const sessionId =
+        p.agent_session_id ||
+        p.agentSessionId ||
+        safeLocalGet('omni_chat_session_id') ||
+        ''
       if (!sessionId) return
+      const chatOwner = isTauri() ? 'desktop' : selfDeviceId
       try {
-        await call('save_agent_message', { sessionId, content: outcome })
+        await call('save_agent_message', { sessionId, content: outcome, deviceId: chatOwner, device_id: chatOwner })
       } catch (err) {
         console.error('Failed to record destructive-action outcome:', err)
       }
       window.dispatchEvent(
         new CustomEvent('omni-agent-system-response', {
-          detail: { role: 'agent', content: outcome },
+          detail: { role: 'agent', content: outcome, sessionId, session_id: sessionId },
         }),
       )
     },
@@ -1230,19 +1760,28 @@ function createAudioState() {
   // it to "offer AI Sync" — so it reported success without doing anything. The
   // work happens here and the real outcome (including failures such as a
   // missing Python package) is reported back as a [SYSTEM_EVENT].
-  subscribe<{ track_id?: string }>('agent-ai-sync-lyrics', async (event) => {
+  subscribe<{
+    track_id?: string;
+    agent_session_id?: string;
+    agentSessionId?: string;
+  }>('agent-ai-sync-lyrics', async (event) => {
     // Runs local Python + PyTorch; the command is desktop-only.
     if (!isTauri()) return
+    const sessionId =
+      event.payload?.agent_session_id ||
+      event.payload?.agentSessionId ||
+      safeLocalGet('omni_chat_session_id') ||
+      ''
     const reportBack = async (message: string) => {
-      const sessionId = localStorage.getItem('omni_chat_session_id') || ''
       window.dispatchEvent(
         new CustomEvent('omni-agent-system-response', {
-          detail: { role: 'agent', content: message },
+          detail: { role: 'agent', content: message, sessionId, session_id: sessionId },
         }),
       )
       if (!sessionId) return
+      const chatOwner = isTauri() ? 'desktop' : selfDeviceId
       try {
-        await call('save_agent_message', { sessionId, content: message })
+        await call('save_agent_message', { sessionId, content: message, deviceId: chatOwner, device_id: chatOwner })
       } catch (err) {
         console.error('Failed to record AI-sync outcome:', err)
       }
@@ -1260,9 +1799,9 @@ function createAudioState() {
       )
       return
     }
-    if (!track.file_path || track.file_path.startsWith('yt:') || track.source_type === 'stream') {
+    if (!track.file_path) {
       await reportBack(
-        '[SYSTEM_EVENT] AI Auto-Sync thất bại: cần file nhạc offline. Bài này đang phát từ YouTube — hãy tải về máy trước.',
+        '[SYSTEM_EVENT] AI Auto-Sync thất bại: bài hát hiện tại không có đường dẫn âm thanh hợp lệ.',
       )
       return
     }
@@ -1270,7 +1809,7 @@ function createAudioState() {
     const cacheKey = `lyricsCache_${track.id}`
     let plain = ''
     try {
-      const cached = JSON.parse(localStorage.getItem(cacheKey) || '{}')
+      const cached = JSON.parse(safeLocalGet(cacheKey) || '{}')
       if (cached.syncedLyrics) {
         await reportBack('[SYSTEM_EVENT] Bài này đã có lyrics synced sẵn, không cần AI Auto-Sync.')
         return
@@ -1278,6 +1817,35 @@ function createAudioState() {
       plain = cached.plainLyrics || ''
     } catch {
       plain = ''
+    }
+    if (!plain.trim()) {
+      try {
+        const fetched: any = await call('fetch_lyrics', {
+          title: track.title || '',
+          artist: track.artist || '',
+          duration: parseDurationSeconds(track.duration),
+          trackId: track.id,
+          track_id: track.id,
+          filePath: track.file_path || '',
+          file_path: track.file_path || '',
+        })
+        if (fetched && typeof fetched === 'object') {
+          if (typeof fetched.syncedLyrics === 'string' && fetched.syncedLyrics.trim()) {
+            safeLocalSet(cacheKey, JSON.stringify(fetched))
+            window.dispatchEvent(
+              new CustomEvent('omni-lyrics-applied', { detail: { track_id: track.id } }),
+            )
+            await reportBack('[SYSTEM_EVENT] Bài này đã có lyrics synced sẵn, không cần AI Auto-Sync.')
+            return
+          }
+          if (typeof fetched.plainLyrics === 'string' && fetched.plainLyrics.trim()) {
+            safeLocalSet(cacheKey, JSON.stringify(fetched))
+            plain = fetched.plainLyrics
+          }
+        }
+      } catch (err) {
+        console.warn('Fallback fetch_lyrics before AI Auto-Sync failed:', err)
+      }
     }
     if (!plain.trim()) {
       await reportBack(
@@ -1296,9 +1864,26 @@ function createAudioState() {
         await reportBack('[SYSTEM_EVENT] AI Auto-Sync thất bại: kết quả trả về trống.')
         return
       }
-      const merged = JSON.parse(localStorage.getItem(cacheKey) || '{}')
+      const merged = JSON.parse(safeLocalGet(cacheKey) || '{}')
       merged.syncedLyrics = synced
-      localStorage.setItem(cacheKey, JSON.stringify(merged))
+      safeLocalSet(cacheKey, JSON.stringify(merged))
+
+      if (authState.canWrite) {
+        try {
+          await call('save_track_lyrics', {
+            trackId: track.id,
+            track_id: track.id,
+            title: track.title || '',
+            artist: track.artist || '',
+            lrcContent: synced,
+            lrc_content: synced,
+            source: 'ai_sync',
+          })
+        } catch (err) {
+          console.warn('Failed to save AI synced lyrics to SQLite:', err)
+        }
+      }
+
       window.dispatchEvent(
         new CustomEvent('omni-lyrics-applied', { detail: { track_id: track.id } }),
       )
@@ -1320,11 +1905,30 @@ function createAudioState() {
   })
 
   // Listen for agent applying lyrics and update cache + notify LyricsView
-  subscribe<{ track_id: string, lyrics: any }>('apply-lyrics', (event) => {
+  subscribe<{ track_id: string, lyrics: any }>('apply-lyrics', async (event) => {
+    if (isMirroring || !authState.canWrite) return
     const { track_id, lyrics } = event.payload;
     if (track_id && lyrics) {
       const cacheKey = `lyricsCache_${track_id}`;
-      localStorage.setItem(cacheKey, JSON.stringify(lyrics));
+      safeLocalSet(cacheKey, JSON.stringify(lyrics));
+
+      const lrcContent = lyrics.syncedLyrics || lyrics.plainLyrics;
+      if (lrcContent && authState.canWrite) {
+        try {
+          await call('save_track_lyrics', {
+            trackId: track_id,
+            track_id,
+            title: currentTrack?.id === track_id ? (currentTrack.title || '') : '',
+            artist: currentTrack?.id === track_id ? (currentTrack.artist || '') : '',
+            lrcContent,
+            lrc_content: lrcContent,
+            source: lyrics.source || 'user',
+          });
+        } catch (e) {
+          console.warn('Failed to save track lyrics to SQLite:', e);
+        }
+      }
+
       window.dispatchEvent(new CustomEvent('omni-lyrics-applied', { detail: { track_id } }));
     }
   })
@@ -1340,8 +1944,11 @@ function createAudioState() {
     const detail = (e as CustomEvent).detail;
     if (!detail) return;
 
-    const sessionId = localStorage.getItem('omni_chat_session_id') || '';
-    if (!sessionId) return;
+    // R3 Guard: Only auto-trigger LLM if initiated by the agent with an active session ID!
+    // Manual Shazam runs (user clicked Shazam button) do not have an agent session and must not trigger unsolicited LLM calls.
+    const agentSessionId = detail.agent_session_id || detail.agentSessionId;
+    if (!agentSessionId || !agentSessionId.trim()) return;
+    const sessionId = agentSessionId.trim();
 
     let prompt: string;
     if (detail.found) {
@@ -1360,16 +1967,16 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
 
     try {
       const result: string = await call('agent_chat', {
-        deviceId: deviceId(),
+        deviceId: selfDeviceId,
         sessionId, prompt, contextJson: '', agentModel: model, apiBaseUrl, apiKey
       });
       window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
-        detail: { role: 'agent', content: result }
+        detail: { role: 'agent', content: result, sessionId, session_id: sessionId }
       }));
     } catch (err: any) {
       console.error('Shazam agent callback error:', err);
       window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
-        detail: { role: 'agent', content: `Lỗi khi xử lý kết quả nhận diện: ${err}` }
+        detail: { role: 'agent', content: `Lỗi khi xử lý kết quả nhận diện: ${err}`, sessionId, session_id: sessionId }
       }));
     }
   })
@@ -1377,13 +1984,24 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
 
   // Fix metadata completion callback — relay result to agent via [SYSTEM_EVENT]
   // downloader.rs emits 'fix-metadata-progress' with step='done' or step='error'.
-  subscribe<{ trackId: string, step: string, message: string, metadata?: any }>('fix-metadata-progress', async (event) => {
-    const { step, message, metadata } = event.payload;
+  subscribe<{
+    trackId: string;
+    step: string;
+    message: string;
+    metadata?: any;
+    agent_session_id?: string;
+    agentSessionId?: string;
+  }>('fix-metadata-progress', async (event) => {
+    if (!isTauri()) return // G4: Terminal callback only dispatched on Desktop host
+    const { step, message, metadata, agent_session_id, agentSessionId: rawAgentSessionId } = event.payload;
     // Only handle terminal states
     if (step !== 'done' && step !== 'error') return;
 
-    const sessionId = localStorage.getItem('omni_chat_session_id') || '';
-    if (!sessionId) return;
+    // R3 Guard: Only trigger agent followup if fix_metadata was initiated by an agent with an active session ID!
+    // Manual Fix Metadata runs do not have an agent session and must not trigger unsolicited LLM calls.
+    const resolvedAgentSessionId = agent_session_id || rawAgentSessionId;
+    if (!resolvedAgentSessionId || !resolvedAgentSessionId.trim()) return;
+    const sessionId = resolvedAgentSessionId.trim();
 
     let prompt: string;
     if (step === 'done') {
@@ -1400,29 +2018,34 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
 
     try {
       const result: string = await call('agent_chat', {
-        deviceId: deviceId(),
+        deviceId: selfDeviceId,
         sessionId, prompt, contextJson: '', agentModel: model, apiBaseUrl, apiKey
       });
       window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
-        detail: { role: 'agent', content: result }
+        detail: { role: 'agent', content: result, sessionId, session_id: sessionId }
       }));
     } catch (err: any) {
       console.error('Fix metadata agent callback error:', err);
+      window.dispatchEvent(new CustomEvent('omni-agent-system-response', {
+        detail: { role: 'agent', content: `Lỗi khi sửa metadata: ${err}`, sessionId, session_id: sessionId }
+      }));
     }
   })
 
   // OS Media Controls (Souvlaki)
   // The OS media keys belong to the desktop host and are broadcast to every
   // client. Only the desktop, and only when it owns playback, may act on them.
-  const osMediaKey = (fn: () => void) => () => {
-    if (!isTauri() || isMirroring) return
+  const osMediaKey = (action: 'play' | 'pause' | 'toggle' | 'next' | 'previous', fn: () => void) => () => {
+    if (!isTauri()) return
+    if (dispatchRoomMedia(action)) return
+    if (isMirroring) return
     fn()
   };
-  subscribe('os-media-play', osMediaKey(() => { if (!isPlaying) togglePlay() }));
-  subscribe('os-media-pause', osMediaKey(() => { if (isPlaying) togglePlay() }));
-  subscribe('os-media-toggle', osMediaKey(() => togglePlay()));
-  subscribe('os-media-next', osMediaKey(() => playNext()));
-  subscribe('os-media-prev', osMediaKey(() => playPrevious()));
+  subscribe('os-media-play', osMediaKey('play', () => { if (!isPlaying) togglePlay() }));
+  subscribe('os-media-pause', osMediaKey('pause', () => { if (isPlaying) togglePlay() }));
+  subscribe('os-media-toggle', osMediaKey('toggle', () => togglePlay()));
+  subscribe('os-media-next', osMediaKey('next', () => playNext()));
+  subscribe('os-media-prev', osMediaKey('previous', () => playPrevious()));
 
   const eqPresets: Record<string, number[]> = {
     'Flat':           [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -1451,9 +2074,31 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     }
   }
 
-  subscribe<{ action: string; target: string; band?: number | null; gain?: number | null }>('agent-audio-eq', (event) => {
-    const { action, target, band, gain } = event.payload;
-    if (action === 'set_band') {
+  subscribe<{
+    action: string
+    target: string
+    band?: number | null
+    gain?: number | null
+    gains?: number[]
+    target_device_id?: string | null
+  }>('agent-audio-eq', (event) => {
+    const p = event.payload
+    if (!p) return
+    if (isGuestMode() && p.target_device_id !== selfDeviceId) return
+    if (p.target_device_id && p.target_device_id !== selfDeviceId) return
+    const { action, target, band, gain, gains } = p;
+    if (action === 'restore_gains' || Array.isArray(gains)) {
+      const gainsArr = Array.isArray(gains)
+        ? gains
+        : (typeof target === 'string' ? target.split(',').map(s => parseFloat(s.trim())) : []);
+      gainsArr.forEach((val: number, i: number) => {
+        if (i < eqBands.length && !isNaN(val)) {
+          setEqBand(i, Math.max(-12, Math.min(12, val)));
+        }
+      });
+      activePreset = null;
+      persistState();
+    } else if (action === 'set_band') {
       if (band != null && gain != null && band >= 0 && band < eqBands.length) {
         setEqBand(band, Math.max(-12, Math.min(12, gain)));
         activePreset = null;
@@ -1461,6 +2106,17 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     } else if (action === 'reset') {
       applyEqPreset('Flat');
     } else if (action === 'apply_preset') {
+      if (typeof target === 'string' && target.includes(',')) {
+        const parsed = target.split(',').map(s => parseFloat(s.trim()));
+        if (parsed.length > 0 && !parsed.some(isNaN)) {
+          parsed.forEach((val, i) => {
+            if (i < eqBands.length) setEqBand(i, Math.max(-12, Math.min(12, val)));
+          });
+          activePreset = null;
+          persistState();
+          return;
+        }
+      }
       const matchedKey = Object.keys(eqPresets).find(k => k.toLowerCase() === target.toLowerCase());
       if (matchedKey) {
         applyEqPreset(matchedKey);
@@ -1520,16 +2176,26 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       // device that just took over.
       navigator.mediaSession.setActionHandler('play', () => {
         console.info('[omni-sync] mediaSession PLAY from OS, isMirroring =', isMirroring);
+        if (dispatchRoomMedia('play')) return;
         if (isMirroring) return;
         if (!isPlaying) togglePlay();
       });
       navigator.mediaSession.setActionHandler('pause', () => {
         console.info('[omni-sync] mediaSession PAUSE from OS, isMirroring =', isMirroring);
+        if (dispatchRoomMedia('pause')) return;
         if (isMirroring) return;
         if (isPlaying) togglePlay();
       });
-      navigator.mediaSession.setActionHandler('previoustrack', playPrevious);
-      navigator.mediaSession.setActionHandler('nexttrack', () => playNext(false));
+      navigator.mediaSession.setActionHandler('previoustrack', () => {
+        if (dispatchRoomMedia('previous')) return;
+        if (isMirroring) return;
+        playPrevious();
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => {
+        if (dispatchRoomMedia('next')) return;
+        if (isMirroring) return;
+        playNext(false);
+      });
     }
 
     // Tell Rust backend to update macOS/Windows OS Media Controls
@@ -1552,11 +2218,14 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       pendingResumePos = null
       currentRecording = recordingKey(track, streamMatches)
       playedRecordings.add(currentRecording)
+      if (autoEqEnabled) {
+        triggerTwoPhaseAutoEq(track)
+      }
       currentTime = 0
       // Seed from the catalogue's "m:ss" so the bar has a scale before the
       // engine reports one — and keeps one for streams whose container never
       // reports a usable length. A real engine value overwrites this.
-      duration = parseDurationString(track.duration)
+      duration = parseDurationSeconds(track.duration) ?? 0
       isReady = false
       isEngineLoaded = true
       error = null
@@ -1582,8 +2251,9 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       // play-then-seek let a fraction of a second of the intro through first.
       if (resumePos != null && resumePos > 0) currentTime = resumePos
       const gen = ++playGeneration
+      minAcceptedPlayGen = gen
       pendingAudioPlay = Promise.resolve(
-        audio.play(track.file_path, crossfadeDuration, resumePos ?? 0),
+        audio.play(track.file_path, crossfadeDuration, resumePos ?? 0, gen),
       ).then((upgraded) => {
         if (gen !== playGeneration) return
         pendingAudioPlay = null
@@ -1617,10 +2287,16 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
         if (gen !== playGeneration || isAbortError(err)) return
         pendingAudioPlay = null
         isBuffering = false
+        isPlaying = false
+        if (isAutoplayBlockedSafe(err)) {
+          autoplayBlocked = true
+          error = null
+          armPersonalGestureUnlock()
+          return
+        }
         if (!error) {
           error = err instanceof Error ? err.message : String(err)
         }
-        isPlaying = false
         // Nothing is loaded, so the next Play must reload rather than call
         // resume() on an engine that was never started.
         isEngineLoaded = false
@@ -1757,6 +2433,11 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
    * Start playing a specific track.
    */
   function playTrack(track: Track, tracks?: Track[]) {
+    if (!isTauri() && !isRoomSyncActive()) {
+      audio.unlockSync()
+    }
+    autoplayBlocked = false
+    disarmPersonalGestureUnlock()
     if (tracks && tracks.length > 0) {
       const index = tracks.findIndex((t) => t.id === track.id)
       setQueueInternal(tracks, index >= 0 ? index : 0)
@@ -1764,15 +2445,27 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       setQueueInternal([track], 0)
     }
 
-    currentTrack = track
     currentTime = 0
     pendingResumePos = null
+    wasPlayingBeforeRoom = false
     isPlaying = true
     startedByAutoAdvance = false
+
+    // Mutual exclusion: pause/stop room playback when personal audio starts
+    if (isRoomSyncActive()) {
+      notifyPersonalPlaybackStarted()
+    } else if (isInRoomMembership()) {
+      notifyPersonalPlaybackStarted()
+    }
+
     // Claiming playback makes this the active device; others will mirror.
     // Name the device explicitly: routing by "current owner" resolved to
     // whoever had published last, which after our own publish is us.
-    if (isMirroring) relinquishRemote(ownerId())
+    if (isMirroring) {
+      relinquishRemote(ownerId())
+    } else if (remoteSnapshot?.device_id && remoteSnapshot.device_id !== selfDeviceId && !isStale(remoteSnapshot)) {
+      relinquishRemote(remoteSnapshot.device_id)
+    }
     isMirroring = false
     applyTrackAndPlayState()
     persistState()
@@ -1788,13 +2481,48 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       sendRemote(isPlaying ? 'pause' : 'play', undefined, remoteSnapshot?.device_id)
       return
     }
+    wasPlayingBeforeRoom = false
     isPlaying = !isPlaying
     if (isPlaying) {
+      if (isRoomSyncActive()) {
+        notifyPersonalPlaybackStarted()
+      } else if (isInRoomMembership()) {
+        notifyPersonalPlaybackStarted()
+      }
+      if (!isTauri() && !isRoomSyncActive()) {
+        audio.unlockSync()
+      }
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
       if (!isEngineLoaded) {
         startedByAutoAdvance = false
         applyTrackAndPlayState()
       } else {
-        Promise.resolve(audio.resume()).catch(reportAudioError('tiếp tục phát'))
+        Promise.resolve(audio.resume()).catch((err) => {
+          if (isAutoplayBlockedSafe(err)) {
+            isPlaying = false
+            autoplayBlocked = true
+            error = null
+            armPersonalGestureUnlock()
+            return
+          }
+          // If warm resume failed because source was evicted, reload cleanly at currentTime
+          if (currentTrack && isPlaying) {
+            if (currentTime > 0 && pendingResumePos == null) {
+              pendingResumePos = currentTime
+            }
+            isEngineLoaded = false
+            startedByAutoAdvance = false
+            applyTrackAndPlayState()
+            return
+          }
+          isPlaying = false
+          if (isTauri()) {
+            call('update_os_playback_state', { playing: false }).catch(silentAudioError('OS playback state'))
+          }
+          publishState(true)
+          reportAudioError('tiếp tục phát')(err)
+        })
       }
     } else {
       ++playGeneration
@@ -1833,11 +2561,13 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
    * that overlaps the queue replays songs the listener just heard.
    */
   async function suggestNextTracks(track: Track): Promise<any[]> {
+    const gen = playGeneration
     const videoId = youtubeVideoId(track)
 
     if (videoId) {
       try {
         const mix = (await call('youtube_mix', { videoId })) as any[]
+        if (gen !== playGeneration) return []
         const seen = new Set([
           ...baseQueue.map((t) => t.id),
           ...playbackHistory.map((t) => t.id),
@@ -1846,13 +2576,16 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
         const fresh = mix.filter((m) => m?.id && !seen.has(m.id))
         if (fresh.length > 0) return fresh
       } catch (e) {
+        if (gen !== playGeneration) return []
         // Offline, yt-dlp missing, or YouTube refused — fall through to the
         // library rather than ending playback.
         console.warn('youtube_mix failed, falling back to library:', e)
       }
     }
 
+    if (gen !== playGeneration) return []
     const similar = await call('get_similar_track', { trackId: track.id })
+    if (gen !== playGeneration) return []
     return similar ? [similar] : []
   }
 
@@ -1870,6 +2603,11 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       if (!autoAdvance) sendRemote('next', undefined, remoteSnapshot?.device_id)
       return
     }
+    if (!autoAdvance && !isTauri() && !isRoomSyncActive()) {
+      audio.unlockSync()
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
+    }
 
     // If auto-advancing (e.g. track ended or crossfade triggered) and repeat is set to one
     if (autoAdvance && repeatMode === 'one') {
@@ -1877,6 +2615,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       currentTime = 0
       isPlaying = true
       applyTrackAndPlayState()
+      publishState(true)
       return
     }
 
@@ -1899,7 +2638,9 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
         // End of queue: refill from suggestions instead of stopping.
         if (currentTrack) {
           const wasAutoAdvance = autoAdvance
+          const gen = playGeneration
           suggestNextTracks(currentTrack).then((suggestions: any[]) => {
+            if (gen !== playGeneration) return
             if (suggestions.length > 0) {
               for (const s of suggestions) addToQueue(mapRustTrack(s))
               playNext(wasAutoAdvance)
@@ -1915,6 +2656,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
               Promise.resolve(audio.pause()).catch(reportAudioError('tạm dừng'))
             }
           }).catch(() => {
+            if (gen !== playGeneration) return
             isPlaying = false
             Promise.resolve(audio.pause()).catch(reportAudioError('tạm dừng'))
           })
@@ -1963,11 +2705,23 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       sendRemote('previous', undefined, remoteSnapshot?.device_id)
       return
     }
+    if (!isTauri() && !isRoomSyncActive()) {
+      audio.unlockSync()
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
+    }
 
     // If we're past 3 seconds, restart current track
     if (currentTime > 3) {
-      Promise.resolve(audio.seek(0)).catch(reportAudioError('tua bài hát'))
       currentTime = 0
+      pendingResumePos = null
+      if (!isEngineLoaded) {
+        if (isPlaying) applyTrackAndPlayState()
+      } else {
+        Promise.resolve(audio.seek(0)).catch(reportAudioError('tua bài hát'))
+      }
+      persistState()
+      publishState(true)
       return
     }
 
@@ -1980,13 +2734,21 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       currentTrack = playbackHistory.pop()!
 
       currentTime = 0
+      pendingResumePos = null
       isPlaying = true
       startedByAutoAdvance = false
       applyTrackAndPlayState()
       publishState(true)
     } else {
-      Promise.resolve(audio.seek(0)).catch(reportAudioError('tua bài hát'))
       currentTime = 0
+      pendingResumePos = null
+      if (!isEngineLoaded) {
+        if (isPlaying) applyTrackAndPlayState()
+      } else {
+        Promise.resolve(audio.seek(0)).catch(reportAudioError('tua bài hát'))
+      }
+      persistState()
+      publishState(true)
     }
   }
 
@@ -2059,7 +2821,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
    * Seek to a specific time in seconds.
    */
   function seek(seconds: number): void {
-    const durationLimit = duration || 0
+    const durationLimit = duration || Infinity
     const clamped = Math.max(0, Math.min(seconds, durationLimit))
     currentTime = clamped
     if (isMirroring) {
@@ -2082,9 +2844,12 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
   function setVolume(value: number) {
     volume = Math.max(0, Math.min(100, value))
     // Keep the local engine in step even while mirroring: it is silent now,
-    // but it is what plays when this device takes over.
-    Promise.resolve(audio.setVolume(volume)).catch(reportAudioError('đổi âm lượng'))
-    localStorage.setItem('volume', volume.toString())
+    // but it is what plays when this device takes over. Skip touching the shared
+    // Desktop engine while Room audio actively owns local playback.
+    if (!isRoomSyncActive()) {
+      Promise.resolve(audio.setVolume(volume)).catch(reportAudioError('đổi âm lượng'))
+    }
+    safeLocalSet('volume', volume.toString())
     // The slider has to reach the device that is actually making sound —
     // otherwise it moved nothing at all.
     if (isMirroring) sendRemote('set_volume', volume, ownerId())
@@ -2092,7 +2857,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
 
   function setCrossfadeDuration(value: number) {
     crossfadeDuration = Math.max(0, Math.min(12, value));
-    localStorage.setItem('crossfadeDuration', crossfadeDuration.toString());
+    safeLocalSet('crossfadeDuration', crossfadeDuration.toString());
   }
 
   function toggleMute() {
@@ -2121,7 +2886,8 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
   /** Rebuild a track that arrived over the wire, cover URLs and all. */
   function wireTrack(raw: unknown): Track | null {
     if (!raw) return null
-    return (fromWireTrack(raw as Track, resolveCoverUrl) as Track) ?? null
+    const t = fromWireTrack(raw as Track, resolveCoverUrl)
+    return t ? (normalizeTrack(t) as Track) : null
   }
 
   function enqueueLocal(track: Track) {
@@ -2179,16 +2945,26 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
 
   /** Replace the entire queue and start from a specific index. */
   function setQueue(tracks: Track[], startIndex = 0) {
+    if (isRoomSyncActive() || isInRoomMembership()) {
+      notifyPersonalPlaybackStarted()
+    }
     // Claiming playback, exactly like playTrack: without this a caller could
     // start a second, parallel session on top of the one being mirrored.
-    if (isMirroring) relinquishRemote(ownerId())
+    if (isMirroring) {
+      relinquishRemote(ownerId())
+    } else if (remoteSnapshot?.device_id && remoteSnapshot.device_id !== selfDeviceId && !isStale(remoteSnapshot)) {
+      relinquishRemote(remoteSnapshot.device_id)
+    }
     isMirroring = false
     setQueueInternal(tracks, startIndex)
     currentTime = 0
     pendingResumePos = null
+    wasPlayingBeforeRoom = false
     isPlaying = currentTrack !== null
     startedByAutoAdvance = false
     applyTrackAndPlayState()
+    persistState()
+    publishState(true)
   }
 
   /** Insert a track immediately next in the queue. */
@@ -2241,85 +3017,134 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     persistState()
   }
 
-  // ── Auto-EQ: genre-based preset selection ────────────────────────────
+  // ── Auto-EQ: Two-Phase Intelligent Equalization (G6) ──────────────────
 
+  const trackEqMemoryCache = new Map<string, number[]>()
   let autoEqTimer: ReturnType<typeof setTimeout> | null = null
+  let eqBlendTimer: ReturnType<typeof setInterval> | null = null
 
-  async function analyzeAndApplyEQ() {
-    if (!autoEqEnabled || !currentTrack) return
+  function cancelEqTimers() {
+    if (autoEqTimer) {
+      clearTimeout(autoEqTimer)
+      autoEqTimer = null
+    }
+    if (eqBlendTimer) {
+      clearInterval(eqBlendTimer)
+      eqBlendTimer = null
+    }
+  }
 
-    // ── Try AI LLM analysis first (if configured) ──
-    const model = /* resolved by the backend from shared settings */ ''
-    const apiKey = /* API key lives in the OS keychain; Rust resolves it. */ ''
-    const apiBaseUrl = /* resolved by the backend from shared settings */ '';
+  /**
+   * Smoothly ramps eqBands from current values to target values over durationMs
+   * using 15 intermediate steps with cosine smoothing to prevent audible clicks.
+   */
+  function smoothlyBlendEq(targetBands: number[], durationMs = 600) {
+    if (eqBlendTimer) {
+      clearInterval(eqBlendTimer)
+      eqBlendTimer = null
+    }
+    const steps = 15
+    const stepInterval = Math.max(20, Math.floor(durationMs / steps))
+    const startBands = [...eqBands]
+    let currentStep = 0
 
-    if (model) {
-      try {
-        const result: any = await call('analyze_eq', {
-          title: currentTrack.title || '',
-          artist: currentTrack.artist || '',
-          album: currentTrack.album || '',
-          genre: currentTrack.genre || '',
-          model,
-          apiKey,
-          apiBaseUrl,
-        })
-        if (result?.bands && Array.isArray(result.bands) && result.bands.length === 10) {
-          result.bands.forEach((val: number, i: number) => {
-            const clamped = Math.max(-12, Math.min(12, val))
-            eqBands[i] = clamped
-            Promise.resolve(audio.setEqBand(i, clamped)).catch(reportAudioError('áp dụng EQ'))
-          })
-          persistState()
-          console.log('AI EQ applied:', result.reason || 'No reason provided')
-          return
-        }
-      } catch (err) {
-        console.warn('AI EQ fallback to genre preset:', err)
+    eqBlendTimer = setInterval(() => {
+      currentStep++
+      const progress = Math.min(1.0, currentStep / steps)
+      // Cosine smoothing: 0.5 * (1 - cos(pi * progress))
+      const smoothProgress = 0.5 * (1 - Math.cos(Math.PI * progress))
+
+      for (let i = 0; i < 10; i++) {
+        const start = startBands[i] ?? 0
+        const target = targetBands[i] ?? 0
+        const current = Math.round((start + (target - start) * smoothProgress) * 10) / 10
+        const clamped = Math.max(-12, Math.min(12, current))
+        eqBands[i] = clamped
+        Promise.resolve(audio.setEqBand(i, clamped)).catch(reportAudioError('áp dụng EQ'))
       }
+
+      if (currentStep >= steps) {
+        if (eqBlendTimer) {
+          clearInterval(eqBlendTimer)
+          eqBlendTimer = null
+        }
+        persistState()
+      }
+    }, stepInterval)
+  }
+
+  function triggerTwoPhaseAutoEq(track: Track) {
+    if (!autoEqEnabled || !track) return
+    cancelEqTimers()
+
+    const trackId = track.id
+    // ── Phase 1 (< 1ms): Instant Cache or Heuristic Application ──
+    const memCached = trackEqMemoryCache.get(trackId)
+    if (memCached && memCached.length === 10) {
+      memCached.forEach((val, i) => {
+        eqBands[i] = val
+        Promise.resolve(audio.setEqBand(i, val)).catch(reportAudioError('áp dụng EQ'))
+      })
+      persistState()
+      return
     }
 
-    // ── Fallback: genre-based preset mapping ──
-    const genre = (currentTrack.genre || '').toLowerCase()
-    const title = (currentTrack.title || '').toLowerCase()
-    const artist = (currentTrack.artist || '').toLowerCase()
-    const combined = `${genre} ${title} ${artist}`
-
-    let preset: string
-    if (/hip.?hop|rap|trap|drill|grime/.test(combined)) {
-      preset = 'hip_hop'
-    } else if (/edm|electro|house|techno|trance|dubstep|dnb|drum.?n.?bass|synth/.test(combined)) {
-      preset = 'electronic'
-    } else if (/rock|metal|punk|grunge|hard|indie.?rock|alt/.test(combined)) {
-      preset = 'rock'
-    } else if (/classical|symphony|orchestra|opera|concerto|sonata|chamber/.test(combined)) {
-      preset = 'classical'
-    } else if (/jazz|swing|bebop|bossa|fusion|smooth.?jazz/.test(combined)) {
-      preset = 'jazz'
-    } else if (/r&b|rnb|soul|neo.?soul|motown|funk/.test(combined)) {
-      preset = 'rnb'
-    } else if (/acoustic|folk|singer|songwriter|unplugged|bluegrass|country/.test(combined)) {
-      preset = 'acoustic'
-    } else if (/pop|dance|disco|k.?pop|synth.?pop/.test(combined)) {
-      preset = 'pop'
-    } else {
-      preset = 'balanced'
-    }
-
-    const presetName = autoEqGenreMap[preset] || 'Balanced'
-    const gains = eqPresets[presetName]
-    if (!gains) return
-    gains.forEach((val, i) => {
+    // Apply instant System-1 heuristic immediately
+    const s1Curve = computeSystemOneHeuristic(track)
+    s1Curve.forEach((val, i) => {
       eqBands[i] = val
       Promise.resolve(audio.setEqBand(i, val)).catch(reportAudioError('áp dụng EQ'))
     })
     persistState()
+
+    // Asynchronously check SQLite WAL cache (<0.5ms)
+    call('get_cached_track_eq', { trackId })
+      .then((dbCached: any) => {
+        if (currentTrack?.id !== trackId) return // Track changed while reading DB
+        if (Array.isArray(dbCached) && dbCached.length === 10) {
+          trackEqMemoryCache.set(trackId, dbCached)
+          smoothlyBlendEq(dbCached, 300)
+          return
+        }
+
+        // ── Phase 2: Debounce 2.5s -> System-2 LLM blend -> SQLite Cache ──
+        autoEqTimer = setTimeout(async () => {
+          if (!autoEqEnabled || currentTrack?.id !== trackId) return
+          try {
+            const result: any = await call('analyze_eq', {
+              title: track.title || '',
+              artist: track.artist || '',
+              album: track.album || '',
+              genre: track.genre || '',
+              model: '', // Backend resolves from app_settings
+              apiKey: '', // Backend resolves from keychain
+              apiBaseUrl: '', // Backend resolves from app_settings
+              trackId,
+            })
+            if (currentTrack?.id === trackId && Array.isArray(result?.bands) && result.bands.length === 10) {
+              trackEqMemoryCache.set(trackId, result.bands)
+              smoothlyBlendEq(result.bands, 600)
+              console.info('Auto-EQ Phase 2 blend completed for', track.title)
+            }
+          } catch (err) {
+            console.warn('Auto-EQ Phase 2 skipped/failed, staying on System-1 curve:', err)
+          }
+        }, 2500)
+      })
+      .catch((err) => {
+        console.warn('Failed to query SQLite EQ cache:', err)
+      })
+  }
+
+  function analyzeAndApplyEQ() {
+    if (currentTrack) {
+      triggerTwoPhaseAutoEq(currentTrack)
+    }
   }
 
   function scheduleAutoEQ() {
-    if (!autoEqEnabled) return
-    if (autoEqTimer) clearTimeout(autoEqTimer)
-    autoEqTimer = setTimeout(() => analyzeAndApplyEQ(), 2000)
+    if (!autoEqEnabled || !currentTrack) return
+    triggerTwoPhaseAutoEq(currentTrack)
   }
 
   return {
@@ -2347,6 +3172,9 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     },
     get queue() {
       return baseQueue
+    },
+    get tracks() {
+      return libraryTracks
     },
     get unplayed() {
       return unplayed
@@ -2393,6 +3221,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
         error = 'Bài hát này không có tệp để phát trên thiết bị này'
         return
       }
+      notifyPersonalPlaybackStarted()
       // Stream tracks used to be refused here: a browser had no way to fetch
       // YouTube audio. `/api/stream` now relays it, so taking over a stream
       // from another device works like taking over a local file.
@@ -2403,14 +3232,20 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       // device that took over kept its own queue and the two drifted apart from
       // the very next track.
       const inherited = (remoteSnapshot?.queue ?? [])
-        .map((t) => fromWireTrack(t as Track, resolveCoverUrl))
+        .map((t) => normalizeTrack(fromWireTrack(t as Track, resolveCoverUrl)))
         .filter(Boolean) as Track[]
       if (inherited.length > 0) {
         unplayed = inherited
         baseQueue = [currentTrack, ...inherited]
         publishedQueueSig = ''
       }
+      if (!isTauri() && !isRoomSyncActive()) {
+        audio.unlockSync()
+      }
       isMirroring = false
+      wasPlayingBeforeRoom = false
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
       isPlaying = true
       // Pick up where the other device was, rather than restarting the track.
       pendingResumePos = currentTime > 0 ? currentTime : null
@@ -2421,10 +3256,136 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     get previousVolume() { return previousVolume },
     get crossfadeDuration() { return crossfadeDuration },
     get autoEqEnabled() { return autoEqEnabled },
-    
+    get wasPlayingBeforeRoom() { return wasPlayingBeforeRoom },
+    get autoplayBlocked() { return autoplayBlocked },
+
     playTrack,
     playQueued,
     togglePlay,
+    unlockPersonalAudio,
+    stop() {
+      isMirroring = false
+      wasPlayingBeforeRoom = false
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
+      isPlaying = false
+      isEngineLoaded = false
+      currentTime = 0
+      pendingResumePos = null
+      audio.stop()
+      publishState(true)
+    },
+    /**
+     * Suspend personal playback while listening to a Room without wiping
+     * `currentTrack`, `currentTime`, or `unplayed` queue — keeping the Personal
+     * audio channel/element warm in memory so switching back is instant.
+     */
+    suspendForRoom() {
+      autoplayBlocked = false
+      disarmPersonalGestureUnlock()
+      const inFlightPlay = pendingAudioPlay
+      const activeBeforeSuspend = isPlaying || inFlightPlay !== null
+      if (activeBeforeSuspend) {
+        wasPlayingBeforeRoom = true
+      }
+      ++playGeneration
+      pendingAudioPlay = null
+      isMirroring = false
+      isPlaying = false
+      isBuffering = false
+      if (inFlightPlay && isTauri() && currentTrack?.source_type === 'stream') {
+        // Cold YouTube stream extraction was still in flight on Tauri; abort it cleanly
+        // so it cannot finish downloading and start playing Personal audio later.
+        isEngineLoaded = false
+        if (currentTime > 0) {
+          pendingResumePos = currentTime
+        }
+        Promise.resolve(audio.stop()).catch(silentAudioError('stop interrupted personal load'))
+      } else if (isEngineLoaded) {
+        // Keep the isolated Personal channel/element warm at exact frame!
+        Promise.resolve(audio.pause()).catch(silentAudioError('suspend personal audio'))
+        if (inFlightPlay) {
+          inFlightPlay.then(() => {
+            if (!isPlaying && isEngineLoaded) {
+              Promise.resolve(audio.pause()).catch(silentAudioError('suspend late personal audio'))
+            }
+          }).catch(() => {})
+        }
+      } else if (currentTime > 0) {
+        pendingResumePos = currentTime
+      }
+      persistState()
+    },
+    /**
+     * Restore local personal volume, playback state, and OS Now Playing metadata
+     * when switching playback source from Room back to Personal.
+     */
+    restorePersonalContext(opts?: { autoResume?: boolean }) {
+      Promise.resolve(audio.setVolume(volume)).catch(silentAudioError('restore personal volume'))
+      const shouldAutoResume = Boolean(
+        opts?.autoResume && wasPlayingBeforeRoom && currentTrack && !isMirroring,
+      )
+      wasPlayingBeforeRoom = false
+
+      if (shouldAutoResume && currentTrack) {
+        isPlaying = true
+        if (isEngineLoaded) {
+          Promise.resolve(audio.resume()).catch(() => {
+            if (currentTrack && isPlaying) {
+              if (currentTime > 0 && pendingResumePos == null) {
+                pendingResumePos = currentTime
+              }
+              isEngineLoaded = false
+              startedByAutoAdvance = false
+              applyTrackAndPlayState()
+            }
+          })
+        } else {
+          if (currentTime > 0 && pendingResumePos == null) {
+            pendingResumePos = currentTime
+          }
+          startedByAutoAdvance = false
+          applyTrackAndPlayState()
+        }
+      } else {
+        isPlaying = false
+        isBuffering = false
+        if (isEngineLoaded) {
+          Promise.resolve(audio.pause()).catch(silentAudioError('ensure personal paused'))
+        }
+      }
+
+      if (currentTrack) {
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+          try {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: currentTrack.title,
+              artist: currentTrack.artist,
+              album: currentTrack.album,
+              artwork: currentTrack.cover
+                ? [{ src: currentTrack.cover, sizes: '512x512', type: 'image/jpeg' }]
+                : [],
+            })
+            navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused'
+          } catch {}
+        }
+        if (isTauri()) {
+          call('update_os_metadata', {
+            title: currentTrack.title || 'Unknown',
+            artist: currentTrack.artist || 'Unknown',
+            album: currentTrack.album || 'Unknown',
+            coverUrl: currentTrack.rawCoverUrl || currentTrack.cover || null,
+          }).catch(silentAudioError('OS media metadata'))
+          call('update_os_playback_state', { playing: isPlaying }).catch(
+            silentAudioError('OS playback state'),
+          )
+        }
+      } else {
+        releaseOsPlayback()
+      }
+      persistState()
+      publishState(true)
+    },
     playNext,
     playPrevious,
     toggleShuffle,
@@ -2441,6 +3402,9 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     cyclePlaybackMode,
     setEqBand,
     eqFrequencies,
+    get upcomingQueue() {
+      return unplayed.slice(0, 20).map((t) => ({ id: t.id, title: t.title, artist: t.artist }))
+    },
     get eqBands() {
       return eqBands
     },
@@ -2452,9 +3416,10 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     },
     setAutoEqEnabled(enabled: boolean) {
       autoEqEnabled = enabled
-      if (enabled) scheduleAutoEQ()
-      if (!enabled) {
-        if (autoEqTimer) { clearTimeout(autoEqTimer); autoEqTimer = null }
+      if (enabled) {
+        if (currentTrack) triggerTwoPhaseAutoEq(currentTrack)
+      } else {
+        cancelEqTimers()
         // Reset all bands to flat
         eqBands.forEach((_, i) => {
           eqBands[i] = 0
@@ -2464,12 +3429,22 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     },
     /** Force-reset audio pipeline back to flat EQ. */
     resetAudioPipeline() {
+      cancelEqTimers()
       eqBands.forEach((_, i) => {
         eqBands[i] = 0
         Promise.resolve(audio.setEqBand(i, 0)).catch(reportAudioError('đặt lại EQ'))
       })
       autoEqEnabled = false
-      if (autoEqTimer) { clearTimeout(autoEqTimer); autoEqTimer = null }
+    },
+    /** Teardown background timers and resources. */
+    destroy() {
+      disarmPersonalGestureUnlock()
+      clearInterval(mirrorWatchdog)
+      cleanupAutoResync()
+      cleanupAuthTokenListener()
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('omni-refresh-playback-snapshot', runInitialSnapshotFetch)
+      }
     }
   }
 }
@@ -2480,41 +3455,28 @@ state = createAudioState()
 export const audioState = state!
 
 /**
- * Longest length accepted as a real track length, in seconds.
- *
- * A container that does not know its own length (YouTube's fragmented streams
- * among them) reports `u64::MAX` frames; decoded at 44.1 kHz that arrives as
- * 418293516410647s and rendered `6971558606844:07` in the end-time slot. 0 is
- * the value the player already treats as "length not known yet".
+ * Parse a "m:ss" duration string (or raw numeric seconds from wire payloads)
+ * back into seconds. Returns 0 for malformed input instead of throwing.
  */
-const MAX_PLAUSIBLE_DURATION = 24 * 60 * 60
-
-/** Keep a reported length only if it could belong to a real track. */
-export function plausibleDuration(seconds: unknown): number {
-  return typeof seconds === 'number' &&
-    Number.isFinite(seconds) &&
-    seconds > 0 &&
-    seconds <= MAX_PLAUSIBLE_DURATION
-    ? seconds
-    : 0
-}
-
-/** Format seconds as "m:ss". */
-export function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
-  const m = Math.floor(seconds / 60)
-  const s = Math.floor(seconds % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
-}
-
-/**
- * Parse a "m:ss" duration string back into seconds.
- * Returns 0 for malformed input instead of throwing.
- */
-export function parseDurationString(d: string): number {
-  const parts = d.split(':').map((p) => parseInt(p, 10))
-  if (parts.length === 2 && parts.every((n) => !Number.isNaN(n))) {
-    return parts[0] * 60 + parts[1]
+export function parseDurationString(d: string | number | null | undefined): number {
+  if (typeof d === 'string' && (!d.includes(':') || d.split(':').length !== 2)) {
+    // Preserve legacy parseDurationString contract tested in audio-utils.test.ts ('42' -> 0, '1:2:3' -> 0)
+    return 0
   }
-  return 0
+  return parseDurationSeconds(d) ?? 0
+}
+
+/** Instant local System-1 expected-value rubric curve (<0.05ms) */
+export function computeSystemOneHeuristic(track: { title?: string; artist?: string; album?: string; genre?: string }): number[] {
+  const combined = `${track.title || ''} ${track.artist || ''} ${track.album || ''} ${track.genre || ''}`.toLowerCase()
+  if (/hip.?hop|rap|trap|drill|phonk|edm|dance|house|electronic|bass/.test(combined)) {
+    return [3.5, 4.0, 2.0, -0.6, -0.2, 0.5, 1.2, 2.0, 3.0, 3.2]
+  } else if (/rock|metal|punk|indie|guitar|alternative/.test(combined)) {
+    return [2.0, 3.0, 1.0, -1.2, -0.4, 0.8, 2.6, 3.2, 2.5, 1.8]
+  } else if (/acoustic|folk|singer|ballad|piano|classical|jazz/.test(combined)) {
+    return [1.5, 1.8, 0.8, -0.6, 0.2, 1.4, 2.2, 2.8, 3.2, 2.5]
+  } else if (/pop|synth|r&b|soul/.test(combined)) {
+    return [2.0, 2.5, 1.2, -0.4, 0.0, 1.2, 2.0, 2.2, 2.5, 2.0]
+  }
+  return [1.5, 1.5, 0.5, 0, 0, 0, 0.5, 1.5, 1.5, 1.0] // Balanced default
 }

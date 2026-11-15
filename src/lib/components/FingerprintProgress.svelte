@@ -1,12 +1,14 @@
 <script lang="ts">
   import { subscribe } from '../backend'
   import { onMount, onDestroy } from 'svelte';
+  import { i18n } from '../i18n/index.svelte.ts';
 
   let processed = $state(0);
   let total = $state(0);
   let currentTrack = $state('');
   
   let unlistenFn: (() => void) | null = null;
+  let destroyed = false;
 
   onMount(async () => {
     const unlisten = await subscribe<{ processed: number, total: number, current_track: string }>('fingerprint-progress', (event) => {
@@ -14,18 +16,26 @@
       total = event.payload.total;
       currentTrack = event.payload.current_track;
     });
-    unlistenFn = unlisten;
+    if (destroyed) {
+      unlisten();
+    } else {
+      unlistenFn = unlisten;
+    }
   });
 
   onDestroy(() => {
-    if (unlistenFn) unlistenFn();
+    destroyed = true;
+    if (unlistenFn) {
+      unlistenFn();
+      unlistenFn = null;
+    }
   });
 </script>
 
 {#if total > 0 && processed < total}
   <div class="fingerprint-progress-container fade-in">
     <div class="progress-info">
-      <span class="label">Processing Audio...</span>
+      <span class="label">{i18n.t('fingerprint.processing')}</span>
       <span class="count">{processed} / {total}</span>
     </div>
     <div class="progress-bar-bg">
@@ -39,17 +49,25 @@
 
 <style>
   .fingerprint-progress-container {
-    position: absolute;
-    bottom: 24px;
+    position: fixed;
+    bottom: 112px;
     right: 24px;
-    background: rgba(30, 30, 30, 0.9);
-    backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 12px;
-    padding: 16px;
-    width: 300px;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-    z-index: 100;
+    background: var(--surface-modal);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    border: 1px solid var(--glass-border-strong);
+    border-radius: 14px;
+    padding: 14px 16px;
+    width: min(300px, calc(100vw - 32px));
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+    z-index: 9000;
+  }
+
+  @media (max-width: 720px) {
+    .fingerprint-progress-container {
+      bottom: 132px;
+      right: 16px;
+    }
   }
 
   .progress-info {
@@ -62,7 +80,7 @@
   }
 
   .label {
-    color: var(--text-primary, #fff);
+    color: var(--text-main, #fff);
   }
 
   .count {

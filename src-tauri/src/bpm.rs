@@ -14,7 +14,7 @@
 //!    autocorrelation with a perceptual tempo prior.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -158,11 +158,27 @@ fn decode_mono_ffmpeg(path: &Path) -> Option<(Vec<f32>, f32)> {
     .stderr(Stdio::null());
 
     let mut child = cmd.spawn().ok()?;
-    let mut raw = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut raw);
-    }
-    let _ = child.wait();
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        // 44s * 16kHz * 4 bytes is ~2.8 MB; cap at 8 MB so malformed streams cannot OOM.
+        let mut buf = Vec::new();
+        let _ = stdout.take(8 * 1024 * 1024).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let raw = match rx.recv_timeout(std::time::Duration::from_secs(15)) {
+        Ok(data) => {
+            let _ = child.wait();
+            data
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
 
     let n = raw.len() / 4;
     if n < (TARGET_SR as usize) * 8 {
@@ -279,7 +295,7 @@ pub fn estimate_bpm_from_mono_samples(samples: &[f32], sample_rate: f32) -> Opti
     let interp_ac = |lag_f: f32| -> f32 {
         let idx = lag_f as usize;
         let frac = lag_f - (idx as f32);
-        if idx >= min_lag && idx + 1 <= max_lag {
+        if idx >= min_lag && idx < max_lag {
             ac_total[idx] * (1.0 - frac) + ac_total[idx + 1] * frac
         } else {
             0.0
@@ -342,18 +358,15 @@ pub async fn resolve_and_detect_bpm(
             if resolved_vid.is_none() {
                 resolved_vid = Some(vid.to_string());
             }
-        } else {
-            let p = PathBuf::from(fp);
-            if p.exists() {
-                resolved_file = Some(p);
-            }
+        } else if let Some(p) = crate::omni_resolve_path(app, fp) {
+            resolved_file = Some(p);
         }
     }
 
     // Consult SQLite library if we still need file_path or video_id.
     if resolved_file.is_none() && resolved_vid.is_none() {
         if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-            if let Ok(conn) = db_state.conn.lock() {
+            if let Ok(conn) = db_state.reader() {
                 let track_opt = track_id
                     .filter(|id| !id.trim().is_empty())
                     .and_then(|id| crate::db::get_track_by_id(&conn, id).ok().flatten())

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { call, subscribe } from '../backend'
+  import { authState } from '../authState.svelte.ts'
   import { audioState } from '../audio.svelte.ts'
   import { SlidersHorizontal, RefreshCcw, Trash2 } from '@lucide/svelte'
   import { onMount } from 'svelte'
+  import { i18n } from '../i18n/index.svelte.ts'
 
   // ── Professionally tuned presets ──────────────────────────────────
   // Based on mastering engineering standards:
@@ -82,6 +84,7 @@
   }
 
   async function deletePreset(name: string) {
+    if (!authState.canWrite) return;
     if (customPresets[name]) {
       try {
         await call('delete_eq_preset', { id: customPresets[name].id });
@@ -99,43 +102,57 @@
 
 <div class="eq-view">
   <div class="header">
-    <div class="title-group">
-      <SlidersHorizontal size="28" class="text-gradient" />
-      <h1 class="text-gradient">Equalizer</h1>
-    </div>
-    <p class="subtitle">Fine-tune your audio experience with a professional 10-band equalizer.</p>
+    <h1>{i18n.t('eq.title')}</h1>
+    <p class="subtitle">{i18n.t('eq.subtitle')}</p>
   </div>
 
   <div class="presets glass">
-    <div class="presets-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-      <h3 style="margin: 0;">Presets</h3>
-      <label class="auto-eq-toggle" style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-        <span style="font-size: 14px; color: var(--text-secondary);">Auto-EQ (AI)</span>
-        <input 
-          type="checkbox" 
-          checked={audioState.autoEqEnabled} 
-          onchange={(e) => {
-            audioState.setAutoEqEnabled((e.target as HTMLInputElement).checked)
-          }}
-          style="accent-color: var(--primary);"
-        />
+    <div class="presets-header">
+      <h3>{i18n.t('eq.presets')}</h3>
+      <label class="auto-eq-toggle">
+        <span>{i18n.t('eq.auto_eq')}</span>
+        <span class="toggle-switch">
+          <input 
+            type="checkbox" 
+            role="switch"
+            checked={audioState.autoEqEnabled} 
+            onchange={(e) => {
+              audioState.setAutoEqEnabled((e.target as HTMLInputElement).checked)
+            }}
+          />
+          <span class="toggle-slider"></span>
+        </span>
       </label>
     </div>
     <div class="preset-buttons" class:disabled={audioState.autoEqEnabled} style={audioState.autoEqEnabled ? "opacity: 0.5; pointer-events: none;" : ""}>
       {#each allPresetNames as presetName}
-        <div class="preset-wrapper" style="position: relative; display: inline-block;">
-          <button class="preset-btn hover-lift" class:active={audioState.activePreset === presetName} onclick={() => applyPreset(presetName)}>
+        <div class="preset-wrapper">
+          <button type="button" class="filter-pill preset-btn hover-lift" class:active={audioState.activePreset === presetName} disabled={audioState.autoEqEnabled} onclick={() => applyPreset(presetName)}>
             {presetName}
           </button>
-          {#if customPresets[presetName]}
-            <button class="delete-preset-btn hover-lift" onclick={() => deletePreset(presetName)} title="Delete preset">
-              <Trash2 size="14" />
+          {#if customPresets[presetName] && authState.canWrite}
+            <button
+              type="button"
+              class="delete-preset-btn hover-lift"
+              disabled={audioState.autoEqEnabled}
+              onclick={() => deletePreset(presetName)}
+              aria-label={`${i18n.t('eq.delete_preset')}: ${presetName}`}
+              title={i18n.t('eq.delete_preset')}
+            >
+              <Trash2 size="12" aria-hidden="true" />
             </button>
           {/if}
         </div>
       {/each}
-      <button class="reset-btn hover-lift" onclick={resetEq} title="Reset to Flat">
-        <RefreshCcw size="16" />
+      <button
+        type="button"
+        class="icon-btn round reset-btn hover-lift"
+        disabled={audioState.autoEqEnabled}
+        onclick={resetEq}
+        aria-label={i18n.t('eq.reset')}
+        title={i18n.t('eq.reset')}
+      >
+        <RefreshCcw size="15" aria-hidden="true" />
       </button>
     </div>
   </div>
@@ -151,6 +168,8 @@
             min="-12" 
             max="12" 
             step="0.5" 
+            aria-label={`${freq >= 1000 ? `${freq / 1000} kHz` : `${freq} Hz`} ${i18n.t('eq.title')}`}
+            aria-valuetext={`${audioState.eqBands[i] > 0 ? '+' : ''}${audioState.eqBands[i].toFixed(1)} dB`}
             value={audioState.eqBands[i]} 
             oninput={(e) => handleSliderChange(i, e)}
             disabled={audioState.autoEqEnabled}
@@ -169,70 +188,77 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    padding: 24px 32px;
-    gap: 32px;
+    padding: 28px 32px;
+    gap: 24px;
     overflow-y: auto;
+    box-sizing: border-box;
   }
 
   .header {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-  }
-
-  .title-group {
-    display: flex;
-    align-items: center;
-    gap: 16px;
+    gap: 4px;
   }
 
   .header h1 {
     margin: 0;
-    font-size: 34px;
-    letter-spacing: -0.04em;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    color: var(--text-h);
   }
 
   .subtitle {
     margin: 0;
     color: var(--text-secondary);
-    font-size: 14px;
+    font-size: 13.5px;
   }
 
   .presets {
-    padding: 24px;
+    padding: 20px 24px;
     border-radius: 16px;
     display: flex;
     flex-direction: column;
     gap: 16px;
   }
 
+  .presets-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
   .presets h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: 15px;
+    font-weight: 700;
     color: var(--text-h);
+  }
+
+  .auto-eq-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
   }
 
   .preset-buttons {
     display: flex;
+    align-items: center;
+    align-items: safe center;
     flex-wrap: wrap;
-    gap: 12px;
+    gap: 10px;
   }
 
-  .preset-btn {
-    padding: 8px 16px;
-    border-radius: 999px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-surface);
-    color: var(--text);
-    font-size: 14px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-  }
-
-  .preset-btn:hover, .preset-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border-color: var(--accent);
+  .preset-wrapper {
+    position: relative;
+    display: inline-flex;
   }
 
   .delete-preset-btn {
@@ -253,31 +279,14 @@
     transition: all 0.2s ease;
   }
 
-  .preset-wrapper:hover .delete-preset-btn {
+  .preset-wrapper:hover .delete-preset-btn,
+  .preset-wrapper:focus-within .delete-preset-btn,
+  .delete-preset-btn:focus-visible {
     opacity: 1;
   }
 
   .delete-preset-btn:hover {
     transform: scale(1.1);
-  }
-
-  .reset-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-surface);
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: all 0.2s ease;
-  }
-
-  .reset-btn:hover {
-    color: var(--text-h);
-    background: var(--glass-hover);
   }
 
   .bands-container {
@@ -347,5 +356,39 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-h);
+  }
+
+  @container app-main (inline-size < 640px) {
+    .eq-view {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .presets {
+      padding: 16px;
+    }
+
+    .bands-container {
+      padding: 24px 12px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .eq-view {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .presets {
+      padding: 16px;
+    }
+
+    .bands-container {
+      padding: 24px 12px;
+    }
   }
 </style>

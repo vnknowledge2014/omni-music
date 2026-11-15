@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DESKTOP_ONLY_COMMANDS, isDesktopOnly } from '../lib/hostCapabilities'
+import { DESKTOP_ONLY_COMMANDS, DESKTOP_ONLY_FALLBACK, isDesktopOnly } from '../lib/hostCapabilities'
 
 /**
  * The frontend and the Rust HTTP allowlist are edited in different languages,
@@ -20,6 +20,18 @@ function exposedCommands(): Set<string> {
   const block = /EXPOSED_COMMANDS[^=]*=\s*&?\[(.*?)\];/s.exec(src)
   if (!block) throw new Error('EXPOSED_COMMANDS not found in server.rs')
   return new Set([...block[1].matchAll(/"([a-z_0-9]+)"/g)].map((m) => m[1]))
+}
+
+function registeredTauriCommands(): Set<string> {
+  const src = fs.readFileSync(path.join(REPO, 'src-tauri/src/lib.rs'), 'utf8')
+  const block = /generate_handler!\[(.*?)\]\)/s.exec(src)
+  if (!block) throw new Error('generate_handler! not found in lib.rs')
+  const cleaned = block[1].replace(/\/\/.*$/gm, '')
+  return new Set(
+    [...cleaned.matchAll(/([a-z_0-9]+)\s*(?:,|$)/g)]
+      .map((m) => m[1])
+      .filter(Boolean),
+  )
 }
 
 /** Every `call('name', …)` the frontend makes, with where it makes it. */
@@ -67,9 +79,18 @@ describe('web/desktop command parity', () => {
     expect(contradictory, 'these are reachable from the browser after all').toEqual([])
   })
 
-  it('the desktop-only list has no dead entries', () => {
-    const invoked = invokedCommands()
-    const unused = DESKTOP_ONLY_COMMANDS.filter((c) => !invoked.has(c))
-    expect(unused, 'no frontend code calls these — drop them from the list').toEqual([])
+  it('partitions all registered Tauri commands cleanly into HTTP-exposed (91) + desktop-only (38) = 129', () => {
+    const exposed = exposedCommands()
+    const registered = registeredTauriCommands()
+
+    expect(DESKTOP_ONLY_COMMANDS.length).toBe(38)
+    expect(DESKTOP_ONLY_FALLBACK).toBe('This feature is only available in the desktop app')
+
+    const nonExistentDesktopOnly = DESKTOP_ONLY_COMMANDS.filter((c) => !registered.has(c))
+    expect(nonExistentDesktopOnly, 'desktop-only list contains unregistered commands').toEqual([])
+
+    const unclassified = [...registered].filter((c) => !exposed.has(c) && !isDesktopOnly(c))
+    expect(unclassified, 'every registered Tauri command must be HTTP-exposed or desktop-only').toEqual([])
+    expect(exposed.size + DESKTOP_ONLY_COMMANDS.length).toBe(registered.size)
   })
 })

@@ -9,6 +9,7 @@ use crate::util::url_is_file_scheme;
 /// by both the in-process `do_navigate` path and the spawned path in
 /// `server::process_navigation`, so the recent goto-returns-Response /
 /// per-isolated-world fixes don't have to be duplicated.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_navigation_events(
     ctx: &mut CdpContext,
     session_id: &Option<String>,
@@ -270,7 +271,7 @@ async fn do_navigate(
         // Fold in script-initiated requests (fetch/XHR/dynamic resource) so they
         // emit as Network events alongside static subresources (#406).
         page.sync_js_network_events();
-        let network_events: Vec<_> = page.network_events.drain(..).collect();
+        let network_events = std::mem::take(&mut page.network_events);
         let page_url = page.url_string();
         let page_id = page.id.clone();
         (frame_id, loader_id, network_events, page_url, page_id, reached_network_idle)
@@ -489,7 +490,7 @@ pub async fn handle(
                     (
                         page.frame_id.clone(),
                         page.id.clone(),
-                        page.network_events.drain(..).collect::<Vec<_>>(),
+                        std::mem::take(&mut page.network_events),
                         page.url_string(),
                         page.lifecycle.is_network_idle(),
                     )

@@ -1,4 +1,12 @@
+import fs from 'node:fs';
 import { defineConfig, devices } from '@playwright/test';
+
+const macChromeChannel =
+  process.platform === 'darwin' &&
+  !process.env.CI &&
+  fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    ? 'chrome'
+    : undefined;
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -10,21 +18,28 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 1 : undefined,
-  reporter: 'html',
+  reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     actionTimeout: 0,
     trace: 'on-first-retry',
-    baseURL: 'http://localhost:5180',
+    baseURL: 'http://127.0.0.1:5180',
   },
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      use: {
+        ...devices['Desktop Chrome'],
+        ...(macChromeChannel ? { channel: macChromeChannel } : {}),
+      },
+    },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'] },
     },
   ],
   webServer: {
-    command: 'npm run dev -- --port 5180',
-    url: 'http://localhost:5180',
-    reuseExistingServer: false,
+    command: 'npm run dev -- --host 127.0.0.1 --port 5180',
+    url: 'http://127.0.0.1:5180',
+    reuseExistingServer: !process.env.CI,
   },
 });

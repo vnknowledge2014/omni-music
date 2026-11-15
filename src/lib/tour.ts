@@ -1,14 +1,16 @@
-import { driver } from 'driver.js';
+import { driver, type DriveStep } from 'driver.js';
 import 'driver.js/dist/driver.css';
 import { i18n } from './i18n/index.svelte.ts';
 import { askHuman } from './dialogs.svelte.ts';
+import { isTauri } from './backend';
+import { safeLocalGet, safeLocalSet } from './storage';
 
 export function initTour() {
-  const hasCompletedTour = localStorage.getItem('omni_tour_completed');
+  const hasCompletedTour = safeLocalGet('omni_tour_completed');
   if (hasCompletedTour) return;
 
   const finish = () => {
-    localStorage.setItem('omni_tour_completed', 'true');
+    safeLocalSet('omni_tour_completed', 'true');
     driverObj.destroy();
   };
 
@@ -27,10 +29,10 @@ export function initTour() {
       // The in-app dialog is asynchronous, so the tour stays open until the
       // answer arrives. `window.confirm` was both foreign-looking and — in the
       // Tauri WebView — self-answering, which skipped the tour on its own.
-      void askHuman('Bỏ qua phần hướng dẫn?', {
-        title: 'Bỏ qua hướng dẫn',
-        okLabel: 'Bỏ qua',
-        cancelLabel: 'Tiếp tục',
+      void askHuman(i18n.t('tour.skip_confirm'), {
+        title: i18n.t('tour.skip_title'),
+        okLabel: i18n.t('tour.skip_ok'),
+        cancelLabel: i18n.t('tour.continue'),
       }).then((skip) => {
         if (skip) finish();
       });
@@ -72,15 +74,15 @@ export function initTour() {
           align: 'center'
         }
       },
-      {
+      ...(isTauri() ? [{
         element: '#tour-shazam',
         popover: {
           title: i18n.t('tour.shazam_title'),
           description: i18n.t('tour.shazam_desc'),
-          side: 'right',
-          align: 'start'
+          side: 'right' as const,
+          align: 'start' as const
         }
-      },
+      } as DriveStep] : []),
       {
         element: '#tour-ai-spaces',
         popover: {

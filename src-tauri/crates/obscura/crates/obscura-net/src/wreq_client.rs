@@ -38,6 +38,7 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    pub allow_private_network: bool,
 }
 
 #[cfg(feature = "stealth")]
@@ -47,6 +48,14 @@ impl StealthHttpClient {
     }
 
     pub fn with_proxy(cookie_jar: Arc<CookieJar>, proxy_url: Option<&str>) -> Self {
+        Self::with_full_options(cookie_jar, proxy_url, false)
+    }
+
+    pub fn with_full_options(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+    ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
             .platform(wreq_util::Platform::Windows)
@@ -70,7 +79,30 @@ impl StealthHttpClient {
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            allow_private_network,
         }
+    }
+
+    async fn validate_and_check_dns(&self, url: &Url) -> Result<(), ObscuraNetError> {
+        crate::client::validate_url(url, self.allow_private_network, false)?;
+
+        if !self.allow_private_network && !crate::client::env_allows_private_network() {
+            if let Some(host) = url.host_str() {
+                let port = url.port_or_known_default().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                    .await
+                    .map_err(|e| ObscuraNetError::Network(format!("DNS resolution failed for '{}': {}", host, e)))?
+                    .collect();
+                if let Some(bad) = addrs.iter().find(|sa| crate::client::is_forbidden_ip(sa.ip())) {
+                    return Err(ObscuraNetError::Network(format!(
+                        "SSRF blocked: '{}' resolves to forbidden address {}",
+                        host,
+                        bad.ip()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -92,6 +124,7 @@ impl StealthHttpClient {
         let mut redirects = Vec::new();
 
         for _ in 0..20 {
+            self.validate_and_check_dns(&current_url).await?;
             let mut req = self.client.get(current_url.as_str());
 
             let cookie_header = self.cookie_jar.get_cookie_header(&current_url);
@@ -181,6 +214,8 @@ impl StealthHttpClient {
             }
         }
 
+        self.validate_and_check_dns(url).await?;
+
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
@@ -243,5 +278,30 @@ impl StealthHttpClient {
 
     pub fn is_network_idle(&self) -> bool {
         self.active_requests() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_stealth_http_client_blocks_loopback_and_file() {
+        let jar = Arc::new(CookieJar::new());
+        let client = StealthHttpClient::with_full_options(jar, None, false);
+
+        // Loopback should be blocked
+        let loopback_url = Url::parse("http://127.0.0.1:8080/secret").unwrap();
+        let res = client.fetch(&loopback_url).await;
+        assert!(res.is_err(), "Loopback request must be blocked");
+
+        // file:// should be blocked
+        let file_url = Url::parse("file:///etc/passwd").unwrap();
+        let res = client.fetch(&file_url).await;
+        assert!(res.is_err(), "file:// request must be blocked");
+
+        // send_single loopback should also be blocked
+        let res_single = client.send_single("GET", &loopback_url, &HashMap::new(), "").await;
+        assert!(res_single.is_err(), "send_single loopback request must be blocked");
     }
 }

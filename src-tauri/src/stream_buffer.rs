@@ -32,6 +32,9 @@ const READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Shared state between the downloading task and the decoding thread.
 pub struct StreamBuffer {
     path: PathBuf,
+    /// Canonical cache path promoted once transcoding finishes cleanly from offset 0.
+    final_path: Option<PathBuf>,
+    promoted: AtomicBool,
     /// Bytes durably written to `path` so far.
     written: AtomicU64,
     /// Content length when the server told us; `0` when unknown.
@@ -43,9 +46,25 @@ pub struct StreamBuffer {
 }
 
 impl StreamBuffer {
+    #[cfg(test)]
     pub fn new(path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             path,
+            final_path: None,
+            promoted: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            signal: (Mutex::new(()), Condvar::new()),
+        })
+    }
+
+    pub fn new_staged(staging_path: PathBuf, final_path: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            path: staging_path,
+            final_path,
+            promoted: AtomicBool::new(false),
             written: AtomicU64::new(0),
             total: AtomicU64::new(0),
             done: AtomicBool::new(false),
@@ -56,6 +75,28 @@ impl StreamBuffer {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn final_path(&self) -> Option<&Path> {
+        self.final_path.as_deref()
+    }
+
+    pub fn open_read(&self) -> std::io::Result<std::fs::File> {
+        if self.promoted.load(Ordering::Acquire) {
+            if let Some(ref fp) = self.final_path {
+                if let Ok(f) = std::fs::File::open(fp) {
+                    return Ok(f);
+                }
+            }
+        }
+        std::fs::File::open(&self.path)
+    }
+
+    pub fn mark_promoted(&self) {
+        self.promoted.store(true, Ordering::Release);
+        if let Some(ref fp) = self.final_path {
+            record_promoted_path(&self.path, fp);
+        }
     }
 
     pub fn written(&self) -> u64 {
@@ -84,7 +125,7 @@ impl StreamBuffer {
     /// that have arrived so far. The probe is wrapped in `catch_unwind` because
     /// the panic happens inside Symphonia's MP3 parser, not in our code.
     pub fn can_decode(&self) -> bool {
-        let file = match std::fs::File::open(self.path()) {
+        let file = match self.open_read() {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -161,7 +202,47 @@ fn registry() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<StreamBuf
     REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn promoted_registry() -> &'static Mutex<std::collections::HashMap<PathBuf, PathBuf>> {
+    static PROMOTED: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    > = std::sync::OnceLock::new();
+    PROMOTED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+const MAX_PROMOTED_REGISTRY_ENTRIES: usize = 64;
+
+fn record_promoted_path(staging: &Path, final_path: &Path) {
+    if let Ok(mut map) = promoted_registry().lock() {
+        if map.len() >= MAX_PROMOTED_REGISTRY_ENTRIES && !map.contains_key(staging) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(staging.to_path_buf(), final_path.to_path_buf());
+    }
+}
+
+fn promoted_final_path_for_staging(path: &Path) -> Option<PathBuf> {
+    if let Ok(map) = promoted_registry().lock() {
+        if let Some(final_path) = map.get(path) {
+            return Some(final_path.clone());
+        }
+    }
+    let name = path.file_name()?.to_str()?;
+    let rest = name
+        .strip_prefix("omni_stream_stage_personal_")
+        .or_else(|| name.strip_prefix("omni_stream_stage_room_"))?
+        .strip_suffix(".mp3.part")?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(path.with_file_name(format!("omni_stream_{rest}.mp3")))
+}
+
 pub fn register(buffer: Arc<StreamBuffer>) {
+    if let Ok(mut promoted) = promoted_registry().lock() {
+        promoted.remove(buffer.path());
+    }
     if let Ok(mut map) = registry().lock() {
         // One live download per path; a re-play of the same track replaces it.
         map.insert(buffer.path().to_path_buf(), buffer);
@@ -188,6 +269,34 @@ pub fn forget(path: &Path) {
     }
 }
 
+pub fn forget_all() {
+    if let Ok(mut map) = registry().lock() {
+        map.clear();
+    }
+    if let Ok(mut promoted) = promoted_registry().lock() {
+        promoted.clear();
+    }
+}
+
+/// Check whether a completed temp stream file on disk is non-trivial and can
+/// be initialized cleanly by `rodio::Decoder`. Used to avoid re-running
+/// `yt-dlp` + `ffmpeg` when switching or re-playing an already cached stream.
+pub fn is_decodable_file(path: &Path) -> bool {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < 16 * 1024 {
+        return false;
+    }
+    let reader = std::io::BufReader::new(file);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rodio::Decoder::new(reader).is_ok()
+    }))
+    .unwrap_or(false)
+}
+
 /// A `Read + Seek` view over a file that is still being written.
 pub struct StreamReader {
     buffer: Arc<StreamBuffer>,
@@ -197,7 +306,7 @@ pub struct StreamReader {
 
 impl StreamReader {
     pub fn open(buffer: Arc<StreamBuffer>) -> std::io::Result<Self> {
-        let file = std::fs::File::open(buffer.path())?;
+        let file = buffer.open_read()?;
         Ok(Self {
             buffer,
             file,
@@ -206,17 +315,69 @@ impl StreamReader {
     }
 }
 
+/// Open a path for engine decoding, bridging in-flight `StreamBuffer`s and
+/// completed promoted cache files without racing on final rename.
+pub fn open_media_source(path: &Path) -> Result<Box<dyn MediaSource>, String> {
+    let maybe_buf = {
+        let mut map = registry().lock().map_err(|e| e.to_string())?;
+        if let Some(buf) = map.get(path).cloned() {
+            if buf.has_failed() && buf.written() == 0 {
+                map.remove(path);
+                return Err("Stream download failed".to_string());
+            }
+            if buf.is_done() && !buf.has_failed() {
+                map.remove(path);
+                Some((buf, true))
+            } else {
+                Some((buf, false))
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((buf, done)) = maybe_buf {
+        if done {
+            return buf
+                .open_read()
+                .map(|f| Box::new(f) as Box<dyn MediaSource>)
+                .map_err(|e| format!("Cannot open promoted stream: {e}"));
+        }
+        return StreamReader::open(buf)
+            .map(|r| Box::new(r) as Box<dyn MediaSource>)
+            .map_err(|e| format!("Cannot read stream: {e}"));
+    }
+
+    match std::fs::File::open(path) {
+        Ok(f) => Ok(Box::new(f) as Box<dyn MediaSource>),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(promoted) = promoted_final_path_for_staging(path) {
+                if let Ok(f) = std::fs::File::open(&promoted) {
+                    return Ok(Box::new(f) as Box<dyn MediaSource>);
+                }
+            }
+            Err(format!("Cannot open file: {e}"))
+        }
+        Err(e) => Err(format!("Cannot open file: {e}")),
+    }
+}
+
 impl Read for StreamReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
-        // Wait for at least one byte beyond the cursor. Returning 0 here would
-        // tell the decoder the song had ended.
+        // Wait for at least one byte beyond the cursor. Returning 0 while the
+        // writer is still active would falsely signal EOF and skip the song.
         let available = self.buffer.wait_for(self.pos + 1, READ_STALL_TIMEOUT);
         if available <= self.pos {
-            // Either the download finished exactly here, or it stalled out.
-            return Ok(0);
+            if self.buffer.is_done() {
+                return Ok(0);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Stream stalled waiting for new bytes",
+            ));
         }
         let want = out.len().min((available - self.pos) as usize);
         self.file.seek(SeekFrom::Start(self.pos))?;
@@ -232,10 +393,19 @@ impl Seek for StreamReader {
             SeekFrom::Start(n) => n,
             SeekFrom::Current(delta) => (self.pos as i64 + delta).max(0) as u64,
             SeekFrom::End(delta) => {
-                // Decoders probe the end to measure duration. A live transcode
-                // has no final length to announce, so answer with what exists
-                // rather than blocking initialisation for the stall timeout.
-                let total = self.buffer.total().unwrap_or_else(|| self.buffer.written());
+                // While a live transcode of unknown final length is active, refuse
+                // SeekFrom::End so decoders don't mistake the small prefetch window
+                // for the total track length or cut playback off after a few seconds.
+                let total = if let Some(t) = self.buffer.total() {
+                    t
+                } else if self.buffer.is_done() {
+                    self.buffer.written()
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "End-seek unavailable for active unknown-length stream",
+                    ));
+                };
                 (total as i64 + delta).max(0) as u64
             }
         };
@@ -245,19 +415,17 @@ impl Seek for StreamReader {
     }
 }
 
-/// Transcode a remote stream into `buffer`'s file while it plays.
-///
-/// The audio engine cannot decode YouTube's AAC-in-MP4 — rodio panics inside
-/// Symphonia's initialisation, measured on a file whose index was already at
-/// the front — so something has to produce mp3. Doing it *while* the track
-/// plays, instead of downloading everything and converting afterwards, is what
-/// turns a wait proportional to the song's length into a couple of seconds.
-///
-/// ffmpeg also handles the network here: `-reconnect` keeps a weak link
-/// limping along instead of failing the track outright.
-pub fn transcode_into(url: String, buffer: Arc<StreamBuffer>, ffmpeg: String) {
-    let mut child = match std::process::Command::new(ffmpeg)
-        .arg("-y")
+pub fn transcode_into_with_offset(
+    url: String,
+    buffer: Arc<StreamBuffer>,
+    ffmpeg: String,
+    ffmpeg_holder: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    start_offset: f64,
+) {
+    use std::io::Write;
+
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-y")
         .arg("-loglevel")
         .arg("error")
         .arg("-reconnect")
@@ -265,7 +433,11 @@ pub fn transcode_into(url: String, buffer: Arc<StreamBuffer>, ffmpeg: String) {
         .arg("-reconnect_streamed")
         .arg("1")
         .arg("-reconnect_delay_max")
-        .arg("5")
+        .arg("5");
+    if start_offset > 3.0 && start_offset.is_finite() {
+        cmd.arg("-ss").arg(format!("{:.3}", start_offset));
+    }
+    let mut child = match cmd
         .arg("-i")
         .arg(&url)
         .arg("-vn")
@@ -273,50 +445,111 @@ pub fn transcode_into(url: String, buffer: Arc<StreamBuffer>, ffmpeg: String) {
         .arg("libmp3lame")
         .arg("-b:a")
         .arg("192k")
-        .arg(buffer.path())
+        .arg("-f")
+        .arg("mp3")
+        .arg("pipe:1")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
     {
         Ok(c) => c,
         Err(_) => {
+            let _ = std::fs::remove_file(buffer.path());
             buffer.fail();
             return;
         }
     };
 
-    let mut last = 0u64;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(buffer.path());
+        buffer.fail();
+        return;
+    };
+
+    // Kill/reap any previous child in slot (dropping lock before wait!) and register current child.
+    let prev = {
+        let mut guard = ffmpeg_holder.lock().unwrap_or_else(|e| e.into_inner());
+        let old = guard.take();
+        *guard = Some(child);
+        old
+    };
+    if let Some(mut old) = prev {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+
+    let mut out_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(buffer.path())
+    {
+        Ok(f) => f,
+        Err(_) => {
+            if let Ok(mut guard) = ffmpeg_holder.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            buffer.fail();
+            return;
+        }
+    };
+
+    let mut chunk = [0u8; 8192];
+    let mut write_ok = true;
     loop {
-        std::thread::sleep(Duration::from_millis(100));
-        if let Ok(meta) = std::fs::metadata(buffer.path()) {
-            let len = meta.len();
-            if len > last {
-                buffer.advance(len - last);
-                last = len;
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // One last look: the final flush lands after the process exits.
-                if let Ok(meta) = std::fs::metadata(buffer.path()) {
-                    if meta.len() > last {
-                        buffer.advance(meta.len() - last);
-                    }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out_file.write_all(&chunk[..n]).is_err() || out_file.flush().is_err() {
+                    write_ok = false;
+                    break;
                 }
-                if status.success() {
-                    buffer.finish();
-                } else {
-                    buffer.fail();
-                }
-                return;
+                buffer.advance(n as u64);
             }
-            Ok(None) => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                buffer.fail();
-                return;
+                write_ok = false;
+                break;
             }
         }
+    }
+    let _ = out_file.flush();
+    drop(out_file);
+
+    let child_opt = ffmpeg_holder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let status_ok = match child_opt {
+        Some(mut c) => match c.wait() {
+            Ok(status) => status.success(),
+            Err(_) => false,
+        },
+        // Child was taken and killed by abort_ffmpeg_for() on skip/stop.
+        None => false,
+    };
+
+    if write_ok && status_ok && buffer.written() > 0 {
+        if start_offset <= 3.0 {
+            if let Some(dest) = buffer.final_path() {
+                if std::fs::rename(buffer.path(), dest).is_ok() {
+                    buffer.mark_promoted();
+                } else if std::fs::copy(buffer.path(), dest).is_ok() {
+                    buffer.mark_promoted();
+                    let _ = std::fs::remove_file(buffer.path());
+                }
+            }
+        }
+        buffer.finish();
+    } else {
+        let _ = std::fs::remove_file(buffer.path());
+        buffer.fail();
     }
 }
 
@@ -325,7 +558,7 @@ pub fn transcode_into(url: String, buffer: Arc<StreamBuffer>, ffmpeg: String) {
 /// Scaled by the measured throughput so a weak link builds a deeper cushion
 /// instead of starting early and stuttering.
 pub fn prefetch_target(bytes_per_sec: f64) -> u64 {
-    const MIN: u64 = 192 * 1024; // ~8 s of 192 kbps audio
+    const MIN: u64 = 32 * 1024; // ~1.3 s of 192 kbps audio for fast startup
     const MAX: u64 = 1024 * 1024;
     if bytes_per_sec <= 0.0 {
         return MIN;
@@ -387,8 +620,8 @@ mod tests {
 
     #[test]
     fn prefetch_grows_on_a_slow_link_but_stays_bounded() {
-        assert_eq!(prefetch_target(0.0), 192 * 1024);
-        assert_eq!(prefetch_target(10.0), 192 * 1024);
+        assert_eq!(prefetch_target(0.0), 32 * 1024);
+        assert_eq!(prefetch_target(10.0), 32 * 1024);
         assert_eq!(prefetch_target(200_000.0), 400_000);
         assert_eq!(prefetch_target(50_000_000.0), 1024 * 1024);
     }
@@ -522,7 +755,12 @@ mod tests {
         reader.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"678");
 
-        // Seek from end without total set (uses buffer.written())
+        // Seek from end while active unknown-length stream rejects SeekFrom::End
+        let end_err = reader.seek(SeekFrom::End(-2)).unwrap_err();
+        assert_eq!(end_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Seek from end once writer finishes (uses buffer.written())
+        buffer.finish();
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 8);
         let mut end_buf = [0u8; 2];
         reader.read_exact(&mut end_buf).unwrap();
@@ -562,5 +800,91 @@ mod tests {
 
         forget(&path);
         assert!(lookup(&path).is_none(), "forgotten buffer must not be found");
+    }
+
+    #[test]
+    fn test_staged_buffer_promotes_final_path_once_marked() {
+        let dir = std::env::temp_dir().join(format!("omni_stage_promote_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let staging = dir.join("stage.mp3.part");
+        let final_path = dir.join("final.mp3");
+        std::fs::write(&staging, b"PARTIAL_BYTES").unwrap();
+        std::fs::write(&final_path, b"PROMOTED_BYTES").unwrap();
+
+        let buf = StreamBuffer::new_staged(staging.clone(), Some(final_path.clone()));
+        let mut s1 = String::new();
+        buf.open_read().unwrap().read_to_string(&mut s1).unwrap();
+        assert_eq!(s1, "PARTIAL_BYTES");
+
+        buf.mark_promoted();
+        let _ = std::fs::remove_file(&staging);
+        let mut s2 = String::new();
+        buf.open_read().unwrap().read_to_string(&mut s2).unwrap();
+        assert_eq!(s2, "PROMOTED_BYTES");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stream_reader_rejects_end_seek_while_unknown_length_active() {
+        let dir = std::env::temp_dir().join(format!("omni_end_seek_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let staging = dir.join("live.mp3.part");
+        std::fs::write(&staging, b"abcdef").unwrap();
+        let buf = StreamBuffer::new(staging);
+        buf.advance(6);
+
+        let mut reader = StreamReader::open(Arc::clone(&buf)).unwrap();
+        let err = reader.seek(SeekFrom::End(-2)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        buf.finish();
+        assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_media_source_resolves_promoted_staging_across_multiple_reopens() {
+        let dir =
+            std::env::temp_dir().join(format!("omni_reopen_promoted_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let staging = dir.join("custom_stage.mp3.part");
+        let final_path = dir.join("final.mp3");
+        std::fs::write(&staging, b"PARTIAL").unwrap();
+        std::fs::write(&final_path, b"PROMOTED_AUDIO_BYTES").unwrap();
+
+        let buf = StreamBuffer::new_staged(staging.clone(), Some(final_path.clone()));
+        register(Arc::clone(&buf));
+        buf.mark_promoted();
+        let _ = std::fs::remove_file(&staging);
+        buf.finish();
+
+        // Simulate lookup pruning the completed buffer while paused/hibernated.
+        assert!(lookup(&staging).is_none());
+
+        for _ in 0..3 {
+            let mut src = open_media_source(&staging).expect("must resolve promoted target");
+            let mut content = String::new();
+            src.read_to_string(&mut content).unwrap();
+            assert_eq!(content, "PROMOTED_AUDIO_BYTES");
+        }
+
+        // Also verify filename convention fallback when process restarts or map was pruned.
+        let personal_stage = dir.join("omni_stream_stage_personal_dQw4w9WgXcQ.mp3.part");
+        let canonical_final = dir.join("omni_stream_dQw4w9WgXcQ.mp3");
+        std::fs::write(&canonical_final, b"CANONICAL_CACHE").unwrap();
+        let mut src = open_media_source(&personal_stage).expect("must resolve canonical filename");
+        let mut content = String::new();
+        src.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "CANONICAL_CACHE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

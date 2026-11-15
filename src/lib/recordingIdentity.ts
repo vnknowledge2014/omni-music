@@ -22,6 +22,8 @@
  *      track to a guess.
  */
 
+import { parseDurationSeconds } from './trackNormalize'
+
 /** A queue entry, narrowed to the fields identity depends on. */
 export interface IdentifiableTrack {
   id: string
@@ -101,12 +103,15 @@ const UPLOAD_NOISE = new Set([
 const DURATION_TOLERANCE_SECONDS = 8
 
 /** Lowercase, strip accents and punctuation, collapse whitespace. */
-export function normalizeText(text: string): string {
+export function normalizeText(text: string | null | undefined): string {
+  if (!text || typeof text !== 'string') return ''
   return text
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
     .normalize('NFKD')
     .replace(/\p{Diacritic}/gu, '')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -143,14 +148,7 @@ function isSubset(inner: Set<string>, outer: Set<string>): boolean {
 
 /** Seconds, from either the numeric or the "m:ss" form a Track may carry. */
 export function durationSeconds(track: IdentifiableTrack): number {
-  const d = track.duration
-  if (typeof d === 'number') return Number.isFinite(d) && d > 0 ? d : 0
-  if (typeof d !== 'string') return 0
-  const parts = d.split(':').map((p) => parseInt(p, 10))
-  if (parts.some((n) => Number.isNaN(n))) return 0
-  if (parts.length === 2) return parts[0] * 60 + parts[1]
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  return 0
+  return parseDurationSeconds(track?.duration) ?? 0
 }
 
 /** The YouTube id behind a queue entry, from either field that can carry it. */

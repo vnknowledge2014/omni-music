@@ -128,8 +128,25 @@ impl BrowserState {
                 page.suspend_js();
             }
         }
+        self.sync_console_messages();
         if let Some(page) = self.tabs.get_mut(tab_id) {
             page.resume_js();
+        }
+    }
+
+    /// Drain buffered console output from all open tabs into `self.console_messages`,
+    /// bounded to `MAX_CONSOLE_MESSAGES` (500) entries.
+    fn sync_console_messages(&mut self) {
+        for page in self.tabs.values_mut() {
+            let msgs = page.take_console_messages();
+            if !msgs.is_empty() {
+                self.console_messages.extend(msgs);
+            }
+        }
+        let max = obscura_browser::MAX_CONSOLE_MESSAGES;
+        if self.console_messages.len() > max {
+            let overflow = self.console_messages.len() - max;
+            self.console_messages.drain(0..overflow);
         }
     }
 
@@ -140,6 +157,7 @@ impl BrowserState {
         if let Some(page) = self.tabs.get_mut(tab_id) {
             page.suspend_js();
         }
+        self.sync_console_messages();
         self.tabs.remove(tab_id).is_some()
     }
 
@@ -650,6 +668,10 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         _ => Err(format!("Unknown tool: {name}")),
     };
 
+    if name != "browser_close" {
+        state.sync_console_messages();
+    }
+
     match result {
         Ok(content) => RpcResponse::ok(id, json!({
             "content": [{ "type": "text", "text": content }]
@@ -910,6 +932,7 @@ async fn tool_wait_for(args: &Value, state: &mut BrowserState) -> Result<String,
 
 fn tool_network_requests(state: &mut BrowserState) -> Result<String, String> {
     let page = state.page_mut();
+    page.sync_js_network_events();
     let events = &page.network_events;
 
     if events.is_empty() {
@@ -923,7 +946,8 @@ fn tool_network_requests(state: &mut BrowserState) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn tool_console_messages(state: &BrowserState) -> Result<String, String> {
+fn tool_console_messages(state: &mut BrowserState) -> Result<String, String> {
+    state.sync_console_messages();
     if state.console_messages.is_empty() {
         Ok("No console messages.".to_string())
     } else {
@@ -1564,52 +1588,65 @@ fn tool_tab_close(args: &Value, state: &mut BrowserState) -> Result<String, Stri
     Ok(summary)
 }
 
-fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId) -> String {
+fn extract_text(dom: &obscura_dom::DomTree, root_id: obscura_dom::NodeId) -> String {
     use obscura_dom::NodeData;
 
+    enum Action {
+        Enter(obscura_dom::NodeId),
+        LeaveBlock,
+    }
+
     let mut result = String::new();
-    let node = match dom.get_node(node_id) {
-        Some(n) => n,
-        None => return result,
-    };
+    let mut stack = vec![Action::Enter(root_id)];
 
-    match &node.data {
-        NodeData::Text { contents } => {
-            let trimmed = contents.trim();
-            if !trimmed.is_empty() {
-                result.push_str(trimmed);
-                result.push(' ');
-            }
-        }
-        NodeData::Element { name, .. } => {
-            let tag = name.local.as_ref();
-            if matches!(tag, "script" | "style" | "noscript") {
-                return result;
-            }
-
-            let is_block = matches!(
-                tag,
-                "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                    | "li" | "tr" | "br" | "hr" | "section" | "article"
-                    | "header" | "footer" | "nav" | "main" | "aside"
-                    | "blockquote" | "pre" | "ul" | "ol" | "table"
-            );
-
-            if is_block {
+    while let Some(action) = stack.pop() {
+        match action {
+            Action::LeaveBlock => {
                 result.push('\n');
             }
+            Action::Enter(node_id) => {
+                let node = match dom.get_node(node_id) {
+                    Some(n) => n,
+                    None => continue,
+                };
 
-            for child in dom.children(node_id) {
-                result.push_str(&extract_text(dom, child));
-            }
+                match &node.data {
+                    NodeData::Text { contents } => {
+                        let trimmed = contents.trim();
+                        if !trimmed.is_empty() {
+                            result.push_str(trimmed);
+                            result.push(' ');
+                        }
+                    }
+                    NodeData::Element { name, .. } => {
+                        let tag = name.local.as_ref();
+                        if matches!(tag, "script" | "style" | "noscript") {
+                            continue;
+                        }
 
-            if is_block {
-                result.push('\n');
-            }
-        }
-        _ => {
-            for child in dom.children(node_id) {
-                result.push_str(&extract_text(dom, child));
+                        let is_block = matches!(
+                            tag,
+                            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                                | "li" | "tr" | "br" | "hr" | "section" | "article"
+                                | "header" | "footer" | "nav" | "main" | "aside"
+                                | "blockquote" | "pre" | "ul" | "ol" | "table"
+                        );
+
+                        if is_block {
+                            result.push('\n');
+                            stack.push(Action::LeaveBlock);
+                        }
+
+                        for child in dom.children(node_id).into_iter().rev() {
+                            stack.push(Action::Enter(child));
+                        }
+                    }
+                    _ => {
+                        for child in dom.children(node_id).into_iter().rev() {
+                            stack.push(Action::Enter(child));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1768,4 +1805,197 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
         }
     }
     Ok(format!("Restored {applied} state entries."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_text_deep_nesting() {
+        let mut html = String::from("<html><body>");
+        for _ in 0..500 {
+            html.push_str("<div><span>");
+        }
+        html.push_str("Deep hello world");
+        for _ in 0..500 {
+            html.push_str("</span></div>");
+        }
+        html.push_str("</body></html>");
+
+        let dom = obscura_dom::parse_html(&html);
+        let root = dom.document();
+        let text = extract_text(&dom, root);
+        assert!(text.contains("Deep hello world"), "Text was: {}", text);
+    }
+
+    #[tokio::test]
+    async fn test_browser_console_messages_capture_cap_and_close_reset() {
+        let mut state = BrowserState::new(None, None, false);
+
+        // 1. Empty state before any console output.
+        let initial = handle_tool_call(
+            json!(1),
+            &json!({ "name": "browser_console_messages", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            initial.result.as_ref().unwrap()["content"][0]["text"].as_str(),
+            Some("No console messages.")
+        );
+
+        // 2. Evaluate console.log / warn / error via MCP tool call and verify completion value + logs.
+        let eval_res = handle_tool_call(
+            json!(2),
+            &json!({
+                "name": "browser_evaluate",
+                "arguments": {
+                    "expression": "console.log('hello mcp'); console.warn('warn mcp'); console.error('err mcp'); 'done'"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            eval_res.result.as_ref().unwrap()["content"][0]["text"].as_str(),
+            Some("done")
+        );
+
+        let captured = handle_tool_call(
+            json!(3),
+            &json!({ "name": "browser_console_messages", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        let text = captured.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("[log] hello mcp"), "got: {text}");
+        assert!(text.contains("[warn] warn mcp"), "got: {text}");
+        assert!(text.contains("[error] err mcp"), "got: {text}");
+
+        // 2b. Open tab-2, log [info], switch back to tab-1 and log [debug], close tab-2,
+        // and verify both distinct levels and strict chronological order across tabs.
+        let _new_tab = handle_tool_call(
+            json!(21),
+            &json!({ "name": "browser_tab_new", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        let tab2_eval = handle_tool_call(
+            json!(22),
+            &json!({
+                "name": "browser_evaluate",
+                "arguments": { "expression": "console.info('from tab 2'); 'ok'" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            tab2_eval.result.as_ref().unwrap()["content"][0]["text"].as_str(),
+            Some("ok")
+        );
+        let _switch_tab1 = handle_tool_call(
+            json!(23),
+            &json!({ "name": "browser_tab_switch", "arguments": { "tab": "tab-1" } }),
+            &mut state,
+        )
+        .await;
+        let _tab1_debug = handle_tool_call(
+            json!(24),
+            &json!({
+                "name": "browser_evaluate",
+                "arguments": { "expression": "console.debug('debug from tab 1'); JSON.parse('{bad')" }
+            }),
+            &mut state,
+        )
+        .await;
+        let _tab2_close = handle_tool_call(
+            json!(25),
+            &json!({ "name": "browser_tab_close", "arguments": { "tab": "tab-2" } }),
+            &mut state,
+        )
+        .await;
+        let after_tab_close = handle_tool_call(
+            json!(26),
+            &json!({ "name": "browser_console_messages", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        let after_tab_close_text = after_tab_close.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(after_tab_close_text.contains("[log] hello mcp"), "got: {after_tab_close_text}");
+        assert!(after_tab_close_text.contains("[info] from tab 2"), "got: {after_tab_close_text}");
+        assert!(
+            after_tab_close_text.contains("[debug] debug from tab 1"),
+            "got: {after_tab_close_text}"
+        );
+        assert_eq!(
+            after_tab_close_text.matches("[debug] debug from tab 1").count(),
+            1,
+            "runtime JSON.parse SyntaxError must not double-execute preceding statements"
+        );
+        assert!(
+            after_tab_close_text.find("[info] from tab 2").unwrap()
+                < after_tab_close_text.find("[debug] debug from tab 1").unwrap(),
+            "cross-tab console messages must preserve chronological order: {after_tab_close_text}"
+        );
+
+        // 3. Emit 520 more console messages to verify the 500-entry ring cap and loop completion value.
+        let flood = handle_tool_call(
+            json!(4),
+            &json!({
+                "name": "browser_evaluate",
+                "arguments": {
+                    "expression": "for (let i = 0; i < 520; i++) { console.log('entry-' + i); } 'ok'"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            flood.result.as_ref().unwrap()["content"][0]["text"].as_str(),
+            Some("ok")
+        );
+
+        let capped = handle_tool_call(
+            json!(5),
+            &json!({ "name": "browser_console_messages", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        let capped_text = capped.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let lines: Vec<&str> = capped_text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            obscura_browser::MAX_CONSOLE_MESSAGES,
+            "console buffer must be bounded to 500 entries"
+        );
+        assert_eq!(lines.first().copied(), Some("[log] entry-20"));
+        assert_eq!(lines.last().copied(), Some("[log] entry-519"));
+        assert!(!capped_text.contains("hello mcp"));
+
+        // 4. Closing all tabs via browser_close clears console_messages cleanly.
+        let _closed = handle_tool_call(
+            json!(6),
+            &json!({ "name": "browser_close", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+
+        let after_close = handle_tool_call(
+            json!(7),
+            &json!({ "name": "browser_console_messages", "arguments": {} }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            after_close.result.as_ref().unwrap()["content"][0]["text"].as_str(),
+            Some("No console messages.")
+        );
+    }
 }

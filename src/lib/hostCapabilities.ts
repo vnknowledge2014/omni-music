@@ -32,6 +32,9 @@ export const DESKTOP_ONLY_COMMANDS = [
   // OS keychain
   'set_api_key',
   'has_api_key',
+  'clear_api_key',
+  // Streaming YouTube search via desktop Tauri IPC event emitter
+  'stream_youtube_search',
   // OS and window integration
   'set_mini_player',
   'install_siri_shortcut',
@@ -43,6 +46,8 @@ export const DESKTOP_ONLY_COMMANDS = [
   // Widening the server's own network exposure is a decision for the person
   // at the machine — a browser client must not be able to make it remotely.
   'set_lan_access',
+  'set_guest_access',
+  'rotate_guest_token',
   // Native audio engine — the browser plays through its own <audio> element
   'audio_play',
   'audio_pause',
@@ -60,6 +65,9 @@ export const DESKTOP_ONLY_COMMANDS = [
   // Remote agent pairing (physical desktop UI only)
   'list_paired_devices_cmd',
   'start_pairing_cmd',
+  // Local System-1 Laya daemon (desktop-only)
+  'get_system_one_status',
+  'set_system_one_enabled',
 ] as const
 
 export type DesktopOnlyCommand = (typeof DESKTOP_ONLY_COMMANDS)[number]
@@ -68,5 +76,22 @@ export function isDesktopOnly(command: string): boolean {
   return (DESKTOP_ONLY_COMMANDS as readonly string[]).includes(command)
 }
 
-/** User-facing reason, in the app's language. */
-export const DESKTOP_ONLY_MESSAGE = 'Tính năng này chỉ dùng được trên ứng dụng máy tính'
+import { i18n } from './i18n/index.svelte'
+
+export const DESKTOP_ONLY_FALLBACK = 'This feature is only available in the desktop app'
+
+/** User-facing reason, in the app's language or fallback. */
+export const DESKTOP_ONLY_MESSAGE = DESKTOP_ONLY_FALLBACK
+
+export function getDesktopOnlyMessage(featureName?: string): string {
+  try {
+    const msg = i18n.t('settings.desktopOnly')
+    if (msg && msg !== 'settings.desktopOnly') {
+      return featureName ? `${featureName}: ${msg}` : msg
+    }
+  } catch {
+    // Fall back to static string if i18n context is unavailable
+  }
+  return featureName ? `${featureName}: ${DESKTOP_ONLY_FALLBACK}` : DESKTOP_ONLY_FALLBACK
+}
+

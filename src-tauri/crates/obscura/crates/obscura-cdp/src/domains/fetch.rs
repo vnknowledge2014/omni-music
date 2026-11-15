@@ -53,6 +53,12 @@ impl FetchInterceptState {
     }
 }
 
+impl Default for FetchInterceptState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub async fn handle(
     method: &str,
     params: &Value,
@@ -112,6 +118,15 @@ pub async fn handle(
                 .get("requestId")
                 .and_then(|v| v.as_str())
                 .ok_or("requestId required")?;
+
+            if let Some(new_url) = params.get("url").and_then(|v| v.as_str()) {
+                let allow_file_access = ctx.get_session_page(session_id)
+                    .map(|p| p.context.allow_file_access)
+                    .unwrap_or(ctx.default_context.allow_file_access);
+                if crate::util::url_is_file_scheme(new_url) && !allow_file_access {
+                    return Err("Fetch.continueRequest to file:// is disabled when allow_file_access is false".to_string());
+                }
+            }
 
             if let Some(paused) = ctx.fetch_intercept.paused.remove(request_id) {
                 let _ = paused.resolver.send(FetchResolution::Continue {

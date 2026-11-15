@@ -8,7 +8,12 @@
  * A passive client still has working transport controls — they send a remote
  * command that the active device executes.
  */
-import { call, isTauri } from './backend'
+import { call, isTauri, subscribe } from './backend'
+import { safeLocalGet, safeLocalSet, safeSessionGet, safeSessionSet } from './storage'
+import { safeRandomUuid } from './uuid'
+import { normalizeTrack, stripHostCoverPrefix } from './trackNormalize'
+
+export { stripHostCoverPrefix }
 
 export interface PlaybackSnapshot {
   device_id: string
@@ -21,6 +26,8 @@ export interface PlaybackSnapshot {
   shuffle: boolean
   repeat_mode: string
   updated_at: number
+  /** Server-stamped monotonic wall clock (milliseconds) when published. */
+  updated_at_ms?: number
   /** Tracks queued after the current one. `undefined` means "unchanged". */
   queue?: unknown[]
 }
@@ -33,6 +40,9 @@ export type RemoteCommand =
   | 'seek'
   | 'set_volume'
   | 'stop'
+  | 'mute'
+  | 'unmute'
+  | 'set_crossfade'
   | 'transfer'
   // Queue and mode changes. A passive device owns none of this state — the
   // owner republishes it a second later — so these have to travel rather than
@@ -40,28 +50,59 @@ export type RemoteCommand =
   | 'enqueue'
   | 'insert_next'
   | 'reorder_queue'
+  | 'clear_queue'
+  | 'remove_queue_index'
   | 'play_track'
   | 'set_shuffle'
   | 'set_repeat'
+  | 'apply_eq_preset'
+  | 'set_eq_band'
+  | 'reset_eq'
+  | 'set_auto_eq'
 
 /** Matches STALE_AFTER_SECONDS in src-tauri/src/playback_sync.rs. */
 export const STALE_AFTER_SECONDS = 30
 
 const DEVICE_ID_KEY = 'omni_device_id'
+const TAB_INSTANCE_ID_KEY = 'omni_tab_instance_id'
+let memoryDeviceId: string | null = null
+let memoryTabInstanceId: string | null = null
 
 /**
  * Stable per-browser-profile id.
  *
  * localStorage, not sessionStorage: reloading a tab should keep control of
- * playback rather than looking like a brand-new device.
+ * playback rather than looking like a brand-new device. Private/restricted
+ * storage safely falls back to a stable in-memory UUID.
  */
 export function deviceId(): string {
-  if (typeof localStorage === 'undefined') return 'unknown-device'
-  let id = localStorage.getItem(DEVICE_ID_KEY)
-  if (!id) {
-    id = (globalThis.crypto?.randomUUID?.() ?? `dev-${Date.now()}-${Math.random()}`).toString()
-    localStorage.setItem(DEVICE_ID_KEY, id)
+  const existing = safeLocalGet(DEVICE_ID_KEY)
+  if (existing) {
+    memoryDeviceId = existing
+    return existing
   }
+  const id = safeRandomUuid()
+  safeLocalSet(DEVICE_ID_KEY, id)
+  if (safeLocalGet(DEVICE_ID_KEY) === id) {
+    memoryDeviceId = id
+    return id
+  }
+  if (!memoryDeviceId) {
+    memoryDeviceId = id
+  }
+  return memoryDeviceId
+}
+
+/** Per-tab session id stored in sessionStorage with an in-memory fallback. */
+export function tabInstanceId(): string {
+  const existing = safeSessionGet(TAB_INSTANCE_ID_KEY)
+  if (existing) {
+    memoryTabInstanceId = existing
+    return existing
+  }
+  const id = memoryTabInstanceId ?? safeRandomUuid()
+  memoryTabInstanceId = id
+  safeSessionSet(TAB_INSTANCE_ID_KEY, id)
   return id
 }
 
@@ -82,6 +123,16 @@ export function isStale(snapshot: PlaybackSnapshot | null, nowSecs = Date.now() 
   return nowSecs - snapshot.updated_at > STALE_AFTER_SECONDS
 }
 
+let guestMode = false
+
+export function setGuestMode(guest: boolean): void {
+  guestMode = guest
+}
+
+export function isGuestMode(): boolean {
+  return guestMode
+}
+
 /**
  * Whether this client should be mirroring rather than playing.
  *
@@ -93,6 +144,7 @@ export function shouldMirror(
   selfId: string,
   nowSecs = Date.now() / 1000,
 ): boolean {
+  if (guestMode) return false
   if (!snapshot) return false
   if (snapshot.device_id === selfId) return false
   if (isStale(snapshot, nowSecs)) return false
@@ -108,32 +160,6 @@ export function shouldMirror(
  * the player badge and play button flicker once per second.
  */
 export const TAKEOVER_GRACE_MS = 3000
-
-/** Cover URL wrappers that mean something only on the host that produced them. */
-const HOST_COVER_PREFIXES = ['asset://localhost', 'omni://localhost']
-
-/**
- * Reduce a cover URL to the underlying source, so it means the same thing on
- * every device.
- *
- * A snapshot crosses hosts. The desktop renders covers through `omni://`,
- * which no browser can load; a browser renders them through
- * `<origin>/api/file?path=…&token=…`, which additionally carries its own
- * bearer token. Neither form belongs on the wire — the file path does, and
- * each device re-resolves it locally.
- *
- * Remote `http(s):` and inline `data:` covers are already host-neutral and
- * pass through untouched.
- */
-export function stripHostCoverPrefix(cover?: string | null): string | undefined {
-  if (!cover) return undefined
-  for (const prefix of HOST_COVER_PREFIXES) {
-    if (cover.startsWith(prefix)) return decodeURIComponent(cover.slice(prefix.length))
-  }
-  const served = cover.match(/\/api\/file\?(?:.*&)?path=([^&]*)/)
-  if (served) return decodeURIComponent(served[1])
-  return cover
-}
 
 /** Minimal shape this module needs; the real `Track` has far more fields. */
 interface CoverBearing {
@@ -173,10 +199,85 @@ export function fromWireTrack<T extends CoverBearing>(
 ): (T & CoverBearing) | null {
   if (!track) return null
   const raw = coverSource(track)
-  return { ...track, cover: resolve(raw), rawCoverUrl: raw }
+  const resolved = { ...track, cover: resolve(raw), rawCoverUrl: raw }
+  return normalizeTrack(resolved) as (T & CoverBearing)
+}
+
+let roomSyncActive = false
+let roomMembershipActive = false
+
+export type RoomMediaAction = 'play' | 'pause' | 'toggle' | 'next' | 'previous'
+
+export interface RoomPlaybackCoordinator {
+  onPersonalPlay: () => Promise<void> | void
+  onMediaAction?: (action: RoomMediaAction) => boolean
+  isRoomMember?: () => boolean
+}
+
+let roomCoordinator: RoomPlaybackCoordinator | null = null
+let roomMediaActionHandler: ((action: RoomMediaAction) => boolean) | null = null
+
+export function setRoomPlaybackCoordinator(coordinator: RoomPlaybackCoordinator | null) {
+  roomCoordinator = coordinator
+}
+
+export function getRoomPlaybackCoordinator(): RoomPlaybackCoordinator | null {
+  return roomCoordinator
+}
+
+export function setRoomMediaActionHandler(handler: ((action: RoomMediaAction) => boolean) | null) {
+  roomMediaActionHandler = handler
+}
+
+export function dispatchRoomMediaAction(action: RoomMediaAction): boolean {
+  try {
+    if (roomMediaActionHandler) {
+      return roomMediaActionHandler(action)
+    }
+    if (roomCoordinator?.onMediaAction) {
+      return roomCoordinator.onMediaAction(action)
+    }
+  } catch (e) {
+    console.warn('[deviceSync] roomMediaActionHandler error:', e)
+  }
+  return false
+}
+
+export function notifyPersonalPlaybackStarted() {
+  if (roomCoordinator) {
+    try {
+      roomCoordinator.onPersonalPlay()
+    } catch (e) {
+      console.warn('[deviceSync] onPersonalPlay coordinator error:', e)
+    }
+  }
+}
+
+export function setRoomSyncActive(active: boolean) {
+  roomSyncActive = active
+}
+
+export function isRoomSyncActive(): boolean {
+  return roomSyncActive
+}
+
+export function setRoomMembershipActive(active: boolean) {
+  roomMembershipActive = active
+}
+
+export function isRoomMembershipActive(): boolean {
+  if (roomMembershipActive) return true
+  try {
+    return Boolean(roomCoordinator?.isRoomMember?.())
+  } catch {
+    return false
+  }
 }
 
 export async function publishSnapshot(snapshot: Omit<PlaybackSnapshot, 'updated_at'>) {
+  if (guestMode) return
+  if (roomSyncActive) return
+  if (isRoomMembershipActive()) return
   try {
     await call('publish_playback_state', { snapshot })
   } catch (e) {
@@ -191,6 +292,64 @@ export async function fetchSnapshot(): Promise<PlaybackSnapshot | null> {
   } catch (e) {
     console.warn('fetch playback state failed:', e)
     return null
+  }
+}
+
+/**
+ * Subscribe to SSE reconnect/lagged signals (`sse-resync`), browser `online`,
+ * and `visibilitychange` (`visible`) with debounce so cross-device playback
+ * and room sync recover automatically from sleep, tab backgrounding, or Wi-Fi drops.
+ */
+export function registerAutoResync(onResync: () => void, debounceMs = 250): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const schedule = () => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      onResync()
+    }, debounceMs)
+  }
+
+  let unlistenSse: (() => void | Promise<void>) | null = null
+  if (typeof subscribe === 'function') {
+    try {
+      const sub = subscribe('sse-resync', () => schedule())
+      if (sub && typeof sub.then === 'function') {
+        sub.then((u) => {
+          unlistenSse = u
+        }).catch(() => {})
+      }
+    } catch {}
+  }
+
+  const onOnline = () => schedule()
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      schedule()
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onOnline)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+
+  return () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    try {
+      unlistenSse?.()
+    } catch {}
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', onOnline)
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }
 }
 
@@ -211,7 +370,7 @@ export async function sendRemote(
     await call('send_remote_command', {
       command,
       value: value ?? null,
-      fromDeviceId: deviceId(),
+      fromDeviceId: isTauri() ? 'desktop' : deviceId(),
       targetDeviceId: targetDeviceId ?? null,
       // Anything a number cannot carry: the track to queue, the new order.
       payload: payload ?? null,

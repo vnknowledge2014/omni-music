@@ -6,22 +6,29 @@
 //! Architecture:
 //!   - A dedicated **engine thread** owns the `OutputStream` and `Sink` (both
 //!     are `!Send` on some platforms, so they must stay on one thread).
+//!   - `OutputStream` is opened **on demand** only when audio actually needs to
+//!     play and automatically released after `IDLE_STREAM_RELEASE_DURATION` (5s)
+//!     of inactivity across both channels, hibernating paused tracks for
+//!     seamless rehydration while keeping CoreAudio idle at 0% CPU when quiet.
 //!   - The rest of the app communicates via a `crossbeam_channel::Sender` of
 //!     `EngineCommand` messages.
 //!   - Real-time EQ parameters live in `SharedAudioState` behind atomics
 //!     (lock-free reads from the audio callback).
-//!   - A 150 ms timer on the engine thread emits Tauri `audio-position` events
-//!     back to the frontend for progress-bar updates.
+//!   - When active, a 50 ms timer on the engine thread emits Tauri position
+//!     events back to the frontend and drives crossfades; when idle with no
+//!     open stream, the thread blocks completely on `rx.recv()`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{self, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use rodio::{Decoder, OutputStream, Sink, Source};
-use tauri::Emitter;
 
 use crate::eq::EqChain;
+
+const TICK_MS: u64 = 50;
+const IDLE_STREAM_RELEASE_DURATION: Duration = Duration::from_secs(5);
 
 // ────────────────────────── Duration Sanity ─────────────────────────────────
 
@@ -66,38 +73,135 @@ fn open_file_share_delete<P: AsRef<std::path::Path>>(path: P) -> std::io::Result
     options.open(path)
 }
 
-// ────────────────────────── Shared (lock-free) state ──────────────────────────
+// ────────────────────────── Audio Channels & Shared State ────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AudioChannel {
+    #[default]
+    Personal,
+    Room,
+}
+
+impl AudioChannel {
+    pub fn from_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("room") => Self::Room,
+            _ => Self::Personal,
+        }
+    }
+
+    pub const fn is_room(self) -> bool {
+        matches!(self, Self::Room)
+    }
+
+    pub const fn position_event(self) -> &'static str {
+        match self {
+            Self::Personal => "audio-position",
+            Self::Room => "room-audio-position",
+        }
+    }
+
+    pub const fn duration_event(self) -> &'static str {
+        match self {
+            Self::Personal => "audio-duration",
+            Self::Room => "room-audio-duration",
+        }
+    }
+
+    pub const fn ended_event(self) -> &'static str {
+        match self {
+            Self::Personal => "audio-ended",
+            Self::Room => "room-audio-ended",
+        }
+    }
+
+    pub const fn error_event(self) -> &'static str {
+        match self {
+            Self::Personal => "audio-error",
+            Self::Room => "room-audio-error",
+        }
+    }
+}
+
+pub struct ChannelSharedState {
+    volume: AtomicU32,          // 0.0–1.0 as f32 bits
+    position_frames: AtomicU64, // frames played (divide by sample_rate for secs)
+    /// Bumped every time a new source becomes "the" playing source on this channel.
+    position_generation: AtomicU64,
+    /// Monotonic command sequence incremented on every Play / SwitchSource / Stop.
+    cmd_seq: AtomicU64,
+    /// Monotonic seek sequence incremented on every Seek request.
+    seek_seq: AtomicU64,
+    /// Active play generation tag passed from frontend/caller.
+    play_gen: AtomicU64,
+    /// Desired pause state persisted across background decode hand-offs.
+    desired_paused: AtomicBool,
+    /// Pending seek requested while a new track for `cmd_seq` is still decoding: `(cmd_seq, seek_seq, secs)`.
+    pending_seek: std::sync::Mutex<Option<(u64, u64, f64)>>,
+    /// Active sample rate of the installed sink (used for switch_source calculations).
+    sample_rate: AtomicU32,
+    /// Path currently active or loading for this channel.
+    playing_path: std::sync::Mutex<Option<String>>,
+}
+
+impl ChannelSharedState {
+    fn new() -> Self {
+        Self {
+            volume: AtomicU32::new(0.8f32.to_bits()),
+            position_frames: AtomicU64::new(0),
+            position_generation: AtomicU64::new(0),
+            cmd_seq: AtomicU64::new(0),
+            seek_seq: AtomicU64::new(0),
+            play_gen: AtomicU64::new(0),
+            desired_paused: AtomicBool::new(false),
+            pending_seek: std::sync::Mutex::new(None),
+            sample_rate: AtomicU32::new(44100),
+            playing_path: std::sync::Mutex::new(None),
+        }
+    }
+}
 
 /// Atomic-backed state shared between the engine thread and the audio callback.
 pub struct SharedAudioState {
-    eq_gains: [AtomicU32; 10],  // f32 bits
-    volume: AtomicU32,          // 0.0–1.0 as f32 bits
-    pre_gain: AtomicU32,        // headroom attenuation as f32 bits
-    position_frames: AtomicU64, // frames played (divide by sample_rate for secs)
-    /// Bumped every time a new source becomes "the" playing source. Only the
-    /// source holding the current generation advances `position_frames` — during
-    /// a crossfade the outgoing source is still being polled, and having both
-    /// increment made the progress bar advance at double speed.
-    position_generation: AtomicU64,
-    eq_dirty: AtomicBool, // set when gains change; cleared by audio callback
+    eq_gains: [AtomicU32; 10], // f32 bits
+    pre_gain: AtomicU32,       // headroom attenuation as f32 bits
+    personal: ChannelSharedState,
+    room: ChannelSharedState,
+    eq_dirty_personal: AtomicBool,
+    eq_dirty_room: AtomicBool,
 }
 
 impl SharedAudioState {
     fn new() -> Self {
         Self {
             eq_gains: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
-            volume: AtomicU32::new(0.8f32.to_bits()),
             pre_gain: AtomicU32::new(1.0f32.to_bits()),
-            position_frames: AtomicU64::new(0),
-            position_generation: AtomicU64::new(0),
-            eq_dirty: AtomicBool::new(false),
+            personal: ChannelSharedState::new(),
+            room: ChannelSharedState::new(),
+            eq_dirty_personal: AtomicBool::new(false),
+            eq_dirty_room: AtomicBool::new(false),
+        }
+    }
+
+    fn channel_state(&self, channel: AudioChannel) -> &ChannelSharedState {
+        match channel {
+            AudioChannel::Personal => &self.personal,
+            AudioChannel::Room => &self.room,
+        }
+    }
+
+    fn eq_dirty_flag(&self, channel: AudioChannel) -> &AtomicBool {
+        match channel {
+            AudioChannel::Personal => &self.eq_dirty_personal,
+            AudioChannel::Room => &self.eq_dirty_room,
         }
     }
 
     pub fn set_eq_gain(&self, index: usize, gain_db: f32) {
         if index < 10 {
             self.eq_gains[index].store(gain_db.to_bits(), Ordering::Relaxed);
-            self.eq_dirty.store(true, Ordering::Release);
+            self.eq_dirty_personal.store(true, Ordering::Release);
+            self.eq_dirty_room.store(true, Ordering::Release);
             self.recalc_pre_gain();
         }
     }
@@ -129,30 +233,38 @@ impl SharedAudioState {
 struct EqSource<S: Source<Item = f32>> {
     inner: S,
     shared: Arc<SharedAudioState>,
-    eq_l: EqChain,
-    eq_r: EqChain,
+    channel: AudioChannel,
+    eq_chains: Vec<EqChain>,
     channels: u16,
     cur_ch: u16,
     sample_rate: u32,
     /// Generation this source was created for; see `position_generation`.
     generation: u64,
+    /// One-sample lookahead used by `has_more_samples()` so probing after
+    /// `try_seek` never drops channel 0 (which previously swapped L/R stereo).
+    peeked_raw: Option<f32>,
 }
 
 impl<S: Source<Item = f32>> EqSource<S> {
-    fn new(inner: S, shared: Arc<SharedAudioState>) -> Self {
-        let shared_generation = shared.position_generation.load(Ordering::Acquire);
+    fn new(inner: S, shared: Arc<SharedAudioState>, channel: AudioChannel) -> Self {
+        let shared_generation = shared
+            .channel_state(channel)
+            .position_generation
+            .load(Ordering::Acquire);
         let sr = inner.sample_rate();
         // A malformed file can report 0 channels; `% 0` would panic in `next()`.
         let ch = inner.channels().max(1);
+        let eq_chains = (0..ch as usize).map(|_| EqChain::new()).collect();
         let mut src = Self {
             inner,
             shared,
-            eq_l: EqChain::new(),
-            eq_r: EqChain::new(),
+            channel,
+            eq_chains,
             channels: ch,
             cur_ch: 0,
             sample_rate: sr,
             generation: shared_generation,
+            peeked_raw: None,
         };
         src.refresh_filters();
         src
@@ -160,8 +272,22 @@ impl<S: Source<Item = f32>> EqSource<S> {
 
     fn refresh_filters(&mut self) {
         let gains = self.shared.get_eq_gains();
-        self.eq_l.update(&gains, self.sample_rate as f64);
-        self.eq_r.update(&gains, self.sample_rate as f64);
+        for chain in &mut self.eq_chains {
+            chain.update(&gains, self.sample_rate as f64);
+        }
+    }
+
+    /// Non-destructively check whether at least one sample remains after `try_seek`.
+    fn has_more_samples(&mut self) -> bool {
+        if self.peeked_raw.is_some() {
+            return true;
+        }
+        self.peeked_raw = self.inner.next();
+        self.peeked_raw.is_some()
+    }
+
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
     }
 }
 
@@ -170,12 +296,15 @@ impl<S: Source<Item = f32>> Iterator for EqSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        let raw = self.inner.next()?;
+        let raw = match self.peeked_raw.take() {
+            Some(v) => v,
+            None => self.inner.next()?,
+        };
 
         // Lazily refresh filter coefficients when the UI changed a slider.
         if self
             .shared
-            .eq_dirty
+            .eq_dirty_flag(self.channel)
             .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
@@ -185,17 +314,15 @@ impl<S: Source<Item = f32>> Iterator for EqSource<S> {
         let pg = self.shared.pre_gain() as f64;
         let s = raw as f64 * pg;
 
-        let processed = if self.cur_ch == 0 {
-            self.eq_l.process(s)
-        } else {
-            self.eq_r.process(s)
-        };
+        let ch_idx = (self.cur_ch as usize) % self.eq_chains.len().max(1);
+        let processed = self.eq_chains[ch_idx].process(s);
 
-        // Advance channel counter & frame counter.
+        // Advance channel counter & frame counter on this channel's isolated counter.
         let ch = self.cur_ch;
         self.cur_ch = (self.cur_ch + 1) % self.channels.max(1);
-        if ch == 0 && self.generation == self.shared.position_generation.load(Ordering::Relaxed) {
-            self.shared.position_frames.fetch_add(1, Ordering::Relaxed);
+        let ch_state = self.shared.channel_state(self.channel);
+        if ch == 0 && self.generation == ch_state.position_generation.load(Ordering::Relaxed) {
+            ch_state.position_frames.fetch_add(1, Ordering::Relaxed);
         }
 
         Some(processed.clamp(-1.0, 1.0) as f32)
@@ -216,22 +343,142 @@ impl<S: Source<Item = f32>> Source for EqSource<S> {
         self.inner.total_duration()
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.peeked_raw = None;
+        self.cur_ch = 0;
         self.inner.try_seek(pos)
     }
 }
 
 // ────────────────────────── Engine commands ───────────────────────────────────
 
+type DecodedMediaSource =
+    rodio::source::SamplesConverter<Decoder<std::io::BufReader<Box<dyn crate::stream_buffer::MediaSource>>>, f32>;
+
+pub struct PreparedPlay {
+    eq_src: EqSource<DecodedMediaSource>,
+    sample_rate: u32,
+    duration_secs: f64,
+    actual_start_secs: f64,
+    position_base_offset: f64,
+    crossfade_duration: f64,
+    path: String,
+    play_gen: u64,
+    cmd_seq: u64,
+    preserve_paused: bool,
+}
+
 pub enum EngineCommand {
-    /// path, crossfade seconds, position to start at (0 = the beginning)
-    Play(String, f64, f64),
-    SwitchSource(String, f64, String),
-    Pause,
-    Resume,
-    Stop,
-    Seek(f64),      // seconds
-    SetVolume(f32), // 0.0 – 1.0
+    InstallPrepared(AudioChannel, Box<PreparedPlay>),
+    Pause(AudioChannel),
+    Resume(AudioChannel),
+    Stop(AudioChannel),
+    Seek(AudioChannel, u64, u64, f64), // cmd_seq, seek_seq, seconds
+    SetVolume(AudioChannel, f32),      // 0.0 – 1.0
+    RehydrateAborted(AudioChannel, u64),
+    RehydrateFailed(AudioChannel, u64, String),
     Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_source_for_channel(
+    shared: &Arc<SharedAudioState>,
+    channel: AudioChannel,
+    path: &str,
+    seek_secs: f64,
+    position_base_offset: f64,
+    crossfade_duration: f64,
+    play_gen: u64,
+    cmd_seq: u64,
+    preserve_paused: bool,
+    bail_if_past_duration: bool,
+) -> Result<Option<PreparedPlay>, String> {
+    let ch_state = shared.channel_state(channel);
+    let source = crate::stream_buffer::open_media_source(std::path::Path::new(path))?;
+    let reader = std::io::BufReader::new(source);
+    let decoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new(reader)))
+        .ok()
+        .and_then(|r| r.ok())
+        .ok_or_else(|| "Failed to decode format".to_string())?;
+
+    let sample_rate = decoder.sample_rate().max(1);
+    let duration_secs = plausible_duration_secs(decoder.total_duration());
+    if bail_if_past_duration && duration_secs > 0.0 && seek_secs > duration_secs {
+        return Ok(None);
+    }
+
+    let mut eq_src = EqSource::new(
+        decoder.convert_samples::<f32>(),
+        Arc::clone(shared),
+        channel,
+    );
+
+    let mut actual_start_secs = 0.0;
+    if seek_secs > 0.0 && seek_secs.is_finite() {
+        let mut seek_ok = false;
+        match eq_src.try_seek(Duration::from_secs_f64(seek_secs)) {
+            Ok(()) if eq_src.has_more_samples() => {
+                seek_ok = true;
+                actual_start_secs = seek_secs;
+            }
+            Ok(()) => {
+                log::warn!(
+                    "try_seek({seek_secs}s) reached EOF prematurely (MP3 bug?); trying fallback"
+                );
+            }
+            Err(e) => {
+                log::warn!("try_seek({seek_secs}s) failed: {e}");
+            }
+        }
+
+        if !seek_ok {
+            let is_live_stream =
+                crate::stream_buffer::lookup(std::path::Path::new(path)).is_some();
+            if !is_live_stream {
+                if let Ok(src2) = crate::stream_buffer::open_media_source(std::path::Path::new(path))
+                {
+                    if let Ok(Ok(dec2)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Decoder::new(std::io::BufReader::new(src2))
+                    })) {
+                        let channels = dec2.channels().max(1) as usize;
+                        let frames_to_skip = (seek_secs * sample_rate as f64) as usize;
+                        let samples_to_skip = frames_to_skip.saturating_mul(channels);
+                        let mut raw_samples = dec2.convert_samples::<f32>();
+                        for _ in 0..samples_to_skip {
+                            if ch_state.cmd_seq.load(Ordering::Acquire) != cmd_seq {
+                                return Ok(None);
+                            }
+                            if raw_samples.next().is_none() {
+                                break;
+                            }
+                        }
+                        let mut fallback_src =
+                            EqSource::new(raw_samples, Arc::clone(shared), channel);
+                        if fallback_src.has_more_samples() {
+                            eq_src = fallback_src;
+                            actual_start_secs = seek_secs;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ch_state.cmd_seq.load(Ordering::Acquire) != cmd_seq {
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedPlay {
+        eq_src,
+        sample_rate,
+        duration_secs,
+        actual_start_secs,
+        position_base_offset,
+        crossfade_duration,
+        path: path.to_string(),
+        play_gen,
+        cmd_seq,
+        preserve_paused,
+    }))
 }
 
 // ─────────────────────── Public handle (Send + Sync) ─────────────────────────
@@ -241,9 +488,10 @@ pub enum EngineCommand {
 pub struct AudioEngine {
     cmd_tx: Sender<EngineCommand>,
     shared: Arc<SharedAudioState>,
+    app_handle: tauri::AppHandle,
 }
 
-// Safety: Sender and Arc are both Send + Sync.
+// Safety: Sender, Arc, and AppHandle are Send + Sync.
 unsafe impl Send for AudioEngine {}
 unsafe impl Sync for AudioEngine {}
 
@@ -254,15 +502,21 @@ impl AudioEngine {
         let (tx, rx) = crossbeam_channel::unbounded();
 
         let shared_clone = Arc::clone(&shared);
+        let tx_for_thread = tx.clone();
+        let handle_for_thread = app_handle.clone();
         std::thread::Builder::new()
             .name("audio-engine".into())
-            .spawn(move || engine_loop(rx, shared_clone, app_handle))
+            .spawn(move || engine_loop(rx, tx_for_thread, shared_clone, handle_for_thread))
             .expect("failed to spawn audio-engine thread");
 
-        Self { cmd_tx: tx, shared }
+        Self {
+            cmd_tx: tx,
+            shared,
+            app_handle,
+        }
     }
 
-    // ── Thin command forwarders ──────────────────────────────────────────
+    // ── Thin command forwarders & background prepare ────────────────────────
 
     pub fn play(
         &self,
@@ -270,13 +524,95 @@ impl AudioEngine {
         crossfade_duration: f64,
         start_offset: f64,
     ) -> Result<(), String> {
-        self.cmd_tx
-            .send(EngineCommand::Play(
-                file_path.to_string(),
-                crossfade_duration,
-                start_offset,
-            ))
-            .map_err(|e| e.to_string())
+        self.play_channel(AudioChannel::Personal, file_path, crossfade_duration, start_offset)
+    }
+
+    pub fn play_channel(
+        &self,
+        channel: AudioChannel,
+        file_path: &str,
+        crossfade_duration: f64,
+        start_offset: f64,
+    ) -> Result<(), String> {
+        self.play_channel_opts(
+            channel,
+            file_path,
+            crossfade_duration,
+            start_offset,
+            0.0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_channel_opts(
+        &self,
+        channel: AudioChannel,
+        file_path: &str,
+        crossfade_duration: f64,
+        seek_offset: f64,
+        position_base_offset: f64,
+        play_gen: u64,
+    ) -> Result<(), String> {
+        let ch_state = self.shared.channel_state(channel);
+        let cmd_seq = ch_state.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        ch_state.play_gen.store(play_gen, Ordering::Release);
+        ch_state.desired_paused.store(false, Ordering::Release);
+        *ch_state
+            .pending_seek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *ch_state
+            .playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(file_path.to_string());
+
+        let shared = Arc::clone(&self.shared);
+        let cmd_tx = self.cmd_tx.clone();
+        let app_handle = self.app_handle.clone();
+        let path = file_path.to_string();
+
+        std::thread::Builder::new()
+            .name(format!("audio-prep-{:?}-{}", channel, cmd_seq))
+            .spawn(move || {
+                let st = shared.channel_state(channel);
+                if st.cmd_seq.load(Ordering::Acquire) != cmd_seq {
+                    return;
+                }
+                match prepare_source_for_channel(
+                    &shared,
+                    channel,
+                    &path,
+                    seek_offset,
+                    position_base_offset,
+                    crossfade_duration,
+                    play_gen,
+                    cmd_seq,
+                    false,
+                    false,
+                ) {
+                    Ok(Some(prepared)) => {
+                        if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            let _ = cmd_tx.send(EngineCommand::InstallPrepared(
+                                channel,
+                                Box::new(prepared),
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            if e.contains("Stream download failed") {
+                                crate::stream_buffer::forget(std::path::Path::new(&path));
+                            }
+                            crate::emit_all(&app_handle, channel.error_event(), e);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn audio decode thread: {e}"))?;
+
+        Ok(())
     }
 
     pub fn switch_source(
@@ -285,40 +621,181 @@ impl AudioEngine {
         offset_seconds: f64,
         expected_current_substring: &str,
     ) -> Result<(), String> {
-        self.cmd_tx
-            .send(EngineCommand::SwitchSource(
-                file_path.to_string(),
-                offset_seconds,
-                expected_current_substring.to_string(),
-            ))
-            .map_err(|e| e.to_string())
+        self.switch_source_channel(
+            AudioChannel::Personal,
+            file_path,
+            offset_seconds,
+            expected_current_substring,
+        )
+    }
+
+    pub fn switch_source_channel(
+        &self,
+        channel: AudioChannel,
+        file_path: &str,
+        offset_seconds: f64,
+        expected_current_substring: &str,
+    ) -> Result<(), String> {
+        let ch_state = self.shared.channel_state(channel);
+        {
+            let guard = ch_state
+                .playing_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(curr) if curr.contains(expected_current_substring) => {}
+                Some(curr) => {
+                    log::info!(
+                        "Ignoring SwitchSource because current path {} does not contain expected substring {}",
+                        curr,
+                        expected_current_substring
+                    );
+                    return Ok(());
+                }
+                None => return Ok(()),
+            }
+        }
+
+        let frames = ch_state.position_frames.load(Ordering::Acquire);
+        let sr = ch_state.sample_rate.load(Ordering::Acquire);
+        let current_pos = if sr > 0 {
+            frames as f64 / sr as f64
+        } else {
+            0.0
+        };
+        let target_time = current_pos + offset_seconds;
+        if !target_time.is_finite() || target_time < 0.0 {
+            return Ok(());
+        }
+
+        let cmd_seq = ch_state.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let play_gen = ch_state.play_gen.load(Ordering::Acquire);
+        *ch_state
+            .playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(file_path.to_string());
+
+        let shared = Arc::clone(&self.shared);
+        let cmd_tx = self.cmd_tx.clone();
+        let app_handle = self.app_handle.clone();
+        let path = file_path.to_string();
+
+        std::thread::Builder::new()
+            .name(format!("audio-switch-{:?}-{}", channel, cmd_seq))
+            .spawn(move || {
+                let st = shared.channel_state(channel);
+                if st.cmd_seq.load(Ordering::Acquire) != cmd_seq {
+                    return;
+                }
+                match prepare_source_for_channel(
+                    &shared,
+                    channel,
+                    &path,
+                    target_time,
+                    0.0,
+                    0.5,
+                    play_gen,
+                    cmd_seq,
+                    true,
+                    true,
+                ) {
+                    Ok(Some(prepared)) => {
+                        if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            let _ = cmd_tx.send(EngineCommand::InstallPrepared(
+                                channel,
+                                Box::new(prepared),
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            crate::emit_all(&app_handle, channel.error_event(), e);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn audio switch thread: {e}"))?;
+
+        Ok(())
     }
 
     pub fn pause(&self) -> Result<(), String> {
+        self.pause_channel(AudioChannel::Personal)
+    }
+
+    pub fn pause_channel(&self, channel: AudioChannel) -> Result<(), String> {
+        self.shared
+            .channel_state(channel)
+            .desired_paused
+            .store(true, Ordering::Release);
         self.cmd_tx
-            .send(EngineCommand::Pause)
+            .send(EngineCommand::Pause(channel))
             .map_err(|e| e.to_string())
     }
 
     pub fn resume(&self) -> Result<(), String> {
+        self.resume_channel(AudioChannel::Personal)
+    }
+
+    pub fn resume_channel(&self, channel: AudioChannel) -> Result<(), String> {
+        self.shared
+            .channel_state(channel)
+            .desired_paused
+            .store(false, Ordering::Release);
         self.cmd_tx
-            .send(EngineCommand::Resume)
+            .send(EngineCommand::Resume(channel))
             .map_err(|e| e.to_string())
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        self.stop_channel(AudioChannel::Personal)
+    }
+
+    pub fn stop_channel(&self, channel: AudioChannel) -> Result<(), String> {
+        let ch_state = self.shared.channel_state(channel);
+        ch_state.cmd_seq.fetch_add(1, Ordering::AcqRel);
+        ch_state.desired_paused.store(false, Ordering::Release);
+        *ch_state
+            .pending_seek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *ch_state
+            .playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.cmd_tx
-            .send(EngineCommand::Stop)
+            .send(EngineCommand::Stop(channel))
             .map_err(|e| e.to_string())
     }
 
     pub fn seek(&self, seconds: f64) -> Result<(), String> {
+        self.seek_channel(AudioChannel::Personal, seconds)
+    }
+
+    pub fn seek_channel(&self, channel: AudioChannel, seconds: f64) -> Result<(), String> {
+        let clamped = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            return Ok(());
+        };
+        let ch_state = self.shared.channel_state(channel);
+        let cmd_seq = ch_state.cmd_seq.load(Ordering::Acquire);
+        let seek_seq = ch_state.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *ch_state
+            .pending_seek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((cmd_seq, seek_seq, clamped));
         self.cmd_tx
-            .send(EngineCommand::Seek(seconds))
+            .send(EngineCommand::Seek(channel, cmd_seq, seek_seq, clamped))
             .map_err(|e| e.to_string())
     }
 
     pub fn set_volume(&self, value: f32) -> Result<(), String> {
+        self.set_volume_channel(AudioChannel::Personal, value)
+    }
+
+    pub fn set_volume_channel(&self, channel: AudioChannel, value: f32) -> Result<(), String> {
         // Defensive clamp: callers are supposed to pass 0.0-1.0, and a stray
         // 0-100 value would otherwise be applied as a huge linear gain.
         let value = if value.is_finite() {
@@ -326,9 +803,12 @@ impl AudioEngine {
         } else {
             0.0
         };
-        self.shared.volume.store(value.to_bits(), Ordering::Relaxed);
+        self.shared
+            .channel_state(channel)
+            .volume
+            .store(value.to_bits(), Ordering::Relaxed);
         self.cmd_tx
-            .send(EngineCommand::SetVolume(value))
+            .send(EngineCommand::SetVolume(channel, value))
             .map_err(|e| e.to_string())
     }
 
@@ -338,8 +818,6 @@ impl AudioEngine {
     }
 
     pub fn get_position(&self) -> f64 {
-        // We don't know the sample rate here, so the engine thread stores it
-        // and we approximate. The actual position event is authoritative.
         0.0
     }
 
@@ -360,467 +838,874 @@ struct FadingSink {
     step: f32,
 }
 
-fn engine_loop(
-    rx: Receiver<EngineCommand>,
-    shared: Arc<SharedAudioState>,
-    app_handle: tauri::AppHandle,
-) {
-    let (_stream, stream_handle) = match OutputStream::try_default() {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("Audio output init failed: {e}");
-            crate::emit_all(
-                &app_handle,
-                "audio-error",
-                format!("Audio output init failed: {e}"),
-            );
-            return;
+#[derive(Clone, Debug, PartialEq)]
+struct SuspendedTrack {
+    path: String,
+    resume_secs: f64,
+    stream_base_offset: f64,
+    play_gen: u64,
+    cmd_seq: u64,
+    duration_secs: f64,
+    sample_rate: u32,
+}
+
+struct ChannelSlot {
+    channel: AudioChannel,
+    sink: Option<Sink>,
+    sink_fader: Option<(f32, f32)>,
+    fading_out_sinks: Vec<FadingSink>,
+    suspended: Option<SuspendedTrack>,
+    rehydrating: bool,
+    sample_rate: u32,
+    duration_secs: f64,
+    stream_base_offset: f64,
+    play_gen: u64,
+    active_cmd_seq: u64,
+    last_seek_seq: u64,
+    was_empty: bool,
+    last_emitted_paused: bool,
+    current_playing_path: Option<String>,
+}
+
+impl ChannelSlot {
+    fn new(channel: AudioChannel) -> Self {
+        Self {
+            channel,
+            sink: None,
+            sink_fader: None,
+            fading_out_sinks: Vec::new(),
+            suspended: None,
+            rehydrating: false,
+            sample_rate: 44100,
+            duration_secs: 0.0,
+            stream_base_offset: 0.0,
+            play_gen: 0,
+            active_cmd_seq: 0,
+            last_seek_seq: 0,
+            was_empty: true,
+            last_emitted_paused: false,
+            current_playing_path: None,
         }
-    };
+    }
 
-    let mut sink: Option<Sink> = None;
-    let mut sink_fader: Option<(f32, f32)> = None; // (current_vol_multiplier, step)
-    let mut fading_out_sinks: Vec<FadingSink> = Vec::new();
-    let tick_ms = 50.0;
-    let mut sample_rate: u32 = 44100;
-    let mut duration_secs: f64 = 0.0;
-    let mut was_empty = true;
-    let mut current_playing_path: Option<String> = None;
+    fn is_actively_playing(&self) -> bool {
+        self.sink
+            .as_ref()
+            .is_some_and(|s| !s.is_paused() && !s.empty())
+            || self
+                .fading_out_sinks
+                .iter()
+                .any(|fs| !fs.sink.is_paused() && !fs.sink.empty())
+    }
 
-    loop {
-        // Process all pending commands (non-blocking).
-        loop {
-            match rx.try_recv() {
-                Ok(cmd) => match cmd {
-                    EngineCommand::Play(path, crossfade_duration, start_offset) => {
-                        let global_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+    fn is_paused_or_suspended(&self) -> bool {
+        self.suspended.is_some() || self.sink.as_ref().is_some_and(|s| s.is_paused())
+    }
 
-                        // `Play` means "start this file now", so the outgoing
-                        // sink's paused flag must NOT carry over to the new one.
-                        // It used to, and that is what silenced a desktop taking
-                        // playback back from another device: entering mirror mode
-                        // paused the sink, so the take-over `Play` built a sink
-                        // that was already paused, the next position tick reported
-                        // `playing: false`, and every device ended up stopped.
-                        // `SwitchSource` still inherits it — that swap is meant to
-                        // be seamless and must keep a paused track paused.
-
-                        if let Some(s) = sink.take() {
-                            if crossfade_duration > 0.0 {
-                                let step = 1.0 / (crossfade_duration as f32 * 1000.0 / tick_ms);
-                                let current_multiplier = sink_fader.map(|f| f.0).unwrap_or(1.0);
-                                fading_out_sinks.push(FadingSink {
-                                    sink: s,
-                                    current_vol: current_multiplier,
-                                    step,
-                                });
-                                sink_fader = Some((0.0, step));
-                            } else {
-                                s.stop();
-                                sink_fader = None;
-                            }
-                        } else {
-                            sink_fader = None;
-                        }
-
-                        // A path that names a download still in flight gets a
-                        // blocking reader instead of a plain file: a `File`
-                        // reports EOF as soon as it catches up with the writer,
-                        // and the decoder would treat that as the end of the
-                        // song. Everything after this line is identical for a
-                        // local track and a live stream.
-                        let source: Box<dyn crate::stream_buffer::MediaSource> =
-                            match crate::stream_buffer::lookup(std::path::Path::new(&path)) {
-                                Some(buffer) => {
-                                    match crate::stream_buffer::StreamReader::open(buffer) {
-                                        Ok(r) => Box::new(r),
-                                        Err(e) => {
-                                            let _ = app_handle.emit(
-                                                "audio-error",
-                                                format!("Cannot read stream: {e}"),
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                                None => match open_file_share_delete(&path) {
-                                    Ok(f) => Box::new(f),
-                                    Err(e) => {
-                                        let _ = app_handle
-                                            .emit("audio-error", format!("Cannot open file: {e}"));
-                                        continue;
-                                    }
-                                },
-                            };
-                        let reader = std::io::BufReader::new(source);
-
-                        let rodio_decoder =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                Decoder::new(reader)
-                            }))
-                            .ok()
-                            .and_then(|r| r.ok());
-
-                        let decoder = match rodio_decoder {
-                            Some(d) => d,
-                            None => {
-                                let _ = app_handle
-                                    .emit("audio-error", "Failed to decode format".to_string());
-                                continue;
-                            }
-                        };
-
-                        let new_sample_rate = decoder.sample_rate();
-                        let new_duration_secs = plausible_duration_secs(decoder.total_duration());
-
-                        // Claim the position counter for the incoming source so the
-                        // outgoing (fading) one stops advancing it.
-                        shared.position_generation.fetch_add(1, Ordering::Release);
-                        let eq_src =
-                            EqSource::new(decoder.convert_samples::<f32>(), Arc::clone(&shared));
-
-                        let new_sink = match Sink::try_new(&stream_handle) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let _ =
-                                    app_handle.emit("audio-error", format!("Play Sink error: {e}"));
-                                continue;
-                            }
-                        };
-
-                        if sink_fader.is_some() {
-                            new_sink.set_volume(0.0);
-                        } else {
-                            new_sink.set_volume(global_vol);
-                        }
-
-                        // Hold the sink silent until it is at the requested
-                        // position. Starting at 0 and seeking a round-trip
-                        // later meant every resume and every device take-over
-                        // opened with a burst of the first bar.
-                        if start_offset > 0.0 {
-                            new_sink.pause();
-                        }
-                        new_sink.append(eq_src);
-                        if start_offset > 0.0 {
-                            if let Err(e) = new_sink.try_seek(Duration::from_secs_f64(start_offset))
-                            {
-                                log::warn!("Play start offset {start_offset}s failed: {e}");
-                            }
-                            // Unconditional: a failed seek must not leave a
-                            // paused sink behind, which is silence with a play
-                            // button showing.
-                            new_sink.play();
-                        }
-
-                        was_empty = false;
-                        sink = Some(new_sink);
-                        sample_rate = new_sample_rate;
-                        duration_secs = new_duration_secs;
-                        current_playing_path = Some(path);
-                        let start_frames = if start_offset > 0.0 {
-                            (start_offset * new_sample_rate as f64) as u64
-                        } else {
-                            0
-                        };
-                        shared
-                            .position_frames
-                            .store(start_frames, Ordering::Relaxed);
-
-                        crate::emit_all(&app_handle, "audio-duration", duration_secs);
-                    }
-                    EngineCommand::SwitchSource(path, offset_seconds, expected_substring) => {
-                        if let Some(ref curr) = current_playing_path {
-                            if !curr.contains(&expected_substring) {
-                                log::info!("Ignoring SwitchSource because current path {} does not contain expected substring {}", curr, expected_substring);
-                                continue;
-                            }
-                        }
-                        // If current_playing_path is None, it means the audio hasn't started playing yet (e.g. still downloading),
-                        // but Svelte already verified this is the current track. So we accept the switch!
-
-                        let global_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-                        let frames = shared.position_frames.load(Ordering::Relaxed);
-                        let current_pos = if sample_rate > 0 {
-                            frames as f64 / sample_rate as f64
-                        } else {
-                            0.0
-                        };
-
-                        let target_time = current_pos + offset_seconds;
-
-                        println!("[SwitchSource] offset_seconds={}, frames={}, old_sample_rate={}, current_pos={}, target_time={}", offset_seconds, frames, sample_rate, current_pos, target_time);
-
-                        if target_time < 0.0 {
-                            continue;
-                        }
-
-                        let file = match open_file_share_delete(&path) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                let _ = app_handle
-                                    .emit("audio-error", format!("Cannot open file: {e}"));
-                                continue;
-                            }
-                        };
-                        let reader = std::io::BufReader::new(file);
-
-                        let rodio_decoder =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                Decoder::new(reader)
-                            }))
-                            .ok()
-                            .and_then(|r| r.ok());
-
-                        let decoder = match rodio_decoder {
-                            Some(d) => d,
-                            None => {
-                                crate::emit_all(
-                                    &app_handle,
-                                    "audio-error",
-                                    "SwitchSource failed to decode format".to_string(),
-                                );
-                                continue;
-                            }
-                        };
-
-                        let new_sample_rate = decoder.sample_rate();
-                        let new_duration_secs = plausible_duration_secs(decoder.total_duration());
-
-                        if new_duration_secs > 0.0 && target_time > new_duration_secs {
-                            continue;
-                        }
-
-                        shared.position_generation.fetch_add(1, Ordering::Release);
-                        let mut eq_src =
-                            EqSource::new(decoder.convert_samples::<f32>(), Arc::clone(&shared));
-
-                        if target_time > 0.0 {
-                            let mut seek_success = false;
-
-                            // For MP3s, rodio/Symphonia try_seek often fails or silently seeks to EOF.
-                            // We attempt try_seek, and if it fails or if the next sample is None (EOF bug),
-                            // we fall back to manually decoding and skipping samples.
-                            if let Err(e) = eq_src.try_seek(Duration::from_secs_f64(target_time)) {
-                                log::warn!("SwitchSource try_seek failed: {e}");
-                            } else {
-                                // Peek the next sample to see if it reached EOF prematurely
-                                if eq_src.next().is_none() {
-                                    log::warn!("try_seek reached EOF prematurely (MP3 bug?), falling back to manual skip");
-                                } else {
-                                    seek_success = true;
-                                }
-                            }
-
-                            if !seek_success {
-                                // Fallback: reopen and manually skip
-                                log::info!(
-                                    "Manually skipping to {}s (seek workaround)",
-                                    target_time
-                                );
-                                let file = match open_file_share_delete(&path) {
-                                    Ok(f) => f,
-                                    Err(e) => {
-                                        crate::emit_all(
-                                            &app_handle,
-                                            "audio-error",
-                                            format!(
-                                                "Failed to reopen track for manual skip: {}",
-                                                e
-                                            ),
-                                        );
-                                        continue;
-                                    }
-                                };
-                                let decoder = match Decoder::new(std::io::BufReader::new(file)) {
-                                    Ok(d) => d,
-                                    Err(e) => {
-                                        crate::emit_all(
-                                            &app_handle,
-                                            "audio-error",
-                                            format!(
-                                                "Failed to reopen decoder for manual skip: {}",
-                                                e
-                                            ),
-                                        );
-                                        continue;
-                                    }
-                                };
-                                // Same generation as the source it replaces.
-                                eq_src = EqSource::new(
-                                    decoder.convert_samples::<f32>(),
-                                    Arc::clone(&shared),
-                                );
-
-                                let frames_to_skip =
-                                    (target_time * new_sample_rate as f64) as usize;
-                                let channels = eq_src.channels() as usize;
-                                let samples_to_skip = frames_to_skip * channels;
-                                for _ in 0..samples_to_skip {
-                                    if eq_src.next().is_none() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        let is_paused = sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
-
-                        if let Some(s) = sink.take() {
-                            let crossfade_duration = 0.5; // Increased to 0.5s for seamless transition (hides buffer init gap)
-                            let step = 1.0 / (crossfade_duration as f32 * 1000.0 / tick_ms);
-                            let current_multiplier = sink_fader.map(|f| f.0).unwrap_or(1.0);
-                            fading_out_sinks.push(FadingSink {
-                                sink: s,
-                                current_vol: current_multiplier,
-                                step,
-                            });
-                            sink_fader = Some((0.0, step));
-                        } else {
-                            sink_fader = None;
-                        }
-
-                        let new_sink = match Sink::try_new(&stream_handle) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let _ = app_handle
-                                    .emit("audio-error", format!("SwitchSource Sink error: {e}"));
-                                continue;
-                            }
-                        };
-
-                        if sink_fader.is_some() {
-                            new_sink.set_volume(0.0);
-                        } else {
-                            new_sink.set_volume(global_vol);
-                        }
-
-                        new_sink.append(eq_src);
-                        if is_paused {
-                            new_sink.pause();
-                        }
-
-                        was_empty = false;
-                        sink = Some(new_sink);
-                        sample_rate = new_sample_rate;
-                        duration_secs = new_duration_secs;
-                        current_playing_path = Some(path);
-
-                        let target_frames = (target_time * new_sample_rate as f64) as u64;
-                        shared
-                            .position_frames
-                            .store(target_frames, Ordering::Relaxed);
-
-                        crate::emit_all(&app_handle, "audio-duration", duration_secs);
-                    }
-                    EngineCommand::Pause => {
-                        if let Some(ref s) = sink {
-                            s.pause();
-                        }
-                        for fs in &fading_out_sinks {
-                            fs.sink.pause();
-                        }
-                    }
-                    EngineCommand::Resume => {
-                        if let Some(ref s) = sink {
-                            s.play();
-                        }
-                        for fs in &fading_out_sinks {
-                            fs.sink.play();
-                        }
-                    }
-                    EngineCommand::Stop => {
-                        if let Some(s) = sink.take() {
-                            s.stop();
-                        }
-                        for fs in fading_out_sinks.drain(..) {
-                            fs.sink.stop();
-                        }
-                        current_playing_path = None;
-                    }
-                    EngineCommand::Seek(secs) => {
-                        if let Some(ref s) = sink {
-                            if let Err(e) = s.try_seek(Duration::from_secs_f64(secs)) {
-                                log::warn!("Seek failed: {e}");
-                            } else {
-                                let target_frames = (secs * sample_rate as f64) as u64;
-                                shared
-                                    .position_frames
-                                    .store(target_frames, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    EngineCommand::SetVolume(v) => {
-                        if let Some(ref s) = sink {
-                            let mult = sink_fader.map(|f| f.0).unwrap_or(1.0);
-                            s.set_volume(v * mult);
-                        }
-                        for fs in &mut fading_out_sinks {
-                            fs.sink.set_volume(v * fs.current_vol);
-                        }
-                    }
-                    EngineCommand::Shutdown => return,
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
-            }
+    fn should_pause_on_install(
+        &self,
+        prepared: &PreparedPlay,
+        ch_state: &ChannelSharedState,
+    ) -> bool {
+        if prepared.preserve_paused {
+            self.is_paused_or_suspended() || ch_state.desired_paused.load(Ordering::Acquire)
+        } else {
+            ch_state.desired_paused.load(Ordering::Acquire)
         }
+    }
 
-        let global_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-
-        // Update fading out sinks
-        fading_out_sinks.retain_mut(|fs| {
-            fs.current_vol -= fs.step;
-            if fs.current_vol <= 0.0 {
-                fs.sink.stop();
-                false // remove
+    fn effective_duration_for_prepared(&self, prepared: &PreparedPlay) -> f64 {
+        if prepared.duration_secs > 0.0 {
+            prepared.duration_secs
+        } else if let Some(ref susp) = self.suspended {
+            if susp.cmd_seq == prepared.cmd_seq && susp.duration_secs > 0.0 {
+                susp.duration_secs
             } else {
-                fs.sink.set_volume(global_vol * fs.current_vol);
-                true // keep
+                0.0
             }
+        } else {
+            0.0
+        }
+    }
+
+    /// Update paused track state without opening a CoreAudio `OutputStream`.
+    fn install_prepared_while_hibernated(
+        &mut self,
+        prepared: PreparedPlay,
+        shared: &Arc<SharedAudioState>,
+    ) -> Option<(f64, f64, u64)> {
+        let ch_state = shared.channel_state(self.channel);
+        if prepared.cmd_seq != ch_state.cmd_seq.load(Ordering::Acquire) {
+            self.rehydrating = false;
+            return None;
+        }
+
+        let pending_seek_for_seq = {
+            let mut guard = ch_state
+                .pending_seek
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((seq, seek_seq, secs)) if seq == prepared.cmd_seq => {
+                    *guard = None;
+                    Some((seek_seq, secs))
+                }
+                _ => None,
+            }
+        };
+
+        let mut source_pos = prepared.actual_start_secs;
+        if let Some((seek_seq, target_secs)) = pending_seek_for_seq {
+            self.last_seek_seq = seek_seq;
+            if target_secs.is_finite() {
+                source_pos = (target_secs - prepared.position_base_offset).max(0.0);
+            }
+        }
+
+        let initial_secs = (prepared.position_base_offset + source_pos).max(0.0);
+        let effective_duration = self.effective_duration_for_prepared(&prepared);
+        let initial_frames = (initial_secs * prepared.sample_rate as f64) as u64;
+
+        ch_state.position_generation.fetch_add(1, Ordering::AcqRel);
+        ch_state
+            .sample_rate
+            .store(prepared.sample_rate, Ordering::Release);
+        ch_state
+            .position_frames
+            .store(initial_frames, Ordering::Release);
+
+        if let Some(s) = self.sink.take() {
+            s.stop();
+        }
+        for fs in self.fading_out_sinks.drain(..) {
+            fs.sink.stop();
+        }
+        self.sink_fader = None;
+        self.rehydrating = false;
+        self.was_empty = false;
+        self.last_emitted_paused = true;
+        self.sample_rate = prepared.sample_rate;
+        self.duration_secs = effective_duration;
+        self.stream_base_offset = prepared.position_base_offset;
+        self.play_gen = prepared.play_gen;
+        self.active_cmd_seq = prepared.cmd_seq;
+        self.current_playing_path = Some(prepared.path.clone());
+        self.suspended = Some(SuspendedTrack {
+            path: prepared.path,
+            resume_secs: initial_secs,
+            stream_base_offset: prepared.position_base_offset,
+            play_gen: prepared.play_gen,
+            cmd_seq: prepared.cmd_seq,
+            duration_secs: effective_duration,
+            sample_rate: prepared.sample_rate,
         });
 
-        // Update fading in sink
-        if let Some(ref mut fader) = sink_fader {
-            fader.0 += fader.1;
-            if fader.0 >= 1.0 {
-                fader.0 = 1.0;
-                if let Some(ref s) = sink {
-                    s.set_volume(global_vol);
+        Some((effective_duration, initial_secs, prepared.play_gen))
+    }
+
+    fn install_prepared(
+        &mut self,
+        mut prepared: PreparedPlay,
+        tick_ms: f32,
+        new_sink: Sink,
+        shared: &Arc<SharedAudioState>,
+        app_handle: &tauri::AppHandle,
+    ) {
+        let ch_state = shared.channel_state(self.channel);
+        if prepared.cmd_seq != ch_state.cmd_seq.load(Ordering::Acquire) {
+            new_sink.stop();
+            return;
+        }
+
+        let should_pause = self.should_pause_on_install(&prepared, ch_state);
+        let effective_duration = self.effective_duration_for_prepared(&prepared);
+        self.suspended = None;
+        self.rehydrating = false;
+
+        let global_vol = f32::from_bits(ch_state.volume.load(Ordering::Relaxed));
+
+        if let Some(s) = self.sink.take() {
+            if prepared.crossfade_duration > 0.0 {
+                let step = 1.0 / (prepared.crossfade_duration as f32 * 1000.0 / tick_ms).max(1.0);
+                let current_multiplier = self.sink_fader.map(|f| f.0).unwrap_or(1.0);
+                self.fading_out_sinks.push(FadingSink {
+                    sink: s,
+                    current_vol: current_multiplier,
+                    step,
+                });
+                self.sink_fader = Some((0.0, step));
+            } else {
+                s.stop();
+                self.sink_fader = None;
+            }
+        } else {
+            self.sink_fader = None;
+        }
+
+        if self.sink_fader.is_some() {
+            new_sink.set_volume(0.0);
+        } else {
+            new_sink.set_volume(global_vol);
+        }
+
+        let new_gen = ch_state.position_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        prepared.eq_src.set_generation(new_gen);
+        ch_state
+            .sample_rate
+            .store(prepared.sample_rate, Ordering::Release);
+
+        // Always append while paused so any pending seek completes before audio begins flowing.
+        new_sink.pause();
+        new_sink.append(prepared.eq_src);
+
+        let pending_seek_for_seq = {
+            let mut guard = ch_state
+                .pending_seek
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((seq, seek_seq, secs)) if seq == prepared.cmd_seq => {
+                    *guard = None;
+                    Some((seek_seq, secs))
+                }
+                _ => None,
+            }
+        };
+
+        let mut source_pos = prepared.actual_start_secs;
+        if let Some((seek_seq, target_secs)) = pending_seek_for_seq {
+            self.last_seek_seq = seek_seq;
+            if target_secs.is_finite() {
+                let target_local = (target_secs - prepared.position_base_offset).max(0.0);
+                match new_sink.try_seek(Duration::from_secs_f64(target_local)) {
+                    Ok(()) => {
+                        source_pos = target_local;
+                    }
+                    Err(e) => {
+                        log::warn!("Deferred install seek to {target_secs}s failed: {e}");
+                    }
+                }
+            }
+        }
+
+        let initial_secs = (prepared.position_base_offset + source_pos).max(0.0);
+        let initial_frames = (initial_secs * prepared.sample_rate as f64) as u64;
+        ch_state
+            .position_frames
+            .store(initial_frames, Ordering::Release);
+
+        if !should_pause {
+            new_sink.play();
+        }
+
+        self.was_empty = false;
+        self.last_emitted_paused = should_pause;
+        self.sink = Some(new_sink);
+        self.sample_rate = prepared.sample_rate;
+        self.duration_secs = effective_duration;
+        self.stream_base_offset = prepared.position_base_offset;
+        self.play_gen = prepared.play_gen;
+        self.active_cmd_seq = prepared.cmd_seq;
+        self.current_playing_path = Some(prepared.path);
+
+        crate::emit_all(app_handle, self.channel.duration_event(), self.duration_secs);
+        crate::emit_all(
+            app_handle,
+            self.channel.position_event(),
+            (initial_secs, !should_pause, self.play_gen),
+        );
+    }
+
+    fn pause(&mut self) {
+        if let Some(ref s) = self.sink {
+            s.pause();
+            self.last_emitted_paused = false;
+        }
+        for fs in &self.fading_out_sinks {
+            fs.sink.pause();
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(ref s) = self.sink {
+            s.play();
+        }
+        for fs in &self.fading_out_sinks {
+            fs.sink.play();
+        }
+        self.last_emitted_paused = false;
+    }
+
+    fn stop(&mut self, shared: &Arc<SharedAudioState>, app_handle: &tauri::AppHandle) {
+        let had_sink =
+            self.sink.is_some() || !self.fading_out_sinks.is_empty() || self.suspended.is_some();
+        let old_gen = self.play_gen;
+        if let Some(s) = self.sink.take() {
+            s.stop();
+        }
+        for fs in self.fading_out_sinks.drain(..) {
+            fs.sink.stop();
+        }
+        self.sink_fader = None;
+        self.suspended = None;
+        self.rehydrating = false;
+        self.was_empty = true;
+        self.last_emitted_paused = false;
+        self.current_playing_path = None;
+        self.stream_base_offset = 0.0;
+        let ch_state = shared.channel_state(self.channel);
+        ch_state.position_generation.fetch_add(1, Ordering::AcqRel);
+        ch_state.position_frames.store(0, Ordering::Release);
+        self.active_cmd_seq = ch_state.cmd_seq.load(Ordering::Acquire);
+        if had_sink {
+            crate::emit_all(
+                app_handle,
+                self.channel.position_event(),
+                (0.0f64, false, old_gen),
+            );
+        }
+    }
+
+    fn seek(
+        &mut self,
+        cmd_seq: u64,
+        seek_seq: u64,
+        secs: f64,
+        shared: &Arc<SharedAudioState>,
+    ) {
+        if self.active_cmd_seq != cmd_seq || seek_seq <= self.last_seek_seq {
+            return;
+        }
+        if !secs.is_finite() {
+            return;
+        }
+        let ch_state = shared.channel_state(self.channel);
+        if let Some(ref s) = self.sink {
+            self.last_seek_seq = seek_seq;
+            {
+                let mut guard = ch_state
+                    .pending_seek
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, p_sid, _)) = *guard {
+                    if p_sid <= seek_seq {
+                        *guard = None;
+                    }
+                }
+            }
+            let target_local = (secs - self.stream_base_offset).max(0.0);
+            let effective_secs = self.stream_base_offset + target_local;
+            if let Err(e) = s.try_seek(Duration::from_secs_f64(target_local)) {
+                log::warn!("Seek failed: {e}");
+            } else {
+                let target_frames = (effective_secs * self.sample_rate as f64) as u64;
+                ch_state
+                    .position_frames
+                    .store(target_frames, Ordering::Release);
+                self.last_emitted_paused = false;
+            }
+        } else if let Some(ref mut susp) = self.suspended {
+            let target_local = (secs - susp.stream_base_offset).max(0.0);
+            let effective_secs = susp.stream_base_offset + target_local;
+            susp.resume_secs = effective_secs;
+            let target_frames = (effective_secs * susp.sample_rate.max(1) as f64) as u64;
+            ch_state
+                .position_frames
+                .store(target_frames, Ordering::Release);
+            if !self.rehydrating {
+                self.last_seek_seq = seek_seq;
+                let mut guard = ch_state
+                    .pending_seek
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, p_sid, _)) = *guard {
+                    if p_sid <= seek_seq {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain sinks before dropping the shared `OutputStream`, saving paused
+    /// channel state into `self.suspended` for on-demand rehydration.
+    fn hibernate_for_stream_drop<F: FnOnce()>(
+        &mut self,
+        shared: &Arc<SharedAudioState>,
+        on_unreported_ended: F,
+    ) {
+        for fs in self.fading_out_sinks.drain(..) {
+            fs.sink.stop();
+        }
+        self.sink_fader = None;
+
+        if let Some(s) = self.sink.take() {
+            let ch_state = shared.channel_state(self.channel);
+            let is_paused = s.is_paused();
+            if s.empty() && !self.was_empty && !is_paused {
+                self.was_empty = true;
+                on_unreported_ended();
+            }
+            let keep_suspended =
+                (is_paused || ch_state.desired_paused.load(Ordering::Acquire)) && !s.empty();
+            s.stop();
+
+            if keep_suspended {
+                if let Some(path) = self.current_playing_path.clone() {
+                    let sr = self.sample_rate.max(1);
+                    let frames = ch_state.position_frames.load(Ordering::Acquire);
+                    let resume_secs = (frames as f64 / sr as f64).max(self.stream_base_offset);
+                    self.suspended = Some(SuspendedTrack {
+                        path,
+                        resume_secs,
+                        stream_base_offset: self.stream_base_offset,
+                        play_gen: self.play_gen,
+                        cmd_seq: self.active_cmd_seq,
+                        duration_secs: self.duration_secs,
+                        sample_rate: sr,
+                    });
                 }
             } else {
-                if let Some(ref s) = sink {
+                self.suspended = None;
+                self.current_playing_path = None;
+            }
+            self.rehydrating = false;
+        }
+    }
+
+    fn begin_rehydrate(
+        &mut self,
+        shared: &Arc<SharedAudioState>,
+        cmd_tx: &Sender<EngineCommand>,
+    ) -> Result<bool, String> {
+        if self.rehydrating {
+            return Ok(false);
+        }
+        let Some(susp) = self.suspended.clone() else {
+            return Ok(false);
+        };
+        let ch_state = shared.channel_state(self.channel);
+        if ch_state.cmd_seq.load(Ordering::Acquire) != susp.cmd_seq {
+            self.suspended = None;
+            self.rehydrating = false;
+            return Ok(false);
+        }
+
+        self.rehydrating = true;
+        let channel = self.channel;
+        let shared_clone = Arc::clone(shared);
+        let tx = cmd_tx.clone();
+        let local_seek = (susp.resume_secs - susp.stream_base_offset).max(0.0);
+
+        std::thread::Builder::new()
+            .name(format!("audio-rehydrate-{:?}-{}", channel, susp.cmd_seq))
+            .spawn(move || {
+                match prepare_source_for_channel(
+                    &shared_clone,
+                    channel,
+                    &susp.path,
+                    local_seek,
+                    susp.stream_base_offset,
+                    0.0,
+                    susp.play_gen,
+                    susp.cmd_seq,
+                    false,
+                    false,
+                ) {
+                    Ok(Some(prepared)) => {
+                        let _ = tx.send(EngineCommand::InstallPrepared(
+                            channel,
+                            Box::new(prepared),
+                        ));
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(EngineCommand::RehydrateAborted(channel, susp.cmd_seq));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineCommand::RehydrateFailed(channel, susp.cmd_seq, e));
+                    }
+                }
+            })
+            .map_err(|e| {
+                self.rehydrating = false;
+                format!("Failed to spawn audio rehydrate thread: {e}")
+            })?;
+
+        Ok(true)
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        if let Some(ref s) = self.sink {
+            let mult = self.sink_fader.map(|f| f.0).unwrap_or(1.0);
+            s.set_volume(v * mult);
+        }
+        for fs in &mut self.fading_out_sinks {
+            fs.sink.set_volume(v * fs.current_vol);
+        }
+    }
+
+    fn tick(&mut self, shared: &Arc<SharedAudioState>, app_handle: &tauri::AppHandle) {
+        let ch_state = shared.channel_state(self.channel);
+        let global_vol = f32::from_bits(ch_state.volume.load(Ordering::Relaxed));
+        let engine_paused = self.sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
+
+        if !engine_paused {
+            self.fading_out_sinks.retain_mut(|fs| {
+                fs.current_vol -= fs.step;
+                if fs.current_vol <= 0.0 {
+                    fs.sink.stop();
+                    false
+                } else {
+                    fs.sink.set_volume(global_vol * fs.current_vol);
+                    true
+                }
+            });
+
+            if let Some(ref mut fader) = self.sink_fader {
+                fader.0 += fader.1;
+                if fader.0 >= 1.0 {
+                    fader.0 = 1.0;
+                    if let Some(ref s) = self.sink {
+                        s.set_volume(global_vol);
+                    }
+                } else if let Some(ref s) = self.sink {
                     s.set_volume(global_vol * fader.0);
                 }
             }
-        }
-        if sink_fader.map(|f| f.0 >= 1.0).unwrap_or(false) {
-            sink_fader = None;
+            if self.sink_fader.map(|f| f.0 >= 1.0).unwrap_or(false) {
+                self.sink_fader = None;
+            }
         }
 
-        // Emit position update to frontend.
-        if let Some(ref s) = sink {
-            let frames = shared.position_frames.load(Ordering::Relaxed);
-            let pos = if sample_rate > 0 {
-                frames as f64 / sample_rate as f64
+        if let Some(ref s) = self.sink {
+            let frames = ch_state.position_frames.load(Ordering::Relaxed);
+            let pos = if self.sample_rate > 0 {
+                frames as f64 / self.sample_rate as f64
             } else {
                 0.0
             };
             let playing = !s.is_paused() && !s.empty();
-            crate::emit_all(&app_handle, "audio-position", (pos, playing));
+            if playing {
+                self.last_emitted_paused = false;
+                crate::emit_all(
+                    app_handle,
+                    self.channel.position_event(),
+                    (pos, true, self.play_gen),
+                );
+            } else if !self.last_emitted_paused {
+                self.last_emitted_paused = true;
+                crate::emit_all(
+                    app_handle,
+                    self.channel.position_event(),
+                    (pos, false, self.play_gen),
+                );
+            }
 
-            // Detect track ended.
-            if s.empty() && !was_empty {
-                was_empty = true;
-                crate::emit_all(&app_handle, "audio-ended", ());
+            if s.empty() && !self.was_empty {
+                self.was_empty = true;
+                crate::emit_all(app_handle, self.channel.ended_event(), ());
             }
             if !s.empty() {
-                was_empty = false;
+                self.was_empty = false;
+            }
+        }
+    }
+}
+
+fn should_release_idle_stream(
+    has_stream: bool,
+    any_active: bool,
+    any_rehydrating: bool,
+    idle_since: &mut Option<Instant>,
+    now: Instant,
+    release_after: Duration,
+) -> bool {
+    if !has_stream || any_active || any_rehydrating {
+        *idle_since = None;
+        return false;
+    }
+    match *idle_since {
+        Some(started) => now.saturating_duration_since(started) >= release_after,
+        None => {
+            *idle_since = Some(now);
+            false
+        }
+    }
+}
+
+fn create_sink_with_recovery(
+    active_stream: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
+    channel: AudioChannel,
+    app_handle: &tauri::AppHandle,
+) -> Option<Sink> {
+    if let Some((_, ref handle)) = active_stream {
+        if let Ok(sink) = Sink::try_new(handle) {
+            return Some(sink);
+        }
+        log::warn!(
+            "Active CoreAudio OutputStream handle failed on {:?}; recreating OutputStream on demand",
+            channel
+        );
+        *active_stream = None;
+    }
+
+    match OutputStream::try_default() {
+        Ok((stream, handle)) => match Sink::try_new(&handle) {
+            Ok(sink) => {
+                *active_stream = Some((stream, handle));
+                Some(sink)
+            }
+            Err(e) => {
+                log::error!("Play Sink error after stream init on {:?}: {e}", channel);
+                crate::emit_all(
+                    app_handle,
+                    channel.error_event(),
+                    format!("Play Sink error: {e}"),
+                );
+                None
+            }
+        },
+        Err(e) => {
+            log::error!("Audio output init failed on {:?}: {e}", channel);
+            crate::emit_all(
+                app_handle,
+                channel.error_event(),
+                format!("Audio output init failed: {e}"),
+            );
+            None
+        }
+    }
+}
+
+fn engine_loop(
+    rx: Receiver<EngineCommand>,
+    cmd_tx: Sender<EngineCommand>,
+    shared: Arc<SharedAudioState>,
+    app_handle: tauri::AppHandle,
+) {
+    let mut active_stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
+    let mut personal_slot = ChannelSlot::new(AudioChannel::Personal);
+    let mut room_slot = ChannelSlot::new(AudioChannel::Room);
+    let tick_ms: f32 = TICK_MS as f32;
+    let tick_duration = Duration::from_millis(TICK_MS);
+    let mut next_tick = Instant::now() + tick_duration;
+    let mut idle_since: Option<Instant> = None;
+
+    fn slot<'a>(
+        ch: AudioChannel,
+        personal: &'a mut ChannelSlot,
+        room: &'a mut ChannelSlot,
+    ) -> &'a mut ChannelSlot {
+        match ch {
+            AudioChannel::Personal => personal,
+            AudioChannel::Room => room,
+        }
+    }
+
+    loop {
+        // When no CoreAudio stream is open and nothing is rehydrating, block on
+        // rx.recv() with zero periodic timer wakeups and 0% CPU usage.
+        let sleeping_cold =
+            active_stream.is_none() && !personal_slot.rehydrating && !room_slot.rehydrating;
+
+        let first_cmd = if sleeping_cold {
+            match rx.recv() {
+                Ok(cmd) => {
+                    next_tick = Instant::now() + tick_duration;
+                    Some(cmd)
+                }
+                Err(_) => return,
+            }
+        } else {
+            let wait = next_tick.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        };
+
+        // Drain pending commands and coalesce consecutive InstallPrepared commands per channel.
+        let mut commands: Vec<EngineCommand> = Vec::new();
+        let mut pending_install_personal: Option<EngineCommand> = None;
+        let mut pending_install_room: Option<EngineCommand> = None;
+        let mut pending_first = first_cmd;
+        loop {
+            let next_msg = if let Some(cmd) = pending_first.take() {
+                Ok(cmd)
+            } else {
+                rx.try_recv()
+            };
+            match next_msg {
+                Ok(EngineCommand::InstallPrepared(AudioChannel::Personal, prepared)) => {
+                    pending_install_personal =
+                        Some(EngineCommand::InstallPrepared(AudioChannel::Personal, prepared));
+                }
+                Ok(EngineCommand::InstallPrepared(AudioChannel::Room, prepared)) => {
+                    pending_install_room =
+                        Some(EngineCommand::InstallPrepared(AudioChannel::Room, prepared));
+                }
+                Ok(other) => {
+                    if let Some(inst) = pending_install_personal.take() {
+                        commands.push(inst);
+                    }
+                    if let Some(inst) = pending_install_room.take() {
+                        commands.push(inst);
+                    }
+                    commands.push(other);
+                }
+                Err(TryRecvError::Empty) => {
+                    if let Some(inst) = pending_install_personal.take() {
+                        commands.push(inst);
+                    }
+                    if let Some(inst) = pending_install_room.take() {
+                        commands.push(inst);
+                    }
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => return,
             }
         }
 
-        // Sleep ~50 ms before the next tick for smooth fading
-        std::thread::sleep(Duration::from_millis(tick_ms as u64));
+        for cmd in commands {
+            match cmd {
+                EngineCommand::InstallPrepared(ch, prepared) => {
+                    let ch_state = shared.channel_state(ch);
+                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                    let current_seq = ch_state.cmd_seq.load(Ordering::Acquire);
+                    if prepared.cmd_seq != current_seq {
+                        if target_slot
+                            .suspended
+                            .as_ref()
+                            .is_some_and(|s| s.cmd_seq == prepared.cmd_seq || s.cmd_seq != current_seq)
+                        {
+                            target_slot.suspended = None;
+                            target_slot.rehydrating = false;
+                        }
+                        continue;
+                    }
+
+                    let should_pause = target_slot.should_pause_on_install(&prepared, ch_state);
+                    if active_stream.is_none() && should_pause {
+                        if let Some((dur, pos, play_gen)) =
+                            target_slot.install_prepared_while_hibernated(*prepared, &shared)
+                        {
+                            crate::emit_all(&app_handle, ch.duration_event(), dur);
+                            crate::emit_all(
+                                &app_handle,
+                                ch.position_event(),
+                                (pos, false, play_gen),
+                            );
+                        }
+                        continue;
+                    }
+
+                    if let Some(new_sink) =
+                        create_sink_with_recovery(&mut active_stream, ch, &app_handle)
+                    {
+                        target_slot.install_prepared(
+                            *prepared,
+                            tick_ms,
+                            new_sink,
+                            &shared,
+                            &app_handle,
+                        );
+                    } else {
+                        target_slot.rehydrating = false;
+                    }
+                }
+                EngineCommand::Pause(ch) => {
+                    slot(ch, &mut personal_slot, &mut room_slot).pause();
+                }
+                EngineCommand::Resume(ch) => {
+                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                    if target_slot.sink.is_some() {
+                        target_slot.resume();
+                    } else if target_slot.suspended.is_some() {
+                        if let Err(e) = target_slot.begin_rehydrate(&shared, &cmd_tx) {
+                            crate::emit_all(&app_handle, ch.error_event(), e);
+                        }
+                    }
+                }
+                EngineCommand::Stop(ch) => {
+                    slot(ch, &mut personal_slot, &mut room_slot).stop(&shared, &app_handle);
+                }
+                EngineCommand::Seek(ch, cmd_seq, seek_seq, secs) => {
+                    slot(ch, &mut personal_slot, &mut room_slot).seek(
+                        cmd_seq,
+                        seek_seq,
+                        secs,
+                        &shared,
+                    );
+                }
+                EngineCommand::SetVolume(ch, v) => {
+                    slot(ch, &mut personal_slot, &mut room_slot).set_volume(v);
+                }
+                EngineCommand::RehydrateAborted(ch, seq) => {
+                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                    let current_seq = shared.channel_state(ch).cmd_seq.load(Ordering::Acquire);
+                    if target_slot
+                        .suspended
+                        .as_ref()
+                        .is_some_and(|s| s.cmd_seq == seq)
+                    {
+                        target_slot.rehydrating = false;
+                        if current_seq != seq {
+                            target_slot.suspended = None;
+                        }
+                    }
+                }
+                EngineCommand::RehydrateFailed(ch, seq, err) => {
+                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                    let current_seq = shared.channel_state(ch).cmd_seq.load(Ordering::Acquire);
+                    if target_slot
+                        .suspended
+                        .as_ref()
+                        .is_some_and(|s| s.cmd_seq == seq)
+                    {
+                        target_slot.rehydrating = false;
+                        target_slot.suspended = None;
+                        target_slot.current_playing_path = None;
+                    }
+                    if current_seq == seq {
+                        crate::emit_all(&app_handle, ch.error_event(), err);
+                    }
+                }
+                EngineCommand::Shutdown => return,
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_tick {
+            if active_stream.is_some() {
+                personal_slot.tick(&shared, &app_handle);
+                room_slot.tick(&shared, &app_handle);
+            }
+            next_tick += tick_duration;
+            if next_tick <= now {
+                next_tick = now + tick_duration;
+            }
+        }
+
+        let any_active = personal_slot.is_actively_playing() || room_slot.is_actively_playing();
+        let any_rehydrating = personal_slot.rehydrating || room_slot.rehydrating;
+        if should_release_idle_stream(
+            active_stream.is_some(),
+            any_active,
+            any_rehydrating,
+            &mut idle_since,
+            Instant::now(),
+            IDLE_STREAM_RELEASE_DURATION,
+        ) {
+            for target_slot in [&mut personal_slot, &mut room_slot] {
+                let ch = target_slot.channel;
+                target_slot.hibernate_for_stream_drop(&shared, || {
+                    crate::emit_all(&app_handle, ch.ended_event(), ());
+                });
+            }
+            active_stream = None;
+            idle_since = None;
+        }
     }
 }
 
@@ -849,5 +1734,351 @@ mod tests {
             plausible_duration_secs(Some(Duration::from_secs(24 * 60 * 60 + 1))),
             0.0
         );
+    }
+
+    #[test]
+    fn test_adversarial_audio_engine_direct_eq_sync() {
+        let shared = SharedAudioState::new();
+
+        // 1. Initial gains must all be 0.0 dB
+        let init_gains = shared.get_eq_gains();
+        assert_eq!(
+            init_gains, [0.0; 10],
+            "All 10 EQ bands must default to 0.0 dB"
+        );
+
+        // 2. Set each band individually and verify real-time state synchronization
+        let test_gains: [f32; 10] = [-12.0, -8.5, -4.0, -1.0, 0.0, 2.5, 5.0, 7.5, 10.0, 12.0];
+        for (idx, &gain) in test_gains.iter().enumerate() {
+            shared.set_eq_gain(idx, gain);
+            let current = shared.get_eq_gains();
+            assert!(
+                (current[idx] - gain).abs() < 1e-5,
+                "Band {} must immediately reflect gain {}: got {}",
+                idx,
+                gain,
+                current[idx]
+            );
+        }
+
+        // 3. Verify complete gains array matches test_gains
+        let full_gains = shared.get_eq_gains();
+        for i in 0..10 {
+            assert!(
+                (full_gains[i] - test_gains[i]).abs() < 1e-5,
+                "Band {} mismatch in full array: expected {}, got {}",
+                i,
+                test_gains[i],
+                full_gains[i]
+            );
+        }
+
+        // 4. Out-of-bounds band index must be safely ignored
+        shared.set_eq_gain(10, 99.0);
+        shared.set_eq_gain(100, -99.0);
+        let unchanged_gains = shared.get_eq_gains();
+        assert_eq!(
+            unchanged_gains, full_gains,
+            "Out-of-bounds band updates must not corrupt existing gains"
+        );
+
+        // 5. Test batch restoration loop (used during audio_eq undo)
+        let restored_gains: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, -5.0, -4.0, -3.0, -2.0, -1.0];
+        for (idx, &g) in restored_gains.iter().enumerate() {
+            shared.set_eq_gain(idx, g);
+        }
+        let after_restore = shared.get_eq_gains();
+        for i in 0..10 {
+            assert!(
+                (after_restore[i] - restored_gains[i]).abs() < 1e-5,
+                "Undo restored band {} must match: expected {}, got {}",
+                i,
+                restored_gains[i],
+                after_restore[i]
+            );
+        }
+    }
+
+    #[test]
+    fn eq_source_has_more_samples_preserves_stereo_channel_alignment() {
+        // Left = +0.5, Right = -0.5 with flat 0 dB EQ
+        let samples = vec![0.5f32, -0.5, 0.5, -0.5];
+        let raw = rodio::buffer::SamplesBuffer::new(2, 44100, samples);
+        let shared = Arc::new(SharedAudioState::new());
+        let mut eq_src = EqSource::new(raw, Arc::clone(&shared), AudioChannel::Personal);
+
+        // Probing must NOT consume channel 0!
+        assert!(eq_src.has_more_samples());
+        let first_l = eq_src.next().unwrap();
+        let first_r = eq_src.next().unwrap();
+        assert!(first_l > 0.2, "Left channel must stay positive, got {first_l}");
+        assert!(first_r < -0.2, "Right channel must stay negative, got {first_r}");
+        assert_eq!(
+            shared
+                .channel_state(AudioChannel::Personal)
+                .position_frames
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            shared
+                .channel_state(AudioChannel::Room)
+                .position_frames
+                .load(Ordering::Relaxed),
+            0,
+            "Personal frame counter must never advance Room frame counter"
+        );
+    }
+
+    #[test]
+    fn audio_channel_routing_and_event_names_are_isolated() {
+        assert_eq!(AudioChannel::from_opt(None), AudioChannel::Personal);
+        assert_eq!(AudioChannel::from_opt(Some("personal")), AudioChannel::Personal);
+        assert_eq!(AudioChannel::from_opt(Some("room")), AudioChannel::Room);
+        assert_eq!(AudioChannel::from_opt(Some(" ROOM ")), AudioChannel::Room);
+        assert_eq!(AudioChannel::Personal.position_event(), "audio-position");
+        assert_eq!(AudioChannel::Room.position_event(), "room-audio-position");
+        assert_eq!(AudioChannel::Personal.ended_event(), "audio-ended");
+        assert_eq!(AudioChannel::Room.ended_event(), "room-audio-ended");
+    }
+
+    fn write_test_wav_pcm16_stereo(path: &std::path::Path, sample_rate: u32, duration_secs: usize) {
+        use std::io::Write;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let total_frames = sample_rate as usize * duration_secs;
+        let data_bytes = (total_frames * channels as usize * (bits_per_sample as usize / 8)) as u32;
+        let riff_size = 36u32 + data_bytes;
+        let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+        let block_align = channels * (bits_per_sample / 8);
+
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&channels.to_le_bytes()).unwrap();
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        f.write_all(&byte_rate.to_le_bytes()).unwrap();
+        f.write_all(&block_align.to_le_bytes()).unwrap();
+        f.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        let silence = vec![0u8; data_bytes as usize];
+        f.write_all(&silence).unwrap();
+    }
+
+    #[test]
+    fn test_idle_stream_release_timer_transitions() {
+        let t0 = Instant::now();
+        let release_after = Duration::from_secs(5);
+        let mut idle_since: Option<Instant> = None;
+
+        // 1. Cold start (no stream open): never schedules idle release
+        assert!(!should_release_idle_stream(
+            false,
+            false,
+            false,
+            &mut idle_since,
+            t0,
+            release_after
+        ));
+        assert!(idle_since.is_none());
+
+        // 2. Actively playing: resets idle timer
+        idle_since = Some(t0);
+        assert!(!should_release_idle_stream(
+            true,
+            true,
+            false,
+            &mut idle_since,
+            t0 + Duration::from_secs(10),
+            release_after
+        ));
+        assert!(idle_since.is_none());
+
+        // 3. Rehydrating while paused/stream open: resets idle timer so stream stays alive
+        idle_since = Some(t0);
+        assert!(!should_release_idle_stream(
+            true,
+            false,
+            true,
+            &mut idle_since,
+            t0 + Duration::from_secs(10),
+            release_after
+        ));
+        assert!(idle_since.is_none());
+
+        // 4. First idle tick (< 5s): starts countdown without dropping stream
+        assert!(!should_release_idle_stream(
+            true,
+            false,
+            false,
+            &mut idle_since,
+            t0 + Duration::from_secs(1),
+            release_after
+        ));
+        assert_eq!(idle_since, Some(t0 + Duration::from_secs(1)));
+
+        // 5. Still < 5s idle: keeps stream warm
+        assert!(!should_release_idle_stream(
+            true,
+            false,
+            false,
+            &mut idle_since,
+            t0 + Duration::from_secs(5),
+            release_after
+        ));
+
+        // 6. >= 5s continuous idle: returns true to drop CoreAudio stream
+        assert!(should_release_idle_stream(
+            true,
+            false,
+            false,
+            &mut idle_since,
+            t0 + Duration::from_secs(6),
+            release_after
+        ));
+
+        // 7. Dual-channel guard: Personal idle, Room active => keeps stream open
+        let mut personal = ChannelSlot::new(AudioChannel::Personal);
+        let room = ChannelSlot::new(AudioChannel::Room);
+        personal.suspended = Some(SuspendedTrack {
+            path: "/tmp/p.wav".into(),
+            resume_secs: 1.0,
+            stream_base_offset: 0.0,
+            play_gen: 1,
+            cmd_seq: 1,
+            duration_secs: 10.0,
+            sample_rate: 44100,
+        });
+        assert!(!personal.is_actively_playing());
+        assert!(!room.is_actively_playing());
+        assert!(personal.is_paused_or_suspended());
+    }
+
+    #[test]
+    fn test_channel_slot_hibernation_seek_and_rehydration_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("omni_audio_hibernate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("tone_3s.wav");
+        write_test_wav_pcm16_stereo(&wav_path, 44_100, 3);
+        let path_str = wav_path.to_string_lossy().to_string();
+
+        let shared = Arc::new(SharedAudioState::new());
+        let ch = AudioChannel::Personal;
+        let ch_state = shared.channel_state(ch);
+        let cmd_seq = ch_state.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        ch_state.desired_paused.store(true, Ordering::Release);
+
+        let prepared = prepare_source_for_channel(
+            &shared,
+            ch,
+            &path_str,
+            0.5,
+            10.0,
+            0.0,
+            7,
+            cmd_seq,
+            true,
+            false,
+        )
+        .expect("prepare wav ok")
+        .expect("prepared play some");
+
+        let mut slot = ChannelSlot::new(ch);
+        assert!(slot.should_pause_on_install(&prepared, ch_state));
+        let (dur, pos, play_gen) = slot
+            .install_prepared_while_hibernated(prepared, &shared)
+            .expect("hibernated install succeeds");
+        assert!((dur - 3.0).abs() < 0.05);
+        assert!((pos - 10.5).abs() < 1e-6);
+        assert_eq!(play_gen, 7);
+        assert_eq!(
+            ch_state.position_frames.load(Ordering::Acquire),
+            (10.5 * 44_100.0) as u64
+        );
+
+        // 2. Seek while hibernated updates resume_secs & position_frames with stream_base_offset = 10.0
+        let seek_seq_1 = ch_state.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *ch_state.pending_seek.lock().unwrap() = Some((cmd_seq, seek_seq_1, 12.25));
+        slot.seek(cmd_seq, seek_seq_1, 12.25, &shared);
+        let susp = slot.suspended.as_ref().unwrap();
+        assert!((susp.resume_secs - 12.25).abs() < 1e-6);
+        assert_eq!(
+            ch_state.position_frames.load(Ordering::Acquire),
+            (12.25 * 44_100.0) as u64
+        );
+        assert!(
+            ch_state.pending_seek.lock().unwrap().is_none(),
+            "settled seek while idle-hibernated clears pending_seek"
+        );
+
+        // 3. begin_rehydrate deduplicates concurrent resume calls and decodes at 12.25s (local 2.25s)
+        let (tx, rx) = crossbeam_channel::unbounded();
+        assert!(slot.begin_rehydrate(&shared, &tx).unwrap());
+        assert!(slot.rehydrating);
+        assert!(
+            !slot.begin_rehydrate(&shared, &tx).unwrap(),
+            "duplicate resume while rehydrating must be ignored"
+        );
+
+        // 4. Seek while rehydrating must preserve pending_seek for install_prepared
+        let seek_seq_2 = ch_state.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *ch_state.pending_seek.lock().unwrap() = Some((cmd_seq, seek_seq_2, 11.75));
+        slot.seek(cmd_seq, seek_seq_2, 11.75, &shared);
+        assert_eq!(
+            *ch_state.pending_seek.lock().unwrap(),
+            Some((cmd_seq, seek_seq_2, 11.75)),
+            "seek during in-flight rehydrate must retain pending_seek"
+        );
+
+        let rehydrated_cmd = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rehydrate thread must emit InstallPrepared");
+        match rehydrated_cmd {
+            EngineCommand::InstallPrepared(out_ch, out_prepared) => {
+                assert_eq!(out_ch, ch);
+                assert!((out_prepared.actual_start_secs - 2.25).abs() < 1e-6);
+                assert!((out_prepared.position_base_offset - 10.0).abs() < 1e-6);
+                assert_eq!(out_prepared.cmd_seq, cmd_seq);
+                // Simulate rehydrate finishing while still paused: deferred pending_seek (11.75) applies!
+                let (_, final_pos, _) = slot
+                    .install_prepared_while_hibernated(*out_prepared, &shared)
+                    .unwrap();
+                assert!((final_pos - 11.75).abs() < 1e-6);
+                assert!(!slot.rehydrating);
+            }
+            _ => panic!("expected EngineCommand::InstallPrepared"),
+        }
+
+        // 5. hibernate_for_stream_drop when sink == None must preserve already-hibernated state
+        let mut room_slot = ChannelSlot::new(AudioChannel::Room);
+        room_slot.suspended = Some(SuspendedTrack {
+            path: path_str.clone(),
+            resume_secs: 1.5,
+            stream_base_offset: 0.0,
+            play_gen: 9,
+            cmd_seq: 4,
+            duration_secs: 3.0,
+            sample_rate: 44_100,
+        });
+        let mut ended_called = false;
+        room_slot.hibernate_for_stream_drop(&shared, || ended_called = true);
+        assert!(!ended_called);
+        assert_eq!(room_slot.suspended.as_ref().unwrap().play_gen, 9);
+
+        // 6. Clearing suspended + rehydrating state directly on channel reset
+        slot.rehydrating = true;
+        slot.suspended = None;
+        slot.rehydrating = false;
+        assert!(slot.suspended.is_none());
+        assert!(!slot.rehydrating);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -63,6 +63,12 @@ pub struct CdpContext {
     pub v8_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl Default for CdpContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CdpContext {
     pub fn new() -> Self {
         Self::new_with_options(None, false)

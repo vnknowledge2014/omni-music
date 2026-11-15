@@ -26,7 +26,7 @@ async fn emit_post_eval_nav(
             p.frame_id.clone(),
             p.url_string(),
             p.id.clone(),
-            p.network_events.drain(..).collect::<Vec<_>>(),
+            std::mem::take(&mut p.network_events),
             p.lifecycle.is_network_idle(),
         )
     };
@@ -345,7 +345,8 @@ pub async fn handle(
                 let key = format!("__obscura_binding__{}", name);
                 ctx.preload_scripts.retain(|(k, _)| k != &key);
                 if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    page.evaluate(&format!("delete globalThis['{}'];", name));
+                    let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+                    page.evaluate(&format!("delete globalThis[{}];", name_json));
                 }
             }
             Ok(json!({}))

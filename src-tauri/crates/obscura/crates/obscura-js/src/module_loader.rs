@@ -14,6 +14,8 @@ pub struct ObscuraModuleLoader {
     /// `None` keeps the pre-#139 direct-connection behaviour for callers
     /// that haven't been updated.
     pub proxy_url: Option<String>,
+    pub allow_private_network: bool,
+    pub allow_file_access: bool,
 }
 
 impl ObscuraModuleLoader {
@@ -22,15 +24,26 @@ impl ObscuraModuleLoader {
     }
 
     pub fn with_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        Self::with_full_options(base_url, proxy_url, false, false)
+    }
+
+    pub fn with_full_options(
+        base_url: &str,
+        proxy_url: Option<String>,
+        allow_private_network: bool,
+        allow_file_access: bool,
+    ) -> Self {
         ObscuraModuleLoader {
             base_url: base_url.to_string(),
             proxy_url,
+            allow_private_network,
+            allow_file_access,
         }
     }
 }
 
 fn io_err(msg: String) -> ModuleLoaderError {
-    std::io::Error::new(std::io::ErrorKind::Other, msg).into()
+    std::io::Error::other(msg).into()
 }
 
 impl ModuleLoader for ObscuraModuleLoader {
@@ -61,11 +74,30 @@ impl ModuleLoader for ObscuraModuleLoader {
         _requested_module_type: RequestedModuleType,
     ) -> ModuleLoadResponse {
         let url = module_specifier.to_string();
-        // Capture the loader's proxy here so the async closure below owns a
-        // plain Option<String> rather than borrowing &self across an `await`.
+        // Capture the loader's proxy and security flags here so the async closure
+        // below owns plain values rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
+        let allow_private_network = self.allow_private_network;
+        let allow_file_access = self.allow_file_access;
 
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
+            let parsed = url::Url::parse(&url).map_err(|e| io_err(e.to_string()))?;
+            obscura_net::validate_url(&parsed, allow_private_network, allow_file_access)
+                .map_err(|e| io_err(format!("Module access denied by SSRF/File policy: {}", e)))?;
+
+            if parsed.scheme() == "file" {
+                let path = parsed.to_file_path().map_err(|_| io_err("Invalid file path".into()))?;
+                let code = tokio::fs::read_to_string(&path).await.map_err(|e| io_err(e.to_string()))?;
+                let specifier = ModuleSpecifier::parse(&url)
+                    .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
+                return Ok(ModuleSource::new(
+                    deno_core::ModuleType::JavaScript,
+                    ModuleSourceCode::String(code.into()),
+                    &specifier,
+                    None,
+                ));
+            }
+
             // Reuse the process-wide cached client (same one op_fetch_url
             // uses). Modern SPAs dynamic-import 20-50 chunks per page; the
             // old code built a fresh reqwest::Client per import, each with
@@ -73,8 +105,9 @@ impl ModuleLoader for ObscuraModuleLoader {
             // every chunk. The cache means the first import on a given
             // proxy pays the build cost once and every chunk after reuses
             // the same warm pool.
-            let client = crate::ops::cached_request_client(proxy_url.as_deref())
-                .map_err(io_err)?;
+            let client =
+                crate::ops::cached_request_client(proxy_url.as_deref(), allow_private_network)
+                    .map_err(io_err)?;
 
             tracing::debug!(
                 "Loading ES module: {} (proxy: {})",

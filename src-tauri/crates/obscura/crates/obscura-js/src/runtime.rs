@@ -125,10 +125,27 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
-        let state = Rc::new(RefCell::new(ObscuraState::new()));
+        Self::with_full_options(base_url, proxy_url, false, false)
+    }
+
+    /// Construct a runtime with proxy and security policy flags for module loading.
+    pub fn with_full_options(
+        base_url: &str,
+        proxy_url: Option<String>,
+        allow_private_network: bool,
+        allow_file_access: bool,
+    ) -> Self {
+        let mut init_state = ObscuraState::new();
+        init_state.allow_private_network = allow_private_network;
+        let state = Rc::new(RefCell::new(init_state));
         let state_clone = state.clone();
 
-        let module_loader = Rc::new(ObscuraModuleLoader::with_proxy(base_url, proxy_url));
+        let module_loader = Rc::new(ObscuraModuleLoader::with_full_options(
+            base_url,
+            proxy_url,
+            allow_private_network,
+            allow_file_access,
+        ));
 
         // Build the isolate under the process-wide creation lock so two
         // connection threads never construct isolates concurrently (#430).
@@ -295,10 +312,20 @@ impl ObscuraJsRuntime {
 
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {
         let wrapped = Self::wrap_expression(expression);
-        let result = self
-            .runtime
-            .execute_script("<eval>", wrapped)
-            .map_err(|e| format!("JS error: {}", e))?;
+        let result = match self.runtime.execute_script("<eval>", wrapped) {
+            Ok(val) => val,
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str.contains("SyntaxError") {
+                    let stmt_wrapped = Self::wrap_statements(expression);
+                    self.runtime
+                        .execute_script("<eval>", stmt_wrapped)
+                        .map_err(|e2| format!("JS error: {}", e2))?
+                } else {
+                    return Err(format!("JS error: {}", err_str));
+                }
+            }
+        };
         self.v8_to_json(result)
     }
 
@@ -635,9 +662,10 @@ impl ObscuraJsRuntime {
 
     pub fn release_object(&mut self, object_id: &str) {
         if self.object_store.remove(object_id).is_some() {
+            let oid_json = serde_json::to_string(object_id).unwrap_or_else(|_| "\"\"".to_string());
             let code = format!(
-                "delete globalThis.__obscura_objects['{}'];",
-                object_id,
+                "delete globalThis.__obscura_objects[{}];",
+                oid_json,
             );
             let _ = self.runtime.execute_script("<release>", code);
         }
@@ -1022,6 +1050,11 @@ impl ObscuraJsRuntime {
         std::mem::take(&mut self.state.borrow_mut().js_network_events)
     }
 
+    /// Drain buffered `[level] message` console output recorded by `op_console_msg`.
+    pub fn take_console_messages(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().console_messages)
+    }
+
     pub fn dom_ref(&self) -> Option<std::cell::Ref<'_, Option<DomTree>>> {
         let r = self.state.borrow();
         if r.dom.is_some() {
@@ -1032,6 +1065,24 @@ impl ObscuraJsRuntime {
     }
     fn make_oid(&self, counter: u64) -> String {
         format!("{{\"injectedScriptId\":1,\"id\":{}}}", counter)
+    }
+
+    fn wrap_statements(expression: &str) -> String {
+        let escaped = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".to_string());
+        format!(
+            "(function() {{\n\
+                var __fn = new Function({escaped});\n\
+                try {{\n\
+                    return (0, eval)({escaped});\n\
+                }} catch (e) {{\n\
+                    if (e instanceof SyntaxError && /Illegal return/.test(String(e.message))) {{\n\
+                        try {{ return __fn(); }} catch (_) {{ return null; }}\n\
+                    }}\n\
+                    return null;\n\
+                }}\n\
+            }})()",
+            escaped = escaped
+        )
     }
 
     fn wrap_expression(expression: &str) -> String {
@@ -1046,10 +1097,7 @@ impl ObscuraJsRuntime {
             || trimmed.starts_with("return ");
 
         if is_multi_statement {
-            format!(
-                "(function() {{ try {{\n{}\n}} catch(e) {{ return null; }} }})()",
-                expression
-            )
+            Self::wrap_statements(expression)
         } else {
             // Strip trailing semicolons + whitespace before wrapping in
             // `return (...);`. Playwright's utility-script expression is
@@ -3457,5 +3505,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, serde_json::json!(["menu", "true"]));
+    }
+
+    #[test]
+    fn document_fonts_foreach_and_caching() {
+        let mut rt = setup_runtime("<div></div>");
+        let result = rt
+            .evaluate(
+                r#"
+                const f1 = document.fonts;
+                const f2 = document.fonts;
+                const sameInstance = (f1 === f2);
+                let count = 0;
+                f1.forEach((font) => {
+                    count++;
+                });
+                const hasArial = f1.has('Arial');
+                return [sameInstance, count > 0, hasArial];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!([true, true, true]));
     }
 }

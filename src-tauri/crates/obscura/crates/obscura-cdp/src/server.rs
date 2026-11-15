@@ -130,6 +130,7 @@ pub async fn start_with_host_security_and_storage(
 /// Full serve entry point that also accepts `allow_private_network` (issue
 /// #33). Older entry points default it to `false` so existing callers and
 /// public API consumers are unaffected.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_with_full_serve_options(
     port: u16,
     host: &str,
@@ -328,11 +329,11 @@ pub async fn start_with_serve_options_and_limit(
             .set_nodelay(true)
             .map_err(|e| error!("set_nodelay on WS stream: {}", e))
             .ok();
-        // Reserve a slot before spawning. `fetch_update` (rather than a load
+        // Reserve a slot before spawning. `try_update` (rather than a load
         // then a store) keeps the check atomic against the accept thread
         // handing off the next stream concurrently.
         let reserved = live_connections
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max_connections).then_some(n + 1)
             })
             .is_ok();
@@ -816,16 +817,38 @@ fn handle_fetch_resolution(
         if let Some(resolver) = intercepted_paused.remove(request_id) {
             tracing::info!("INTERCEPTION resolved: {}", request_id);
             let resolution = match method {
-                "Fetch.continueRequest" => obscura_js::ops::InterceptResolution::Continue {
-                    // Honor the client's overrides (Playwright route.continue,
-                    // Puppeteer request.continue). op_fetch_url applies each and
-                    // re-validates a rewritten URL through the SSRF gate. Leaving
-                    // these None silently sent the request unmodified (issue #365).
-                    url: req.params.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    method: req.params.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    headers: parse_cdp_headers(&req.params),
-                    body: req.params.get("postData").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                },
+                "Fetch.continueRequest" => {
+                    let override_url = req.params.get("url").and_then(|v| v.as_str());
+                    if let Some(new_url) = override_url {
+                        let allow_file = req.session_id.as_ref()
+                            .and_then(|sid| _ctx.sessions.get(sid))
+                            .and_then(|pid| _ctx.pages.iter().find(|p| &p.id == pid))
+                            .map(|p| p.context.allow_file_access)
+                            .unwrap_or(_ctx.default_context.allow_file_access);
+                        if crate::util::url_is_file_scheme(new_url) && !allow_file {
+                            let resp = crate::types::CdpResponse::error(
+                                req.id,
+                                -32000,
+                                "Fetch.continueRequest to file:// is disabled when allow_file_access is false".to_string(),
+                                req.session_id,
+                            );
+                            if let Ok(json) = serde_json::to_string(&resp) {
+                                let _ = reply_tx.send(json);
+                            }
+                            return;
+                        }
+                    }
+                    obscura_js::ops::InterceptResolution::Continue {
+                        // Honor the client's overrides (Playwright route.continue,
+                        // Puppeteer request.continue). op_fetch_url applies each and
+                        // re-validates a rewritten URL through the SSRF gate. Leaving
+                        // these None silently sent the request unmodified (issue #365).
+                        url: override_url.map(|s| s.to_string()),
+                        method: req.params.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        headers: parse_cdp_headers(&req.params),
+                        body: req.params.get("postData").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    }
+                }
                 "Fetch.fulfillRequest" => {
                     let status = req.params.get("responseCode").and_then(|v| v.as_u64()).unwrap_or(200) as u16;
                     let raw_body = req.params.get("body").and_then(|v| v.as_str()).unwrap_or("");
@@ -911,6 +934,20 @@ async fn process_with_interception(
     }
 
     let url = req.params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let allow_file_access = page.context.allow_file_access;
+    if crate::util::url_is_file_scheme(url) && !allow_file_access {
+        ctx.pages.push(page);
+        let resp = crate::types::CdpResponse::error(
+            req.id,
+            -32000,
+            "Page.navigate to file:// is disabled. Restart with `obscura serve --allow-file-access` to enable.".to_string(),
+            req.session_id,
+        );
+        if let Ok(json) = serde_json::to_string(&resp) {
+            let _ = reply_tx.send(json);
+        }
+        return;
+    }
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
     let nav_body = req.params.get("__body").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1099,7 +1136,7 @@ async fn process_with_interception(
     // resource) so they emit as Network.requestWillBeSent / responseReceived
     // alongside the static navigation subresources (#406).
     page.sync_js_network_events();
-    let network_events: Vec<_> = page.network_events.drain(..).collect();
+    let network_events = std::mem::take(&mut page.network_events);
     let page_url = page.url_string();
     let page_id_for_events = page.id.clone();
     let reached_network_idle = page.lifecycle.is_network_idle();
@@ -1243,8 +1280,19 @@ fn fast_path_response(text: &str) -> Option<String> {
                 "jsVersion": "14.5.0.0",
             }))
         }
-        "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
+        "Browser.setDownloadBehavior" => {
             Some(json!({}))
+        }
+        "Browser.getWindowBounds" => {
+            Some(json!({
+                "bounds": {
+                    "left": 0,
+                    "top": 0,
+                    "width": 1280,
+                    "height": 720,
+                    "windowState": "normal"
+                }
+            }))
         }
         _ => None,
     };
@@ -1293,8 +1341,10 @@ async fn handle_connection_ws(
 
     let send_task = tokio::task::spawn_local(async move {
         while let Some(msg) = reply_rx.recv().await {
-            if msg.contains("\"__init\"") {
-                continue;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                if val.get("__init").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
             }
             if ws_sender.send(Message::Text(msg.into())).await.is_err() {
                 break;
@@ -1313,14 +1363,14 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
-                if text.contains("\"Browser.close\"") {
-                    if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                    if req.method == "Browser.close" {
                         let resp = crate::types::CdpResponse::success(req.id, json!({}), None);
                         if let Ok(json) = serde_json::to_string(&resp) {
                             let _ = reply_tx.send(json);
                         }
+                        break;
                     }
-                    break;
                 }
 
                 if let Some(resp) = fast_path_response(&text) {
@@ -1425,5 +1475,19 @@ mod tests {
     #[test]
     fn parse_cdp_headers_absent_is_none() {
         assert!(parse_cdp_headers(&json!({"url": "https://example.com"})).is_none());
+    }
+
+    #[test]
+    fn test_fast_path_get_window_bounds_returns_valid_bounds() {
+        let req = r#"{"id":10,"method":"Browser.getWindowBounds","params":{}}"#;
+        let resp = super::fast_path_response(req).expect("must produce response");
+        let val: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(val["id"], 10);
+        let bounds = &val["result"]["bounds"];
+        assert_eq!(bounds["width"], 1280);
+        assert_eq!(bounds["height"], 720);
+        assert_eq!(bounds["left"], 0);
+        assert_eq!(bounds["top"], 0);
+        assert_eq!(bounds["windowState"], "normal");
     }
 }

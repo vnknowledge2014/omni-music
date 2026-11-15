@@ -45,3 +45,21 @@ export function sanitizeImageUrl(src: string): string | null {
     return null
   }
 }
+
+/**
+ * Return a safe external URL (`http:` or `https:`) for `<a href=...>`, or
+ * `null` if the string is missing, malformed, or uses a dangerous scheme
+ * (`javascript:`, `data:`, `vbscript:`, `file:`, etc.).
+ */
+export function safeExternalHref(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+    return url.toString()
+  } catch {
+    return null
+  }
+}

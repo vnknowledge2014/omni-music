@@ -70,9 +70,9 @@ pub fn parse_track(path: &Path) -> Result<Track, String> {
         .read()
         .map_err(|e| format!("Failed to read metadata: {}", e))?;
 
-    let tag = tagged_file.primary_tag();
+    let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
 
-    let (title, artist, album, cover_url, genre) = match tag {
+    let (title, artist, album, cover_url, genre, year) = match tag {
         Some(t) => {
             let title = t
                 .title()
@@ -106,7 +106,8 @@ pub fn parse_track(path: &Path) -> Result<Track, String> {
                 // access just to show "no cover art".
                 .unwrap_or_default();
             let genre = t.genre().as_deref().map(|v| v.to_string());
-            (title, artist, album, cover, genre)
+            let year = t.year();
+            (title, artist, album, cover, genre, year)
         }
         None => {
             let title = path
@@ -119,6 +120,7 @@ pub fn parse_track(path: &Path) -> Result<Track, String> {
                 "Unknown Artist".to_string(),
                 "Unknown Album".to_string(),
                 String::new(),
+                None,
                 None,
             )
         }
@@ -139,6 +141,7 @@ pub fn parse_track(path: &Path) -> Result<Track, String> {
         genre,
         source_type: db::SourceType::File,
         video_id: None,
+        year,
     })
 }
 
@@ -821,5 +824,62 @@ mod tests {
         std::fs::write(dir.path().join("cover.jpg"), [0xFF, 0xD8]).unwrap();
         let tracks = scan_library_path(dir.path()).unwrap();
         assert!(tracks.is_empty(), "non-audio files should be ignored");
+    }
+
+    #[test]
+    fn test_parse_track_reads_year_and_populates_albums_year() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio_path = dir.path().join("year_test.wav");
+
+        // Synthesize valid 44-byte PCM mono 44.1kHz WAV
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&88200u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8, 0, 0, 0]);
+        std::fs::write(&audio_path, &wav).unwrap();
+
+        // Tag the file with year 1999
+        {
+            use lofty::file::TaggedFileExt;
+            use lofty::tag::{Accessor, TagExt};
+            let mut tf = lofty::probe::Probe::open(&audio_path).unwrap().read().unwrap();
+            let tag = match tf.primary_tag_mut() {
+                Some(t) => t,
+                None => {
+                    let tag_type = tf.primary_tag_type();
+                    tf.insert_tag(lofty::tag::Tag::new(tag_type));
+                    tf.primary_tag_mut().unwrap()
+                }
+            };
+            tag.set_title("Californication".into());
+            tag.set_artist("Red Hot Chili Peppers".into());
+            tag.set_album("Californication".into());
+            tag.set_year(1999);
+            tag.save_to_path(&audio_path, lofty::config::WriteOptions::default()).unwrap();
+        }
+
+        // 1. Verify parse_track extracts year 1999
+        let track = parse_track(&audio_path).expect("parse_track should succeed");
+        assert_eq!(track.year, Some(1999));
+
+        // 2. Insert into database and verify albums.year is 1999
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        crate::db::insert_track(&conn, &track).unwrap();
+
+        let albums = crate::db::get_albums(&conn).unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].title, "Californication");
+        assert_eq!(albums[0].year, Some(1999), "albums.year must be populated from lofty tag.year()");
     }
 }

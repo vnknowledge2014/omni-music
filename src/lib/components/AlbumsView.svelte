@@ -1,9 +1,11 @@
 <script lang="ts">
   import { call, subscribe } from '../backend'
-  import { onMount, onDestroy } from 'svelte';
-  import { Music, ArrowLeft, Play } from '@lucide/svelte';
+  import { onMount } from 'svelte';
+  import { Music, ArrowLeft } from '@lucide/svelte';
   import { audioState, mapRustTrack, type Track, resolveCoverUrl } from '../audio.svelte.ts';
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts';
   import { openContextMenu } from '../contextMenu.svelte.ts';
+  import { i18n } from '../i18n/index.svelte.ts';
 
   interface Album {
     id: string;
@@ -19,9 +21,12 @@
   let albumTracks: Track[] = $state([]);
   let loading = $state(false);
   let error = $state('');
+  const covers = createBrokenImageTracker();
 
   async function loadAlbums() {
     loading = true;
+    error = '';
+    covers.reset();
     try {
       const rawAlbums = (await call('get_albums')) as Album[];
       albums = rawAlbums.map(a => ({...a, cover_url: resolveCoverUrl(a.cover_url) || ''}));
@@ -34,6 +39,7 @@
 
   async function openAlbum(album: Album) {
     loading = true;
+    error = '';
     selectedAlbum = album;
     try {
       const raw = (await call('get_album_tracks', { albumId: album.id })) as any[];
@@ -46,6 +52,7 @@
   }
 
   function backToAlbums() {
+    error = '';
     selectedAlbum = null;
     albumTracks = [];
   }
@@ -70,32 +77,57 @@
 
 <div class="albums-view">
   {#if loading}
-    <div class="loading">Loading...</div>
+    <div class="loading">{i18n.t('common.loading')}</div>
   {:else if error}
-    <div class="error">{error}</div>
+    <div class="error">
+      {#if selectedAlbum}
+        <button type="button" class="icon-btn hover-scale press" aria-label={i18n.t('common.back')} onclick={backToAlbums}>
+          <ArrowLeft size={18} aria-hidden="true" />
+        </button>
+      {/if}
+      <span>{error}</span>
+      <button type="button" class="btn-secondary small" onclick={() => selectedAlbum ? openAlbum(selectedAlbum) : loadAlbums()}>
+        {i18n.t('common.retry')}
+      </button>
+    </div>
   {:else if selectedAlbum}
     <div class="album-details fade-in">
-      <div class="header">
-        <button class="icon-btn hover-scale press" aria-label="Back" onclick={backToAlbums}>
-          <ArrowLeft size={24} />
+      <div class="detail-header">
+        <button type="button" class="icon-btn hover-scale press" aria-label={i18n.t('common.back')} onclick={backToAlbums}>
+          <ArrowLeft size={18} aria-hidden="true" />
         </button>
         <div class="album-info">
-          {#if selectedAlbum.cover_url}
-            <img src={selectedAlbum.cover_url} alt={selectedAlbum.title} class="album-cover-large" />
+          {#if covers.usable(selectedAlbum.cover_url)}
+            <img src={covers.usable(selectedAlbum.cover_url)} alt={selectedAlbum.title} class="album-cover-large" loading="lazy" decoding="async" onerror={covers.handleError} />
           {:else}
-            <div class="album-cover-large placeholder"><Music size={48} /></div>
+            <div class="album-cover-large placeholder" aria-hidden="true"><Music size={36} /></div>
           {/if}
           <div class="meta">
-            <span class="type">Album</span>
+            <span class="type">{i18n.t('views.album_singular')}</span>
             <h1 class="title">{selectedAlbum.title}</h1>
             <span class="artist">{selectedAlbum.artist_name} {#if selectedAlbum.year}• {selectedAlbum.year}{/if}</span>
           </div>
         </div>
       </div>
       
-      <div class="track-list">
+      <div class="track-list" class:has-tracks={albumTracks.length > 0}>
         {#each albumTracks as track, index}
-          <div class="track-row hover-lift" role="button" tabindex="0" onclick={() => playTrack(track)} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') playTrack(track); }} oncontextmenu={(e) => openContextMenu(e, track)}>
+          <div
+            class="track-row hover-lift"
+            class:playing={audioState.currentTrack?.id === track.id}
+            role="button"
+            tabindex="0"
+            onclick={() => playTrack(track)}
+            onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                playTrack(track);
+              }
+            }}
+            oncontextmenu={(e) => openContextMenu(e, track)}
+          >
             <div class="track-num">{index + 1}</div>
             <div class="track-title-col">
               <span class="title">{track.title}</span>
@@ -108,29 +140,49 @@
     </div>
   {:else}
     <div class="header">
-      <h1>Albums</h1>
+      <h1>{i18n.t('sidebar.albums')}</h1>
     </div>
-    <div class="albums-grid">
-      {#each albums as album}
-        <div class="album-card hover-lift press" role="button" tabindex="0" onclick={() => openAlbum(album)} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') openAlbum(album); }}>
-          {#if album.cover_url}
-            <img src={album.cover_url} alt={album.title} class="album-cover" />
-          {:else}
-            <div class="album-cover placeholder"><Music size={32} /></div>
-          {/if}
-          <div class="album-meta">
-            <span class="album-title" title={album.title}>{album.title}</span>
-            <span class="album-artist" title={album.artist_name}>{album.artist_name}</span>
+    {#if albums.length === 0}
+      <div class="empty-state-box">
+        <div class="empty-state-icon"><Music size={26} aria-hidden="true" /></div>
+        <p>{i18n.t('main.no_tracks')}</p>
+      </div>
+    {:else}
+      <div class="albums-grid">
+        {#each albums as album}
+          <div
+            class="album-card hover-lift press"
+            role="button"
+            tabindex="0"
+            onclick={() => openAlbum(album)}
+            onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                openAlbum(album);
+              }
+            }}
+          >
+            {#if covers.usable(album.cover_url)}
+              <img src={covers.usable(album.cover_url)} alt={album.title} class="album-cover" loading="lazy" decoding="async" onerror={covers.handleError} />
+            {:else}
+              <div class="album-cover placeholder" aria-hidden="true"><Music size={34} /></div>
+            {/if}
+            <div class="album-meta">
+              <span class="album-title" title={album.title}>{album.title}</span>
+              <span class="album-artist" title={album.artist_name}>{album.artist_name}</span>
+            </div>
           </div>
-        </div>
-      {/each}
-    </div>
+        {/each}
+      </div>
+    {/if}
   {/if}
 </div>
 
 <style>
   .albums-view {
-    padding: 24px 32px;
+    padding: 28px 32px;
     height: 100%;
     overflow-y: auto;
     box-sizing: border-box;
@@ -139,66 +191,62 @@
   .header {
     display: flex;
     align-items: center;
-    gap: 24px;
-    margin-bottom: 32px;
+    align-items: safe center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 24px;
   }
 
   .header h1 {
     margin: 0;
-    font-size: 32px;
+    font-size: 30px;
     font-weight: 800;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
     color: var(--text-h);
   }
 
-  .icon-btn {
-    background: transparent;
-    border: none;
-    color: var(--text-secondary);
-    cursor: pointer;
+  .detail-header {
     display: flex;
     align-items: center;
-    justify-content: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    transition: color 0.2s, background 0.2s;
-  }
-
-  .icon-btn:hover {
-    color: var(--text-h);
+    gap: 20px;
+    padding: 20px 24px;
+    border-radius: 16px;
     background: var(--glass-raised);
+    border: 1px solid var(--glass-border);
+    margin-bottom: 24px;
   }
 
   .albums-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-    gap: 24px;
+    grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+    gap: 20px;
   }
 
   .album-card {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 16px;
-    border-radius: 12px;
+    padding: 14px;
+    border-radius: 14px;
     background: var(--glass-surface);
     border: 1px solid var(--glass-border);
     cursor: pointer;
-    transition: transform 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+    transition: transform 0.2s ease, background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
   }
 
   .album-card:hover {
-    background: var(--glass-raised);
+    background: rgba(255, 255, 255, 0.08);
+    border-color: var(--glass-border-strong);
     box-shadow: var(--shadow-soft);
   }
 
   .album-cover {
     width: 100%;
     aspect-ratio: 1;
-    border-radius: 8px;
+    border-radius: 10px;
     object-fit: cover;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
   }
 
   .placeholder {
@@ -206,6 +254,7 @@
     align-items: center;
     justify-content: center;
     background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
     color: var(--text-muted);
   }
 
@@ -218,7 +267,7 @@
   .album-title {
     font-weight: 600;
     color: var(--text-h);
-    font-size: 14px;
+    font-size: 14.5px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -235,87 +284,123 @@
   /* Detail View */
   .album-info {
     display: flex;
-    align-items: flex-end;
-    gap: 24px;
+    align-items: center;
+    gap: 20px;
+    min-width: 0;
   }
 
   .album-cover-large {
-    width: 180px;
-    height: 180px;
+    width: 104px;
+    height: 104px;
     border-radius: 12px;
     object-fit: cover;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    flex-shrink: 0;
   }
 
   .meta {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
+    min-width: 0;
   }
 
   .meta .type {
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.1em;
-    color: var(--text-secondary);
+    color: var(--accent);
   }
 
   .meta .title {
-    font-size: 48px;
-    font-weight: 900;
-    line-height: 1.1;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
     color: var(--text-h);
     margin: 0;
   }
 
   .meta .artist {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--text-primary);
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
   }
 
   .track-list {
-    margin-top: 32px;
     display: flex;
     flex-direction: column;
   }
 
+  .track-list.has-tracks {
+    border: 1px solid var(--glass-border);
+    border-radius: 16px;
+    background: var(--glass-raised);
+    padding: 8px;
+  }
+
   .track-row {
     display: grid;
-    grid-template-columns: 40px 1fr 60px;
+    grid-template-columns: 36px minmax(0, 1fr) 80px;
     align-items: center;
-    padding: 10px 16px;
-    border-radius: 8px;
+    gap: 14px;
+    padding: 10px 14px;
+    border-radius: 10px;
     border: 1px solid transparent;
     cursor: pointer;
     transition: background 0.2s, border-color 0.2s;
   }
 
   .track-row:hover {
-    background: var(--glass-raised);
+    background: var(--glass-hover);
     border-color: var(--glass-border);
+  }
+
+  .track-row.playing {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .track-row.playing .track-title-col .title,
+  .track-row.playing .track-num {
+    color: var(--accent);
+  }
+
+  .track-row.playing .track-title-col .artist {
+    color: var(--accent);
+    opacity: 0.85;
   }
 
   .track-num {
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    text-align: right;
   }
 
   .track-title-col {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
+    min-width: 0;
   }
 
   .track-title-col .title {
     color: var(--text-h);
+    font-size: 14px;
     font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .track-title-col .artist {
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .track-duration {
@@ -323,5 +408,71 @@
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     font-size: 13px;
+  }
+
+  @container app-main (inline-size < 640px) {
+    .albums-view {
+      padding: 18px 16px;
+    }
+
+    .detail-header {
+      align-items: flex-start;
+      padding: 16px;
+      gap: 14px;
+    }
+
+    .album-info {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .album-cover-large {
+      width: 84px;
+      height: 84px;
+    }
+
+    .meta .title {
+      font-size: 24px;
+    }
+
+    .track-row {
+      grid-template-columns: 24px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 8px 10px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .albums-view {
+      padding: 18px 16px;
+    }
+
+    .detail-header {
+      align-items: flex-start;
+      padding: 16px;
+      gap: 14px;
+    }
+
+    .album-info {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .album-cover-large {
+      width: 84px;
+      height: 84px;
+    }
+
+    .meta .title {
+      font-size: 24px;
+    }
+
+    .track-row {
+      grid-template-columns: 24px minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 8px 10px;
+    }
   }
 </style>

@@ -46,32 +46,32 @@ impl Page {
     }
 
     /// Query a single element by CSS selector.
-    pub fn query_selector(&mut self, selector: &str) -> Option<Element> {
-        let escaped = selector.replace('\\', "\\\\").replace('\'', "\\'");
+    pub fn query_selector<'page>(&'page mut self, selector: &str) -> Option<Element<'page>> {
+        let selector_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
         let js = format!(
-            "(function() {{ var el = document.querySelector('{}'); return el ? el._nid : null; }})()",
-            escaped
+            "(function() {{ var el = document.querySelector({}); return el ? el._nid : null; }})()",
+            selector_json
         );
         let val = self.evaluate(&js);
-        nid_from_value(&val).map(|nid| Element { node_id: nid, page: self as *const Page })
+        nid_from_value(&val).map(|nid| Element { node_id: nid, page: self })
     }
 
     /// Wait for CSS selector to appear (polls every 100ms).
-    pub async fn wait_for_selector(
-        &mut self,
+    pub async fn wait_for_selector<'page>(
+        &'page mut self,
         selector: &str,
         timeout: Duration,
-    ) -> Result<Element, Error> {
+    ) -> Result<Element<'page>, Error> {
         let start = std::time::Instant::now();
-        let escaped = selector.replace('\\', "\\\\").replace('\'', "\\'");
+        let selector_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
         loop {
             let js = format!(
-                "(function() {{ var el = document.querySelector('{}'); return el ? el._nid : null; }})()",
-                escaped
+                "(function() {{ var el = document.querySelector({}); return el ? el._nid : null; }})()",
+                selector_json
             );
             let val = self.evaluate(&js);
             if let Some(nid) = nid_from_value(&val) {
-                return Ok(Element { node_id: nid, page: self as *const Page });
+                return Ok(Element { node_id: nid, page: self });
             }
             if start.elapsed() > timeout {
                 return Err(Error::Timeout(format!(
@@ -81,6 +81,21 @@ impl Page {
                 )));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Query all elements matching CSS selector, returning their node IDs.
+    pub fn query_selector_all(&mut self, selector: &str) -> Vec<NodeId> {
+        let selector_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            "(function() {{ var list = document.querySelectorAll({}); var out = []; for (var i = 0; i < list.length; i++) {{ if (list[i] && list[i]._nid != null) out.push(list[i]._nid); }} return out; }})()",
+            selector_json
+        );
+        let val = self.evaluate(&js);
+        if let Some(arr) = val.as_array() {
+            arr.iter().filter_map(nid_from_value).collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -142,19 +157,21 @@ impl Page {
     }
 }
 
+/// Unique DOM node ID.
+pub type NodeId = u64;
+
 /// Handle to a DOM element.
 ///
 /// Created via [`Page::query_selector`] or [`Page::wait_for_selector`].
-pub struct Element {
-    node_id: u64,
-    page: *const Page,
+pub struct Element<'page> {
+    pub node_id: NodeId,
+    pub page: &'page mut Page,
 }
 
-impl Element {
+impl<'page> Element<'page> {
     /// Get text content of this element.
-    pub fn text(&self) -> String {
-        let page = unsafe { &mut *(self.page as *mut Page) };
-        let val = page.evaluate(&format!(
+    pub fn text(&mut self) -> String {
+        let val = self.page.evaluate(&format!(
             "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); return el ? el.textContent : ''; }})()",
             self.node_id
         ));
@@ -162,25 +179,24 @@ impl Element {
     }
 
     /// Get an attribute value.
-    pub fn attribute(&self, name: &str) -> Option<String> {
-        let page = unsafe { &mut *(self.page as *mut Page) };
-        let val = page.evaluate(&format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); return el ? el.getAttribute('{}') : null; }})()",
-            self.node_id, name
+    pub fn attribute(&mut self, name: &str) -> Option<String> {
+        let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+        let val = self.page.evaluate(&format!(
+            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); return el ? el.getAttribute({}) : null; }})()",
+            self.node_id, name_json
         ));
         if val.is_null() { None } else { Some(val.as_str().unwrap_or("").to_string()) }
     }
 
     /// Click this element.
-    pub fn click(&self) -> Result<(), Error> {
-        let page = unsafe { &mut *(self.page as *mut Page) };
+    pub fn click(&mut self) -> Result<(), Error> {
         // Scroll into view
-        page.evaluate(&format!(
+        self.page.evaluate(&format!(
             "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) el.scrollIntoView({{block:'center'}}); }})()",
             self.node_id
         ));
         // Click
-        let result = page.evaluate(&format!(
+        let result = self.page.evaluate(&format!(
             "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) {{ el.click(); return true; }} return false; }})()",
             self.node_id
         ));

@@ -1,21 +1,56 @@
 <script lang="ts">
   import { call, isTauri } from '../backend'
-  import { Sparkles } from '@lucide/svelte';
-  import { audioState } from '../audio.svelte.ts';
-  import { Mic, LoaderCircle, Music } from '@lucide/svelte';
+  import { authState } from '../authState.svelte.ts'
+  import { Sparkles, Mic, LoaderCircle, Music, RefreshCw } from '@lucide/svelte';
+  import { audioState, mapRustTrack } from '../audio.svelte.ts';
+  import { roomSync } from '../roomSync.svelte.ts';
+  import { parseDurationSeconds } from '../trackNormalize';
+  import { safeLocalGet, safeLocalSet, safeLocalRemove } from '../storage';
+  import { i18n } from '../i18n/index.svelte.ts';
+
+  const isRoomMode = $derived(roomSync.activePlaybackSource === 'room');
+  const activeTrack = $derived(
+    isRoomMode
+      ? roomSync.currentTrack
+        ? mapRustTrack(roomSync.currentTrack)
+        : null
+      : audioState.currentTrack
+  );
+  const activeCurrentTime = $derived(
+    isRoomMode && roomSync.currentTrack
+      ? roomSync.localCurrentTime
+      : audioState.currentTime
+  );
 
   let currentTrackId = $state('');
   let lyricsText = $state('');
   let isSynced = $state(false);
   let isLoading = $state(false);
   let errorMsg = $state('');
+  let activeLoadSeq = 0;
+  let aiSyncSeq = 0;
 
   // For synced lyrics
   let syncedLines: { time: number; text: string }[] = $state([]);
 
   $effect(() => {
-    if (audioState.currentTrack && audioState.currentTrack.id !== currentTrackId) {
-      currentTrackId = audioState.currentTrack.id;
+    const track = activeTrack;
+    if (!track) {
+      activeLoadSeq++;
+      aiSyncSeq++;
+      currentTrackId = '';
+      lyricsText = '';
+      syncedLines = [];
+      isSynced = false;
+      errorMsg = '';
+      isLoading = false;
+      isAiSyncing = false;
+      return;
+    }
+    if (track.id !== currentTrackId) {
+      currentTrackId = track.id;
+      aiSyncSeq++;
+      isAiSyncing = false;
       loadLyrics();
     }
   });
@@ -31,17 +66,17 @@
         isLoading = false;
         
         const cacheKey = `lyricsCache_${currentTrackId}`;
-        const cached = localStorage.getItem(cacheKey);
+        const cached = safeLocalGet(cacheKey);
         if (cached) {
           try {
             const res = JSON.parse(cached);
-            if (res.syncedLyrics) {
+            if (typeof res?.syncedLyrics === 'string' && res.syncedLyrics) {
               isSynced = true;
               syncedLines = parseSyncedLyrics(res.syncedLyrics);
-            } else if (res.plainLyrics) {
+            } else if (res?.plainLyrics) {
               lyricsText = res.plainLyrics;
             }
-          } catch (e) {}
+          } catch {}
         }
       }
     };
@@ -49,86 +84,66 @@
     return () => window.removeEventListener('omni-lyrics-applied', handleLyricsApplied);
   });
 
-  function getCleanedMetadata(title: string, artist: string) {
-    let t = title.toLowerCase();
-    let a = artist.toLowerCase().replace(/official/ig, '').trim();
-
-    t = t.replace(/[\(\[].*?[\)\]]/g, '');
-    if (t.includes('|')) t = t.split('|')[0];
-    t = t.split(/ ft\. | featuring | x /i)[0];
-
-    const artistParts = a.split(/[,&]/);
-    for (const part of artistParts) {
-      const p = part.trim();
-      if (p.length > 2) {
-        t = t.split(p).join('');
-      }
-    }
-
-    t = t.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
-    return { cleanTitle: t, cleanArtist: a };
-  }
-
-  function parseDurationToSeconds(durationStr: string | null | undefined): number | null {
-    if (!durationStr) return null;
-    const parts = durationStr.split(':');
-    if (parts.length === 2) {
-      return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
-    } else if (parts.length === 3) {
-      return parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60 + parseInt(parts[2], 10);
-    }
-    return null;
-  }
-
   async function loadLyrics() {
-    if (!audioState.currentTrack) return;
-    
+    const track = activeTrack;
+    if (!track) return;
+    const seq = ++activeLoadSeq;
+
     isLoading = true;
     errorMsg = '';
     lyricsText = '';
     syncedLines = [];
     isSynced = false;
-    
+
     // Restore offset from localStorage or default to 0
-    const savedOffset = localStorage.getItem(`lyricsOffset_${currentTrackId}`);
-    lyricsOffset = savedOffset ? parseFloat(savedOffset) : 0;
+    const savedOffset = safeLocalGet(`lyricsOffset_${currentTrackId}`);
+    const parsedOffset = savedOffset ? parseFloat(savedOffset) : 0;
+    lyricsOffset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
 
     const cacheKey = `lyricsCache_${currentTrackId}`;
-    const cached = localStorage.getItem(cacheKey);
+    const cached = safeLocalGet(cacheKey);
     if (cached) {
       try {
         const res = JSON.parse(cached);
-        if (res.syncedLyrics) {
+        if (typeof res?.syncedLyrics === 'string' && res.syncedLyrics) {
+          if (seq !== activeLoadSeq) return;
           isSynced = true;
           syncedLines = parseSyncedLyrics(res.syncedLyrics);
           isLoading = false;
           return;
-        } else if (res.plainLyrics) {
+        } else if (res?.plainLyrics) {
+          if (seq !== activeLoadSeq) return;
           lyricsText = res.plainLyrics;
           isLoading = false;
           return;
         }
         // If cached item doesn't have lyrics, ignore cache and fetch again
-        localStorage.removeItem(cacheKey);
-      } catch (e) {
-        localStorage.removeItem(cacheKey);
+        safeLocalRemove(cacheKey);
+      } catch {
+        safeLocalRemove(cacheKey);
       }
     }
 
     try {
-      const { cleanTitle, cleanArtist } = getCleanedMetadata(
-        audioState.currentTrack.title, 
-        audioState.currentTrack.artist
-      );
+      const trackTitle = track.title || '';
+      const trackArtist = track.artist || '';
+      const parsedSecs = parseDurationSeconds(track?.duration);
+      const filePath = track.file_path || '';
 
       const res: any = await call('fetch_lyrics', {
-        title: cleanTitle,
-        artist: cleanArtist,
-        duration: parseDurationToSeconds(audioState.currentTrack?.duration)
+        title: trackTitle,
+        artist: trackArtist,
+        duration: parsedSecs,
+        trackId: currentTrackId,
+        track_id: currentTrackId,
+        filePath: filePath,
+        file_path: filePath,
       });
 
+      if (seq !== activeLoadSeq) return;
+
       if (res) {
-        if (res.syncedLyrics) {
+        if (typeof res.syncedLyrics === 'string' && res.syncedLyrics) {
           localStorage.setItem(cacheKey, JSON.stringify(res));
           isSynced = true;
           syncedLines = parseSyncedLyrics(res.syncedLyrics);
@@ -136,34 +151,40 @@
           localStorage.setItem(cacheKey, JSON.stringify(res));
           lyricsText = res.plainLyrics;
         } else {
-          errorMsg = `Không tìm thấy lời bài hát cho: ${cleanTitle} - ${cleanArtist}`;
+          errorMsg = i18n.t('lyrics.not_found', { title: trackTitle, artist: trackArtist });
         }
       } else {
-        errorMsg = `Không tìm thấy lời bài hát cho: ${cleanTitle} - ${cleanArtist} trên LRCLIB.`;
+        errorMsg = i18n.t('lyrics.not_found_lrclib', { title: trackTitle, artist: trackArtist });
       }
-    } catch (e) {
-      errorMsg = 'Lỗi khi lấy lời bài hát: ' + e;
+    } catch (e: any) {
+      if (seq !== activeLoadSeq) return;
+      const errStr = typeof e === 'string' ? e
+        : (e instanceof Error ? e.message : String(e ?? 'Unknown error'));
+      errorMsg = i18n.t('lyrics.error_fetch', { error: errStr });
     }
 
-    isLoading = false;
+    if (seq === activeLoadSeq) {
+      isLoading = false;
+    }
   }
 
   function parseSyncedLyrics(lrc: string) {
-    const lines = lrc.split('\n');
-    const result = [];
-    const timeRegex = /\[(\d{2,}):(\d{2}(?:\.\d+)?)\]/;
-    
+    if (typeof lrc !== 'string' || !lrc) return [];
+    const lines = lrc.split(/\r?\n/);
+    const result: { time: number; text: string }[] = [];
+    const timeRegex = /\[(\d{1,}):(\d{2}(?:\.\d+)?)\]/g;
+
     for (const line of lines) {
-      const match = timeRegex.exec(line);
-      if (match) {
-        const mins = parseInt(match[1]);
+      const matches = [...line.matchAll(timeRegex)];
+      if (matches.length === 0) continue;
+      const text = line.replace(timeRegex, '').trim();
+      for (const match of matches) {
+        const mins = parseInt(match[1], 10);
         const secs = parseFloat(match[2]);
-        const text = line.replace(timeRegex, '').trim();
-        if (text) {
-          result.push({ time: mins * 60 + secs, text });
-        }
+        result.push({ time: mins * 60 + secs, text });
       }
     }
+    result.sort((a, b) => a.time - b.time);
     return result;
   }
 
@@ -172,7 +193,7 @@
   function adjustOffset(delta: number) {
     lyricsOffset += delta;
     if (currentTrackId) {
-      localStorage.setItem(`lyricsOffset_${currentTrackId}`, lyricsOffset.toString());
+      safeLocalSet(`lyricsOffset_${currentTrackId}`, lyricsOffset.toString());
     }
   }
 
@@ -180,7 +201,7 @@
   let activeLineIndex = $derived(isSynced ? 
     syncedLines.findIndex((line, i) => {
       const nextLine = syncedLines[i + 1];
-      const adjustedTime = audioState.currentTime - lyricsOffset;
+      const adjustedTime = activeCurrentTime - lyricsOffset;
       return adjustedTime >= line.time && (!nextLine || adjustedTime < nextLine.time);
     }) : -1);
 
@@ -188,43 +209,91 @@
   let isAiSyncing = $state(false);
 
   async function triggerAiSync() {
-    if (!audioState.currentTrack?.file_path || !lyricsText) return;
+    if (!authState.canWrite) return;
+    const track = activeTrack;
+    if (!track?.file_path || !lyricsText) return;
     
+    const syncSeq = ++aiSyncSeq;
+    const targetTrackId = currentTrackId;
+    const targetTitle = track.title || '';
+    const targetArtist = track.artist || '';
+
     isAiSyncing = true;
     errorMsg = '';
     
     try {
       const synced = (await call('align_lyrics_with_ai', {
-        audioPath: audioState.currentTrack.file_path,
+        audioPath: track.file_path,
         plainLyrics: lyricsText
       })) as string;
       
-      if (synced) {
-        isSynced = true;
-        syncedLines = parseSyncedLyrics(synced);
+      if (typeof synced === 'string' && synced && targetTrackId) {
+        if (syncSeq === aiSyncSeq && currentTrackId === targetTrackId) {
+          isSynced = true;
+          syncedLines = parseSyncedLyrics(synced);
+        }
         
         // Save to cache
-        if (currentTrackId) {
-          const cacheKey = `lyricsCache_${currentTrackId}`;
-          const cached = localStorage.getItem(cacheKey);
-          let res = cached ? JSON.parse(cached) : {};
-          res.syncedLyrics = synced;
-          localStorage.setItem(cacheKey, JSON.stringify(res));
+        const cacheKey = `lyricsCache_${targetTrackId}`;
+        const cached = safeLocalGet(cacheKey);
+        let res: Record<string, any> = {};
+        if (cached) {
+          try {
+            const parsed = JSON.parse(cached);
+            if (parsed && typeof parsed === 'object') res = parsed;
+          } catch {}
+        }
+        res.syncedLyrics = synced;
+        safeLocalSet(cacheKey, JSON.stringify(res));
+
+        // Persist to backend SQLite so it survives Clear Cache & LAN sessions
+        if (authState.canWrite) {
+          try {
+            await call('save_track_lyrics', {
+              trackId: targetTrackId,
+              track_id: targetTrackId,
+              title: targetTitle,
+              artist: targetArtist,
+              lrcContent: synced,
+              lrc_content: synced,
+              source: 'ai_sync',
+            });
+          } catch (saveErr) {
+            console.warn('Failed to persist AI synced lyrics to SQLite:', saveErr);
+          }
         }
       }
     } catch (e: any) {
-      errorMsg = e.toString();
+      if (syncSeq === aiSyncSeq && currentTrackId === targetTrackId) {
+        errorMsg = e.toString();
+      }
     } finally {
-      isAiSyncing = false;
+      if (syncSeq === aiSyncSeq) {
+        isAiSyncing = false;
+      }
     }
   }
 
   $effect(() => {
     // We reference activeLineIndex so this effect runs when it changes
     if (activeLineIndex >= 0 && containerRef) {
-      const activeEl = containerRef.querySelector('.active') as HTMLElement;
+      const activeEl = containerRef.querySelector('.active') as HTMLElement | null;
       if (activeEl) {
-        activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        // Scroll only the lyrics `.content` viewport — never use scrollIntoView(),
+        // which in Chromium/WebKit also scrolls ancestor `overflow: hidden` shells.
+        const containerRect = containerRef.getBoundingClientRect();
+        const activeRect = activeEl.getBoundingClientRect();
+        const targetTop = Math.max(
+          0,
+          containerRef.scrollTop +
+            (activeRect.top - containerRect.top) -
+            (containerRef.clientHeight - activeRect.height) / 2,
+        );
+        if (typeof containerRef.scrollTo === 'function') {
+          containerRef.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else {
+          containerRef.scrollTop = targetTop;
+        }
       }
     }
   });
@@ -234,58 +303,70 @@
 <div class="lyrics-container">
   <div class="header">
     <div class="title-wrap">
-      <Mic size={24} /> <h2>Lời bài hát</h2>
+      <h1>{i18n.t('lyrics.title')}</h1>
     </div>
     {#if isSynced}
-      <div class="sync-controls" title="Chỉnh độ trễ (nếu video dài/ngắn hơn bản gốc)">
-        <button class="offset-btn" onclick={() => adjustOffset(-0.5)}>-0.5s</button>
+      <div class="sync-controls" title={i18n.t('lyrics.sync_controls_title')}>
+        <button type="button" class="offset-btn" onclick={() => adjustOffset(-0.5)}>-0.5s</button>
         <span class="offset-val">{lyricsOffset > 0 ? '+' : ''}{lyricsOffset.toFixed(1)}s</span>
-        <button class="offset-btn" onclick={() => adjustOffset(0.5)}>+0.5s</button>
+        <button type="button" class="offset-btn" onclick={() => adjustOffset(0.5)}>+0.5s</button>
       </div>
     {/if}
   </div>
 
-  <div class="content">
-    {#if !audioState.currentTrack}
+  <div class="content" bind:this={containerRef}>
+    {#if !activeTrack}
       <div class="empty-state">
-        <Music size={48} opacity={0.3} />
-        <p>Phát một bài hát để xem lời</p>
+        <div class="empty-state-icon"><Music size={26} aria-hidden="true" /></div>
+        <p>{i18n.t('lyrics.play_to_view')}</p>
       </div>
     {:else if isLoading}
       <div class="empty-state">
-        <LoaderCircle size={48} class="spin" />
-        <p>Đang tìm kiếm lời bài hát...</p>
+        <LoaderCircle size={40} class="spin text-accent" aria-hidden="true" />
+        <p>{i18n.t('lyrics.searching')}</p>
       </div>
     {:else if errorMsg && !lyricsText}
       <div class="empty-state">
         <p class="error">{errorMsg}</p>
+        <button type="button" class="btn-secondary small btn-retry" onclick={() => loadLyrics()}>
+          <RefreshCw size={15} aria-hidden="true" /> {i18n.t('lyrics.retry')}
+        </button>
       </div>
     {:else if isSynced}
-      <div class="synced-lyrics" bind:this={containerRef}>
+      <div class="synced-lyrics">
         {#each syncedLines as line, i}
           <p class:active={i === activeLineIndex} 
              class:passed={i < activeLineIndex}
              class:upcoming={i > activeLineIndex}
           >
-            {line.text}
+            {#if line.text}
+              {line.text}
+            {:else}
+              <Music size={16} aria-hidden="true" /><span class="sr-only">Instrumental</span>
+            {/if}
           </p>
         {/each}
       </div>
     {:else if lyricsText}
       <div class="plain-lyrics">
-        <div class="ai-sync-banner">
-          <p>Bài hát này chưa có lời đồng bộ nhịp.</p>
-          <!-- AI alignment runs local Python + PyTorch on this machine. -->
-          {#if isTauri()}
-          <button class="btn-ai-sync" onclick={triggerAiSync} disabled={isAiSyncing}>
-            {#if isAiSyncing}
-              <LoaderCircle size={16} class="spin" /> Đang dùng AI căn nhịp...
-            {:else}
-              <Sparkles size={16} /> AI Auto-Sync
-            {/if}
-          </button>
-          {/if}
-        </div>
+        {#if isTauri() && authState.canWrite}
+          <div class="ai-sync-banner">
+            <p>{i18n.t('lyrics.unsynced_banner')}</p>
+            <!-- AI alignment runs local Python + PyTorch on this machine. -->
+            <button
+              class="btn-ai-sync"
+              onclick={triggerAiSync}
+              disabled={isAiSyncing || !activeTrack?.file_path}
+              title={!activeTrack?.file_path ? i18n.t('lyrics.local_file_only') : i18n.t('lyrics.ai_sync_btn')}
+            >
+              {#if isAiSyncing}
+                <LoaderCircle size={16} class="spin" /> {i18n.t('lyrics.ai_syncing')}
+              {:else}
+                <Sparkles size={16} /> {i18n.t('lyrics.ai_sync_btn')}
+              {/if}
+            </button>
+          </div>
+        {/if}
         {#if errorMsg}
           <div class="sync-error">{errorMsg}</div>
         {/if}
@@ -297,18 +378,23 @@
 
 <style>
   .lyrics-container {
-    padding: 24px 32px;
+    padding: 28px 32px;
     height: 100%;
+    min-height: 0;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    overflow: clip;
   }
 
   .header {
     display: flex;
     align-items: center;
+    align-items: safe center;
     justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
     margin-bottom: 24px;
     flex-shrink: 0;
   }
@@ -316,30 +402,44 @@
   .title-wrap {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
   }
 
-  .header h2 {
+  .header h1 {
     margin: 0;
-    font-size: 1.5rem;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    color: var(--text-h);
+  }
+
+  .sync-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 999px;
+    background: var(--glass-raised);
+    border: 1px solid var(--glass-border);
   }
 
   .error {
-    color: #ff4b4b;
-    font-size: 1.1rem;
-    padding: 20px;
+    color: #ff6b6b;
+    font-size: 14px;
+    padding: 14px 18px;
     background: rgba(255, 75, 75, 0.1);
-    border-radius: 8px;
-    border: 1px solid rgba(255, 75, 75, 0.2);
+    border-radius: 12px;
+    border: 1px solid rgba(255, 75, 75, 0.25);
   }
 
   .sync-error {
-    color: #ff4b4b;
-    font-size: 0.95rem;
+    color: #ff6b6b;
+    font-size: 13.5px;
     padding: 12px 16px;
     background: rgba(255, 75, 75, 0.1);
-    border-radius: 8px;
-    border: 1px solid rgba(255, 75, 75, 0.2);
+    border-radius: 12px;
+    border: 1px solid rgba(255, 75, 75, 0.25);
     margin-bottom: 20px;
     text-align: left;
   }
@@ -347,74 +447,79 @@
   .offset-btn {
     background: transparent;
     border: none;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     cursor: pointer;
-    font-weight: bold;
-    padding: 4px 8px;
-    border-radius: 8px;
-    white-space: pre-line;
-    position: relative;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 999px;
+    transition: background 0.18s ease, color 0.18s ease;
   }
 
   .ai-sync-banner {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    background: rgba(29, 185, 84, 0.1);
-    border: 1px solid rgba(29, 185, 84, 0.3);
-    padding: 12px 16px;
-    border-radius: 8px;
+    flex-wrap: wrap;
+    gap: 12px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 14px 18px;
+    border-radius: 14px;
     margin-bottom: 20px;
-    font-size: 0.9rem;
+    font-size: 13.5px;
   }
   
   .ai-sync-banner p {
     margin: 0;
-    color: rgba(255, 255, 255, 0.8);
+    color: var(--text-h);
   }
 
   .btn-ai-sync {
-    background: linear-gradient(135deg, #1DB954 0%, #158A3E 100%);
-    color: white;
+    background: var(--accent);
+    color: #06130b;
     border: none;
-    border-radius: 20px;
+    border-radius: 999px;
     padding: 8px 16px;
-    font-size: 0.85rem;
-    font-weight: 600;
-    display: flex;
+    font-size: 13px;
+    font-weight: 700;
+    display: inline-flex;
     align-items: center;
     gap: 6px;
     cursor: pointer;
-    transition: all 0.2s;
+    box-shadow: var(--shadow-soft);
+    transition: background 0.2s ease, transform 0.2s ease;
   }
 
   .btn-ai-sync:hover:not(:disabled) {
-    transform: scale(1.05);
-    box-shadow: 0 4px 12px rgba(29, 185, 84, 0.3);
+    background: var(--accent-bright);
+    transform: translateY(-1px);
   }
 
   .btn-ai-sync:disabled {
-    opacity: 0.7;
+    opacity: 0.5;
     cursor: not-allowed;
-    background: #555;
   }
 
   .offset-btn:hover {
-    color: var(--text);
+    color: var(--text-h);
     background: var(--glass-hover);
   }
 
   .offset-val {
-    font-size: 0.9rem;
-    color: var(--text);
-    min-width: 45px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-h);
+    min-width: 48px;
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
 
   .content {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding-right: 16px;
   }
 
@@ -441,6 +546,27 @@
     color: #ff5555;
   }
 
+  .btn-retry {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 18px;
+    background: var(--surface-light);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    font-size: 0.9rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .btn-retry:hover {
+    background: var(--glass-hover);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
   :global(.spin) {
     animation: spin 1s linear infinite;
   }
@@ -456,11 +582,31 @@
   }
 
   .synced-lyrics p {
-    font-size: 1.5rem;
+    font-size: clamp(1.15rem, 0.95rem + 1.4cqi, 1.5rem);
     font-weight: bold;
     line-height: 1.4;
     margin: 0 0 16px 0;
     transition: all 0.3s ease;
+  }
+
+  @container app-main (inline-size < 640px) {
+    .lyrics-container {
+      padding: 18px 16px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .lyrics-container {
+      padding: 18px 16px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
   }
 
   .synced-lyrics p.active {

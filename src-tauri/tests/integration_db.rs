@@ -25,6 +25,7 @@ fn make_track(seed: &str, genre: &str) -> db::Track {
         genre: Some(genre.to_string()),
         source_type: db::SourceType::File,
         video_id: None,
+        year: None,
     }
 }
 

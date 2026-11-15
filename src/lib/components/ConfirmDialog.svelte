@@ -3,10 +3,12 @@
   import { fade, scale } from 'svelte/transition'
   import { AlertTriangle } from '@lucide/svelte'
   import { confirmState, registerConfirmHost, answerConfirm } from '../dialogs.svelte.ts'
+  import { i18n } from '../i18n/index.svelte.ts'
 
   // Only the first question is on screen; the rest wait their turn.
   const current = $derived(confirmState.queue[0] ?? null)
   let cancelButton: HTMLButtonElement | null = $state(null)
+  let dialogEl: HTMLDivElement | null = $state(null)
 
   onMount(() => registerConfirmHost())
 
@@ -24,6 +26,22 @@
     if (e.key === 'Escape') {
       e.preventDefault()
       answer(false)
+      return
+    }
+    if (e.key === 'Tab' && dialogEl) {
+      const focusables = dialogEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+      if (focusables.length === 0) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first.focus()
+      }
     }
   }
 </script>
@@ -35,7 +53,8 @@
        as either answer when the thing being confirmed cannot be undone. -->
   <div class="confirm-overlay" transition:fade={{ duration: 150 }}>
     <div
-      class="confirm-modal glass"
+      bind:this={dialogEl}
+      class="confirm-modal"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="confirm-title"
@@ -46,21 +65,22 @@
         <div class="confirm-icon" class:danger={current.danger}>
           <AlertTriangle size={20} />
         </div>
-        <h2 id="confirm-title">{current.title}</h2>
+        <h2 id="confirm-title">{current.title || i18n.t('dialogs.confirm_title')}</h2>
       </div>
 
       <p id="confirm-message">{current.message}</p>
 
       <div class="confirm-actions">
-        <button class="btn-secondary" bind:this={cancelButton} onclick={() => answer(false)}>
-          {current.cancelLabel}
+        <button type="button" class="btn-secondary" bind:this={cancelButton} onclick={() => answer(false)}>
+          {current.cancelLabel || i18n.t('dialogs.cancel')}
         </button>
         <button
+          type="button"
           class="btn-primary"
           class:danger={current.danger}
           onclick={() => answer(true)}
         >
-          {current.okLabel}
+          {current.okLabel || i18n.t('dialogs.ok')}
         </button>
       </div>
     </div>
@@ -86,10 +106,29 @@
     padding: 24px;
     width: 100%;
     max-width: 420px;
+    max-inline-size: 100%;
+    max-height: 88vh;
+    max-block-size: 88dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 16px;
-    box-shadow: 0 24px 48px rgba(0, 0, 0, 0.5);
+    background: rgba(20, 22, 28, 0.96);
+    border: 1px solid var(--glass-border-strong);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    box-shadow: 0 24px 48px rgba(0, 0, 0, 0.55);
+  }
+
+  @media (max-width: 480px) {
+    .confirm-overlay {
+      padding: 12px;
+    }
+
+    .confirm-modal {
+      padding: 18px;
+    }
   }
 
   .confirm-head {

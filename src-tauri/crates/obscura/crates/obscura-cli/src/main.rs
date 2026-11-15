@@ -551,6 +551,7 @@ async fn run_multi_worker_serve(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_fetch(
     url_str: &str,
     dump: Option<DumpFormat>,
@@ -705,10 +706,11 @@ async fn fetch_original_response(
     let url = url::Url::parse(url_str)
         .map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url_str, e))?;
 
-    let client = obscura_net::ObscuraHttpClient::with_options(
+    let mut client = obscura_net::ObscuraHttpClient::with_options(
         Arc::new(obscura_net::CookieJar::new()),
         proxy.as_deref(),
     );
+    client.allow_file_access = true;
     if let Some(ua) = user_agent {
         client.set_user_agent(&ua).await;
     }
@@ -1041,6 +1043,7 @@ fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeI
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_parallel_scrape(
     urls: Vec<String>,
     eval: Option<String>,

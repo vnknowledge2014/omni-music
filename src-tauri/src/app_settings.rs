@@ -13,7 +13,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
+
+pub const DEFAULT_SYSTEM_ONE_URL: &str = "http://127.0.0.1:8788/v1/systemone";
 
 pub const DEFAULT_MODEL: &str = "ollama/llama3";
 pub const DEFAULT_BASE_URL: &str = "http://localhost:11434";
@@ -30,6 +32,29 @@ pub struct AgentSettings {
     /// built-in defaults, silently discarding the configured model and base URL.
     #[serde(default)]
     pub lan_access: bool,
+    /// Optional Jev / Laya `/v1/systemone` endpoint URL (e.g. `http://127.0.0.1:8788/v1/systemone`
+    /// or `http://127.0.0.1:8000/v1/systemone`).
+    #[serde(default)]
+    pub system_one_url: Option<String>,
+    /// Run the local `@receptron/laya` System-1 daemon for fast intent routing.
+    /// Defaults to true on desktop once the user has configured or installed it,
+    /// but stays false if no daemon has ever been reachable.
+    #[serde(default = "default_use_system_one")]
+    pub use_system_one: bool,
+    /// Allow café guests to join rooms and browse catalog via guest token.
+    #[serde(default = "default_guest_access_enabled")]
+    pub guest_access_enabled: bool,
+}
+
+fn default_guest_access_enabled() -> bool {
+    true
+}
+
+fn default_use_system_one() -> bool {
+    // We intentionally start conservative: a missing daemon is normal, and a
+    // failing System-1 fast path must not block the LLM fallback. The UI and
+    // setup() can flip this to true once health succeeds.
+    false
 }
 
 impl Default for AgentSettings {
@@ -40,6 +65,9 @@ impl Default for AgentSettings {
             // Off by default: this API can spawn yt-dlp and mutate the
             // library, so reaching beyond loopback is the user's decision.
             lan_access: false,
+            system_one_url: None,
+            use_system_one: false,
+            guest_access_enabled: true,
         }
     }
 }
@@ -50,7 +78,7 @@ fn cache() -> &'static Mutex<Option<AgentSettings>> {
 }
 
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = crate::effective_app_data_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("settings.json"))
 }
@@ -103,9 +131,112 @@ pub fn resolve_base_url_opt(app: &AppHandle, supplied: Option<String>) -> String
     resolve_base_url(app, supplied.as_deref().unwrap_or(""))
 }
 
+pub fn resolve_system_one_url(app: &AppHandle, supplied: Option<&str>) -> String {
+    if let Some(u) = supplied.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::system_one::normalize_system_one_url(u);
+    }
+    // Allow runtime override without mutating settings.
+    if let Ok(env_url) = std::env::var("OMNI_SYSTEM_ONE_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return crate::system_one::normalize_system_one_url(trimmed);
+        }
+    }
+    let u = load(app).system_one_url.unwrap_or_default();
+    if u.trim().is_empty() {
+        DEFAULT_SYSTEM_ONE_URL.to_string()
+    } else {
+        crate::system_one::normalize_system_one_url(&u)
+    }
+}
+
 #[tauri::command]
 pub fn get_agent_settings(app: AppHandle) -> AgentSettings {
     load(&app)
+}
+
+#[tauri::command]
+pub async fn get_system_one_status(app: AppHandle) -> Result<SystemOneStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load(&app);
+        let configured_url = resolve_system_one_url(&app, settings.system_one_url.as_deref());
+        let installed = crate::system_one_daemon::is_laya_installed_for_app(&app);
+        let healthy = if settings.use_system_one {
+            crate::system_one::check_remote_health(&configured_url, 800)
+        } else {
+            false
+        };
+        SystemOneStatus {
+            enabled: settings.use_system_one,
+            reachable: healthy,
+            installed,
+            url: configured_url,
+        }
+    })
+    .await
+    .map_err(|e| format!("System-1 status check failed: {}", e))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemOneStatus {
+    pub enabled: bool,
+    pub reachable: bool,
+    pub installed: bool,
+    pub url: String,
+}
+
+#[tauri::command]
+pub async fn set_system_one_enabled(
+    app: AppHandle,
+    enabled: bool,
+    system_one_url: Option<String>,
+) -> Result<AgentSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut current = load(&app);
+        current.use_system_one = enabled;
+        if let Some(url) = system_one_url {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                current.system_one_url = if enabled {
+                    Some(DEFAULT_SYSTEM_ONE_URL.to_string())
+                } else {
+                    None
+                };
+            } else {
+                current.system_one_url = Some(crate::system_one::normalize_system_one_url(trimmed));
+            }
+        } else if enabled
+            && current
+                .system_one_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            current.system_one_url = Some(DEFAULT_SYSTEM_ONE_URL.to_string());
+        }
+
+        if enabled {
+            let resolved = resolve_system_one_url(&app, current.system_one_url.as_deref());
+            if let Some(port) = crate::system_one_daemon::managed_local_port_for_url(&resolved) {
+                let _ = crate::system_one_daemon::ensure_daemon_running(&app, port);
+            } else {
+                crate::system_one_daemon::stop_daemon(&app);
+            }
+        } else {
+            crate::system_one_daemon::stop_daemon(&app);
+        }
+
+        let path = settings_path(&app)?;
+        let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+        std::fs::write(&path, body).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = cache().lock() {
+            *guard = Some(current.clone());
+        }
+        Ok(current)
+    })
+    .await
+    .map_err(|e| format!("System-1 toggle task failed: {}", e))?
 }
 
 /// Whether the HTTP API should listen beyond loopback.
@@ -128,6 +259,24 @@ pub fn lan_access(app: &AppHandle) -> bool {
 pub fn set_lan_access(app: AppHandle, enabled: bool) -> Result<bool, String> {
     let mut current = load(&app);
     current.lan_access = enabled;
+
+    let path = settings_path(&app)?;
+    let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(current);
+    }
+    Ok(enabled)
+}
+
+pub fn guest_access_enabled(app: &AppHandle) -> bool {
+    load(app).guest_access_enabled
+}
+
+#[tauri::command]
+pub fn set_guest_access(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mut current = load(&app);
+    current.guest_access_enabled = enabled;
 
     let path = settings_path(&app)?;
     let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
@@ -175,6 +324,12 @@ mod tests {
         assert_eq!(d.agent_model, DEFAULT_MODEL);
         assert_eq!(d.api_base_url, DEFAULT_BASE_URL);
         assert!(!d.lan_access, "LAN access must be opt-in");
+        assert!(
+            d.guest_access_enabled,
+            "Guest access should be enabled by default"
+        );
+        assert!(!d.use_system_one, "System-1 must be opt-in by default");
+        assert_eq!(d.system_one_url, None);
     }
 
     #[test]
@@ -183,12 +338,18 @@ mod tests {
             agent_model: "openai/gpt-4o".into(),
             api_base_url: "http://127.0.0.1:20128/v1".into(),
             lan_access: true,
+            system_one_url: None,
+            use_system_one: false,
+            guest_access_enabled: false,
         };
         let back: AgentSettings =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.agent_model, "openai/gpt-4o");
         assert_eq!(back.api_base_url, "http://127.0.0.1:20128/v1");
         assert!(back.lan_access);
+        assert!(back.system_one_url.is_none());
+        assert!(!back.use_system_one);
+        assert!(!back.guest_access_enabled);
     }
 
     /// Settings files written before `lan_access` existed must still parse.
@@ -203,6 +364,7 @@ mod tests {
         assert_eq!(parsed.agent_model, "ollama/gemma");
         assert_eq!(parsed.api_base_url, "https://example.invalid");
         assert!(!parsed.lan_access);
+        assert!(parsed.guest_access_enabled);
     }
 
     #[test]
@@ -212,5 +374,6 @@ mod tests {
         assert!(parsed.is_err());
         let fallback = parsed.unwrap_or_default();
         assert_eq!(fallback.agent_model, DEFAULT_MODEL);
+        assert!(fallback.guest_access_enabled);
     }
 }

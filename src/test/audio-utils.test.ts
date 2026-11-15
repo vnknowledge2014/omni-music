@@ -87,6 +87,12 @@ describe('parseDurationString', () => {
       expect(parseDurationString(formatDuration(secs))).toBe(secs)
     }
   })
+
+  it('accepts numeric seconds or nullish wire values without throwing', () => {
+    expect(parseDurationString(298)).toBe(298)
+    expect(parseDurationString(null)).toBe(0)
+    expect(parseDurationString(undefined)).toBe(0)
+  })
 })
 
 // ── plausibleDuration ─────────────────────────────────────────────────
@@ -153,6 +159,12 @@ describe('resolveCoverUrl', () => {
     expect(result).toContain(encodeURIComponent('/Users/mike/Music/cover.jpg'))
   })
 
+  it('returns blob URIs and trims empty strings safely', () => {
+    const blobUri = 'blob:http://localhost:5173/1234-5678'
+    expect(resolveCoverUrl(blobUri)).toBe(blobUri)
+    expect(resolveCoverUrl('   ')).toBeUndefined()
+  })
+
   it('uses the omni:// protocol when running inside Tauri', () => {
     const w = globalThis as any
     const had = '__TAURI_INTERNALS__' in w
@@ -165,11 +177,51 @@ describe('resolveCoverUrl', () => {
     }
   })
 
-  it('strips asset://localhost prefix before converting', () => {
+  it('is strictly idempotent for omni:// URLs inside Tauri (no double-wrapping)', () => {
+    const w = globalThis as any
+    const had = '__TAURI_INTERNALS__' in w
+    w.__TAURI_INTERNALS__ = w.__TAURI_INTERNALS__ ?? {}
+    try {
+      const once = resolveCoverUrl('/Users/mike/Music/cover.jpg')
+      expect(once).toBeDefined()
+      const twice = resolveCoverUrl(once)
+      expect(twice).toBe(once)
+      expect(twice).not.toContain('omni://localhost/omni://')
+
+      // Real WKWebView macOS Tauri v2 format (`omni://localhost/%2FUsers...`)
+      const macTauri = `omni://localhost/${encodeURIComponent('/Users/mike/Music/A B/cover.jpg')}`
+      const reResolved = resolveCoverUrl(macTauri)
+      expect(reResolved).toBe('omni://localhost//Users/mike/Music/A B/cover.jpg')
+
+      // Self-heals an already double-encoded URL
+      const doubleEncoded = `omni://localhost/${encodeURIComponent(macTauri)}`
+      expect(resolveCoverUrl(doubleEncoded)).toBe('omni://localhost//Users/mike/Music/A B/cover.jpg')
+    } finally {
+      if (!had) delete w.__TAURI_INTERNALS__
+    }
+  })
+
+  it('converts cross-host /api/file and http(s)://omni.localhost URLs for the active host', () => {
+    const browserOtherHost = `http://192.168.1.50:37711/api/file?path=${encodeURIComponent('/Users/mike/cover.jpg')}&token=old`
+    const resolved = resolveCoverUrl(browserOtherHost)
+    expect(resolved).toContain('/api/file')
+    expect(resolved).toContain(encodeURIComponent('/Users/mike/cover.jpg'))
+    expect(resolved).not.toContain('token=old')
+    expect(resolved).not.toContain('192.168.1.50')
+
+    const windowsTauri = `http://omni.localhost/${encodeURIComponent('/Users/mike/cover.jpg')}`
+    expect(resolveCoverUrl(windowsTauri)).toContain('/api/file')
+  })
+
+  it('strips asset://localhost prefix before converting and tolerates literal percent signs', () => {
     const result = resolveCoverUrl('asset://localhost/Users/mike/cover.jpg')
     expect(result).toBeDefined()
     // Should not double-encode the path
     expect(result).not.toContain('asset://localhost')
+
+    const withPercent = resolveCoverUrl('asset://localhost/Users/mike/100% Pure/cover.jpg')
+    expect(withPercent).toContain('/api/file')
+    expect(withPercent).toContain(encodeURIComponent('/Users/mike/100% Pure/cover.jpg'))
   })
 })
 

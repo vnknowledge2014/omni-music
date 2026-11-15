@@ -1,8 +1,8 @@
 #![allow(dead_code)]
-#![allow(clippy::empty_line_after_doc_comments)]
-use rusqlite::{params, Connection, OptionalExtension, Result, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Result, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Duration for which SQLite WAL checkpointing is deferred during bulk inserts.
@@ -26,6 +26,7 @@ pub struct Track {
     pub genre: Option<String>,
     pub source_type: SourceType,  // NEW
     pub video_id: Option<String>, // NEW: for stream tracks
+    pub year: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -126,6 +127,30 @@ pub struct ChatMessageRec {
     pub role: String,
     pub content: String,
     pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TrajectoryEventRec {
+    pub id: i64,
+    pub session_id: String,
+    pub turn_id: String,
+    pub seq: u32,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UndoLogEntry {
+    pub id: i64,
+    pub session_id: String,
+    pub action_kind: String,
+    pub description: String,
+    pub undo_payload_json: String,
+    pub undone: bool,
+    pub created_at: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -144,10 +169,135 @@ pub struct AgentMemory {
     pub created_at: i64,
 }
 
-/// Application-managed database handle wrapped in a mutex so it can be shared
-/// across Tauri command threads.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TrackLyrics {
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub lrc_content: String,
+    pub source: String,
+    pub synced_at: i64,
+}
+
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
+
+/// A thread-safe pool of read-only SQLite WAL connections.
+pub struct ReadOnlyPool {
+    connections: Vec<Mutex<Connection>>,
+    next_idx: AtomicUsize,
+}
+
+impl ReadOnlyPool {
+    pub fn empty() -> Self {
+        Self {
+            connections: Vec::new(),
+            next_idx: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn new(path: &Path, size: usize) -> Result<Self> {
+        let mut connections = Vec::with_capacity(size);
+        for _ in 0..size {
+            let conn = open_read_connection(path)?;
+            connections.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            connections,
+            next_idx: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.connections.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.connections.is_empty()
+    }
+
+    pub fn acquire(&self) -> Result<std::sync::MutexGuard<'_, Connection>, crate::error::AppError> {
+        if self.connections.is_empty() {
+            return Err(crate::error::AppError::Generic("Read pool is empty".to_string()));
+        }
+
+        let len = self.connections.len();
+        let start = self.next_idx.load(Ordering::Relaxed);
+
+        // Opportunistic try_lock scan
+        for i in 0..len {
+            let idx = (start + i) % len;
+            if let Ok(guard) = self.connections[idx].try_lock() {
+                self.next_idx.store((idx + 1) % len, Ordering::Relaxed);
+                return Ok(guard);
+            }
+        }
+
+        // All busy: round-robin block
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % len;
+        self.connections[idx]
+            .lock()
+            .map_err(crate::error::lock_err)
+    }
+}
+
+/// Open a read-only SQLite connection configured for concurrent WAL queries.
+pub fn open_read_connection(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(&format!(
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = {};",
+        CACHE_SIZE_PAGES
+    ))?;
+    Ok(conn)
+}
+
+/// Application-managed database handle containing a primary writer connection
+/// and a pool of concurrent read-only WAL connections.
 pub struct DbState {
     pub conn: Mutex<Connection>,
+    pub readers: ReadOnlyPool,
+}
+
+impl DbState {
+    pub fn new(conn: Connection, readers: ReadOnlyPool) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            readers,
+        }
+    }
+
+    pub fn single(conn: Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            readers: ReadOnlyPool::empty(),
+        }
+    }
+
+    pub fn open(path: &Path, read_pool_size: usize) -> Result<Self> {
+        let conn = open_db(path)?;
+        let readers = ReadOnlyPool::new(path, read_pool_size)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            readers,
+        })
+    }
+
+    pub fn reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, crate::error::AppError> {
+        if self.readers.is_empty() {
+            self.conn.lock().map_err(crate::error::lock_err)
+        } else {
+            self.readers.acquire()
+        }
+    }
+
+    pub fn writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>, crate::error::AppError> {
+        self.conn.lock().map_err(crate::error::lock_err)
+    }
 }
 
 /// Open (or create) the SQLite library at `path` and run migrations.
@@ -163,6 +313,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 fn optimize_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
@@ -384,7 +535,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS chat_sessions (
             id TEXT PRIMARY KEY,
             title TEXT,
-            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            owner_device_id TEXT NOT NULL DEFAULT 'desktop'
         );
 
         CREATE TABLE IF NOT EXISTS chat_messages (
@@ -408,6 +560,11 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash);
+
+        DROP VIEW IF EXISTS devices;
+        CREATE VIEW devices AS
+        SELECT id, name, name AS device_name, token_hash, permission_level, created_at, last_seen_at
+        FROM paired_devices;
 
         CREATE TABLE IF NOT EXISTS agent_memory (
             id TEXT PRIMARY KEY,
@@ -444,6 +601,13 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             gains TEXT NOT NULL, -- JSON array of 10 floats
             is_custom INTEGER NOT NULL DEFAULT 1
         );
+
+        CREATE TABLE IF NOT EXISTS track_eq_cache (
+            track_id TEXT PRIMARY KEY,
+            bands TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_track_eq_cache_created ON track_eq_cache(created_at DESC);
         CREATE TRIGGER IF NOT EXISTS agent_memory_ad_fts AFTER DELETE ON agent_memory
         BEGIN
             DELETE FROM agent_memory_fts WHERE rowid = OLD.rowid;
@@ -454,7 +618,129 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             DELETE FROM agent_memory_fts WHERE rowid = OLD.rowid;
             INSERT INTO agent_memory_fts(rowid, content) VALUES (NEW.rowid, NEW.content);
         END;
+
+        -- DeepSeek-Harness style append-only trajectory event log per session turn
+        CREATE TABLE IF NOT EXISTS agent_trajectory_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_trajectory_session ON agent_trajectory_events(session_id, id ASC);
+
+        -- Cordis / DeepSeek-Harness style reversible action undo log
+        CREATE TABLE IF NOT EXISTS agent_undo_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL DEFAULT '',
+            action_kind TEXT NOT NULL,
+            description TEXT NOT NULL,
+            undo_payload_json TEXT NOT NULL,
+            undone INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_undo_log_active ON agent_undo_log(undone, id DESC);
+
+        CREATE TABLE IF NOT EXISTS track_lyrics (
+            track_id TEXT PRIMARY KEY,
+            title TEXT,
+            artist TEXT,
+            lrc_content TEXT NOT NULL,
+            source TEXT NOT NULL,
+            synced_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_track_lyrics_title_artist ON track_lyrics(title, artist);
+
+        CREATE TABLE IF NOT EXISTS rooms (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            visibility TEXT NOT NULL DEFAULT 'public',
+            password_hash TEXT,
+            owner_device_id TEXT NOT NULL,
+            owner_name TEXT NOT NULL DEFAULT '',
+            cover_url TEXT NOT NULL DEFAULT '',
+            max_members INTEGER NOT NULL DEFAULT 0,
+            playback_mode TEXT NOT NULL DEFAULT 'sync',
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            repeat_mode TEXT NOT NULL DEFAULT 'off',
+            sync_volume INTEGER NOT NULL DEFAULT 0,
+            request_policy TEXT NOT NULL DEFAULT 'approval',
+            creator_device_id TEXT NOT NULL DEFAULT '',
+            creator_secret_hash TEXT,
+            linked_playlist_id TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS room_queue (
+            room_id TEXT NOT NULL,
+            track_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            added_by TEXT NOT NULL DEFAULT '',
+            added_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            PRIMARY KEY (room_id, position),
+            FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+            FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_room_queue_room ON room_queue(room_id);
+
+        CREATE TABLE IF NOT EXISTS room_requests (
+            id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            track_id TEXT NOT NULL,
+            requested_by TEXT NOT NULL,
+            requester_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            upvotes_json TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+            FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_room_requests_room ON room_requests(room_id);
         ",
+    );
+
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN metadata_json TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE chat_sessions ADD COLUMN owner_device_id TEXT NOT NULL DEFAULT 'desktop'",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_sessions_owner ON chat_sessions(owner_device_id, updated_at DESC)",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN repeat_mode TEXT NOT NULL DEFAULT 'off'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN sync_volume INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN request_policy TEXT NOT NULL DEFAULT 'approval'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN creator_device_id TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN creator_secret_hash TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN linked_playlist_id TEXT",
+        [],
     );
 
     Ok(())
@@ -511,10 +797,20 @@ pub fn insert_track(conn: &Connection, track: &Track) -> Result<()> {
     let primary_artist_id = &artist_ids[0];
     let album_id = stable_id(&format!("{}|{}", primary_artist_name, track.album));
     tx.execute(
-        "INSERT OR IGNORE INTO albums (id, title, artist_id, cover_url)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![&album_id, &track.album, primary_artist_id, &track.cover_url],
+        "INSERT INTO albums (id, title, artist_id, cover_url, year)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(title, artist_id) DO UPDATE SET
+             year = COALESCE(excluded.year, albums.year),
+             cover_url = CASE WHEN albums.cover_url = '' THEN excluded.cover_url ELSE albums.cover_url END",
+        params![&album_id, &track.album, primary_artist_id, &track.cover_url, &track.year],
     )?;
+
+    if let Some(y) = track.year {
+        tx.execute(
+            "UPDATE albums SET year = ?1 WHERE id = ?2",
+            params![y, &album_id],
+        )?;
+    }
 
     // 3. Resolve actual track_id via track_sources to handle multi-source duplicates
     let mut actual_track_id = track.id.clone();
@@ -615,7 +911,12 @@ pub fn update_track_genre(conn: &Connection, track_id: &str, genre: &str) -> Res
     Ok(())
 }
 
-/// Return every track as the flat `Track` struct the frontend expects.
+/// Return every library track as the flat `Track` struct the frontend expects.
+///
+/// Unengaged `stream` rows inserted solely as FK placeholders (e.g. background
+/// `youtube_mix` autoplay candidates with `play_count = 0`, `is_favorite = 0`,
+/// and no playlist/room membership) are excluded from the Library view until
+/// played, favourited, or added to a playlist/room queue.
 pub fn get_all_tracks(conn: &Connection) -> Result<Vec<Track>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
@@ -624,6 +925,11 @@ pub fn get_all_tracks(conn: &Connection) -> Result<Vec<Track>> {
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
+         WHERE t.source_type != 'stream'
+            OR t.play_count > 0
+            OR t.is_favorite != 0
+            OR EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
+            OR EXISTS (SELECT 1 FROM room_queue rq WHERE rq.track_id = t.id)
          ORDER BY a.name, al.title, t.title",
     )?;
     let result: Result<Vec<_>, _> = stmt.query_map([], track_row_mapper)?.collect();
@@ -733,6 +1039,12 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
             OR a.name LIKE ?1
             OR al.title LIKE ?1
             OR t.genre LIKE ?1
+            OR t.id IN (
+                SELECT ta.track_id
+                FROM track_artists ta
+                JOIN artists ar2 ON ar2.id = ta.artist_id
+                WHERE ar2.name LIKE ?1
+            )
          ORDER BY t.title COLLATE NOCASE
          LIMIT 200",
     )?;
@@ -823,18 +1135,28 @@ pub fn get_playlists(conn: &Connection) -> Result<Vec<Playlist>> {
 }
 
 /// Add a track to a playlist at the next available position.
-pub fn add_track_to_playlist(conn: &Connection, playlist_id: &str, track_id: &str) -> Result<()> {
+/// Returns Ok(true) if the track was newly added, or Ok(false) if it already existed in the playlist.
+pub fn add_track_to_playlist_checked(
+    conn: &Connection,
+    playlist_id: &str,
+    track_id: &str,
+) -> Result<bool> {
     let next_pos: u32 = conn.query_row(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
         params![playlist_id],
         |row| row.get(0),
     )?;
-    conn.execute(
+    let rows = conn.execute(
         "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
          VALUES (?1, ?2, ?3)",
         params![playlist_id, track_id, next_pos],
     )?;
-    Ok(())
+    Ok(rows > 0)
+}
+
+/// Add a track to a playlist at the next available position.
+pub fn add_track_to_playlist(conn: &Connection, playlist_id: &str, track_id: &str) -> Result<()> {
+    add_track_to_playlist_checked(conn, playlist_id, track_id).map(|_| ())
 }
 
 /// Return tracks in a playlist, ordered by position.
@@ -871,6 +1193,73 @@ pub fn remove_track_from_playlist(conn: &Connection, playlist_id: &str, index: u
              LIMIT 1 OFFSET ?2
          )",
         params![playlist_id, index],
+    )?;
+    Ok(())
+}
+
+/// Return the track and its database position at `index` (0-based, ordered by position).
+pub fn get_playlist_track_at_index(
+    conn: &Connection,
+    playlist_id: &str,
+    index: u32,
+) -> Result<Option<(Track, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
+                (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist,
+                al.title AS album, t.is_favorite, t.play_count, t.genre,
+                t.source_type, t.video_id, pt.position
+         FROM playlist_tracks pt
+         JOIN tracks t ON t.id = pt.track_id
+         JOIN albums al ON al.id = t.album_id
+         JOIN artists a ON a.id = al.artist_id
+         WHERE pt.playlist_id = ?1
+         ORDER BY pt.position
+         LIMIT 1 OFFSET ?2",
+    )?;
+    let mut rows = stmt.query(params![playlist_id, index])?;
+    if let Some(row) = rows.next()? {
+        let track = track_row_mapper(row)?;
+        let pos: u32 = row.get(12)?;
+        Ok(Some((track, pos)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Insert or restore a track in a playlist at a specific position,
+/// shifting subsequent tracks safely to avoid unique constraint collisions.
+pub fn insert_track_into_playlist_at_position(
+    conn: &Connection,
+    playlist_id: &str,
+    track_id: &str,
+    target_position: u32,
+) -> Result<()> {
+    // Delete any pre-existing entry for this track in the playlist to avoid PK conflict
+    conn.execute(
+        "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+        params![playlist_id, track_id],
+    )?;
+
+    // Shift positions >= target_position using temporary negative offset
+    // to avoid UNIQUE(playlist_id, position) collisions
+    conn.execute(
+        "UPDATE playlist_tracks
+         SET position = -(position + 1)
+         WHERE playlist_id = ?1 AND position >= ?2",
+        params![playlist_id, target_position],
+    )?;
+    conn.execute(
+        "UPDATE playlist_tracks
+         SET position = -position
+         WHERE playlist_id = ?1 AND position < 0",
+        params![playlist_id],
+    )?;
+
+    // Insert restored track into the exact position vacated
+    conn.execute(
+        "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+         VALUES (?1, ?2, ?3)",
+        params![playlist_id, track_id, target_position],
     )?;
     Ok(())
 }
@@ -962,7 +1351,7 @@ pub fn clean_orphans(conn: &Connection) -> Result<()> {
         [],
     )?;
     conn.execute(
-        "DELETE FROM artists WHERE id NOT IN (SELECT artist_id FROM albums)",
+        "DELETE FROM artists WHERE id NOT IN (SELECT artist_id FROM albums) AND id NOT IN (SELECT artist_id FROM track_artists)",
         [],
     )?;
     Ok(())
@@ -1053,127 +1442,64 @@ pub fn get_daily_mix(conn: &Connection) -> Result<Vec<Track>> {
     result
 }
 
-/// Return tracks for Focus Space (Lofi, Classical, Acoustic, Piano + random long tracks).
+/// Helper to fetch candidate tracks and rank them using a System-1 rubric selector.
+fn rank_tracks_for_space<F>(conn: &Connection, scorer: F) -> Result<Vec<Track>>
+where
+    F: Fn(& crate::system_one::TrackSystemOneProfile) -> f64,
+{
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
+                (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
+                t.source_type, t.video_id
+         FROM tracks t
+         JOIN albums al ON al.id = t.album_id
+         JOIN artists a ON a.id = al.artist_id
+         ORDER BY RANDOM()
+         LIMIT 200",
+    )?;
+    let candidates: Vec<Track> = stmt
+        .query_map([], track_row_mapper)?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut scored: Vec<(f64, Track)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let profile = crate::system_one::evaluate_track_profile(
+                &t.title,
+                &t.artist,
+                &t.album,
+                t.genre.as_deref().unwrap_or(""),
+                None,
+                t.duration as f64,
+                None,
+            );
+            // Small tie-breaking jitter from the SQL RANDOM() order so repeated opens stay fresh
+            // while strictly preserving rubric tiers.
+            let jitter = ((200usize.saturating_sub(idx)) as f64) * 0.0005;
+            let fav_bonus = if t.is_favorite { 0.08 } else { 0.0 };
+            (scorer(&profile) + fav_bonus + jitter, t)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(scored.into_iter().take(20).map(|(_, t)| t).collect())
+}
+
+/// Return tracks for Focus Space ranked by System-1 `focus_fit` expected score.
 pub fn get_focus_space(conn: &Connection) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                t.source_type, t.video_id
-         FROM tracks t
-         JOIN albums al ON al.id = t.album_id
-         JOIN artists a ON a.id = al.artist_id
-         WHERE t.genre LIKE '%Lofi%' 
-            OR t.genre LIKE '%Classical%' 
-            OR t.genre LIKE '%Acoustic%' 
-            OR t.genre LIKE '%Piano%'
-            OR t.genre LIKE '%Ambient%'
-         ORDER BY RANDOM()
-         LIMIT 20",
-    )?;
-    let mut result: Vec<Track> = stmt
-        .query_map([], track_row_mapper)?
-        .filter_map(Result::ok)
-        .collect();
-
-    if result.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                    (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                    t.source_type, t.video_id
-             FROM tracks t
-             JOIN albums al ON al.id = t.album_id
-             JOIN artists a ON a.id = al.artist_id
-             ORDER BY RANDOM()
-             LIMIT 20",
-        )?;
-        result = stmt
-            .query_map([], track_row_mapper)?
-            .filter_map(Result::ok)
-            .collect();
-    }
-    Ok(result)
+    rank_tracks_for_space(conn, |p| p.focus_fit)
 }
 
-/// Return tracks for Workout Space
+/// Return tracks for Workout Space ranked by System-1 `workout_energy` expected score.
 pub fn get_workout_space(conn: &Connection) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                t.source_type, t.video_id
-         FROM tracks t
-         JOIN albums al ON al.id = t.album_id
-         JOIN artists a ON a.id = al.artist_id
-         WHERE t.genre LIKE '%Pop%' 
-            OR t.genre LIKE '%Rock%' 
-            OR t.genre LIKE '%Hip Hop%' 
-            OR t.genre LIKE '%Dance%'
-            OR t.genre LIKE '%Electronic%'
-         ORDER BY RANDOM()
-         LIMIT 20",
-    )?;
-    let mut result: Vec<Track> = stmt
-        .query_map([], track_row_mapper)?
-        .filter_map(Result::ok)
-        .collect();
-
-    if result.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                    (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                    t.source_type, t.video_id
-             FROM tracks t
-             JOIN albums al ON al.id = t.album_id
-             JOIN artists a ON a.id = al.artist_id
-             ORDER BY RANDOM()
-             LIMIT 20",
-        )?;
-        result = stmt
-            .query_map([], track_row_mapper)?
-            .filter_map(Result::ok)
-            .collect();
-    }
-    Ok(result)
+    rank_tracks_for_space(conn, |p| p.workout_energy)
 }
 
-/// Return tracks for Relax Space
+/// Return tracks for Relax Space ranked by System-1 `relax_calmness` expected score.
 pub fn get_relax_space(conn: &Connection) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                t.source_type, t.video_id
-         FROM tracks t
-         JOIN albums al ON al.id = t.album_id
-         JOIN artists a ON a.id = al.artist_id
-         WHERE t.genre LIKE '%Jazz%' 
-            OR t.genre LIKE '%Blues%' 
-            OR t.genre LIKE '%Soul%' 
-            OR t.genre LIKE '%R&B%'
-            OR t.genre LIKE '%Chill%'
-         ORDER BY RANDOM()
-         LIMIT 20",
-    )?;
-    let mut result: Vec<Track> = stmt
-        .query_map([], track_row_mapper)?
-        .filter_map(Result::ok)
-        .collect();
-
-    if result.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
-                    (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
-                    t.source_type, t.video_id
-             FROM tracks t
-             JOIN albums al ON al.id = t.album_id
-             JOIN artists a ON a.id = al.artist_id
-             ORDER BY RANDOM()
-             LIMIT 20",
-        )?;
-        result = stmt
-            .query_map([], track_row_mapper)?
-            .filter_map(Result::ok)
-            .collect();
-    }
-    Ok(result)
+    rank_tracks_for_space(conn, |p| p.relax_calmness)
 }
 
 /// Return recently played tracks.
@@ -1280,23 +1606,246 @@ pub fn get_library_folders(conn: &Connection) -> Result<Vec<(String, String)>> {
 // ---------------------------------------------------------------------------
 
 pub fn create_chat_session(conn: &Connection, session_id: &str) -> Result<()> {
+    create_chat_session_scoped(conn, session_id, "desktop")
+}
+
+pub fn create_chat_session_scoped(
+    conn: &Connection,
+    session_id: &str,
+    owner_device_id: &str,
+) -> Result<()> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let owner = if owner_device_id.trim().is_empty() {
+        "desktop"
+    } else {
+        owner_device_id.trim()
+    };
     conn.execute(
-        "INSERT OR IGNORE INTO chat_sessions (id, title) VALUES (?1, 'New Session')",
-        params![session_id],
+        "INSERT OR IGNORE INTO chat_sessions (id, title, owner_device_id) VALUES (?1, 'New Session', ?2)",
+        params![trimmed, owner],
     )?;
     conn.execute(
         "UPDATE chat_sessions SET updated_at = strftime('%s', 'now') WHERE id = ?1",
-        params![session_id],
+        params![trimmed],
     )?;
     Ok(())
 }
 
+pub const A2A_DEFAULT_SESSION_ID: &str = "omni-a2a-default-session";
+
 pub fn get_latest_chat_session_id(conn: &Connection) -> Result<Option<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT id FROM chat_sessions ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+    get_latest_chat_session_id_for_owner(conn, "desktop")
+}
+
+pub fn get_latest_chat_session_id_for_owner(
+    conn: &Connection,
+    owner_device_id: &str,
+) -> Result<Option<String>> {
+    let owner = if owner_device_id.trim().is_empty() {
+        "desktop"
+    } else {
+        owner_device_id.trim()
+    };
+    let with_messages: Option<String> = conn
+        .query_row(
+            "SELECT id FROM chat_sessions
+             WHERE owner_device_id = ?1
+               AND id != ''
+               AND id != 'omni-a2a-default-session'
+               AND id NOT LIKE 'omni-a2a-%'
+               AND EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.session_id = chat_sessions.id)
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT 1",
+            params![owner],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if with_messages.is_some() {
+        return Ok(with_messages);
+    }
+    conn.query_row(
+        "SELECT id FROM chat_sessions
+         WHERE owner_device_id = ?1
+           AND id != ''
+           AND id != 'omni-a2a-default-session'
+           AND id NOT LIKE 'omni-a2a-%'
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT 1",
+        params![owner],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub fn update_chat_session_title_if_default(
+    conn: &Connection,
+    session_id: &str,
+    prompt: &str,
+) -> Result<()> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let normalized: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || normalized.starts_with("[SYSTEM_EVENT]") {
+        return Ok(());
+    }
+    let char_count = normalized.chars().count();
+    let title = if char_count > 48 {
+        let prefix: String = normalized.chars().take(48).collect();
+        format!("{}…", prefix.trim_end())
+    } else {
+        normalized
+    };
+    conn.execute(
+        "UPDATE chat_sessions
+         SET title = ?2
+         WHERE id = ?1 AND (title IS NULL OR title = '' OR title = 'New Session')",
+        params![sid, title],
     )?;
-    let mut rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    rows.next().transpose()
+    Ok(())
+}
+
+pub fn list_chat_sessions(conn: &Connection, limit: u32) -> Result<Vec<ChatSession>> {
+    list_chat_sessions_for_owner(conn, "desktop", limit)
+}
+
+pub fn list_chat_sessions_for_owner(
+    conn: &Connection,
+    owner_device_id: &str,
+    limit: u32,
+) -> Result<Vec<ChatSession>> {
+    let capped = limit.clamp(1, 200);
+    let owner = if owner_device_id.trim().is_empty() {
+        "desktop"
+    } else {
+        owner_device_id.trim()
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, title, updated_at
+         FROM chat_sessions
+         WHERE owner_device_id = ?1
+           AND id != ''
+           AND id != 'omni-a2a-default-session'
+           AND id NOT LIKE 'omni-a2a-%'
+           AND EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.session_id = chat_sessions.id)
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?2",
+    )?;
+    let rows: Result<Vec<_>, _> = stmt
+        .query_map(params![owner, capped], |row| {
+            Ok(ChatSession {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                updated_at: row.get(2)?,
+            })
+        })?
+        .collect();
+    rows
+}
+
+pub fn resolve_chat_caller_device<'a>(
+    device_id: Option<&'a str>,
+    caller_permission: Option<&str>,
+) -> Result<&'a str, String> {
+    match caller_permission {
+        None => Ok("desktop"),
+        Some("write") => Ok(device_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("desktop")),
+        Some(_) => {
+            let dev = device_id.map(str::trim).unwrap_or("");
+            if dev.is_empty() || dev == "desktop" {
+                Err("403: Forbidden - Valid non-desktop device_id is required".to_string())
+            } else {
+                Ok(dev)
+            }
+        }
+    }
+}
+
+pub fn resolve_list_chat_owner<'a>(
+    device_id: Option<&'a str>,
+    caller_permission: Option<&str>,
+) -> Result<Option<&'a str>, String> {
+    match caller_permission {
+        None => Ok(Some("desktop")),
+        Some("write") => Ok(Some(
+            device_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("desktop"),
+        )),
+        Some(_) => {
+            let caller_dev = device_id.map(str::trim).unwrap_or("");
+            if caller_dev == "desktop" {
+                return Err(
+                    "403: Forbidden - Valid non-desktop device_id is required".to_string()
+                );
+            }
+            if caller_dev.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(caller_dev))
+        }
+    }
+}
+
+pub fn verify_chat_session_ownership(
+    conn: &Connection,
+    session_id: &str,
+    caller_device_id: &str,
+    caller_permission: Option<&str>,
+) -> Result<(), String> {
+    if caller_permission.is_none() || caller_permission == Some("write") {
+        return Ok(());
+    }
+    let trimmed_dev = caller_device_id.trim();
+    if trimmed_dev.is_empty() || trimmed_dev == "desktop" {
+        return Err(
+            "403: Forbidden - Reserved or empty device_id cannot be used by guest clients"
+                .to_string(),
+        );
+    }
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT owner_device_id FROM chat_sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(owner_id) = owner {
+        if owner_id != trimmed_dev {
+            return Err(
+                "403: Forbidden - Access to chat session owned by another device is denied"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn delete_chat_session(conn: &Connection, session_id: &str) -> Result<()> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM agent_trajectory_events WHERE session_id = ?1",
+        params![sid],
+    )?;
+    conn.execute(
+        "DELETE FROM chat_messages WHERE session_id = ?1",
+        params![sid],
+    )?;
+    conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![sid])?;
+    Ok(())
 }
 
 pub fn save_chat_message(
@@ -1305,18 +1854,52 @@ pub fn save_chat_message(
     role: &str,
     content: &str,
 ) -> Result<()> {
+    save_chat_message_with_metadata(conn, session_id, role, content, None)
+}
+
+pub fn save_chat_message_with_metadata(
+    conn: &Connection,
+    session_id: &str,
+    role: &str,
+    content: &str,
+    metadata_json: Option<&str>,
+) -> Result<()> {
+    save_chat_message_scoped(conn, session_id, role, content, metadata_json, "desktop")
+}
+
+pub fn save_chat_message_scoped(
+    conn: &Connection,
+    session_id: &str,
+    role: &str,
+    content: &str,
+    metadata_json: Option<&str>,
+    owner_device_id: &str,
+) -> Result<()> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let owner = if owner_device_id.trim().is_empty() {
+        "desktop"
+    } else {
+        owner_device_id.trim()
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO chat_sessions (id, title, owner_device_id) VALUES (?1, 'New Session', ?2)",
+        params![sid, owner],
+    )?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let id = stable_id(&format!("msg|{}|{}|{}", session_id, role, nanos));
+    let id = stable_id(&format!("msg|{}|{}|{}", sid, role, nanos));
     conn.execute(
-        "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?1, ?2, ?3, ?4)",
-        params![&id, session_id, role, content],
+        "INSERT INTO chat_messages (id, session_id, role, content, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![&id, sid, role, content, metadata_json],
     )?;
     conn.execute(
         "UPDATE chat_sessions SET updated_at = strftime('%s', 'now') WHERE id = ?1",
-        params![session_id],
+        params![sid],
     )?;
     Ok(())
 }
@@ -1327,15 +1910,15 @@ pub fn get_chat_history(
     limit: u32,
 ) -> Result<Vec<ChatMessageRec>> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, created_at
+        "SELECT id, session_id, role, content, created_at, metadata_json
          FROM (
-             SELECT id, session_id, role, content, created_at
+             SELECT id, session_id, role, content, created_at, metadata_json, rowid AS rid
              FROM chat_messages
              WHERE session_id = ?1
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?2
          )
-         ORDER BY created_at ASC",
+         ORDER BY created_at ASC, rid ASC",
     )?;
     let history: Result<Vec<_>, _> = stmt
         .query_map(params![session_id, limit], |row| {
@@ -1345,19 +1928,182 @@ pub fn get_chat_history(
                 role: row.get(2)?,
                 content: row.get(3)?,
                 created_at: row.get(4)?,
+                metadata_json: row.get::<_, Option<String>>(5).unwrap_or(None),
             })
         })?
         .collect();
     history
 }
 
+pub fn append_trajectory_event(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    seq: u32,
+    event_type: &str,
+    payload_json: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO agent_trajectory_events (session_id, turn_id, seq, event_type, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session_id, turn_id, seq, event_type, payload_json],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn get_session_trajectory_events(
+    conn: &Connection,
+    session_id: &str,
+    limit: u32,
+) -> Result<Vec<TrajectoryEventRec>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, turn_id, seq, event_type, payload_json, created_at
+         FROM (
+             SELECT id, session_id, turn_id, seq, event_type, payload_json, created_at
+             FROM agent_trajectory_events
+             WHERE session_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2
+         )
+         ORDER BY id ASC",
+    )?;
+    let events: Result<Vec<_>, _> = stmt
+        .query_map(params![session_id, limit], |row| {
+            Ok(TrajectoryEventRec {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                seq: row.get(3)?,
+                event_type: row.get(4)?,
+                payload_json: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?
+        .collect();
+    events
+}
+
+pub fn push_undo_entry(
+    conn: &Connection,
+    session_id: &str,
+    action_kind: &str,
+    description: &str,
+    undo_payload_json: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO agent_undo_log (session_id, action_kind, description, undo_payload_json, undone)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+        params![session_id, action_kind, description, undo_payload_json],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn peek_latest_undo_entry(conn: &Connection) -> Result<Option<UndoLogEntry>> {
+    let entry: Option<UndoLogEntry> = conn
+        .query_row(
+            "SELECT id, session_id, action_kind, description, undo_payload_json, undone, created_at
+             FROM agent_undo_log
+             WHERE undone = 0
+             ORDER BY id DESC
+             LIMIT 1",
+            [],
+            |row| {
+                Ok(UndoLogEntry {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    action_kind: row.get(2)?,
+                    description: row.get(3)?,
+                    undo_payload_json: row.get(4)?,
+                    undone: row.get::<_, i64>(5)? != 0,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(entry)
+}
+
+pub fn mark_undo_entry_completed(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE agent_undo_log SET undone = 1 WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+pub fn pop_latest_undo_entry(conn: &Connection) -> Result<Option<UndoLogEntry>> {
+    let entry = peek_latest_undo_entry(conn)?;
+    if let Some(ref e) = entry {
+        mark_undo_entry_completed(conn, e.id)?;
+    }
+    Ok(entry)
+}
+
+pub fn list_recent_undo_entries(conn: &Connection, limit: u32) -> Result<Vec<UndoLogEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, action_kind, description, undo_payload_json, undone, created_at
+         FROM agent_undo_log
+         ORDER BY id DESC
+         LIMIT ?1",
+    )?;
+    let rows: Result<Vec<_>, _> = stmt
+        .query_map(params![limit], |row| {
+            Ok(UndoLogEntry {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                action_kind: row.get(2)?,
+                description: row.get(3)?,
+                undo_payload_json: row.get(4)?,
+                undone: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+            })
+        })?
+        .collect();
+    rows
+}
+
 pub fn delete_old_chat_messages(conn: &Connection, session_id: &str, keep_last: u32) -> Result<()> {
     conn.execute(
         "DELETE FROM chat_messages WHERE session_id = ?1 AND id NOT IN (
-            SELECT id FROM chat_messages WHERE session_id = ?1 ORDER BY created_at DESC LIMIT ?2
+            SELECT id FROM chat_messages
+            WHERE session_id = ?1
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?2
         )",
         params![session_id, keep_last],
     )?;
+
+    // Ensure sliding-window pruning never leaves an orphan assistant ("agent")
+    // reply at the very start of the retained conversation history.
+    if keep_last > 1 {
+        let remaining_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_messages WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if remaining_count > 1 {
+            let oldest: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, role FROM chat_messages
+                     WHERE session_id = ?1
+                     ORDER BY created_at ASC, rowid ASC
+                     LIMIT 1",
+                    params![session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((oldest_id, oldest_role)) = oldest {
+                if oldest_role == "agent" {
+                    conn.execute(
+                        "DELETE FROM chat_messages WHERE id = ?1",
+                        params![oldest_id],
+                    )?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1462,8 +2208,13 @@ pub fn search_agent_memory(conn: &Connection, query: &str, limit: u32) -> Result
         return Ok(Vec::new());
     }
 
-    // e.g. "foo bar" -> "foo OR bar"
-    let fts_query = tokens.join(" OR ");
+    // Quote each sanitized token so FTS5 boolean keywords ("and", "or", "not", "near")
+    // are matched literally and never trigger FTS5 syntax errors.
+    let fts_query = tokens
+        .iter()
+        .map(|w| format!("\"{}\"", w))
+        .collect::<Vec<_>>()
+        .join(" OR ");
 
     let mut stmt = conn.prepare(
         "SELECT content FROM agent_memory_fts 
@@ -1526,6 +2277,145 @@ pub fn replace_consolidated_memory(
     Ok(())
 }
 
+/// Optimistically commits consolidated memories into SQLite.
+///
+/// Ensures all candidate records still exist and their contents have not been
+/// modified or deleted while awaiting the LLM response.
+///
+/// Returns:
+/// - `Ok(true)` if validation passed and the transaction was committed cleanly.
+/// - `Ok(false)` if any candidate record was deleted or modified (transaction rolled back safely).
+/// - `Err(...)` if a database I/O error occurred.
+pub fn replace_consolidated_memory_optimistic(
+    conn: &Connection,
+    candidates: &[(String, String)],
+    new_content: &str,
+) -> Result<bool> {
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let trimmed = new_content.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+
+    let tx = conn.unchecked_transaction()?;
+
+    // Step 1: Verify all candidate records exist and have identical content
+    {
+        let mut check_stmt = tx.prepare("SELECT content FROM agent_memory WHERE id = ?1")?;
+
+        for (id, expected_content) in candidates {
+            let current_content: Option<String> = check_stmt
+                .query_row(params![id], |row| row.get(0))
+                .optional()?;
+
+            match current_content {
+                Some(actual) if actual == *expected_content => {
+                    // Record intact
+                }
+                Some(_) => {
+                    log::warn!(
+                        "Dream consolidation conflict: memory '{}' was modified concurrently. Aborting.",
+                        id
+                    );
+                    return Ok(false);
+                }
+                None => {
+                    log::warn!(
+                        "Dream consolidation conflict: memory '{}' was deleted concurrently. Aborting.",
+                        id
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    // Step 2: Delete old candidate records
+    {
+        let mut del_stmt = tx.prepare("DELETE FROM agent_memory WHERE id = ?1")?;
+        for (id, _) in candidates {
+            del_stmt.execute(params![id])?;
+        }
+    }
+
+    // Step 3: Insert new consolidated memory
+    let new_id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO agent_memory (id, type, content) VALUES (?1, 'summary', ?2)",
+        params![new_id, trimmed],
+    )?;
+
+    // Step 4: Commit transaction atomically
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Persist an evidence-backed operational lesson (`type = 'tool_guidance'`) extracted
+/// by the Harness² Experience Reflector, deduplicating by content.
+pub fn upsert_tool_guidance_lesson(conn: &Connection, lesson: &str) -> Result<bool> {
+    let trimmed = lesson.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM agent_memory WHERE type = 'tool_guidance' AND content = ?1 LIMIT 1",
+            params![trimmed],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+    add_agent_memory(conn, "tool_guidance", trimmed)?;
+    // Cap tool_guidance rows at 30 most recent entries so the playbook stays sharp
+    let _ = conn.execute(
+        "DELETE FROM agent_memory WHERE type = 'tool_guidance' AND id NOT IN (
+            SELECT id FROM agent_memory WHERE type = 'tool_guidance' ORDER BY created_at DESC, rowid DESC LIMIT 30
+        )",
+        [],
+    );
+    Ok(true)
+}
+
+/// Fetch relevant `tool_guidance` and `reasoning` lessons for a given System-1 primary intent.
+pub fn get_tool_guidance_lessons(
+    conn: &Connection,
+    intent_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT content FROM agent_memory
+         WHERE type IN ('tool_guidance', 'reasoning')
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 30",
+    )?;
+    let all_rows: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    if let Some(intent) = intent_filter.filter(|s| !s.is_empty() && *s != "general_chat") {
+        let tag = format!("intent={}", intent);
+        let mut prioritized = Vec::new();
+        let mut general = Vec::new();
+        for item in all_rows {
+            if item.contains(&tag) || !item.contains("intent=") {
+                prioritized.push(item);
+            } else {
+                general.push(item);
+            }
+        }
+        prioritized.extend(general);
+        prioritized.truncate(limit);
+        Ok(prioritized)
+    } else {
+        Ok(all_rows.into_iter().take(limit).collect())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stream -> local file matches
 // ---------------------------------------------------------------------------
@@ -1584,8 +2474,7 @@ pub fn get_stream_matches(
         if chunk.is_empty() {
             continue;
         }
-        let placeholders = std::iter::repeat("?")
-            .take(chunk.len())
+        let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
@@ -1658,6 +2547,123 @@ pub fn delete_eq_preset(conn: &Connection, id: &str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Track EQ Cache (Wave 3 / G6)
+// ---------------------------------------------------------------------------
+
+pub fn get_cached_track_eq(conn: &Connection, track_id: &str) -> Result<Option<Vec<f32>>> {
+    let mut stmt = conn.prepare("SELECT bands FROM track_eq_cache WHERE track_id = ?1")?;
+    let mut rows = stmt.query(params![track_id])?;
+    if let Some(row) = rows.next()? {
+        let bands_str: String = row.get(0)?;
+        let bands: Vec<f32> = serde_json::from_str(&bands_str).unwrap_or_default();
+        if bands.len() == 10 {
+            return Ok(Some(bands));
+        }
+    }
+    Ok(None)
+}
+
+pub fn cache_track_eq(conn: &Connection, track_id: &str, bands: &[f32]) -> Result<()> {
+    if bands.len() != 10 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let bands_str = serde_json::to_string(bands).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    conn.execute(
+        "INSERT INTO track_eq_cache (track_id, bands, created_at)
+         VALUES (?1, ?2, strftime('%s', 'now'))
+         ON CONFLICT(track_id) DO UPDATE SET bands=excluded.bands, created_at=excluded.created_at",
+        params![track_id, bands_str],
+    )?;
+    Ok(())
+}
+
+pub fn get_track_eq_cache(conn: &Connection, track_id: &str) -> Result<Option<Vec<f32>>> {
+    get_cached_track_eq(conn, track_id)
+}
+
+pub fn save_track_eq_cache(conn: &Connection, track_id: &str, bands: &[f32]) -> Result<()> {
+    cache_track_eq(conn, track_id, bands)
+}
+
+// ---------------------------------------------------------------------------
+// Track Lyrics Persistence (Wave 2 / R2)
+// ---------------------------------------------------------------------------
+
+pub fn save_track_lyrics(
+    conn: &Connection,
+    track_id: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    lrc_content: &str,
+    source: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO track_lyrics (track_id, title, artist, lrc_content, source, synced_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s', 'now'))
+         ON CONFLICT(track_id) DO UPDATE SET
+            title = COALESCE(excluded.title, track_lyrics.title),
+            artist = COALESCE(excluded.artist, track_lyrics.artist),
+            lrc_content = excluded.lrc_content,
+            source = excluded.source,
+            synced_at = excluded.synced_at",
+        params![track_id, title, artist, lrc_content, source],
+    )?;
+    Ok(())
+}
+
+pub fn get_track_lyrics(conn: &Connection, track_id: &str) -> Result<Option<TrackLyrics>> {
+    let mut stmt = conn.prepare(
+        "SELECT track_id, title, artist, lrc_content, source, synced_at
+         FROM track_lyrics WHERE track_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![track_id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(TrackLyrics {
+            track_id: row.get(0)?,
+            title: row.get(1)?,
+            artist: row.get(2)?,
+            lrc_content: row.get(3)?,
+            source: row.get(4)?,
+            synced_at: row.get(5)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn get_track_lyrics_by_title_artist(
+    conn: &Connection,
+    title: &str,
+    artist: &str,
+) -> Result<Option<TrackLyrics>> {
+    let mut stmt = conn.prepare(
+        "SELECT track_id, title, artist, lrc_content, source, synced_at
+         FROM track_lyrics
+         WHERE LOWER(TRIM(title)) = LOWER(TRIM(?1))
+           AND LOWER(TRIM(artist)) = LOWER(TRIM(?2))
+         ORDER BY synced_at DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![title, artist])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(TrackLyrics {
+            track_id: row.get(0)?,
+            title: row.get(1)?,
+            artist: row.get(2)?,
+            lrc_content: row.get(3)?,
+            source: row.get(4)?,
+            synced_at: row.get(5)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn delete_track_lyrics(conn: &Connection, track_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM track_lyrics WHERE track_id = ?1", params![track_id])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -1686,6 +2692,7 @@ fn track_row_mapper(row: &Row) -> Result<Track> {
         genre: row.get(9)?,
         source_type: row.get(10)?,
         video_id: row.get(11)?,
+        year: row.get::<_, Option<u32>>(12).ok().flatten(),
     })
 }
 
@@ -1719,19 +2726,58 @@ pub async fn global_search(
     state: tauri::State<'_, DbState>,
     query: String,
     source: String,
+    yt_limit: Option<u32>,
+) -> Result<GlobalSearchResult, String> {
+    global_search_with_persist(state, query, source, yt_limit, true).await
+}
+
+/// Persist remote YouTube search rows only when caller policy permits it (host / paired write clients).
+pub fn persist_youtube_results_if_enabled(
+    conn: &Connection,
+    youtube_tracks: &[Track],
+    persist_youtube: bool,
+) {
+    if persist_youtube && !youtube_tracks.is_empty() {
+        for yt_track in youtube_tracks {
+            let _ = insert_track(conn, yt_track);
+        }
+    }
+}
+
+pub async fn global_search_with_persist(
+    state: tauri::State<'_, DbState>,
+    query: String,
+    source: String,
+    yt_limit: Option<u32>,
+    persist_youtube: bool,
 ) -> Result<GlobalSearchResult, String> {
     let mut library_tracks = Vec::new();
     let mut youtube_tracks = Vec::new();
+    let trimmed = query.trim().to_string();
+
+    if trimmed.is_empty() {
+        return Ok(GlobalSearchResult {
+            library_tracks,
+            youtube_tracks,
+        });
+    }
 
     if source == "library" || source == "both" {
-        if let Ok(conn) = state.conn.lock() {
-            library_tracks = search_tracks(&conn, &query).unwrap_or_default();
+        if let Ok(conn) = state.reader() {
+            library_tracks = search_tracks(&conn, &trimmed).unwrap_or_default();
         }
     }
 
     if source == "youtube" || source == "both" {
-        let results = crate::downloader::search_youtube(query, Some(8))
-            .map_err(|e| format!("YouTube search unavailable: {}", e))?;
+        let yt_query = trimmed.clone();
+        let limit = yt_limit.unwrap_or(20);
+        let results = tokio::task::spawn_blocking(move || {
+            crate::downloader::search_youtube(yt_query, Some(limit))
+        })
+        .await
+        .map_err(|e| format!("YouTube search task failed: {}", e))?
+        .map_err(|e| format!("YouTube search unavailable: {}", e))?;
+
         youtube_tracks = results
             .iter()
             .map(|r| {
@@ -1740,6 +2786,11 @@ pub async fn global_search(
                 )
             })
             .collect();
+        if persist_youtube && !youtube_tracks.is_empty() {
+            if let Ok(conn) = state.conn.lock() {
+                persist_youtube_results_if_enabled(&conn, &youtube_tracks, true);
+            }
+        }
     }
 
     Ok(GlobalSearchResult {
@@ -1776,6 +2827,7 @@ mod tests {
             genre: Some("Pop".to_string()),
             source_type: SourceType::File,
             video_id: None,
+            year: None,
         }
     }
 
@@ -1804,6 +2856,7 @@ mod tests {
                 ),
                 source_type: SourceType::File,
                 video_id: None,
+                year: None,
             };
             insert_track(conn, &t).unwrap();
             tracks.push(t);
@@ -2585,6 +3638,74 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_old_chat_messages_prunes_leading_orphan_agent_turn() {
+        let conn = test_db();
+        create_chat_session(&conn, "s_pairs").unwrap();
+        for i in 0..6 {
+            save_chat_message(&conn, "s_pairs", "user", &format!("Q{}", i)).unwrap();
+            save_chat_message(&conn, "s_pairs", "agent", &format!("A{}", i)).unwrap();
+        }
+
+        // Odd keep_last=5 would otherwise leave [A3, Q4, A4, Q5, A5] starting with "agent"
+        delete_old_chat_messages(&conn, "s_pairs", 5).unwrap();
+        let history = get_chat_history(&conn, "s_pairs", 100).unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content, "Q4");
+        assert_eq!(history[3].role, "agent");
+        assert_eq!(history[3].content, "A5");
+    }
+
+    #[test]
+    fn test_chat_session_hygiene_autotitle_list_and_delete() {
+        let conn = test_db();
+        // Empty session_id is ignored cleanly
+        create_chat_session(&conn, "   ").unwrap();
+        save_chat_message(&conn, "", "user", "ignored").unwrap();
+
+        // Empty session with 0 messages is hidden from list_chat_sessions
+        create_chat_session(&conn, "empty_sess").unwrap();
+        assert!(list_chat_sessions(&conn, 20).unwrap().is_empty());
+
+        // Saving a message lazily creates the session and lists it
+        save_chat_message(
+            &conn,
+            "active_sess",
+            "user",
+            "[SYSTEM_EVENT] internal trigger",
+        )
+        .unwrap();
+        update_chat_session_title_if_default(
+            &conn,
+            "active_sess",
+            "[SYSTEM_EVENT] internal trigger",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, 20).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title.as_deref(), Some("New Session"));
+
+        // First real user message sets a clean UTF-8 truncated title
+        let first_prompt = "Bạn có những thông tin gì về bài hát đang phát này, ý nghĩa nói về điều gì?";
+        update_chat_session_title_if_default(&conn, "active_sess", first_prompt).unwrap();
+        let sessions = list_chat_sessions(&conn, 20).unwrap();
+        let title = sessions[0].title.as_deref().unwrap();
+        assert!(title.starts_with("Bạn có những thông tin gì về bài hát"));
+        assert!(title.ends_with('…'));
+
+        // Subsequent prompts do not overwrite an established session title
+        update_chat_session_title_if_default(&conn, "active_sess", "Bài khác").unwrap();
+        let sessions2 = list_chat_sessions(&conn, 20).unwrap();
+        assert_eq!(sessions2[0].title.as_deref(), Some(title));
+
+        // delete_chat_session cleans trajectory, messages, and session row
+        append_trajectory_event(&conn, "active_sess", "t1", 0, "user_prompt", "{}").unwrap();
+        delete_chat_session(&conn, "active_sess").unwrap();
+        assert!(get_chat_history(&conn, "active_sess", 20).unwrap().is_empty());
+        assert!(list_chat_sessions(&conn, 20).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_agent_memory_add_search() {
         let conn = test_db();
         add_agent_memory(&conn, "preference", "User loves jazz music").unwrap();
@@ -2860,5 +3981,449 @@ mod tests {
             .collect();
         assert_eq!(cols, vec!["title", "artist", "album", "genre"]);
         assert!(!search_tracks(&conn, "Song 1").unwrap().is_empty());
+    }
+
+    // ── Optimistic Memory Consolidation (Task 1 / G3) ─────────────────
+
+    #[test]
+    fn test_replace_consolidated_memory_optimistic_success() {
+        let conn = test_db();
+        for i in 1..=6 {
+            add_agent_memory(&conn, "fact", &format!("Fact number {}", i)).unwrap();
+        }
+
+        let candidates = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(candidates.len(), 6);
+
+        let res = replace_consolidated_memory_optimistic(
+            &conn,
+            &candidates,
+            "Consolidated core memory facts",
+        )
+        .unwrap();
+        assert!(res, "expected optimistic consolidation to succeed");
+
+        // Verify original candidates deleted
+        for (id, _) in &candidates {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_memory WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "candidate {} should have been deleted", id);
+        }
+
+        // Verify new consolidated summary exists
+        let search = search_agent_memory(&conn, "Consolidated", 5).unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0], "Consolidated core memory facts");
+        let memories = get_all_agent_memories(&conn).unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].r#type, "summary");
+    }
+
+    #[test]
+    fn test_replace_consolidated_memory_optimistic_concurrent_delete() {
+        let conn = test_db();
+        for i in 1..=6 {
+            add_agent_memory(&conn, "fact", &format!("Fact number {}", i)).unwrap();
+        }
+
+        let candidates = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(candidates.len(), 6);
+
+        // Concurrent delete of candidate #2
+        delete_agent_memory(&conn, &candidates[1].0).unwrap();
+
+        // Optimistic replace must abort cleanly
+        let res = replace_consolidated_memory_optimistic(
+            &conn,
+            &candidates,
+            "Consolidated core memory facts",
+        )
+        .unwrap();
+        assert!(!res, "expected optimistic consolidation to abort on concurrent deletion");
+
+        // Remaining 5 memories must remain intact
+        let remaining = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(remaining.len(), 5);
+
+        // Consolidated summary must not have been inserted
+        let search = search_agent_memory(&conn, "Consolidated", 5).unwrap();
+        assert!(search.is_empty(), "aborted consolidation must not insert new summary");
+    }
+
+    #[test]
+    fn test_replace_consolidated_memory_optimistic_concurrent_clear() {
+        let conn = test_db();
+        for i in 1..=6 {
+            add_agent_memory(&conn, "fact", &format!("Fact number {}", i)).unwrap();
+        }
+
+        let candidates = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(candidates.len(), 6);
+
+        // User clears all memories
+        clear_agent_memories(&conn).unwrap();
+
+        let res = replace_consolidated_memory_optimistic(
+            &conn,
+            &candidates,
+            "Consolidated core memory facts",
+        )
+        .unwrap();
+        assert!(!res, "expected optimistic consolidation to abort after clear");
+
+        // DB must remain completely empty (zero ghost resurrection)
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_memory", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "no ghost memories resurrected");
+    }
+
+    #[test]
+    fn test_replace_consolidated_memory_optimistic_concurrent_modify() {
+        let conn = test_db();
+        for i in 1..=6 {
+            add_agent_memory(&conn, "fact", &format!("Fact number {}", i)).unwrap();
+        }
+
+        let candidates = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(candidates.len(), 6);
+
+        // User concurrently modifies candidate #1 content
+        conn.execute(
+            "UPDATE agent_memory SET content = 'modified content' WHERE id = ?1",
+            params![&candidates[0].0],
+        )
+        .unwrap();
+
+        let res = replace_consolidated_memory_optimistic(
+            &conn,
+            &candidates,
+            "Consolidated core memory facts",
+        )
+        .unwrap();
+        assert!(!res, "expected optimistic consolidation to abort on content modification");
+
+        // Memories must remain untouched
+        let current = get_consolidatable_memory(&conn).unwrap();
+        assert_eq!(current.len(), 6);
+        let mod_item = current.iter().find(|(id, _)| id == &candidates[0].0).unwrap();
+        assert_eq!(mod_item.1, "modified content");
+    }
+
+    // ── ReadOnlyPool & WAL Concurrency (Task 2 / G3) ───────────────────
+
+    #[test]
+    fn test_read_only_pool_pragmas_and_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test_pool.db");
+
+        // Initialize DB with schema
+        let writer = open_db(&db_path).unwrap();
+        init_db(&writer).unwrap();
+
+        let pool = ReadOnlyPool::new(&db_path, 2).unwrap();
+        assert_eq!(pool.len(), 2);
+
+        let reader = pool.acquire().unwrap();
+
+        // Verify PRAGMA query_only is ON (1)
+        let query_only: i32 = reader
+            .query_row("PRAGMA query_only;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+
+        // Verify PRAGMA busy_timeout is 5000
+        let busy_timeout: i32 = reader
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+
+        // Verify mutations fail on read connection
+        let mutate_res = reader.execute("CREATE TABLE test_fail (id INT);", []);
+        assert!(mutate_res.is_err(), "mutations must be rejected on read connection");
+    }
+
+    #[test]
+    fn test_concurrent_read_during_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test_concurrent.db");
+
+        let writer = open_db(&db_path).unwrap();
+        init_db(&writer).unwrap();
+
+        let sample = sample_track("t1", "Test Track", "Test Artist", "Test Album");
+        insert_track(&writer, &sample).unwrap();
+
+        let state = DbState::open(&db_path, 4).unwrap();
+
+        // Lock writer with an active transaction
+        let mut writer_guard = state.writer().unwrap();
+        let tx = writer_guard.transaction().unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO library_folders (id, path) VALUES ('f1', '/path1');",
+            [],
+        )
+        .unwrap();
+
+        // In parallel, reader acquires connection and performs read without blocking
+        let reader = state.reader().unwrap();
+        let tracks = get_all_tracks(&reader).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "t1");
+
+        // Commit write transaction
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn test_db_state_fallback_for_empty_pool() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let state = DbState::single(conn);
+        assert!(state.readers.is_empty());
+
+        // reader() falls back to conn
+        let reader = state.reader().unwrap();
+        let tracks = get_all_tracks(&reader).unwrap();
+        assert!(tracks.is_empty());
+    }
+
+    // ── Devices View Schema Parity (Task 3 / G7) ──────────────────────
+
+    #[test]
+    fn test_devices_view_schema_parity() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        // Verify view exists in sqlite_master
+        let view_type: String = conn
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = 'devices'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("devices view should exist in sqlite_master");
+        assert_eq!(view_type, "view");
+
+        // Insert device into paired_devices
+        add_paired_device(&conn, "dev-test-1", "iPad Air", "hash_abc", "playback").unwrap();
+
+        // Query devices view
+        let (id, name, hash, perm): (String, String, String, String) = conn
+            .query_row(
+                "SELECT id, name, token_hash, permission_level FROM devices WHERE id = 'dev-test-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("querying devices view should succeed");
+
+        assert_eq!(id, "dev-test-1");
+        assert_eq!(name, "iPad Air");
+        assert_eq!(hash, "hash_abc");
+        assert_eq!(perm, "playback");
+    }
+
+    #[test]
+    fn test_track_eq_cache_roundtrip() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let cached = get_cached_track_eq(&conn, "track-123").unwrap();
+        assert!(cached.is_none());
+
+        let bands = vec![1.0, 2.0, -1.0, 0.0, 0.5, 1.5, 3.0, 2.0, -0.5, 0.0];
+        cache_track_eq(&conn, "track-123", &bands).unwrap();
+
+        let retrieved = get_cached_track_eq(&conn, "track-123").unwrap().expect("should find cached eq");
+        assert_eq!(retrieved, bands);
+
+        let updated = vec![2.0, 2.5, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0];
+        cache_track_eq(&conn, "track-123", &updated).unwrap();
+        let retrieved2 = get_cached_track_eq(&conn, "track-123").unwrap().expect("should find updated eq");
+        assert_eq!(retrieved2, updated);
+    }
+
+    #[test]
+    fn test_track_lyrics_roundtrip() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        // 1. Initial lookup returns None
+        assert!(get_track_lyrics(&conn, "track-1").unwrap().is_none());
+        assert!(get_track_lyrics_by_title_artist(&conn, "Amnesia", "Sia").unwrap().is_none());
+
+        // 2. Save lyrics
+        let lrc = "[00:12.00]First line\n[00:15.50]Second line";
+        save_track_lyrics(&conn, "track-1", Some("Amnesia"), Some("Sia"), lrc, "lrclib").unwrap();
+
+        // 3. Retrieve by track_id
+        let res = get_track_lyrics(&conn, "track-1").unwrap().expect("should find track lyrics");
+        assert_eq!(res.track_id, "track-1");
+        assert_eq!(res.title.as_deref(), Some("Amnesia"));
+        assert_eq!(res.artist.as_deref(), Some("Sia"));
+        assert_eq!(res.lrc_content, lrc);
+        assert_eq!(res.source, "lrclib");
+
+        // 4. Retrieve by title and artist (case and whitespace insensitive)
+        let res_by_meta = get_track_lyrics_by_title_artist(&conn, "  amnesia ", " SIA ").unwrap().expect("should match by title/artist");
+        assert_eq!(res_by_meta.track_id, "track-1");
+        assert_eq!(res_by_meta.lrc_content, lrc);
+
+        // 5. Update lyrics via UPSERT (e.g. AI sync)
+        let ai_lrc = "[00:12.34]First line aligned\n[00:15.67]Second line aligned";
+        save_track_lyrics(&conn, "track-1", None, None, ai_lrc, "ai_sync").unwrap();
+
+        let updated = get_track_lyrics(&conn, "track-1").unwrap().expect("should find updated lyrics");
+        assert_eq!(updated.lrc_content, ai_lrc);
+        assert_eq!(updated.source, "ai_sync");
+        // Title and artist preserved via COALESCE
+        assert_eq!(updated.title.as_deref(), Some("Amnesia"));
+        assert_eq!(updated.artist.as_deref(), Some("Sia"));
+
+        // 6. Delete lyrics
+        delete_track_lyrics(&conn, "track-1").unwrap();
+        assert!(get_track_lyrics(&conn, "track-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_a2a_default_session_isolation_in_db() {
+        let conn = test_db();
+
+        // 1. Initially no sessions
+        assert!(get_latest_chat_session_id(&conn).unwrap().is_none());
+        assert!(list_chat_sessions(&conn, 20).unwrap().is_empty());
+
+        // 2. Create and write message to omni-a2a-default-session
+        create_chat_session(&conn, A2A_DEFAULT_SESSION_ID).unwrap();
+        save_chat_message(
+            &conn,
+            A2A_DEFAULT_SESSION_ID,
+            "user",
+            "Stop player",
+        ).unwrap();
+        save_chat_message(
+            &conn,
+            A2A_DEFAULT_SESSION_ID,
+            "agent",
+            "Đã dừng nhạc cho bạn rồi nhé. ⏸️",
+        ).unwrap();
+
+        // Must be completely excluded from get_latest_chat_session_id and list_chat_sessions
+        assert!(get_latest_chat_session_id(&conn).unwrap().is_none());
+        assert!(list_chat_sessions(&conn, 20).unwrap().is_empty());
+
+        // 3. Create a real user session
+        create_chat_session(&conn, "user-session-123").unwrap();
+        save_chat_message(&conn, "user-session-123", "user", "Hello").unwrap();
+
+        // Even if omni-a2a-default-session gets a newer message
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        save_chat_message(&conn, A2A_DEFAULT_SESSION_ID, "user", "Play next").unwrap();
+
+        // get_latest_chat_session_id MUST return user-session-123, NOT omni-a2a-default-session
+        let latest = get_latest_chat_session_id(&conn).unwrap();
+        assert_eq!(latest.as_deref(), Some("user-session-123"));
+
+        // list_chat_sessions MUST list user-session-123 only
+        let sessions = list_chat_sessions(&conn, 20).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "user-session-123");
+    }
+
+    #[test]
+    fn test_get_all_tracks_excludes_unengaged_stream_placeholders() {
+        let conn = test_db();
+        let local = sample_track("local-1", "As It Was", "Harry Styles", "Harry's House");
+        insert_track(&conn, &local).unwrap();
+
+        let mix_placeholder = Track {
+            file_path: "yt:V1Tzgdh53mA".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("V1Tzgdh53mA".to_string()),
+            ..sample_track("stream-1", "(S)TRONG Mix Candidate", "Trong Hieu", "Mix")
+        };
+        insert_track(&conn, &mix_placeholder).unwrap();
+
+        // Unengaged stream placeholder must not pollute get_all_tracks
+        let tracks = get_all_tracks(&conn).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "local-1");
+
+        // Once played, it legitimately appears in get_all_tracks
+        increment_play_count(&conn, &mix_placeholder.id).unwrap();
+        let tracks_after_play = get_all_tracks(&conn).unwrap();
+        assert_eq!(tracks_after_play.len(), 2);
+    }
+
+    #[test]
+    fn test_clean_orphans_preserves_featured_artists_and_multi_artist_like_search() {
+        let conn = test_db();
+        let collab = sample_track(
+            "collab-1",
+            "Let Me Love You",
+            "DJ Snake ft. Justin Bieber",
+            "Encore",
+        );
+        insert_track(&conn, &collab).unwrap();
+
+        // Featured artist has no primary album row, only a track_artists link.
+        clean_orphans(&conn).unwrap();
+
+        let artists = get_artists(&conn).unwrap();
+        assert!(
+            artists.iter().any(|a| a.name == "Justin Bieber"),
+            "clean_orphans must preserve featured artists referenced by track_artists"
+        );
+
+        // Mid-word substring forces search_tracks past FTS5 prefix queries into the LIKE fallback.
+        let found = search_tracks(&conn, "stin Bie").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "collab-1");
+    }
+
+    #[test]
+    fn test_search_agent_memory_handles_fts5_boolean_keywords() {
+        let conn = test_db();
+        add_agent_memory(&conn, "preference", "User loves classic rock and roll").unwrap();
+        add_agent_memory(&conn, "rule", "Do not play loud tracks near midnight").unwrap();
+
+        let hits = search_agent_memory(&conn, "play rock and roll", 10)
+            .expect("FTS5 boolean keyword 'and' must not crash search_agent_memory");
+        assert!(hits.iter().any(|m| m.contains("rock and roll")));
+
+        let kw_only = search_agent_memory(&conn, "and or not near", 10)
+            .expect("query consisting solely of FTS5 operators must not error");
+        assert!(!kw_only.is_empty());
+    }
+
+    #[test]
+    fn test_persist_youtube_results_if_enabled_respects_flag() {
+        let conn = test_db();
+        let yt_track = Track {
+            file_path: "yt:dQw4w9WgXcQ".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("dQw4w9WgXcQ".to_string()),
+            ..sample_track("yt-1", "Never Gonna Give You Up", "Rick Astley", "Whenever")
+        };
+
+        // Non-write / guest callers pass persist_youtube = false -> zero rows inserted (H4)
+        persist_youtube_results_if_enabled(&conn, std::slice::from_ref(&yt_track), false);
+        let count_disabled: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_disabled, 0);
+
+        // Host / playback callers pass persist_youtube = true -> persisted cleanly
+        persist_youtube_results_if_enabled(&conn, &[yt_track], true);
+        let count_enabled: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_enabled, 1);
     }
 }

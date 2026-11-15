@@ -15,17 +15,22 @@ export function resizer(node: HTMLElement) {
     const albumCol = titleCol.nextElementSibling as HTMLElement;
     if (!albumCol || !albumCol.classList.contains('col-album')) return;
 
-    isResizing = true;
-    startX = e.clientX;
     startTitleFr = columnState.titleWidth;
     startAlbumFr = columnState.albumWidth;
 
     const totalPx = titleCol.clientWidth + albumCol.clientWidth;
     const totalFr = startTitleFr + startAlbumFr;
+    if (!Number.isFinite(totalPx) || !Number.isFinite(totalFr) || totalPx <= 0 || totalFr <= 0) {
+      return;
+    }
+
+    isResizing = true;
+    startX = e.clientX;
     ratio = totalPx / totalFr;
 
     window.addEventListener('mousemove', handleMousemove);
-    window.addEventListener('mouseup', handleMouseup);
+    window.addEventListener('mouseup', endResize);
+    window.addEventListener('blur', endResize);
     
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
@@ -33,7 +38,7 @@ export function resizer(node: HTMLElement) {
   }
 
   function handleMousemove(e: MouseEvent) {
-    if (!isResizing) return;
+    if (!isResizing || !Number.isFinite(ratio) || ratio <= 0) return;
     const deltaX = e.clientX - startX;
     const deltaFr = deltaX / ratio;
     
@@ -56,11 +61,12 @@ export function resizer(node: HTMLElement) {
     columnState.albumWidth = newAlbumFr;
   }
 
-  function handleMouseup() {
+  function endResize() {
     if (!isResizing) return;
     isResizing = false;
     window.removeEventListener('mousemove', handleMousemove);
-    window.removeEventListener('mouseup', handleMouseup);
+    window.removeEventListener('mouseup', endResize);
+    window.removeEventListener('blur', endResize);
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
     node.classList.remove('active');
@@ -71,6 +77,7 @@ export function resizer(node: HTMLElement) {
 
   return {
     destroy() {
+      endResize();
       node.removeEventListener('mousedown', handleMousedown);
     }
   };

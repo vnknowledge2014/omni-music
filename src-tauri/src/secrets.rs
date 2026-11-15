@@ -56,6 +56,10 @@ struct Cache {
     /// reader still parked keeps the flag set, and one that finishes clears it
     /// as it publishes its answer.
     inflight: bool,
+    /// Monotonic mutation epoch so a slow `omni-keychain` reader thread that
+    /// started before a `set_api_key` / `clear_api_key` call never overwrites
+    /// the newer value when `securityd` finally returns.
+    generation: u64,
 }
 
 /// Process-local cache so we don't hit the platform keystore on every call.
@@ -67,13 +71,38 @@ fn cache() -> MutexGuard<'static, Cache> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn keychain_write_lock() -> MutexGuard<'static, ()> {
+    static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, ACCOUNT).map_err(|e| format!("Keychain unavailable: {}", e))
 }
 
-/// Record a completed read, releasing the in-flight guard with it.
-fn set_cache(value: Option<String>) {
+/// Record an authoritative key mutation, advancing `generation` and releasing
+/// any in-flight guard. Returns the new generation epoch.
+fn set_cache(value: Option<String>) -> u64 {
     let mut guard = cache();
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.resolved = Some(value);
+    guard.inflight = false;
+    guard.generation
+}
+
+/// Publish a background keystore read result ONLY if no `set_api_key` or
+/// `clear_api_key` occurred while the reader was parked in the OS keystore.
+fn finish_keystore_read(read_gen: u64, value: Option<String>) {
+    let mut guard = cache();
+    if guard.generation != read_gen {
+        return;
+    }
+    if let Some(ref v) = value {
+        let _ = write_secret_file(v);
+    }
     guard.resolved = Some(value);
     guard.inflight = false;
 }
@@ -103,8 +132,14 @@ fn secret_file_path() -> Option<std::path::PathBuf> {
             return Some(std::path::PathBuf::from(custom));
         }
     }
-    if cfg!(test) {
+    if cfg!(test) || keychain_disabled() {
         return None;
+    }
+    if let Ok(override_dir) = std::env::var("OMNI_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join(ACCOUNT));
+        }
     }
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
@@ -160,7 +195,7 @@ fn delete_secret_file() {
 ///
 /// `None` means "gave up" — distinct from a completed read of an absent key,
 /// which is `Some(None)`.
-fn read_from_keystore() -> Option<Option<String>> {
+fn read_from_keystore(read_gen: u64) -> Option<Option<String>> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("omni-keychain".to_string())
@@ -172,32 +207,34 @@ fn read_from_keystore() -> Option<Option<String>> {
                 },
                 Err(_) => None,
             };
-            // Backfill the local 0600 secret file as soon as Keychain releases
-            // the key so subsequent rebuilds never trigger SecurityAgent again.
-            if let Some(ref v) = value {
-                let _ = write_secret_file(v);
-            }
-            // Publish even when nobody is still waiting.
-            //
-            // A read that overran `READ_TIMEOUT` is still a correct answer a
-            // moment later, and caching it here is what stops one slow read
-            // from blanking the key for every later caller. Under heavy load
-            // — a full `brew upgrade` compiling LLVM, say — the Keychain round
-            // trip through `securityd` routinely crosses three seconds, and
-            // every LLM request in the window was going out unauthenticated.
-            set_cache(value.clone());
+            // Publish even when nobody is still waiting, UNLESS a newer
+            // `set_api_key` / `clear_api_key` bumped `generation` while we
+            // were parked in `securityd`.
+            finish_keystore_read(read_gen, value.clone());
             // The receiver is gone if we already timed out; that is fine.
             let _ = tx.send(value);
         });
 
     if spawned.is_err() {
         // Nothing is parked after all, so release the guard the caller set.
-        cache().inflight = false;
+        let mut guard = cache();
+        if guard.generation == read_gen {
+            guard.inflight = false;
+        }
         return Some(None);
     }
 
     match rx.recv_timeout(READ_TIMEOUT) {
-        Ok(value) => Some(value),
+        Ok(value) => {
+            // If a concurrent `set_api_key` / `clear_api_key` raced with this
+            // read, serve the authoritative cached value instead.
+            let guard = cache();
+            if guard.generation != read_gen {
+                guard.resolved.clone()
+            } else {
+                Some(value)
+            }
+        }
         // Still parked in the OS call. Leave `inflight` set so no second
         // reader is spawned; the thread caches its answer when it lands.
         Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -207,7 +244,10 @@ fn read_from_keystore() -> Option<Option<String>> {
         // Leaving it set pinned every request to "key unavailable" for the
         // rest of the process's life.
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            cache().inflight = false;
+            let mut guard = cache();
+            if guard.generation == read_gen {
+                guard.inflight = false;
+            }
             None
         }
     }
@@ -219,13 +259,9 @@ fn read_from_keystore() -> Option<Option<String>> {
 /// be reached in time; callers treat a missing key as "not configured" either
 /// way, and the alternative — blocking indefinitely — is far worse.
 pub fn api_key_status() -> KeyStatus {
-    if keychain_disabled() {
-        return KeyStatus::NotConfigured;
-    }
-
     // Decide under the lock whether *this* caller performs the read, so that
     // concurrent requests never pile up on the same blocking OS call.
-    {
+    let read_gen = {
         let mut guard = cache();
         if let Some(cached) = guard.resolved.as_ref() {
             return match cached {
@@ -238,6 +274,12 @@ pub fn api_key_status() -> KeyStatus {
             guard.inflight = false;
             return KeyStatus::Found(file_key);
         }
+        // When the keychain is disabled we still honour the cache and an
+        // explicit OMNI_SECRET_FILE override above. Only if neither has the
+        // key do we report "not configured" instead of blocking on the keystore.
+        if keychain_disabled() {
+            return KeyStatus::NotConfigured;
+        }
         if guard.inflight {
             // Someone is already parked on the OS call. Queueing behind them
             // would pin this thread too — answer now and let their result land
@@ -245,9 +287,10 @@ pub fn api_key_status() -> KeyStatus {
             return KeyStatus::Unavailable;
         }
         guard.inflight = true;
-    }
+        guard.generation
+    };
 
-    match read_from_keystore() {
+    match read_from_keystore(read_gen) {
         Some(Some(key)) => KeyStatus::Found(key),
         Some(None) => KeyStatus::NotConfigured,
         // Timed out. `inflight` stays set so no second reader is spawned, and
@@ -285,11 +328,15 @@ pub fn set_api_key(key: String) -> Result<(), String> {
     let trimmed = key.trim().to_string();
     if trimmed.is_empty() {
         delete_secret_file();
-        set_cache(None);
+        let write_gen = set_cache(None);
         if !keychain_disabled() {
             let _ = std::thread::Builder::new()
                 .name("omni-keychain-clear".to_string())
-                .spawn(|| {
+                .spawn(move || {
+                    let _wl = keychain_write_lock();
+                    if cache().generation != write_gen {
+                        return;
+                    }
                     if let Ok(e) = entry() {
                         let _ = e.delete_credential();
                     }
@@ -298,11 +345,15 @@ pub fn set_api_key(key: String) -> Result<(), String> {
         return Ok(());
     }
     write_secret_file(&trimmed)?;
-    set_cache(Some(trimmed.clone()));
+    let write_gen = set_cache(Some(trimmed.clone()));
     if !keychain_disabled() {
         let _ = std::thread::Builder::new()
             .name("omni-keychain-set".to_string())
             .spawn(move || {
+                let _wl = keychain_write_lock();
+                if cache().generation != write_gen {
+                    return;
+                }
                 if let Ok(e) = entry() {
                     let _ = e.set_password(&trimmed);
                 }
@@ -492,6 +543,31 @@ mod tests {
     }
 
     #[test]
+    fn test_secret_file_loads_when_keychain_is_disabled() {
+        let _g = guard();
+        reset();
+        let tmp =
+            std::env::temp_dir().join(format!("omni_secret_disabled_test_{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("OMNI_SECRET_FILE", &tmp);
+        // Simulate the environment where the OS keychain is intentionally
+        // disabled (e.g. headless CI). A key saved through Settings must still
+        // be found via the local 0600 mirror.
+        std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+
+        write_secret_file("sk-ollama-cloud").expect("should write secret file");
+        assert_eq!(
+            api_key_status(),
+            KeyStatus::Found("sk-ollama-cloud".to_string()),
+            "saved key must be found from the local file even when keychain is disabled"
+        );
+
+        delete_secret_file();
+        assert!(!tmp.exists());
+        reset();
+    }
+
+    #[test]
     fn test_secret_file_persists_and_loads_without_keychain() {
         let _g = guard();
         reset();
@@ -511,6 +587,32 @@ mod tests {
 
         delete_secret_file();
         assert!(!tmp.exists());
+        reset();
+    }
+
+    #[test]
+    fn test_stale_keystore_read_never_clobbers_newer_mutation() {
+        let _g = guard();
+        reset();
+        let read_gen = {
+            let mut c = cache();
+            c.inflight = true;
+            c.generation
+        };
+        // User updates or clears API key while `omni-keychain` is parked in securityd
+        set_cache(Some("sk-fresh-user-key".to_string()));
+        // Late reader finally returns an old key from Keychain — must be ignored!
+        finish_keystore_read(read_gen, Some("sk-stale-old-key".to_string()));
+        assert_eq!(
+            api_key_status(),
+            KeyStatus::Found("sk-fresh-user-key".to_string())
+        );
+
+        // Same for clear_api_key (`None`)
+        let read_gen2 = cache().generation;
+        set_cache(None);
+        finish_keystore_read(read_gen2, Some("sk-zombie-key".to_string()));
+        assert_eq!(api_key_status(), KeyStatus::NotConfigured);
         reset();
     }
 }

@@ -111,20 +111,21 @@ async fn one_client_with_fetch(port: u16, id_base: u64, target_url: &str) -> Res
         }
     }
 
-    // 3. Page.navigate
+    // 3. Page.navigate (waitUntil: load so subresources & fetch complete)
     let nav = json!({
         "id": id_base + 2,
         "method": "Page.navigate",
         "sessionId": sid,
-        "params": {"url": target_url},
+        "params": {"url": target_url, "waitUntil": "load"},
     });
     ws.send(Message::Text(nav.to_string().into()))
         .await
         .map_err(|e| e.to_string())?;
 
     // 4. Drain events. Auto-respond to Fetch.requestPaused with continueRequest.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut auto_id = id_base + 1000;
+    let mut paused_count = 0usize;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("client {} timeout waiting for navigate", id_base));
@@ -146,11 +147,18 @@ async fn one_client_with_fetch(port: u16, id_base: u64, target_url: &str) -> Res
 
         // navigate response?
         if v.get("id").and_then(|x| x.as_u64()) == Some(id_base + 2) {
+            if let Some(err) = v.get("error") {
+                return Err(format!("Page.navigate error: {}", err));
+            }
+            if paused_count == 0 {
+                return Err("expected at least one Fetch.requestPaused event".to_string());
+            }
             return Ok(());
         }
 
         // Fetch.requestPaused event?
         if v.get("method").and_then(|m| m.as_str()) == Some("Fetch.requestPaused") {
+            paused_count += 1;
             let req_id = v
                 .get("params")
                 .and_then(|p| p.get("requestId"))
@@ -171,27 +179,80 @@ async fn one_client_with_fetch(port: u16, id_base: u64, target_url: &str) -> Res
     }
 }
 
-/// PR #36 maintainer's exact repro.
-#[tokio::test(flavor = "current_thread")]
+/// Start a deterministic local HTTP server on `127.0.0.1:0` serving an HTML document
+/// with `<script src="http://127.0.0.1:{http_port}/sub.js"></script>` where `sub.js`
+/// triggers `fetch("/data.json")`, exercising both subresource loading and real
+/// `op_fetch_url` + `Fetch.requestPaused` interception completely offline.
+async fn spawn_local_subresource_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.starts_with("GET /sub.js") {
+                    (
+                        "application/javascript",
+                        format!(
+                            "window.__sub_fetch = fetch('http://127.0.0.1:{http_port}/data.json').then(r => r.text());"
+                        ),
+                    )
+                } else if req.starts_with("GET /data.json") {
+                    ("application/json", "{\"ok\":true}".to_string())
+                } else {
+                    (
+                        "text/html",
+                        format!(
+                            "<!DOCTYPE html><html><head><script src=\"http://127.0.0.1:{http_port}/sub.js\"></script></head><body><h1>offline</h1><script>window.__sub_fetch = fetch('http://127.0.0.1:{http_port}/data.json').then(r => r.text());</script></body></html>"
+                        ),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{http_port}/")
+}
+
+/// PR #36 maintainer's exact repro (100% deterministic offline).
+#[tokio::test(flavor = "current_thread")]
 async fn fetch_intercept_concurrency_5_does_not_abort_v8() {
-    // Use example.com first — minimal subresources but real network. If this
-    // doesn't reproduce, escalate to a JS-heavy page in a follow-up.
-    let target_url = "https://example.com/";
+    let target_url = spawn_local_subresource_server().await;
 
     let port = pick_port().await;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             tokio::task::spawn_local(async move {
-                let _ = obscura_cdp::server::start(port).await;
+                let _ = obscura_cdp::server::start_with_full_serve_options(
+                    port,
+                    "127.0.0.1",
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    true, // allow_private_network
+                )
+                .await;
             });
             tokio::time::sleep(Duration::from_millis(250)).await;
 
             let mut handles = Vec::new();
             for i in 0..5u64 {
                 let id_base = (i + 1) * 1000;
-                let url = target_url.to_string();
+                let url = target_url.clone();
                 handles.push(tokio::task::spawn_local(async move {
                     one_client_with_fetch(port, id_base, &url).await
                 }));

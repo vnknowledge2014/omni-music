@@ -242,7 +242,7 @@ fn test_wait_for_selector() {
 
     let resp = c.tool(
         "browser_wait_for",
-        serde_json::json!({"selector": "h1", "timeout": 5}),
+        serde_json::json!({"selector": "p", "timeout": 5}),
     );
     assert!(resp["result"]["isError"].is_null(), "wait_for failed: {resp}");
     assert!(content_text(&resp).contains("Found"));

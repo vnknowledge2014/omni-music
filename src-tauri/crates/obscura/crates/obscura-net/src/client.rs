@@ -270,17 +270,31 @@ impl Resolve for SsrfGuardResolver {
     }
 }
 
-fn validate_url(url: &Url, allow_private_network: bool) -> Result<(), ObscuraNetError> {
+pub fn validate_url(
+    url: &Url,
+    allow_private_network: bool,
+    allow_file_access: bool,
+) -> Result<(), ObscuraNetError> {
     let allow_private_network = allow_private_network || env_allows_private_network();
     let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" && scheme != "file" {
+
+    if scheme == "file" {
+        if !allow_file_access {
+            return Err(ObscuraNetError::Network(
+                "Access to file:// URLs is disabled".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    if scheme != "http" && scheme != "https" {
         return Err(ObscuraNetError::Network(format!(
             "Forbidden URL scheme '{}' - only http, https, and file are allowed",
             scheme
         )));
     }
 
-    if scheme == "file" || allow_private_network {
+    if allow_private_network {
         return Ok(());
     }
 
@@ -370,6 +384,9 @@ pub struct ObscuraHttpClient {
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
     pub allow_private_network: bool,
+    /// When true, `validate_url` allows `file://` URLs.
+    /// Defaults to false for security isolation.
+    pub allow_file_access: bool,
 }
 
 /// Derive the sec-ch-ua and sec-ch-ua-platform client-hint header values from a
@@ -443,6 +460,7 @@ impl ObscuraHttpClient {
             timeout: Duration::from_secs(30),
             block_trackers: false,
             allow_private_network,
+            allow_file_access: false,
         }
     }
 
@@ -520,9 +538,14 @@ impl ObscuraHttpClient {
         initial_body: Option<Vec<u8>>,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        validate_url(url, self.allow_private_network)?;
+        validate_url(url, self.allow_private_network, self.allow_file_access)?;
 
         if url.scheme() == "file" {
+            if !self.allow_file_access {
+                return Err(ObscuraNetError::Network(
+                    "Access to file:// URLs is disabled".to_string(),
+                ));
+            }
             return fetch_file_url(url).await;
         }
 
@@ -691,7 +714,7 @@ impl ObscuraHttpClient {
                     let next_url = current_url.join(location_str).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
-                    validate_url(&next_url, self.allow_private_network)?;
+                    validate_url(&next_url, self.allow_private_network, self.allow_file_access)?;
                     redirects.push(current_url.clone());
                     current_url = next_url;
                     if status == reqwest::StatusCode::MOVED_PERMANENTLY
@@ -821,11 +844,15 @@ mod ssrf_tests {
     #[test]
     fn validate_url_blocks_unspecified_and_allows_public() {
         // 0.0.0.0 previously slipped through validate_url's literal-host check.
-        assert!(validate_url(&Url::parse("http://0.0.0.0:8080/").unwrap(), false).is_err());
-        assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), false).is_err());
-        assert!(validate_url(&Url::parse("http://example.com/").unwrap(), false).is_ok());
+        assert!(validate_url(&Url::parse("http://0.0.0.0:8080/").unwrap(), false, false).is_err());
+        assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), false, false).is_err());
+        assert!(validate_url(&Url::parse("http://example.com/").unwrap(), false, false).is_ok());
         // The allow flag bypasses the guard (local-dev escape hatch).
-        assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), true).is_ok());
+        assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), true, false).is_ok());
+
+        // File URL tests (G8)
+        assert!(validate_url(&Url::parse("file:///etc/passwd").unwrap(), false, false).is_err());
+        assert!(validate_url(&Url::parse("file:///etc/passwd").unwrap(), false, true).is_ok());
     }
 
     #[tokio::test]

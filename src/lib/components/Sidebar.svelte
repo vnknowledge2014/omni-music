@@ -46,7 +46,7 @@
     </div>
   {/if}
 
-  <nav class="nav" aria-label="Main navigation">
+  <nav class="nav" aria-label={i18n.t('sidebar.nav_label')}>
     <ul>
       {#each menuItems as item (item.id)}
         <li>
@@ -56,6 +56,8 @@
             type="button"
             class="nav-link"
             class:active={activeId === item.id}
+            aria-current={activeId === item.id ? 'page' : undefined}
+            aria-label={isCollapsed ? item.label : undefined}
             onclick={() => select(item.id)}
             title={isCollapsed ? item.label : undefined}
           >
@@ -80,22 +82,49 @@
       <span class="section-title">{i18n.t('sidebar.omni_ai_spaces')}</span>
     </div>
     <div class="pill-filters">
-      <button class="pill" class:active={activePill === 'All'} onclick={() => selectPill('All')}>All</button>
-      <button class="pill" class:active={activePill === 'Focus'} onclick={() => selectPill('Focus')}>Focus</button>
-      <button class="pill" class:active={activePill === 'Workout'} onclick={() => selectPill('Workout')}>Workout</button>
-      <button class="pill" class:active={activePill === 'Relax'} onclick={() => selectPill('Relax')}>Relax</button>
+      <button class="pill" class:active={activePill === 'All'} onclick={() => selectPill('All')}>{i18n.t('spaces.all')}</button>
+      <button class="pill" class:active={activePill === 'Focus'} onclick={() => selectPill('Focus')}>{i18n.t('spaces.focus')}</button>
+      <button class="pill" class:active={activePill === 'Workout'} onclick={() => selectPill('Workout')}>{i18n.t('spaces.workout')}</button>
+      <button class="pill" class:active={activePill === 'Relax'} onclick={() => selectPill('Relax')}>{i18n.t('spaces.relax')}</button>
     </div>
+  </div>
+  {:else}
+  <div class="library-section collapsed-spaces">
+    <button
+      type="button"
+      class="collapsed-space-cycle"
+      title={`${i18n.t('sidebar.omni_ai_spaces')}: ${activePill === 'Focus' ? i18n.t('spaces.focus') : activePill === 'Workout' ? i18n.t('spaces.workout') : activePill === 'Relax' ? i18n.t('spaces.relax') : i18n.t('spaces.all')}`}
+      aria-label={`${i18n.t('sidebar.omni_ai_spaces')}: ${activePill === 'Focus' ? i18n.t('spaces.focus') : activePill === 'Workout' ? i18n.t('spaces.workout') : activePill === 'Relax' ? i18n.t('spaces.relax') : i18n.t('spaces.all')}`}
+      onclick={() => {
+        const order = ['All', 'Focus', 'Workout', 'Relax'] as const
+        const idx = (order as readonly string[]).indexOf(activePill)
+        selectPill(order[(idx + 1) % order.length])
+      }}
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" />
+      </svg>
+      {#if activePill !== 'All'}
+        <span class="collapsed-space-dot" aria-hidden="true"></span>
+      {/if}
+    </button>
   </div>
   {/if}
 
   <div class="sidebar-spacer"></div>
 
   {#if innerWidth >= 950}
-    <button class="collapse-toggle" onclick={() => isManuallyCollapsed = !isManuallyCollapsed} title={isCollapsed ? i18n.t('sidebar.expand') : i18n.t('sidebar.collapse')}>
+    <button
+      type="button"
+      class="collapse-toggle"
+      onclick={() => isManuallyCollapsed = !isManuallyCollapsed}
+      aria-label={isCollapsed ? i18n.t('sidebar.expand') : i18n.t('sidebar.collapse')}
+      title={isCollapsed ? i18n.t('sidebar.expand') : i18n.t('sidebar.collapse')}
+    >
       {#if isCollapsed}
-        <PanelLeftOpen size="18" />
+        <PanelLeftOpen size="18" aria-hidden="true" />
       {:else}
-        <PanelLeftClose size="18" />
+        <PanelLeftClose size="18" aria-hidden="true" />
         <span class="collapse-label">{i18n.t('sidebar.collapse')}</span>
       {/if}
     </button>
@@ -106,20 +135,45 @@
   .sidebar {
     display: flex;
     flex-direction: column;
-    gap: 28px;
+    gap: 12px;
     width: 250px;
     min-width: 250px;
+    min-height: 0;
     height: 100%;
-    padding: 26px 18px;
+    padding: 18px 14px 12px;
     box-sizing: border-box;
     border-right: 1px solid var(--glass-border);
-    overflow-y: auto;
+    overflow: hidden;
+    overscroll-behavior: contain;
     transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1), min-width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   }
 
-  /* Hide scrollbar for Chrome, Safari and Opera (Tauri WebView) */
-  .sidebar::-webkit-scrollbar {
-    display: none;
+  .logo {
+    flex-shrink: 0;
+  }
+
+  .nav {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  }
+
+  .nav::-webkit-scrollbar {
+    width: 5px;
+  }
+
+  .nav::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+  }
+
+  .nav::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.32);
   }
 
   .sidebar.collapsed {
@@ -194,7 +248,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
 
   .nav-link {
@@ -202,7 +256,7 @@
     align-items: center;
     gap: 14px;
     width: 100%;
-    padding: 11px 14px;
+    padding: 9px 12px;
     border: 1px solid transparent;
     border-radius: 10px;
     background: transparent;
@@ -256,12 +310,53 @@
   }
 
   .library-section {
-    margin-top: 12px;
+    flex-shrink: 0;
+    margin-top: 4px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
     border-top: 1px solid var(--glass-border);
-    padding-top: 24px;
+    padding-top: 12px;
+  }
+
+  .collapsed-spaces {
+    align-items: center;
+    padding-top: 10px;
+  }
+
+  .collapsed-space-cycle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary, #a1a1aa);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .collapsed-space-cycle:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary, #fff);
+    border-color: rgba(29, 185, 84, 0.4);
+  }
+
+  .collapsed-space-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent-color, #1db954);
+  }
+
+  .collapse-toggle {
+    flex-shrink: 0;
   }
 
   .library-header {
@@ -291,20 +386,79 @@
     color: var(--text-secondary);
     padding: 6px 14px;
     border-radius: 999px;
-    font-size: 0.85rem;
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition:
+      background 0.18s ease,
+      border-color 0.18s ease,
+      color 0.18s ease;
   }
 
   .pill:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--glass-hover);
     color: var(--text-h);
   }
 
   .pill.active {
-    background: var(--text-h);
-    color: #000;
-    border-color: var(--text-h);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+  }
+
+  .sidebar-spacer {
+    display: none;
+  }
+
+  @media (max-height: 820px) {
+    .sidebar {
+      gap: 10px;
+      padding: 14px 12px 10px;
+    }
+
+    .nav ul {
+      gap: 2px;
+    }
+
+    .nav-link {
+      padding: 7px 12px;
+    }
+
+    .library-section {
+      gap: 8px;
+      padding-top: 10px;
+      margin-top: 2px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .sidebar {
+      width: 100%;
+      min-width: auto;
+      height: auto;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      overflow: visible;
+    }
+
+    .nav {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+    }
+
+    .nav-link {
+      flex-shrink: 0;
+      width: auto;
+    }
+
+    .sidebar-spacer,
+    .collapsed-spaces {
+      display: none;
+    }
   }
 </style>

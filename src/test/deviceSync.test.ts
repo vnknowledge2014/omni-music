@@ -109,6 +109,9 @@ describe('cover URLs crossing devices', () => {
 
   it('reduces a desktop cover URL to the underlying path', () => {
     expect(stripHostCoverPrefix(DESKTOP)).toBe(PATH)
+    expect(stripHostCoverPrefix(`omni://localhost/${encodeURIComponent(PATH)}`)).toBe(PATH)
+    expect(stripHostCoverPrefix(`omni://localhost/${encodeURIComponent(`omni://localhost/${encodeURIComponent(PATH)}`)}`)).toBe(PATH)
+    expect(stripHostCoverPrefix(`http://omni.localhost/${encodeURIComponent(PATH)}`)).toBe(PATH)
   })
 
   it('reduces a legacy asset:// cover URL to the underlying path', () => {

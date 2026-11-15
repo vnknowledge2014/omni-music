@@ -2,12 +2,15 @@
   import { call, subscribe } from '../backend'
   import { Heart, ArrowLeft, Play, Music } from '@lucide/svelte';
   import { audioState, mapRustTrack, type Track } from '../audio.svelte.ts';
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts';
   import { onMount, onDestroy } from 'svelte';
   import VirtualList from './VirtualList.svelte';
   import { openContextMenu } from '../contextMenu.svelte.ts';
+  import { i18n } from '../i18n/index.svelte.ts';
 
   let tracks: Track[] = $state([]);
   let isLoading = $state(true);
+  const covers = createBrokenImageTracker();
 
   async function loadFavorites() {
     try {
@@ -49,79 +52,89 @@
 <div class="favorites-view">
   <div class="header">
     <div class="header-content">
-      <div class="icon-container glass">
-        <Heart size="48" color="#ff4757" fill="#ff4757" />
+      <div class="icon-container">
+        <Heart size="40" color="#ff5566" fill="#ff5566" aria-hidden="true" />
       </div>
       <div class="meta">
-        <span class="type">Playlist</span>
-        <h1 class="title">Liked Songs</h1>
-        <p class="description">{tracks.length} songs</p>
+        <span class="type">{i18n.t('favorites.type')}</span>
+        <h1 class="title">{i18n.t('favorites.title')}</h1>
+        <p class="description">{i18n.t('favorites.songs_count', { count: tracks.length })}</p>
       </div>
     </div>
     
     <div class="actions">
       <button 
+        type="button"
         class="play-btn-large hover-scale press" 
-        aria-label="Play Liked Songs"
+        aria-label={i18n.t('favorites.play_all')}
         disabled={tracks.length === 0}
         onclick={() => tracks.length > 0 && playFavorite(tracks[0])}
       >
-        <Play fill="black" size="24" color="black" style="margin-left: 4px;" />
+        <Play fill="#06130b" size="22" color="#06130b" style="margin-left: 2px;" aria-hidden="true" />
       </button>
     </div>
   </div>
 
-  <div class="track-list-header">
-    <div class="col-title">Title</div>
-    <div class="col-album">Album</div>
-    <div class="col-duration">Time</div>
-  </div>
+  <div class="track-table">
+    <div class="track-list-header">
+      <div class="col-title">{i18n.t('favorites.col_title')}</div>
+      <div class="col-album">{i18n.t('favorites.col_album')}</div>
+      <div class="col-duration">{i18n.t('favorites.col_duration')}</div>
+    </div>
 
-  <div class="track-list">
-    {#if isLoading}
-      <div class="empty-state">Loading...</div>
-    {:else if tracks.length === 0}
-      <div class="empty-state">
-        <Heart size="48" color="var(--text-muted)" style="margin-bottom: 16px" />
-        <p>Songs you like will appear here.</p>
-      </div>
-    {:else}
-      <VirtualList items={tracks} itemHeight={60}>
-        {#snippet row(track, index)}
-          <div 
-            class="track-row hover-lift {audioState.currentTrack?.id === track.id ? 'playing' : ''}" 
-            role="button" 
-            tabindex="0"
-            onclick={() => playFavorite(track)}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') playFavorite(track); }}
-            oncontextmenu={(e) => handleRightClick(e, track)}
-          >
-            <div class="col-title">
-              <div class="cover-wrapper">
-                {#if track.cover}
-                  <img src={track.cover} alt={track.title} class="track-cover" loading="lazy" />
-                {:else}
-                  <div class="track-cover placeholder"><Music size="16" /></div>
-                {/if}
-                <div class="play-overlay">
-                  <Play fill="white" size="16" />
+    <div class="track-list">
+      {#if isLoading}
+        <div class="empty-state">{i18n.t('favorites.loading')}</div>
+      {:else if tracks.length === 0}
+        <div class="empty-state">
+          <div class="empty-state-icon"><Heart size="24" aria-hidden="true" /></div>
+          <p>{i18n.t('favorites.empty')}</p>
+        </div>
+      {:else}
+        <VirtualList items={tracks} itemHeight={58}>
+          {#snippet row(track, index)}
+            <div 
+              class="track-row hover-lift {audioState.currentTrack?.id === track.id ? 'playing' : ''}" 
+              role="button" 
+              tabindex="0"
+              onclick={() => playFavorite(track)}
+              onkeydown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  playFavorite(track);
+                }
+              }}
+              oncontextmenu={(e) => handleRightClick(e, track)}
+            >
+              <div class="col-title">
+                <div class="cover-wrapper">
+                  {#if covers.usable(track.cover)}
+                    <img src={covers.usable(track.cover)} alt={track.title} class="track-cover" loading="lazy" decoding="async" onerror={covers.handleError} />
+                  {:else}
+                    <div class="track-cover placeholder" aria-hidden="true"><Music size="16" /></div>
+                  {/if}
+                  <div class="play-overlay" aria-hidden="true">
+                    <Play fill="white" size="15" />
+                  </div>
+                </div>
+                <div class="title-artist">
+                  <span class="name" title={track.title}>{track.title}</span>
+                  <span class="artist" title={track.artist}>{track.artist}</span>
                 </div>
               </div>
-              <div class="title-artist">
-                <span class="name" title={track.title}>{track.title}</span>
-                <span class="artist" title={track.artist}>{track.artist}</span>
+              <div class="col-album">
+                <span class="album" title={track.album}>{track.album}</span>
+              </div>
+              <div class="col-duration">
+                {track.duration}
               </div>
             </div>
-            <div class="col-album">
-              <span class="album" title={track.album}>{track.album}</span>
-            </div>
-            <div class="col-duration">
-              {track.duration}
-            </div>
-          </div>
-        {/snippet}
-      </VirtualList>
-    {/if}
+          {/snippet}
+        </VirtualList>
+      {/if}
+    </div>
   </div>
 </div>
 
@@ -131,71 +144,83 @@
     flex-direction: column;
     height: 100%;
     overflow-y: auto;
-    padding: 32px 40px;
+    padding: 28px 32px;
     box-sizing: border-box;
   }
 
   .header {
-    margin-bottom: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 20px 24px;
+    border-radius: 16px;
+    background: linear-gradient(135deg, rgba(255, 85, 102, 0.14) 0%, rgba(255, 255, 255, 0.03) 100%);
+    border: 1px solid var(--glass-border);
+    margin-bottom: 24px;
+    flex-shrink: 0;
   }
 
   .header-content {
     display: flex;
-    align-items: flex-end;
-    gap: 24px;
-    margin-bottom: 24px;
+    align-items: center;
+    gap: 20px;
+    min-width: 0;
   }
 
   .icon-container {
-    width: 192px;
-    height: 192px;
-    border-radius: 12px;
+    width: 96px;
+    height: 96px;
+    border-radius: 14px;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, rgba(255, 71, 87, 0.2) 0%, rgba(255, 71, 87, 0.05) 100%);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-    border: 1px solid rgba(255, 71, 87, 0.1);
+    background: linear-gradient(135deg, rgba(255, 85, 102, 0.22) 0%, rgba(255, 85, 102, 0.06) 100%);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 85, 102, 0.24);
+    flex-shrink: 0;
   }
 
   .meta {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
+    min-width: 0;
   }
 
   .type {
-    font-size: 12px;
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.1em;
-    color: var(--text-secondary);
+    color: #ff7b88;
   }
 
   .title {
-    font-size: 64px;
+    font-size: 30px;
     font-weight: 800;
-    letter-spacing: -0.04em;
+    letter-spacing: -0.03em;
     color: var(--text-h);
     margin: 0;
-    line-height: 1.1;
+    line-height: 1.15;
   }
 
   .description {
     color: var(--text-secondary);
-    font-size: 14px;
+    font-size: 13.5px;
     margin: 0;
   }
 
   .actions {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 12px;
+    flex-shrink: 0;
   }
 
   .play-btn-large {
-    width: 56px;
-    height: 56px;
+    width: 50px;
+    height: 50px;
     border-radius: 50%;
     background: var(--accent);
     border: none;
@@ -203,25 +228,41 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    box-shadow: 0 8px 16px rgba(43, 240, 122, 0.3);
+    box-shadow: 0 8px 18px var(--accent-glow);
+    transition: background 0.2s ease, transform 0.2s ease;
+  }
+
+  .play-btn-large:hover:not(:disabled) {
+    background: var(--accent-bright);
   }
 
   .play-btn-large:disabled {
-    background: var(--text-disabled);
+    background: rgba(255, 255, 255, 0.12);
+    opacity: 0.45;
     cursor: not-allowed;
     box-shadow: none;
+  }
+
+  .track-table {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    border: 1px solid var(--glass-border);
+    border-radius: 16px;
+    background: var(--glass-raised);
+    overflow: hidden;
   }
 
   .track-list-header {
     display: flex;
     align-items: center;
-    padding: 0 16px 12px;
+    padding: 14px 20px;
     border-bottom: 1px solid var(--glass-border);
-    margin-bottom: 12px;
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-size: 12px;
-    font-weight: 500;
-    letter-spacing: 0.05em;
+    font-weight: 600;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
   }
 
@@ -235,22 +276,34 @@
   .track-row {
     display: flex;
     align-items: center;
-    padding: 8px 16px;
-    border-radius: 8px;
+    height: 58px;
+    padding: 0 20px;
+    border-radius: 10px;
+    border: 1px solid transparent;
     cursor: pointer;
-    transition: background 0.2s;
+    box-sizing: border-box;
+    transition:
+      background 0.2s ease,
+      border-color 0.2s ease;
   }
 
   .track-row:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--glass-hover);
+    border-color: var(--glass-border);
   }
 
   .track-row.playing {
-    background: rgba(43, 240, 122, 0.1);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
   }
 
   .track-row.playing .name {
     color: var(--accent);
+  }
+
+  .track-row.playing .artist {
+    color: var(--accent);
+    opacity: 0.85;
   }
 
   .col-title {
@@ -280,7 +333,7 @@
     position: relative;
     width: 40px;
     height: 40px;
-    border-radius: 4px;
+    border-radius: 6px;
     overflow: hidden;
     flex-shrink: 0;
   }
@@ -292,7 +345,9 @@
   }
 
   .track-cover.placeholder {
-    background: var(--glass-raised);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
+    border-radius: 6px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -320,7 +375,7 @@
   .title-artist {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     min-width: 0;
   }
 
@@ -337,7 +392,7 @@
   }
 
   .artist {
-    font-size: 13px;
+    font-size: 12px;
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
@@ -349,8 +404,88 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    height: 200px;
-    color: var(--text-muted);
+    gap: 12px;
+    height: 100%;
+    min-height: 220px;
+    color: var(--text-secondary);
     font-size: 14px;
+  }
+
+  @container app-main (inline-size < 640px) {
+    .favorites-view {
+      padding: 18px 16px;
+    }
+
+    .header {
+      padding: 16px;
+      flex-wrap: wrap;
+    }
+
+    .header-content {
+      gap: 14px;
+    }
+
+    .icon-container {
+      width: 72px;
+      height: 72px;
+    }
+
+    .title {
+      font-size: 24px;
+    }
+
+    .track-list-header,
+    .track-row {
+      padding-inline: 12px;
+      gap: 10px;
+    }
+
+    .col-album {
+      display: none;
+    }
+
+    .col-duration {
+      flex: 0 0 auto;
+      min-inline-size: 44px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .favorites-view {
+      padding: 18px 16px;
+    }
+
+    .header {
+      padding: 16px;
+      flex-wrap: wrap;
+    }
+
+    .header-content {
+      gap: 14px;
+    }
+
+    .icon-container {
+      width: 72px;
+      height: 72px;
+    }
+
+    .title {
+      font-size: 24px;
+    }
+
+    .track-list-header,
+    .track-row {
+      padding-inline: 12px;
+      gap: 10px;
+    }
+
+    .col-album {
+      display: none;
+    }
+
+    .col-duration {
+      flex: 0 0 auto;
+      min-inline-size: 44px;
+    }
   }
 </style>

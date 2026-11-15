@@ -2,6 +2,7 @@
   import { call } from '../backend'
   import MainView from './MainView.svelte';
   import { mapRustTrack, type Track } from '../audio.svelte.ts';
+  import { i18n } from '../i18n/index.svelte.ts';
 
   interface Props {
     space: string;
@@ -12,7 +13,10 @@
   let loading = $state(false);
   let error = $state('');
 
+  let spaceLoadSeq = 0;
+
   async function loadSpace(currentSpace: string) {
+    const seq = ++spaceLoadSeq;
     loading = true;
     error = '';
     try {
@@ -24,11 +28,15 @@
       } else if (currentSpace === 'Relax') {
         raw = (await call('get_relax_space')) as any[];
       }
+      if (seq !== spaceLoadSeq) return;
       tracks = raw.map(mapRustTrack);
     } catch (err) {
+      if (seq !== spaceLoadSeq) return;
       error = String(err);
     } finally {
-      loading = false;
+      if (seq === spaceLoadSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -38,11 +46,25 @@
 </script>
 
 {#if loading}
-  <div class="loading">Loading Space...</div>
+  <div class="loading">{i18n.t('spaces.loading')}</div>
 {:else if error}
   <div class="error">{error}</div>
 {:else}
-  <MainView title={`✨ Omni AI ${space}`} {tracks} />
+  <MainView
+    title={i18n.t('spaces.title', {
+      name: space === 'Focus'
+        ? i18n.t('spaces.focus')
+        : space === 'Workout'
+        ? i18n.t('spaces.workout')
+        : space === 'Relax'
+        ? i18n.t('spaces.relax')
+        : space === 'All'
+        ? i18n.t('spaces.all')
+        : space
+    })}
+    {tracks}
+    showSparkles={true}
+  />
 {/if}
 
 <style>

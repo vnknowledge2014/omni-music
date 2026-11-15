@@ -3,9 +3,22 @@
   import { onMount } from 'svelte';
   import { Download, Link2, RefreshCw, CircleCheck, CircleAlert, Music, Search, Check } from '@lucide/svelte';
   import { downloadState } from '../downloadState.svelte.ts';
+  import { createBrokenImageTracker } from '../brokenImages.svelte.ts';
   import { i18n } from '../i18n/index.svelte.ts';
+
+  const covers = createBrokenImageTracker();
   import { isYouTubeUrl, formatViewCount } from '../youtubeUtils';
   import { getDownloadQuality, getAutoFixMetadata } from '../settingsState.svelte.ts';
+  import { authState } from '../authState.svelte';
+  import OmniSelect from './OmniSelect.svelte';
+
+  const playlistLimitOptions = $derived([
+    { value: 'all', label: i18n.t('download.limit_all') },
+    { value: '30', label: i18n.t('download.limit_tracks', { count: 30 }) },
+    { value: '50', label: i18n.t('download.limit_tracks', { count: 50 }) },
+    { value: '70', label: i18n.t('download.limit_tracks', { count: 70 }) },
+    { value: 'custom', label: i18n.t('download.limit_custom') },
+  ]);
 
   interface YouTubeResult {
     id: string
@@ -55,11 +68,16 @@
   })
 
   function normalizeString(str: string): string {
-    return str.toLowerCase()
+    return (str || '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
       .replace(/&/g, 'and')
       .replace(/\s*\([^)]*\)/g, '') // remove text in parens
       .replace(/\s*\[[^\]]*\]/g, '') // remove text in brackets
-      .replace(/[^a-z0-9]/g, ''); // remove non-alphanumeric
+      .replace(/[^\p{L}\p{N}]/gu, ''); // preserve Unicode letters & digits
   }
 
   function isResultDownloaded(youtubeResult: YouTubeResult): boolean {
@@ -69,10 +87,11 @@
     return allTracks.some(t => {
       const tTitle = normalizeString(t.title);
       const tArtist = normalizeString(t.artist);
+      const minTitleLen = /[^\u0000-\u007f]/.test(tTitle) ? 1 : 3;
       
       // Check if the normalized local title is contained in the normalized youtube title
       // and if the normalized local artist is contained in the youtube title or channel
-      if (tTitle.length > 2 && ytTitle.includes(tTitle) && (ytTitle.includes(tArtist) || ytChannel.includes(tArtist))) {
+      if (tTitle.length >= minTitleLen && ytTitle.includes(tTitle) && (!tArtist || ytTitle.includes(tArtist) || ytChannel.includes(tArtist))) {
         return true;
       }
       return false;
@@ -92,25 +111,33 @@
     }
   }
 
+  let ytSearchSeq = 0;
+
   async function searchYouTube(query: string) {
+    const seq = ++ytSearchSeq;
     isSearching = true;
     searchError = '';
     searchResults = [];
 
     try {
       const results = (await call('search_youtube', { query, limit: 8 })) as YouTubeResult[];
+      if (seq !== ytSearchSeq) return;
       searchResults = results;
       if (results.length === 0) {
-        searchError = 'No results found. Try a different search term.';
+        searchError = i18n.t('download.no_results_error');
       }
     } catch (err: any) {
+      if (seq !== ytSearchSeq) return;
       searchError = String(err);
     } finally {
-      isSearching = false;
+      if (seq === ytSearchSeq) {
+        isSearching = false;
+      }
     }
   }
 
   async function handleDownload(downloadUrl?: string) {
+    if (!authState.canWrite) return;
     const targetUrl = downloadUrl || url.trim();
     if (!targetUrl) return;
     
@@ -159,71 +186,90 @@
 
 <div class="download-container">
   <div class="header">
-    <h1><Download size={32} class="icon" /> {i18n.t('views.download_title')}</h1>
-    <p>Paste a YouTube URL or search by song name</p>
+    <h1>{i18n.t('views.download_title')}</h1>
+    <p>{i18n.t('download.paste_or_search')}</p>
   </div>
 
-  <div class="input-area">
-    <div class="input-wrapper">
-      <div class="link-icon">
-        {#if !isYouTubeUrl(url) && url.trim().length > 0}
-          <Search size={20} />
-        {:else}
-          <Link2 size={20} />
-        {/if}
+  <div class="download-body">
+    <div class="input-area">
+      <div class="input-wrapper">
+        <div class="link-icon" aria-hidden="true">
+          {#if !isYouTubeUrl(url) && url.trim().length > 0}
+            <Search size={18} />
+          {:else}
+            <Link2 size={18} />
+          {/if}
+        </div>
+        <input 
+          type="text" 
+          bind:value={url} 
+          aria-label={i18n.t('views.download_title')}
+          placeholder={i18n.t('download.search_placeholder')} 
+          onkeydown={(e) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              handleSearchOrDownload();
+            }
+          }}
+          disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
+        />
       </div>
-      <input 
-        type="text" 
-        bind:value={url} 
-        placeholder="Search songs or paste YouTube URL..." 
-        onkeydown={(e) => e.key === 'Enter' && handleSearchOrDownload()}
-        disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
-      />
+      
+      <button type="button" class="download-btn hover-lift press" onclick={handleSearchOrDownload} disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting' || !url.trim()}>
+        {#if downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
+          <RefreshCw class="spin" size={17} aria-hidden="true" /> {i18n.t('views.downloading')}
+        {:else if isSearching}
+          <RefreshCw class="spin" size={17} aria-hidden="true" /> {i18n.t('download.searching')}
+        {:else if !isYouTubeUrl(url) && url.trim().length > 0}
+          <Search size={17} aria-hidden="true" /> {i18n.t('download.search_btn')}
+        {:else}
+          <Download size={17} aria-hidden="true" /> {i18n.t('download.download_btn')}
+        {/if}
+      </button>
     </div>
-    
-    <button class="download-btn" onclick={handleSearchOrDownload} disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting' || !url.trim()}>
-      {#if downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
-        <RefreshCw class="spin" size={20} /> {i18n.t('views.downloading')}
-      {:else if isSearching}
-        <RefreshCw class="spin" size={20} /> Searching...
-      {:else if !isYouTubeUrl(url) && url.trim().length > 0}
-        <Search size={20} /> Search
-      {:else}
-        Download
-      {/if}
-    </button>
-  </div>
 
-  <div class="options-area">
-    <label class="checkbox-label">
-      <input type="checkbox" bind:checked={isPlaylist} disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'} />
-      <span>{i18n.t('views.download_playlist')}</span>
-    </label>
-    
-    {#if isPlaylist}
-      <div class="limit-selector" class:disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}>
-        <span class="limit-label">Limit:</span>
-        <select bind:value={playlistLimitType} disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}>
-          <option value="all">All (No limit)</option>
-          <option value="30">30 tracks</option>
-          <option value="50">50 tracks</option>
-          <option value="70">70 tracks</option>
-          <option value="custom">Custom...</option>
-        </select>
-        
-        {#if playlistLimitType === 'custom'}
-          <input 
-            type="number" 
-            bind:value={playlistCustomLimit} 
-            min="1" 
-            max="1000"
-            class="custom-limit-input"
+    <div class="options-area">
+      <label class="checkbox-label">
+        <span class="toggle-switch">
+          <input
+            type="checkbox"
+            role="switch"
+            bind:checked={isPlaylist}
             disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
           />
-        {/if}
-      </div>
-    {/if}
-  </div>
+          <span class="toggle-slider"></span>
+        </span>
+        <span>{i18n.t('views.download_playlist')}</span>
+      </label>
+      
+      {#if isPlaylist}
+        <div class="limit-selector" class:disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}>
+          <span class="limit-label">{i18n.t('download.limit')}</span>
+          <OmniSelect
+            size="sm"
+            minMenuWidth={164}
+            bind:value={playlistLimitType}
+            ariaLabel={i18n.t('download.limit')}
+            disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
+            options={playlistLimitOptions}
+            testId="playlist-limit-select"
+          />
+          
+          {#if playlistLimitType === 'custom'}
+            <input 
+              type="number" 
+              bind:value={playlistCustomLimit} 
+              aria-label={i18n.t('download.limit_custom')}
+              min="1" 
+              max="1000"
+              class="form-input custom-limit-input"
+              disabled={downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
+            />
+          {/if}
+        </div>
+      {/if}
+    </div>
 
   {#if statusMessage}
     <div class="status-msg error">
@@ -236,7 +282,7 @@
   {#if isSearching}
     <div class="search-loading">
       <div class="search-spinner"></div>
-      <p>Searching YouTube...</p>
+      <p>{i18n.t('download.searching_yt')}</p>
     </div>
   {/if}
 
@@ -250,15 +296,21 @@
   {#if searchResults.length > 0}
     <div class="search-results">
       <div class="results-header">
-        <h3>Search Results</h3>
-        <button type="button" class="clear-results" onclick={() => { searchResults = []; searchError = ''; }}>Clear</button>
+        <h3>{i18n.t('download.search_results')}</h3>
+        <button type="button" class="clear-results" onclick={() => { searchResults = []; searchError = ''; }}>{i18n.t('download.clear')}</button>
       </div>
       <div class="results-grid">
         {#each searchResults as result (result.id)}
           {@const downloaded = isResultDownloaded(result)}
           <div class="result-card">
             <div class="result-thumb-wrap">
-              <img src={result.thumbnail_url} alt="" class="result-thumb" loading="lazy" />
+              {#if covers.usable(result.thumbnail_url)}
+                <img src={covers.usable(result.thumbnail_url)} alt="" class="result-thumb" loading="lazy" decoding="async" onerror={covers.handleError} />
+              {:else}
+                <div class="result-thumb result-thumb-placeholder" aria-hidden="true">
+                  <Music size={22} aria-hidden="true" />
+                </div>
+              {/if}
               <span class="result-duration">{result.duration_string}</span>
             </div>
             <div class="result-body">
@@ -266,7 +318,7 @@
               <div class="result-meta">
                 <span class="result-channel">{result.channel}</span>
                 {#if result.view_count > 0}
-                  <span class="result-views">{formatViewCount(result.view_count)} views</span>
+                  <span class="result-views">{i18n.t('download.views_count', { count: formatViewCount(result.view_count) })}</span>
                 {/if}
               </div>
             </div>
@@ -276,12 +328,13 @@
               class:is-downloaded={downloaded}
               onclick={() => downloadResult(result)}
               disabled={downloaded || downloadState.phase === 'downloading' || downloadState.phase === 'converting'}
-              title={downloaded ? "Already downloaded" : "Download this track"}
+              aria-label={downloaded ? i18n.t('download.already_downloaded') : `${i18n.t('download.download_this_track')}: ${result.title}`}
+              title={downloaded ? i18n.t('download.already_downloaded') : i18n.t('download.download_this_track')}
             >
               {#if downloaded}
-                <Check size={18} />
+                <Check size={18} aria-hidden="true" />
               {:else}
-                <Download size={18} />
+                <Download size={18} aria-hidden="true" />
               {/if}
             </button>
           </div>
@@ -328,144 +381,182 @@
     </div>
   {/if}
 
-  <div class="instructions">
-    <h3>{i18n.t('views.how_it_works')}</h3>
-    <ol>
-      <li><strong>Search:</strong> Type a song name and press Enter to find it on YouTube</li>
-      <li><strong>Or paste:</strong> Paste a YouTube URL directly to download</li>
-      <li>{i18n.t('views.step_3')}</li>
-      <li>{i18n.t('views.step_4')}</li>
-    </ol>
+    <div class="instructions">
+      <h3>{i18n.t('views.how_it_works')}</h3>
+      <ol>
+        <li>{@html i18n.t('download.tip_search')}</li>
+        <li>{@html i18n.t('download.tip_paste')}</li>
+        <li>{i18n.t('views.step_3')}</li>
+        <li>{i18n.t('views.step_4')}</li>
+      </ol>
+    </div>
   </div>
 </div>
 
 <style>
   .download-container {
-    padding: 24px 32px;
+    padding: 28px 32px;
     height: 100%;
+    width: 100%;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: 32px;
-    max-width: 800px;
-    margin: 0 auto;
+    gap: 24px;
     overflow-y: auto;
   }
-  .header h1 {
-    font-size: 2.5rem;
-    margin: 0 0 8px 0;
+
+  .header {
     display: flex;
-    align-items: center;
-    gap: 12px;
-    letter-spacing: -0.5px;
+    flex-direction: column;
+    gap: 4px;
   }
+
+  .header h1 {
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    color: var(--text-h);
+    margin: 0;
+  }
+
   .header p {
     color: var(--text-secondary);
-    font-size: 1rem;
+    font-size: 13.5px;
     margin: 0;
+  }
+
+  .download-body {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    max-width: 880px;
+    width: 100%;
+    flex: 1 1 auto;
   }
 
   .input-area {
     display: flex;
+    align-items: center;
     gap: 12px;
   }
+
   .options-area {
-    margin-top: -16px;
-    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
   }
+
   .checkbox-label {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 0.9rem;
-    color: var(--text-secondary);
+    gap: 10px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-h);
     cursor: pointer;
+    user-select: none;
   }
-  .checkbox-label input {
-    cursor: pointer;
-    accent-color: var(--accent);
-  }
+
   .limit-selector {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
-    margin-left: 24px;
-    font-size: 0.9rem;
+    font-size: 13.5px;
     color: var(--text-secondary);
   }
+
   .limit-selector.disabled {
     opacity: 0.5;
   }
-  .limit-selector select, .custom-limit-input {
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
-    color: var(--text-h);
-    padding: 4px 8px;
-    border-radius: 4px;
-    outline: none;
-    font-family: inherit;
-  }
+
   .custom-limit-input {
-    width: 60px;
+    width: 78px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 13px;
   }
+
   .input-wrapper {
     flex: 1;
     position: relative;
     display: flex;
     align-items: center;
+    min-width: 0;
   }
+
   .link-icon {
     position: absolute;
     left: 16px;
-    color: var(--text-secondary);
+    color: var(--text-muted);
     display: flex;
     align-items: center;
     justify-content: center;
     pointer-events: none;
     transition: color 0.2s;
   }
+
   .input-wrapper input[type="text"] {
     width: 100%;
-    padding: 16px 16px 16px 48px;
-    border-radius: 8px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-surface);
+    height: 44px;
+    padding: 0 18px 0 44px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border-strong);
+    background: var(--surface-input);
     color: var(--text-h);
-    font-size: 1.1rem;
+    font-size: 14px;
     box-sizing: border-box;
     outline: none;
-    transition: all 0.2s;
+    transition:
+      border-color 0.2s ease,
+      background 0.2s ease,
+      box-shadow 0.2s ease;
   }
+
   .input-wrapper input[type="text"]:focus {
     border-color: var(--accent);
-    background: var(--glass-hover);
+    background: rgba(255, 255, 255, 0.07);
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
   }
+
   .input-wrapper input[type="text"]:disabled {
     opacity: 0.5;
     cursor: not-allowed;
   }
 
   .download-btn {
-    padding: 0 32px;
-    border-radius: 8px;
-    border: none;
+    height: 44px;
+    padding: 0 24px;
+    border-radius: 999px;
+    border: 1px solid transparent;
     background: var(--accent);
-    color: #000;
-    font-weight: bold;
-    font-size: 1.1rem;
+    color: #06130b;
+    font-weight: 700;
+    font-size: 14px;
     cursor: pointer;
-    display: flex;
+    display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
-    transition: transform 0.1s, opacity 0.2s;
+    box-shadow: var(--shadow-soft);
+    transition:
+      background 0.2s ease,
+      transform 0.2s ease,
+      opacity 0.2s ease;
     white-space: nowrap;
+    flex-shrink: 0;
   }
+
   .download-btn:hover:not(:disabled) {
-    transform: scale(1.02);
+    background: var(--accent-bright);
+    transform: translateY(-1px);
   }
+
   .download-btn:active:not(:disabled) {
     transform: scale(0.98);
   }
+
   .download-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -578,6 +669,13 @@
     object-fit: cover;
     display: block;
     background: var(--glass-raised);
+  }
+
+  .result-thumb-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
   }
 
   .result-duration {
@@ -787,22 +885,66 @@
   }
 
   .instructions {
-    background: var(--glass-surface);
-    padding: 24px;
-    border-radius: 12px;
+    background: var(--glass-raised);
+    border: 1px solid var(--glass-border);
+    padding: 22px 24px;
+    border-radius: 16px;
     margin-top: auto;
   }
   .instructions h3 {
-    margin: 0 0 16px 0;
-    font-size: 1.1rem;
+    margin: 0 0 12px 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-h);
   }
   .instructions ol {
     margin: 0;
     padding-left: 20px;
     color: var(--text-secondary);
-    line-height: 1.6;
+    font-size: 13.5px;
+    line-height: 1.65;
   }
   .instructions li {
-    margin-bottom: 8px;
+    margin-bottom: 6px;
+  }
+
+  @container app-main (inline-size < 640px) {
+    .download-container {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .input-area {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .download-btn {
+      justify-content: center;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .download-container {
+      padding: 18px 16px;
+      gap: 20px;
+    }
+
+    .header h1 {
+      font-size: 24px;
+    }
+
+    .input-area {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .download-btn {
+      justify-content: center;
+    }
   }
 </style>
