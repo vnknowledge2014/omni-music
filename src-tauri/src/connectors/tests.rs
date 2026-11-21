@@ -1686,3 +1686,251 @@ async fn m6_regression_insert_stream_track_preserves_integer_duration_across_pro
     let inserted_id = res.as_str().expect("inserted track ID string");
     assert!(!inserted_id.trim().is_empty(), "expected non-empty track ID");
 }
+
+#[tokio::test]
+async fn a2a_task_aborted_at_max_hop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gap_a2a::{
+        A2A_PROTOCOL_VERSION, A2A_VERSION_HEADER, A2aOutboundEnvelope, A2aPeerConfig,
+        A2aPeerConnector, A2aPeerTransport, A2aTask, AgentCard, AgentCardConfig, AgentInterface,
+        AgentProtocolBinding, GAP_TRACE_EXT_URI, build_agent_card,
+    };
+    use gap_core::error::{GapResult, NgcErrorCode, NgcErrorInfo};
+    use gap_core::traits::{BoxFuture, HttpExchangeRequest, HttpModule};
+    use gap_proto::ngc::v1::CallContext;
+
+    use crate::gap_gateway::OMNI_NODE_ID;
+    use crate::gap_gateway::http::GapHttpGateway;
+
+    #[derive(Debug)]
+    struct SpyPeerTransport {
+        peer_card: AgentCard,
+        send_calls: Arc<AtomicUsize>,
+    }
+
+    impl A2aPeerTransport for SpyPeerTransport {
+        fn fetch_agent_card<'a>(
+            &'a self,
+            _url: &'a str,
+        ) -> BoxFuture<'a, gap_ngc_sdk::connector::NgcResult<AgentCard>> {
+            Box::pin(std::future::ready(Ok(self.peer_card.clone())))
+        }
+
+        fn send_message<'a>(
+            &'a self,
+            _envelope: &'a A2aOutboundEnvelope,
+        ) -> BoxFuture<'a, gap_ngc_sdk::connector::NgcResult<A2aTask>> {
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Err(NgcErrorInfo::new(
+                NgcErrorCode::Internal,
+                "SpyPeerTransport should never be called when hop limit is exceeded",
+            ))))
+        }
+
+        fn get_task<'a>(
+            &'a self,
+            _target_url: &'a str,
+            _interface_tenant: Option<&'a str>,
+            _headers: &'a BTreeMap<String, String>,
+            _task_id: &'a str,
+        ) -> BoxFuture<'a, gap_ngc_sdk::connector::NgcResult<A2aTask>> {
+            Box::pin(std::future::ready(Err(NgcErrorInfo::new(
+                NgcErrorCode::Internal,
+                "unused",
+            ))))
+        }
+
+        fn cancel_task<'a>(
+            &'a self,
+            _target_url: &'a str,
+            _interface_tenant: Option<&'a str>,
+            _headers: &'a BTreeMap<String, String>,
+            _task_id: &'a str,
+        ) -> BoxFuture<'a, gap_ngc_sdk::connector::NgcResult<A2aTask>> {
+            Box::pin(std::future::ready(Err(NgcErrorInfo::new(
+                NgcErrorCode::Internal,
+                "unused",
+            ))))
+        }
+    }
+
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let engine = Arc::new(engine);
+    let gw = GapHttpGateway::new(
+        Arc::clone(&engine),
+        Arc::clone(&handles),
+        37711,
+        false,
+        None,
+        &[],
+    )
+    .expect("construct GapHttpGateway");
+
+    let admin = OmniCallerCtx::admin_web(ip());
+    let base_ctx = engine.build_request_context(&admin, true);
+
+    // Sanity check: hop = 3 advances to hop = 4 (== OMNI_MAX_HOPS) and succeeds cleanly.
+    let hop3_body = serde_json::to_vec(&json!({
+        "message": {
+            "messageId": "m-hop-3-ok",
+            "role": "ROLE_USER",
+            "parts": [{
+                "data": { "gapql": "{ getAuthInfo }" },
+                "mediaType": "application/json"
+            }],
+            "metadata": {
+                GAP_TRACE_EXT_URI: { "hop": 3, "path": ["p1", "p2", "p3"] }
+            }
+        }
+    }))
+    .unwrap();
+    let hop3_resp = gw
+        .a2a
+        .handle(
+            &base_ctx,
+            HttpExchangeRequest {
+                method: "POST".to_owned(),
+                path: "/message:send".to_owned(),
+                query: None,
+                headers: vec![(A2A_VERSION_HEADER.to_owned(), "1.0".to_owned())],
+                body: hop3_body,
+            },
+        )
+        .await
+        .expect("hop=3 within ceiling should succeed");
+    assert_eq!(hop3_resp.status, 200);
+
+    // Boundary A (Inbound A2A /message:send at hop = 9): aborts with 508 GAP_HOP_LIMIT, never executes mutation.
+    let hop9_body = serde_json::to_vec(&json!({
+        "message": {
+            "messageId": "m-hop-9-abort",
+            "role": "ROLE_USER",
+            "parts": [{
+                "data": { "gapql": "mutation { createPlaylist(name: \"Hop9MustAbort\") }" },
+                "mediaType": "application/json"
+            }],
+            "metadata": {
+                GAP_TRACE_EXT_URI: {
+                    "hop": 9,
+                    "path": ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let hop9_resp = gw
+        .a2a
+        .handle(
+            &base_ctx,
+            HttpExchangeRequest {
+                method: "POST".to_owned(),
+                path: "/message:send".to_owned(),
+                query: None,
+                headers: vec![(A2A_VERSION_HEADER.to_owned(), "1.0".to_owned())],
+                body: hop9_body,
+            },
+        )
+        .await
+        .expect("A2A facade returns HTTP 508 error envelope");
+    assert_eq!(hop9_resp.status, 508);
+    let hop9_text = String::from_utf8_lossy(&hop9_resp.body);
+    assert!(
+        hop9_text.contains("GAP_HOP_LIMIT"),
+        "expected GAP_HOP_LIMIT in A2A response: {hop9_text}"
+    );
+
+    // Boundary B (App-layer OmniGapEngine::execute & DiscoveryService::resolve at hop = 9):
+    // aborts before planning/connector execution with ErrorCode::HopLimit.
+    let mut hop9_ctx = engine.build_request_context(&OmniCallerCtx::desktop(ip()), true);
+    hop9_ctx.hop = 9;
+    hop9_ctx.trace.path = vec!["p1".into(), "p2".into(), "p9".into()];
+
+    let eng_resp = engine
+        .execute(
+            &hop9_ctx,
+            GraphqlRequest {
+                query: Some("mutation { createPlaylist(name: \"Hop9EngineAbort\") }".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(eng_resp.data.is_none(), "aborted hop=9 response must have data=None");
+    assert_eq!(
+        eng_resp.errors.first().map(|e| e.code()),
+        Some(ErrorCode::HopLimit)
+    );
+
+    let resolve_err: GapResult<_> = engine
+        .resolve(
+            &hop9_ctx,
+            DiscoveryRequest {
+                intent: "create playlist".to_owned(),
+                top_k: 3,
+                scopes: Vec::new(),
+            },
+        )
+        .await;
+    assert_eq!(
+        resolve_err.expect_err("resolve at hop=9 must fail").code(),
+        ErrorCode::HopLimit
+    );
+
+    let playlists = handles
+        .with_db_conn(|conn| db::get_playlists(conn).map_err(|e| e.to_string()))
+        .expect("query playlists");
+    assert!(
+        playlists.is_empty(),
+        "hop=9 mutations must never execute against library DB"
+    );
+
+    // Boundary C (Outbound A2aPeerConnector at hop_count = 9):
+    // fails with FailedPrecondition (GAP_HOP_LIMIT) and sends 0 outbound calls.
+    let card_cfg = AgentCardConfig {
+        name: "peer-b".to_owned(),
+        supported_interfaces: vec![AgentInterface {
+            url: "https://peer-b.example.com/a2a".to_owned(),
+            protocol_binding: AgentProtocolBinding::HttpJson,
+            protocol_version: A2A_PROTOCOL_VERSION.to_owned(),
+            tenant: None,
+        }],
+        ..AgentCardConfig::default()
+    };
+    let peer_card = build_agent_card(&engine.pin_snapshot(), &card_cfg, None).expect("peer card");
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let spy = Arc::new(SpyPeerTransport {
+        peer_card: peer_card.clone(),
+        send_calls: Arc::clone(&send_calls),
+    });
+    let connector = A2aPeerConnector::new(A2aPeerConfig::new("peer-b", OMNI_NODE_ID, peer_card), spy);
+
+    let mut req: StartTaskRequest = gap_ngc_sdk::json::from_json_slice(
+        br#"{"operation":"gap_gapql","contextId":"ctx-hop-9","message":{"gapql":"{ getAuthInfo }"}}"#,
+    )
+    .expect("start req");
+    req.ctx = Some(CallContext {
+        tenant_id: omni_tenant_id().as_str().to_owned(),
+        request_id: "req-hop-9".to_owned(),
+        hop_count: 9,
+        trace_path: vec!["p1".into(), "p2".into()],
+        ..CallContext::default()
+    });
+    let peer_err = connector
+        .start_task(
+            req,
+            CallScope::for_test((std::time::Instant::now() + Duration::from_secs(10)).into()),
+        )
+        .await
+        .expect_err("outbound hop_count=9 must abort before forwarding");
+    assert_eq!(peer_err.code, NgcErrorCode::FailedPrecondition);
+    assert!(
+        peer_err.message().contains("GAP_HOP_LIMIT"),
+        "expected GAP_HOP_LIMIT, got: {}",
+        peer_err.message()
+    );
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "outbound peer transport must NOT be invoked when hop_count=9"
+    );
+}

@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use gap_a2a::{
     A2aArtifact, A2aFacade, A2aFacadeConfig, A2aMessage, A2aPart, A2aRole, A2aStreamEvent, A2aTask,
     A2aTaskBackend, A2aTaskState, A2aTaskStatus, InMemoryA2aBackend, InboundSendRequest,
+    SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER,
 };
 use gap_agui::{AgUiConfig, AgUiEvent, AgUiFacade, RunOutcome};
 use gap_core::clock::{Clock, SystemClock};
@@ -49,7 +50,7 @@ use crate::connectors::OmniRuntimeHandles;
 use crate::gap_gateway::caller_ctx::{
     OmniCallerCtx, sanitize_graphql_inputs, sanitize_json_args_c1_c2, scope_caller_ctx,
 };
-use crate::gap_gateway::engine::OmniGapEngine;
+use crate::gap_gateway::engine::{OMNI_MAX_HOPS, OMNI_NODE_ID, OmniGapEngine};
 use crate::gap_gateway::visibility::{OmniMcpVisibility, omni_mcp_facade_config};
 
 /// Maximum incoming GAP HTTP request payload (`1 MiB` for `/graphql`).
@@ -423,7 +424,10 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                 variables: vars_map,
                 extensions: JsonMap::new(),
             };
-            let gql_resp = self.engine.execute(ctx, gql_req).await;
+            let mut exec_ctx = ctx.clone();
+            exec_ctx.hop = req.trace.hop;
+            exec_ctx.trace.path = req.trace.path.clone();
+            let gql_resp = self.engine.execute(&exec_ctx, gql_req).await;
 
             let is_approval = gql_resp
                 .errors
@@ -653,7 +657,8 @@ impl GapHttpGateway {
         a2a_card.description =
             "Omni Music local-first Graph Agent Protocol gateway and AI Librarian".to_owned();
         let a2a_cfg = A2aFacadeConfig {
-            node_id: "omni-music-hub".to_owned(),
+            node_id: OMNI_NODE_ID.to_owned(),
+            max_hops: OMNI_MAX_HOPS,
             card: a2a_card,
             ..default_a2a
         };
@@ -721,6 +726,12 @@ impl GapHttpGateway {
         let is_agent_module = target.module_name() == "mcp" || target.module_name() == "a2a";
         let mut ctx = self.engine.build_request_context(&caller, is_agent_module);
         ctx.trace = trace;
+        if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, req.headers()) {
+            let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+            self.metrics
+                .observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
+            return resp;
+        }
         if let Some(dev_id) = paired_device_id.filter(|s| !s.is_empty()) {
             ctx.principal.attrs.insert(
                 "paired_device_id".to_owned(),
@@ -862,7 +873,7 @@ impl GapHttpGateway {
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
             Err(err) => {
-                let status = status_for_error(err.code());
+                let status = http_status_for_gap_error(err.code());
                 build_gap_error_http(status, err, &request_id)
             }
         };
@@ -1000,11 +1011,72 @@ fn response_all_data_null_or_absent(resp: &GraphqlResponse) -> bool {
     }
 }
 
+fn http_status_for_gap_error(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::HopLimit | ErrorCode::LoopDetected => StatusCode::LOOP_DETECTED,
+        other => status_for_error(other),
+    }
+}
+
+/// Parses optional peer forwarding headers (`x-gap-hop`, `x-gap-trace-path`) onto `ctx` (`INV-20`).
+pub fn apply_inbound_peer_hop_headers(
+    ctx: &mut RequestContext,
+    headers: &HeaderMap,
+) -> Result<(), GapError> {
+    if let Some(raw_hop) = headers.get(SCOPE_HOP_HEADER) {
+        let s = raw_hop.to_str().map_err(|_| {
+            GapError::new(
+                ErrorCode::ValidationError,
+                "invalid x-gap-hop header: expected non-negative integer",
+            )
+        })?;
+        let parsed = s.trim().parse::<u64>().map_err(|_| {
+            GapError::new(
+                ErrorCode::ValidationError,
+                "invalid x-gap-hop header: expected non-negative integer",
+            )
+        })?;
+        ctx.hop = u8::try_from(parsed).unwrap_or(u8::MAX);
+    }
+    if let Some(raw_path) = headers.get(SCOPE_TRACE_PATH_HEADER) {
+        let s = raw_path.to_str().map_err(|_| {
+            GapError::new(
+                ErrorCode::ValidationError,
+                "invalid x-gap-trace-path header: expected UTF-8 string",
+            )
+        })?;
+        let segments: Vec<&str> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if segments.len() > 32 || segments.iter().any(|seg| seg.len() > 128) {
+            return Err(GapError::new(
+                ErrorCode::ValidationError,
+                "invalid x-gap-trace-path header: exceeds bounds",
+            ));
+        }
+        for seg in segments {
+            if !ctx.trace.path.iter().any(|existing| existing == seg) {
+                ctx.trace.path.push(seg.to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn status_for_graphql_response(resp: &GraphqlResponse, media: NegotiatedMedia) -> StatusCode {
     if resp.errors.is_empty() {
         return StatusCode::OK;
     }
     if response_all_data_null_or_absent(resp) {
+        if resp
+            .errors
+            .iter()
+            .all(|e| matches!(e.code(), ErrorCode::HopLimit | ErrorCode::LoopDetected))
+        {
+            return StatusCode::LOOP_DETECTED;
+        }
         if resp
             .errors
             .iter()
@@ -1132,6 +1204,15 @@ pub async fn handle_graphql_http(
 
     let mut ctx = gateway.engine.build_request_context(&caller, false);
     ctx.trace = trace;
+    if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, &headers) {
+        let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+        gateway.metrics.observe_request(
+            RouteLabel::GraphqlStream,
+            resp.status().as_u16(),
+            started.elapsed(),
+        );
+        return resp;
+    }
     if let Some(idem) = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -1279,6 +1360,15 @@ pub async fn handle_graphql_stream_http(
 
     let mut ctx = gateway.engine.build_request_context(&caller, false);
     ctx.trace = trace;
+    if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, &headers) {
+        let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+        gateway.metrics.observe_request(
+            RouteLabel::GraphqlStream,
+            resp.status().as_u16(),
+            started.elapsed(),
+        );
+        return resp;
+    }
     if let Some(idem) = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())

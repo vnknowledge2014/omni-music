@@ -85,7 +85,7 @@
    cargo clippy --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace --all-targets -- -D warnings
    ```
 
-5. **Run Rust, CLI, Browser E2E & Security Test Suites (Rust `src-tauri` [573 active + 1 ignored] + `Obscura` [417] + `OmniMusicCLI` [27 unit + 56 live adversarial] + Vitest [693] + 14 Playwright E2E specs [96; 48 mocked in CI])**:
+5. **Run Rust, CLI, Browser E2E & Security Test Suites (Rust `src-tauri` [574 active + 1 ignored] + `Obscura` [417] + `OmniMusicCLI` [27 unit + 57 live adversarial] + Vitest [693] + 14 Playwright E2E specs [96; 48 mocked in CI])**:
    ```bash
    OMNI_DISABLE_KEYCHAIN=1 cargo test --manifest-path src-tauri/Cargo.toml
    cargo test --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace

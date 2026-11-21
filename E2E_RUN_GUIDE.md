@@ -25,14 +25,14 @@ The script exits with code `0` when everything passes. If any suite fails, it ex
 | Static checks | `npm run check`, `npm run build` | Network/Tauri asset builds |
 | Static checks | `cargo clippy` backend + Obscura | Full crate graph |
 | Unit tests | `npm test` (693 Vitest across 50 suites, incl. `gap_protocol_e2e.test.ts`) | Already passes in sandbox too |
-| Unit tests | `OMNI_DISABLE_KEYCHAIN=1 cargo test` backend (573 active tests + 1 `#[ignore]`) | Keychain timing/signature issues |
+| Unit tests | `OMNI_DISABLE_KEYCHAIN=1 cargo test` backend (574 active tests + 1 `#[ignore]`) | Keychain timing/signature issues |
 | Unit tests | `cargo test --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace` (417 tests) | V8 isolate spawning |
 | Self-test | `OMNI_DISABLE_KEYCHAIN=1 OMNI_PORT=38712 python3 tests/e2e_pairing.py --self-test` | Binds isolated mock server on `127.0.0.1:38712` (never collides with live `:37711`) |
 | Offline PAKE | `python3 tests/adversarial_pake_verification.py` | Cryptographic & constant-time PAKE v2 verification |
 | Live server | `python3 tests/adversarial_challenge.py` | Connects to `:37711` |
 | Live server | `python3 tests/challenger_stress_harness.py` | Connects to `:37711` |
 | Live server | `python3 tests/challenger_m2_r2_empirical_test.py` | Connects to `:37711` |
-| CLI live | `python3 tests/test_omnimusic_cli_adversarial.py` (56 checks) | Spawns `omnimusic` + connects natively to `:37711/graphql`, `/mcp`, `/readyz` |
+| CLI live | `python3 tests/test_omnimusic_cli_adversarial.py` (57 checks) | Spawns `omnimusic` + connects natively to `:37711/graphql`, `/mcp`, `/message:send`, `/readyz` |
 | Browser E2E | `OMNI_HOST=127.0.0.1 OMNI_PORT=37711 npx playwright test` (96 tests across 14 spec files; 48 tests across 11 specs in mocked CI) | Binds `127.0.0.1:5180` + isolated test ports (`:38788`, `:38798`, `:38799`) and launches Chromium/WebKit |
 
 ---
@@ -236,7 +236,7 @@ npx playwright test
    ✅ PASS
 ▶ Frontend Vitest (50 files / 693 tests)
    ✅ PASS
-▶ Rust backend tests (573 active tests + 1 ignored)
+▶ Rust backend tests (574 active tests + 1 ignored)
    ✅ PASS
 ▶ Obscura workspace tests (417 tests)
    ✅ PASS
@@ -250,7 +250,7 @@ npx playwright test
    ✅ PASS
 ▶ M2-R2 empirical test
    ✅ PASS
-▶ OmniMusicCLI adversarial suite (v0.4.0 GAP-native, 56/56 checks)
+▶ OmniMusicCLI adversarial suite (v0.4.0 GAP-native, 57/57 checks)
    ✅ PASS
 ▶ Playwright E2E (14 spec files / 96 tests; 11 files / 48 tests with CI filter)
    ✅ PASS

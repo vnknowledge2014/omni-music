@@ -24,7 +24,8 @@ pub use caller_ctx::{
     omni_tenant_id, sanitize_graphql_inputs, sanitize_json_args_c1_c2, scope_caller_ctx,
 };
 pub use engine::{
-    BranchRegistration, MultilingualElementSearch, OmniGapEngine, fold_vi_to_ascii,
+    BranchRegistration, MultilingualElementSearch, OMNI_MAX_HOPS, OMNI_NODE_ID, OmniGapEngine,
+    fold_vi_to_ascii,
 };
 pub use s1_transport::{
     DEFAULT_S1_MAX_RESPONSE_BYTES, OMNI_LAYA_PATH_SUFFIX, ReqwestDecisionTransport,

@@ -649,6 +649,64 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     let a2a_body = a2a_msg.text().await.unwrap();
     assert!(a2a_status.is_success(), "A2A /message:send failed ({a2a_status}): {a2a_body}");
 
+    // INV-20 live HTTP assertions: max_hops (`hop=9`), cycle detection, & `x-gap-hop: 9` on `/graphql` -> 508
+    let a2a_hop9 = client
+        .post(format!("{}/message:send", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("A2A-Version", "1.0")
+        .json(&json!({
+            "message": {
+                "messageId": "m4-a2a-hop-9",
+                "role": "ROLE_USER",
+                "parts": [{ "text": "search music tracks" }],
+                "metadata": {
+                    "https://gap-protocol.org/ext/trace/v1": {
+                        "hop": 9,
+                        "path": ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"]
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a2a_hop9.status(), StatusCode::LOOP_DETECTED);
+    assert!(a2a_hop9.text().await.unwrap().contains("GAP_HOP_LIMIT"));
+
+    let a2a_loop = client
+        .post(format!("{}/message:send", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("A2A-Version", "1.0")
+        .json(&json!({
+            "message": {
+                "messageId": "m4-a2a-loop",
+                "role": "ROLE_USER",
+                "parts": [{ "text": "search music tracks" }],
+                "metadata": {
+                    "https://gap-protocol.org/ext/trace/v1": {
+                        "hop": 1,
+                        "path": ["omni-music-hub"]
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a2a_loop.status(), StatusCode::LOOP_DETECTED);
+    assert!(a2a_loop.text().await.unwrap().contains("GAP_LOOP_DETECTED"));
+
+    let gql_hop9 = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("x-gap-hop", "9")
+        .json(&json!({ "query": "{ getAuthInfo }" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gql_hop9.status(), StatusCode::LOOP_DETECTED);
+    assert!(gql_hop9.text().await.unwrap().contains("GAP_HOP_LIMIT"));
+
     // 4. `/ag-ui` module route & `/api/ag-ui/chat` live SSE streaming frames
     let agui_mod_unauth = client
         .post(format!("{}/ag-ui", gw.base_url))

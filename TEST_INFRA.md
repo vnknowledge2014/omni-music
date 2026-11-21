@@ -137,7 +137,7 @@ npm run check
 
 ### Run Backend Rust Tests
 ```bash
-# Verify Rust unit and integration tests (573 active tests in src-tauri + 1 #[ignore])
+# Verify Rust unit and integration tests (574 active tests in src-tauri + 1 #[ignore])
 OMNI_DISABLE_KEYCHAIN=1 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 

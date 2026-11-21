@@ -97,6 +97,11 @@ use crate::gap_gateway::visibility::{
     OMNI_AUTO_APPROVE_POLICIES, OMNI_CEDAR_POLICIES, OmniVisibility, classification_for_operation,
 };
 
+/// Canonical logical node identifier for this Omni Music GAP hub (`INV-20`).
+pub const OMNI_NODE_ID: &str = "omni-music-hub";
+/// Maximum peer-to-peer delegation hops accepted by Omni Music (`INV-20`, `DEFAULT_MAX_HOPS = 4`).
+pub const OMNI_MAX_HOPS: u8 = gap_core::context::DEFAULT_MAX_HOPS;
+
 const DESTRUCTIVE_AGENT_OPERATIONS: &[&str] = &[
     "deleteTrack",
     "deleteTrackPermanently",
@@ -1001,6 +1006,15 @@ impl DiscoveryService for OmniGapEngine {
         req: DiscoveryRequest,
     ) -> BoxFuture<'a, GapResult<DiscoveryResolution>> {
         Box::pin(async move {
+            if ctx.hop > OMNI_MAX_HOPS {
+                return Err(GapError::new(
+                    ErrorCode::HopLimit,
+                    format!(
+                        "peer hop count {} exceeds max_hops {} (INV-20)",
+                        ctx.hop, OMNI_MAX_HOPS
+                    ),
+                ));
+            }
             let svc = self.inner.discovery.load_full();
             let constraints = ResolveConstraints {
                 branches: Vec::new(),
@@ -1073,6 +1087,19 @@ impl OmniGapEngine {
             return error_graphql_response(
                 generation,
                 GapError::new(ErrorCode::Forbidden, "access denied: invalid tenant"),
+            );
+        }
+
+        if ctx.hop > OMNI_MAX_HOPS {
+            return error_graphql_response(
+                generation,
+                GapError::new(
+                    ErrorCode::HopLimit,
+                    format!(
+                        "peer hop count {} exceeds max_hops {} (INV-20)",
+                        ctx.hop, OMNI_MAX_HOPS
+                    ),
+                ),
             );
         }
 
@@ -1438,6 +1465,8 @@ impl OmniGapEngine {
             tenant_id: ctx.snapshot.tenant_id.as_str().to_owned(),
             request_id: ctx.request_id.to_string(),
             generation: ctx.snapshot.generation,
+            hop_count: u32::from(ctx.hop),
+            trace_path: ctx.trace.path.clone(),
             target_operation: spec.edge.target_operation.name().to_owned(),
             rhs_key_fields: spec
                 .edge
@@ -2696,6 +2725,8 @@ struct BranchJoinFetcher {
     tenant_id: String,
     request_id: String,
     generation: u64,
+    hop_count: u32,
+    trace_path: Vec<String>,
     target_operation: String,
     rhs_key_fields: Vec<String>,
     selection: Vec<SelectionField>,
@@ -2734,8 +2765,8 @@ impl ForeachBatchFetcher for BranchJoinFetcher {
                     deadline_unix_ms: 0,
                     remaining_cost_units: 1000,
                     principal: None,
-                    hop_count: 0,
-                    trace_path: Vec::new(),
+                    hop_count: self.hop_count,
+                    trace_path: self.trace_path.clone(),
                     idempotency_key: String::new(),
                     snapshot_generation: self.generation,
                 }),
@@ -2751,13 +2782,26 @@ impl ForeachBatchFetcher for BranchJoinFetcher {
                 as_of: String::new(),
             };
 
+            let mut scope_meta = BTreeMap::new();
+            if self.hop_count > 0 {
+                scope_meta.insert(
+                    gap_a2a::SCOPE_HOP_HEADER.to_owned(),
+                    self.hop_count.to_string(),
+                );
+            }
+            if !self.trace_path.is_empty() {
+                scope_meta.insert(
+                    gap_a2a::SCOPE_TRACE_PATH_HEADER.to_owned(),
+                    self.trace_path.join(","),
+                );
+            }
             let scope = CallScope {
                 cancel: CancellationToken::new(),
                 deadline,
                 request_id: self.request_id.clone(),
                 tenant_id: self.tenant_id.clone(),
                 traceparent: String::new(),
-                metadata: BTreeMap::new(),
+                metadata: scope_meta,
             };
 
             let registered = self.registry.get(&self.branch_uid).ok_or_else(|| {

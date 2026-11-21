@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -699,6 +700,78 @@ def test_native_gap_protocol():
     finally:
         p.terminate()
         p.wait()
+
+    # 8. INV-20 A2A & GraphQL hop=9 limit enforcement -> HTTP 508 GAP_HOP_LIMIT
+    token = find_server_token() or ""
+    a2a_status = None
+    a2a_body = ""
+    try:
+        req = urllib.request.Request(
+            f"{HTTP_BASE}/message:send",
+            data=json.dumps({
+                "message": {
+                    "messageId": "cli-adv-hop-9",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "search music tracks"}],
+                    "metadata": {
+                        "https://gap-protocol.org/ext/trace/v1": {
+                            "hop": 9,
+                            "path": ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"],
+                        }
+                    },
+                }
+            }).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "A2A-Version": "1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            a2a_status = resp.status
+            a2a_body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as he:
+        a2a_status = he.code
+        a2a_body = he.read().decode("utf-8")
+
+    gql_status = None
+    gql_body = ""
+    try:
+        req = urllib.request.Request(
+            f"{HTTP_BASE}/graphql",
+            data=json.dumps({"query": "{ getAuthInfo }"}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "x-gap-hop": "9",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            gql_status = resp.status
+            gql_body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as he:
+        gql_status = he.code
+        gql_body = he.read().decode("utf-8")
+
+    if (
+        a2a_status == 508
+        and "GAP_HOP_LIMIT" in a2a_body
+        and gql_status == 508
+        and "GAP_HOP_LIMIT" in gql_body
+    ):
+        report(
+            "gap_a2a_inv20_max_hop",
+            True,
+            "POST /message:send & POST /graphql aborted hop=9 with HTTP 508 GAP_HOP_LIMIT",
+        )
+    else:
+        report(
+            "gap_a2a_inv20_max_hop",
+            False,
+            f"a2a=({a2a_status}, {a2a_body[:120]}), gql=({gql_status}, {gql_body[:120]})",
+        )
 
 
 def main():
