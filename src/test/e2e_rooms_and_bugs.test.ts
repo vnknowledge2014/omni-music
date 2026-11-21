@@ -601,37 +601,58 @@ describe('Tier 1: Feature Coverage — Room Specifications (Features 15–29)', 
       expect(limiter.check(ip)).toBe(false)
     })
 
-    it('enforces maximum 10 active rooms per server', () => {
-      const activeRooms = new Map<string, any>()
+    it('enforces maximum 32 active rooms per server matching room.rs MAX_ACTIVE_ROOMS', () => {
+      const roomRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'room.rs'), 'utf-8')
+      const m = roomRs.match(/pub const MAX_ACTIVE_ROOMS:\s*usize\s*=\s*(\d+);/)
+      expect(m).not.toBeNull()
+      const maxActiveRooms = Number(m![1])
+      expect(maxActiveRooms).toBe(32)
+      expect(roomRs).toContain('if count_active_rooms(&rooms_map) >= MAX_ACTIVE_ROOMS')
+
+      const activeRooms = new Map<string, { name: string }>()
       const createRoom = (name: string) => {
-        if (activeRooms.size >= 10) {
-          throw new Error('Room capacity limit reached (max 10 active rooms)')
+        if (activeRooms.size >= maxActiveRooms) {
+          throw new Error(`Room capacity limit reached (max ${maxActiveRooms} active rooms)`)
         }
         activeRooms.set(`room-${activeRooms.size + 1}`, { name })
       }
 
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < maxActiveRooms; i++) {
         createRoom(`Room ${i + 1}`)
       }
-      expect(activeRooms.size).toBe(10)
-      expect(() => createRoom('Room 11')).toThrow('Room capacity limit reached')
+      expect(activeRooms.size).toBe(32)
+      expect(() => createRoom('Room 33')).toThrow(
+        'Room capacity limit reached (max 32 active rooms)'
+      )
     })
   })
 
-  // ── R-Cmd & R-Disp: 20 Room Commands & Permission Classification ────────
+  // ── R-Cmd & R-Disp: 34 Room Commands & Permission Classification ────────
   describe('R-Cmd & R-Disp: Room Commands and Permission Tiers', () => {
     const ROOM_COMMANDS: Record<string, 'read' | 'playback' | 'write'> = {
-      // CRUD
+      // CRUD & Sharing
       room_create: 'write',
       room_update: 'write',
       room_delete: 'write',
       room_list: 'read',
       room_get: 'read',
-      // Membership & Roles
-      room_join: 'playback',
-      room_leave: 'playback',
+      get_room_share_info: 'read',
+      // Membership, Presence & Moderation
+      room_join: 'read',
+      room_leave: 'read',
+      room_heartbeat: 'read',
+      room_playback_ready: 'read',
+      room_report: 'read',
       room_kick: 'write',
       room_set_role: 'write',
+      room_transfer_ownership: 'playback',
+      // Song Requests (Table 22)
+      room_request_add: 'read',
+      room_request_list: 'read',
+      room_request_vote: 'read',
+      room_request_remove: 'read',
+      room_request_approve: 'playback',
+      room_request_reject: 'playback',
       // Playback
       room_play: 'playback',
       room_pause: 'playback',
@@ -639,32 +660,46 @@ describe('Tier 1: Feature Coverage — Room Specifications (Features 15–29)', 
       room_previous: 'playback',
       room_seek: 'playback',
       room_set_volume: 'playback',
-      // Queue
+      room_set_repeat: 'playback',
+      // Queue & Export
       room_queue_add: 'playback',
+      room_queue_add_batch: 'playback',
       room_queue_remove: 'playback',
       room_queue_reorder: 'playback',
       room_queue_clear: 'playback',
       room_queue_add_playlist: 'playback',
+      room_save_as_playlist: 'write',
     }
 
-    it('contains all 20 room commands with accurate RBAC permission tiers', () => {
+    it('contains all 34 room commands matching server.rs EXPOSED_COMMANDS with accurate RBAC permission tiers', () => {
       const commandNames = Object.keys(ROOM_COMMANDS)
-      expect(commandNames).toHaveLength(20)
+      expect(commandNames).toHaveLength(34)
 
-      // Query commands are 'read'
+      const serverRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'server.rs'), 'utf-8')
+      for (const cmd of commandNames) {
+        expect(serverRs).toContain(`"${cmd}"`)
+      }
+
+      // Query, presence & guest-accessible room request/report commands are 'read'
       expect(ROOM_COMMANDS['room_list']).toBe('read')
       expect(ROOM_COMMANDS['room_get']).toBe('read')
+      expect(ROOM_COMMANDS['get_room_share_info']).toBe('read')
+      expect(ROOM_COMMANDS['room_join']).toBe('read')
+      expect(ROOM_COMMANDS['room_leave']).toBe('read')
 
       // Playback & queue controls are 'playback'
       expect(ROOM_COMMANDS['room_play']).toBe('playback')
       expect(ROOM_COMMANDS['room_seek']).toBe('playback')
       expect(ROOM_COMMANDS['room_queue_add']).toBe('playback')
+      expect(ROOM_COMMANDS['room_request_approve']).toBe('playback')
 
-      // Administrative & mutation commands are 'write'
+      // Administrative & persistence commands are 'write'
       expect(ROOM_COMMANDS['room_create']).toBe('write')
+      expect(ROOM_COMMANDS['room_update']).toBe('write')
       expect(ROOM_COMMANDS['room_delete']).toBe('write')
       expect(ROOM_COMMANDS['room_kick']).toBe('write')
       expect(ROOM_COMMANDS['room_set_role']).toBe('write')
+      expect(ROOM_COMMANDS['room_save_as_playlist']).toBe('write')
     })
   })
 

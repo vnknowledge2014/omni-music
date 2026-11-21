@@ -101,7 +101,7 @@ The master E2E suite (`src/test/e2e_rooms_and_bugs.test.ts`) organizes all 31 fe
 - **Stress & Storms**: 50 rapid seek invocations within 5ms.
 - **Timing & Backoff**: 20 consecutive SSE drops verifying progression: `1s, 2s, 4s, 8s, 16s, 30s...`
 - **Security Boundaries**: Brute force room passwords triggering 429 after 5 failed attempts per IP.
-- **Resource Limits**: 10 active rooms maximum; 11th creation rejected.
+- **Resource Limits**: 32 active rooms maximum (`MAX_ACTIVE_ROOMS = 32`, idle empty rooms excluded); 33rd creation rejected.
 
 ### Tier 3: Cross-Feature Interactions
 - **4-Way Mutual Exclusion**: Transitions across Idle, Standalone Personal Playback, Remote Spotify-Connect Mirroring, and Collaborative/Café Room Sync.

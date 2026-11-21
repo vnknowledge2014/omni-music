@@ -4433,7 +4433,7 @@ mod tests {
     fn test_room_lifecycle_and_capacity_limit() {
         let state = RoomState::new();
 
-        // 1. Create 10 rooms
+        // 1. Create MAX_ACTIVE_ROOMS (32) rooms
         for i in 1..=MAX_ACTIVE_ROOMS {
             let meta = make_test_meta(&format!("room-{}", i), false);
             let mut rooms = state.rooms.lock().unwrap();
@@ -4441,7 +4441,7 @@ mod tests {
             rooms.insert(meta.id.clone(), RoomData::new(meta));
         }
 
-        // 2. 11th room rejected by capacity limit
+        // 2. 33rd room rejected by capacity limit
         {
             let rooms = state.rooms.lock().unwrap();
             assert_eq!(rooms.len(), MAX_ACTIVE_ROOMS);

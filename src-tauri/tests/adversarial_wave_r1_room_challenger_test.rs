@@ -7,7 +7,7 @@
 //!    - Password with special characters, spaces, punctuation.
 //!    - Passwords exceeding bcrypt's 72-byte limit (testing truncation boundary).
 //!    - Max members boundaries (0, negative, 1, capacity barrier).
-//!    - Max active rooms capacity limit (10 rooms limit).
+//!    - Max active rooms capacity limit (MAX_ACTIVE_ROOMS = 32 limit).
 //! 2. Room Password Verification:
 //!    - Correct password validation.
 //!    - Incorrect password rejection.
@@ -154,7 +154,7 @@ fn test_adversarial_max_members_limits_and_owner_rejoin_lockout() {
 }
 
 #[test]
-fn test_adversarial_room_capacity_max_10_rooms() {
+fn test_adversarial_room_capacity_max_active_rooms() {
     let state = RoomState::new();
     let mut rooms = state.rooms.lock().unwrap();
 

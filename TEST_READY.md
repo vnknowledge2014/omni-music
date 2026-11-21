@@ -51,7 +51,7 @@ All 46 test cases execute cleanly under Vitest (`environment: 'node'`) without m
 
 ### Tier 1: Room Specifications (14 tests)
 - **R-DB**: Validates SQLite schema for `rooms`, `room_queue`, and `room_requests` with foreign key cascade and primary key indexing.
-- **R-State & R-Sec**: Validates in-memory `RoomState`, bcrypt password hashing, `member_token` anti-spoofing, and IP rate limiter (5 attempts/min) with 10 active guest rooms maximum.
+- **R-State & R-Sec**: Validates in-memory `RoomState`, bcrypt password hashing, `member_token` anti-spoofing, and IP rate limiter (5 attempts/min) with 32 active guest rooms maximum (`MAX_ACTIVE_ROOMS = 32`, idle empty rooms excluded).
 - **R-Cmd & R-Disp**: Validates all **33 `room_*` commands + `get_room_share_info`** mapped to accurate HTTP RBAC tiers (`45 read + 21 playback + 27 write = 93` total exposed commands).
 - **R-SSE**: Validates room SSE events (`room-created`, `room-state`, `room-member-joined`, `room-member-left`, `room-queue-changed`, `room-requests-changed`, `room-owner-changed`, `room-meta-changed`, `room-reported`, `room-reports-changed`, `room-deleted`).
 - **R-Store**: Validates `roomSync` drift correction threshold (> 2.0s drift triggers seek), shared invite URL autoplay unlock (`NotAllowedError` banner + gesture unlock), and live `updateRoom` / `room-meta-changed` directory & in-room synchronization.

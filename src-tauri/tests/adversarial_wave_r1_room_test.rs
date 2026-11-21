@@ -1,8 +1,8 @@
 //! Adversarial Stress Test Suite: Wave R1 (Room Backend)
 //!
 //! Mission Requirements:
-//! 1. Test server room capacity limit: create 10 rooms, verify 11th room creation is rejected.
-//! 2. Test empty room auto-cleanup: verify rooms with 0 members idle for > 3600 seconds are cleaned up from in-memory map and SQLite.
+//! 1. Test server room capacity limit: create MAX_ACTIVE_ROOMS (32) rooms, verify 33rd room creation is rejected.
+//! 2. Test empty room auto-cleanup: verify rooms with 0 members idle for > 7200 seconds are cleaned up from in-memory map and SQLite.
 //! 3. Test 1/s server position broadcast ticker and track auto-advance when position >= duration.
 //! 4. Test concurrent operations: multiple members joining simultaneously, rapid queue reorders.
 //! 5. Test foreign key cascade: deleting a room cascade-deletes its entries in `room_queue`.
@@ -63,10 +63,10 @@ fn make_room_meta(id: &str, name: &str, max_members: i32, is_private: bool) -> R
 // ── 1. Server Room Capacity Limit Tests ─────────────────────────────────────
 
 #[test]
-fn test_capacity_limit_ten_rooms_and_eleventh_rejected() {
+fn test_capacity_limit_max_active_rooms_and_overflow_rejected() {
     let state = RoomState::new();
 
-    // Insert 10 rooms
+    // Insert MAX_ACTIVE_ROOMS (32) rooms
     for i in 1..=MAX_ACTIVE_ROOMS {
         let meta = make_room_meta(&format!("room-{}", i), &format!("Room {}", i), 0, false);
         let mut rooms = state.rooms.lock().unwrap();

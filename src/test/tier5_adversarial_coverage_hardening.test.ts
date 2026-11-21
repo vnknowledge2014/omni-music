@@ -9,7 +9,7 @@
  * 2. Password Brute Force Protection & HTTP 429 Barrier:
  *    Rate limiting barrier (max 5 attempts/minute) rejects 6th attempt with HTTP 429 Too Many Requests.
  * 3. Concurrent Multi-Room Stress & Capacity Barrier:
- *    Create 10 rooms (capacity limit), verify 11th creation is rejected, delete 1 room, verify 10th slot is freed.
+ *    Create 32 rooms (MAX_ACTIVE_ROOMS capacity limit), verify 33rd creation is rejected, delete 1 room, verify 32nd slot is freed.
  * 4. Mutual Exclusion Regression Under Rapid Race Conditions:
  *    Ensure personal audio and room audio never play simultaneously under high-frequency race conditions.
  * 5. SSE Connection Resilience & Exponential Backoff:
@@ -500,14 +500,14 @@ describe('Tier 5.2: Password Brute Force Protection & HTTP 429 Barrier', () => {
 // SECTION 3: CONCURRENT MULTI-ROOM STRESS & CAPACITY BARRIER
 // ============================================================================
 
-describe('Tier 5.3: Concurrent Multi-Room Stress & Capacity Boundary (Max 10 Rooms)', () => {
+describe('Tier 5.3: Concurrent Multi-Room Stress & Capacity Boundary (Max 32 Rooms)', () => {
   class RoomManagerSimulator {
-    readonly maxRooms = 10
+    readonly maxRooms = 32
     rooms = new Map<string, { id: string; name: string }>()
 
     createRoom(id: string, name: string) {
       if (this.rooms.size >= this.maxRooms) {
-        throw new Error('Room capacity limit reached (max 10 active rooms)')
+        throw new Error('Room capacity limit reached (max 32 active rooms)')
       }
       this.rooms.set(id, { id, name })
       return { id, name }
@@ -522,39 +522,39 @@ describe('Tier 5.3: Concurrent Multi-Room Stress & Capacity Boundary (Max 10 Roo
     }
   }
 
-  it('enforces maximum 10 rooms limit, rejects 11th creation, and frees slot on deletion', () => {
+  it('enforces maximum 32 rooms limit, rejects 33rd creation, and frees slot on deletion', () => {
     const manager = new RoomManagerSimulator()
 
-    // 1. Create 10 rooms concurrently
-    for (let i = 1; i <= 10; i++) {
+    // 1. Create 32 rooms concurrently
+    for (let i = 1; i <= 32; i++) {
       manager.createRoom(`room-${i}`, `Room ${i}`)
     }
-    expect(manager.count).toBe(10)
+    expect(manager.count).toBe(32)
 
-    // 2. 11th room creation must be rejected
+    // 2. 33rd room creation must be rejected
     expect(() => {
-      manager.createRoom('room-11', 'Room 11')
-    }).toThrow('Room capacity limit reached (max 10 active rooms)')
-    expect(manager.count).toBe(10)
+      manager.createRoom('room-33', 'Room 33')
+    }).toThrow('Room capacity limit reached (max 32 active rooms)')
+    expect(manager.count).toBe(32)
 
     // 3. Delete 1 room (Room 4)
     manager.deleteRoom('room-4')
-    expect(manager.count).toBe(9)
+    expect(manager.count).toBe(31)
 
-    // 4. 11th room can now be created to reclaim slot
-    const reclaimed = manager.createRoom('room-11', 'Room 11')
-    expect(reclaimed.id).toBe('room-11')
-    expect(manager.count).toBe(10)
+    // 4. 33rd room can now be created to reclaim slot
+    const reclaimed = manager.createRoom('room-33', 'Room 33')
+    expect(reclaimed.id).toBe('room-33')
+    expect(manager.count).toBe(32)
 
     // 5. Subsequent attempt rejected again
     expect(() => {
-      manager.createRoom('room-12', 'Room 12')
-    }).toThrow('Room capacity limit reached (max 10 active rooms)')
+      manager.createRoom('room-34', 'Room 34')
+    }).toThrow('Room capacity limit reached (max 32 active rooms)')
   })
 
   it('verifies MAX_ACTIVE_ROOMS constant in room.rs source code', () => {
     const roomRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'room.rs'), 'utf-8')
-    expect(roomRs).toMatch(/pub const MAX_ACTIVE_ROOMS:\s*usize\s*=\s*\d+;/)
+    expect(roomRs).toMatch(/pub const MAX_ACTIVE_ROOMS:\s*usize\s*=\s*32;/)
     expect(roomRs).toContain('MAX_ACTIVE_ROOMS')
   })
 })
