@@ -2,7 +2,7 @@
 
 This document details the core runtime workflows, concurrency invariants, and security boundaries in **Omni Music**.
 
-In addition to conversational AI turns, Omni Music features a **CLI-first control plane** (`OmniMusicCLI v0.3.1` / `omnimusic ... --json` with **21 subcommands** and a **15-tool stdio MCP server** via `omnimusic mcp`): direct operational commands (`playback`, `queue`, `library`, `search`, `download`, `spaces`, `playlists`, `undo`, `analyze`, `lyrics`, `eq`, `rooms` [27 actions], `trajectory`, `sessions`, `memories`, `events`, `doctor`, `pair`, `unpair`, `chat`) execute against local SQLite and Axum HTTP endpoints with deterministic `< 5ms` latency, bypassing LLM turn generation and token consumption entirely.
+In addition to conversational AI turns, Omni Music features a **native GAP CLI control plane** (`OmniMusicCLI v0.4.0` / `omnimusic ... --json` with **22 subcommands** including `omnimusic gap` and a dual-mode stdio MCP server via `omnimusic mcp [--gap]`): direct operational commands (`playback`, `queue`, `library`, `search`, `download`, `spaces`, `playlists`, `undo`, `analyze`, `lyrics`, `eq`, `rooms` [27 actions], `trajectory`, `sessions`, `memories`, `events`, `doctor`, `pair`, `unpair`, `chat`, `gap`) communicate directly over `POST /graphql?op=...` + `Idempotency-Key` and `POST /mcp` (`< 5ms` deterministic execution), bypassing LLM turn generation and token consumption entirely.
 
 ---
 

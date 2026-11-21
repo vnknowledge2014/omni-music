@@ -575,6 +575,36 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         "So What"
     );
 
+    let mcp_task_list: Value = client
+        .post(format!("{}/mcp", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Origin", &lan_origin)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "gap_task")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "gap_task",
+                "arguments": { "action": "list", "input": { "limit": 5 } },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!mcp_task_list["result"]["isError"].as_bool().unwrap_or(true));
+    assert!(mcp_task_list["result"]["structuredContent"]["data"]["tasks"].is_array());
+
     // 3. `/.well-known/agent-card.json` & `/a2a` require auth (`401`), succeed with bearer auth
     let card_unauth = client
         .get(format!("{}/.well-known/agent-card.json", gw.base_url))

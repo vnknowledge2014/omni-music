@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 
 HOST = os.environ.get("OMNI_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OMNI_PORT", "37711"))
@@ -109,17 +110,24 @@ def run_cmd(cmd_list, timeout=10):
         return -1, "", "TIMEOUT"
 
 
-def http_command(cmd_name: str, payload: dict):
+def graphql_call(query: str, variables: dict | None = None, is_mutation: bool = False):
     tok = find_server_token()
     if not tok:
         return None
+    body: dict = {"query": query}
+    if variables is not None:
+        body["variables"] = variables
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "Content-Type": "application/json",
+        "Accept": "application/graphql-response+json, application/json",
+    }
+    if is_mutation:
+        headers["Idempotency-Key"] = str(uuid.uuid4())
     req = urllib.request.Request(
-        f"{HTTP_BASE}/api/command/{cmd_name}",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {tok}",
-            "Content-Type": "application/json",
-        },
+        f"{HTTP_BASE}/graphql",
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=5) as resp:
@@ -129,7 +137,8 @@ def http_command(cmd_name: str, payload: dict):
 
 def snapshot_initial_playback_state():
     try:
-        return http_command("get_playback_state", {})
+        env = graphql_call("query { res: getPlaybackState }")
+        return (env or {}).get("data", {}).get("res")
     except Exception as e:
         print(f"[*] Warning: could not snapshot raw get_playback_state: {e}")
         return None
@@ -138,14 +147,21 @@ def snapshot_initial_playback_state():
 def restore_playback_snapshot(snapshot):
     try:
         if snapshot is not None:
-            http_command("publish_playback_state", {"snapshot": snapshot})
+            graphql_call(
+                "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
+                {"s": snapshot},
+                is_mutation=True,
+            )
             if not snapshot.get("is_playing", False):
-                http_command("send_remote_command", {"command": "pause"})
+                graphql_call(
+                    'mutation { res: sendRemoteCommand(command: "pause") }',
+                    is_mutation=True,
+                )
         else:
-            http_command(
-                "publish_playback_state",
+            graphql_call(
+                "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
                 {
-                    "snapshot": {
+                    "s": {
                         "device_id": "restored-idle",
                         "device_name": "Idle",
                         "track": None,
@@ -157,18 +173,22 @@ def restore_playback_snapshot(snapshot):
                         "repeat_mode": "none",
                     }
                 },
+                is_mutation=True,
             )
-            http_command("send_remote_command", {"command": "pause"})
+            graphql_call(
+                'mutation { res: sendRemoteCommand(command: "pause") }',
+                is_mutation=True,
+            )
     except Exception as e:
-        print(f"[*] Warning: could not restore playback snapshot over HTTP: {e}")
+        print(f"[*] Warning: could not restore playback snapshot over GAP GraphQL: {e}")
 
 
 def ensure_fresh_playback_snapshot():
     try:
-        http_command(
-            "publish_playback_state",
+        graphql_call(
+            "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
             {
-                "snapshot": {
+                "s": {
                     "device_id": "test-device",
                     "device_name": "Test Device",
                     "is_playing": False,
@@ -187,6 +207,7 @@ def ensure_fresh_playback_snapshot():
                     },
                 }
             },
+            is_mutation=True,
         )
     except Exception:
         pass
@@ -565,6 +586,121 @@ def test_skill_quad_sync_and_validation():
         report("omni_skill_validate", False, f"Validation failed rc {rc}, out: {out}, err: {err}")
 
 
+def test_native_gap_protocol():
+    print("\n=== Challenge 7: Native GAP 0.1.0-rc.1 CLI & MCP --gap Meta-Tools ===")
+
+    # 1. gap status
+    rc, out, err = run_cmd(["omnimusic", "gap", "status", "--json"])
+    if rc == 0:
+        d = json.loads(out).get("data", {})
+        readyz = d.get("readyz", {})
+        card = d.get("agentCard", {})
+        if (
+            readyz.get("status") == "ready"
+            and readyz.get("branches") == 7
+            and card.get("name") == "Omni Music AI Librarian"
+        ):
+            report("gap_status", True, "readyz=ready, branches=7, agentCard verified")
+        else:
+            report("gap_status", False, f"Unexpected status payload: {d}")
+    else:
+        report("gap_status", False, f"rc {rc}, err: {err}")
+
+    # 2. gap search
+    rc, out, err = run_cmd(["omnimusic", "gap", "search", "create playlist", "--limit", "3", "--json"])
+    if rc == 0:
+        parsed = json.loads(out)
+        if parsed.get("ok") is True and "__search" in json.dumps(parsed.get("data", {})):
+            report("gap_search", True, "gap_search returned __search envelope via POST /mcp")
+        else:
+            report("gap_search", False, f"Unexpected search response: {out[:160]}")
+    else:
+        report("gap_search", False, f"rc {rc}, err: {err}")
+
+    # 3. gap describe
+    rc, out, err = run_cmd(["omnimusic", "gap", "describe", "--overview", "--operations", "--json"])
+    if rc == 0 and json.loads(out).get("ok") is True:
+        report("gap_describe", True, "gap_describe returned schema overview & operations")
+    else:
+        report("gap_describe", False, f"rc {rc}, out: {out[:120]}, err: {err}")
+
+    # 4. gap query (multi-field aliased GAP-QL)
+    rc, out, err = run_cmd(["omnimusic", "gap", "query", "{ auth: getAuthInfo genres: getGenres }", "--json"])
+    if rc == 0:
+        d = json.loads(out).get("data", {}).get("data", {})
+        if d.get("auth", {}).get("permission") == "write" and isinstance(d.get("genres"), list):
+            report("gap_query_batch", True, "Multi-field GAP-QL query returned permission=write + genres list")
+        else:
+            report("gap_query_batch", False, f"Unexpected query payload: {out[:180]}")
+    else:
+        report("gap_query_batch", False, f"rc {rc}, err: {err}")
+
+    # 5. gap mutate --dry-run
+    rc, out, err = run_cmd([
+        "omnimusic",
+        "gap",
+        "mutate",
+        'mutation { sendRemoteCommand(command: "pause") }',
+        "--dry-run",
+        "--json",
+    ])
+    if rc == 0:
+        d = json.loads(out).get("data", {}).get("data", {})
+        if d.get("sendRemoteCommand", {}).get("wouldSend") is True:
+            report("gap_mutate_dry_run", True, "@dryRun mutation verified via Idempotency-Key + POST /graphql")
+        else:
+            report("gap_mutate_dry_run", False, f"Unexpected mutate dry_run output: {out[:180]}")
+    else:
+        report("gap_mutate_dry_run", False, f"rc {rc}, err: {err}")
+
+    # 6. gap task list
+    rc, out, err = run_cmd(["omnimusic", "gap", "task", "list", "--limit", "5", "--json"])
+    if rc == 0 and json.loads(out).get("ok") is True:
+        report("gap_task_list", True, "gap_task list executed cleanly via POST /mcp")
+    else:
+        report("gap_task_list", False, f"rc {rc}, out: {out[:120]}, err: {err}")
+
+    # 7. omnimusic mcp --gap (5 meta-tools stdio bridge)
+    p = subprocess.Popen(
+        ["omnimusic", "mcp", "--gap"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=cli_env(),
+    )
+    try:
+        def gap_rpc(req):
+            p.stdin.write(json.dumps(req) + "\n")
+            p.stdin.flush()
+            return json.loads(p.stdout.readline())
+
+        init_res = gap_rpc({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        })
+        tools_res = gap_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        q_res = gap_rpc({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "gap_query", "arguments": {"query": "{ getAuthInfo }"}},
+        })
+        srv_name = init_res.get("result", {}).get("serverInfo", {}).get("name")
+        meta_names = {t["name"] for t in tools_res.get("result", {}).get("tools", [])}
+        expected_meta = {"gap_search", "gap_describe", "gap_query", "gap_mutate", "gap_task"}
+        q_perm = q_res.get("result", {}).get("structuredContent", {}).get("data", {}).get("getAuthInfo", {}).get("permission")
+        if srv_name == "omni-music-gap-mcp" and meta_names == expected_meta and q_perm == "write":
+            report("mcp_gap_mode_5_tools", True, "omnimusic mcp --gap verified 5 meta-tools & live gap_query")
+        else:
+            report("mcp_gap_mode_5_tools", False, f"srv={srv_name}, tools={meta_names}, q_perm={q_perm}")
+    finally:
+        p.terminate()
+        p.wait()
+
+
 def main():
     print("=" * 60)
     print(f"STARTING OMNIMUSIC EMPIRICAL ADVERSARIAL STRESS TEST ({HTTP_BASE})")
@@ -591,6 +727,7 @@ def main():
         test_subcommand_suite_coverage()
         test_event_streaming_limit_and_filter()
         test_mcp_symmetry()
+        test_native_gap_protocol()
         test_skill_quad_sync_and_validation()
     finally:
         # 1. Restore full initial get_playback_state snapshot (never leaving fake "Kings & Queens")

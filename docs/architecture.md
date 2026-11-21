@@ -6,21 +6,21 @@ This document describes the production architecture of **Omni Music** (`omni_spo
 
 ## 1. High-Level Dual-Host & GAP Graph Architecture
 
-Omni Music runs a single unified Svelte 5 frontend across two transport hosts via `src/lib/backend.ts` + `gapClient.ts` + `gapOperations.ts` (`131` domain ops), while exposing a unified Axum control plane on port `37711` serving native GAP endpoints (`/graphql`, `/graphql/stream`, `/mcp`, `/api/ag-ui/chat`, `/.well-known/agent-card.json`, `/healthz`, `/readyz`, `/metrics`), media/realtime routes (`/api/file`, `/api/stream`, `/api/events`, `/api/pairing/ws`), and the `POST /api/command/{cmd}` compatibility bridge for `OmniMusicCLI v0.3.1` (`21` CLI subcommands & `15`-tool MCP server).
+Omni Music runs a single unified Svelte 5 frontend across two transport hosts via `src/lib/backend.ts` + `gapClient.ts` + `gapOperations.ts` (`131` domain ops), while exposing a unified Axum control plane on port `37711` serving native GAP endpoints (`/graphql`, `/graphql/stream`, `/mcp`, `/api/ag-ui/chat`, `/.well-known/agent-card.json`, `/healthz`, `/readyz`, `/metrics`), media/realtime routes (`/api/file`, `/api/stream`, `/api/events`, `/api/pairing/ws`), and the `POST /api/command/{cmd}` legacy compatibility bridge. **`OmniMusicCLI v0.4.0`** (`22` CLI subcommands including `omnimusic gap` & dual-mode `omnimusic mcp [--gap]`) communicates **100% natively over `POST /graphql` + `POST /mcp` + `/readyz` + `/.well-known/agent-card.json`** (zero legacy `/api/command/*` calls).
 
 ```mermaid
 graph TD
     subgraph Clients [Clients & Agent Surfaces]
         DesktopUI[Desktop WebView<br/>Svelte 5 Runes + Tauri IPC]
         WebUI[LAN / Browser SPA<br/>Svelte 5 + WebAudioPlayer + SSE]
-        CLI[OmniMusicCLI / MCP Server<br/>PAKE v2 Paired Bearer Token]
+        CLI[OmniMusicCLI v0.4.0 / MCP --gap<br/>PAKE v2 Bearer Token + Pure GAP-QL / MCP]
         RemoteAI[External MCP / AG-UI / A2A Clients<br/>5 GAP Meta-Tools]
     end
 
     subgraph Transport [Unified GAP Transport & Auth Boundary]
         BackendTS[src/lib/backend.ts<br/>gapClient.ts + gapOperations.ts]
         TauriIPC[Tauri v2 gap_execute IPC<br/>132 Registered Commands]
-        AxumServer[server.rs + gap_gateway/http.rs + server_dispatch.rs<br/>Axum :37711 GAP-QL / MCP / AG-UI / REST / SSE / WS]
+        AxumServer[server.rs + gap_gateway/http.rs + server_dispatch.rs<br/>Axum :37711 GAP-QL / MCP / AG-UI / Compat REST / SSE / WS]
         Pairing[pairing.rs<br/>PAKE v2 HKDF + HMAC + AES-256-GCM]
     end
 
@@ -61,7 +61,7 @@ graph TD
     WebUI --> BackendTS
     BackendTS -- Desktop gap_execute --> TauriIPC
     BackendTS -- Browser POST /graphql --> AxumServer
-    CLI -- POST /api/command/* --> AxumServer
+    CLI -- POST /graphql & POST /mcp --> AxumServer
     RemoteAI -- /mcp /ag-ui /graphql --> AxumServer
     AxumServer --> Pairing
     TauriIPC --> GapEngine

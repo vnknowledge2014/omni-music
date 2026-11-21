@@ -107,13 +107,11 @@ impl McpTaskBackend for OmniMcpTaskBackend {
                             strategy
                             steps {
                                 id
-                                dependsOn
-                                kind
                                 state
-                                output
+                                result
                                 error { code message retryable }
                             }
-                            artifacts { id name mimeType data }
+                            artifacts { id name mediaType data uri sha256 }
                             pendingApproval { id action summary sideEffect expiresAt }
                             createdAt
                             updatedAt
@@ -141,22 +139,34 @@ impl McpTaskBackend for OmniMcpTaskBackend {
         Box::pin(async move {
             let mut vars = JsonMap::new();
             if let Some(map) = input {
-                if let Some(v) = map.get("limit") {
-                    vars.insert("limit".to_owned(), v.clone());
+                if let Some(v) = map.get("limit").or_else(|| map.get("first")) {
+                    vars.insert("first".to_owned(), v.clone());
+                }
+                if let Some(v) = map.get("after") {
+                    vars.insert("after".to_owned(), v.clone());
+                }
+                if let Some(v) = map.get("filter") {
+                    vars.insert("filter".to_owned(), v.clone());
                 }
             }
             let q = r#"
-                query($limit: Int) {
+                query($filter: TaskFilter, $first: Int, $after: Cursor) {
                     gap {
-                        tasks(limit: $limit) {
-                            id
-                            contextId
-                            state
-                            strategy
-                            pendingApproval { id action summary sideEffect expiresAt }
-                            createdAt
-                            updatedAt
-                            lastSeq
+                        tasks(filter: $filter, first: $first, after: $after) {
+                            nodes {
+                                id
+                                contextId
+                                state
+                                strategy
+                                pendingApproval { id action summary sideEffect expiresAt }
+                                createdAt
+                                updatedAt
+                                lastSeq
+                            }
+                            pageInfo {
+                                hasNextPage
+                                endCursor
+                            }
                         }
                     }
                 }
@@ -165,6 +175,7 @@ impl McpTaskBackend for OmniMcpTaskBackend {
             Ok(data
                 .get("gap")
                 .and_then(|g| g.get("tasks"))
+                .and_then(|t| t.get("nodes"))
                 .cloned()
                 .unwrap_or_else(|| JsonValue::Array(Vec::new())))
         })
@@ -300,7 +311,7 @@ impl McpTaskBackend for OmniMcpTaskBackend {
                             contextId
                             state
                             strategy
-                            steps { id dependsOn kind state output }
+                            steps { id state result error { code message retryable } }
                             createdAt
                             updatedAt
                             lastSeq
