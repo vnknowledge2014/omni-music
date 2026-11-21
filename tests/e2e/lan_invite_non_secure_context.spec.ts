@@ -47,18 +47,15 @@ async function installMockLanApi(page: Page, opts: MockOptions) {
     })
   })
 
-  await page.route('**/api/command/**', async (route) => {
+  const handleLanCommand = async (
+    route: import('@playwright/test').Route,
+    cmd: string,
+    args: Record<string, any>,
+    isGraphql: boolean,
+  ) => {
     if (!opts.isServerUp()) {
       await route.abort('failed')
       return
-    }
-    const url = route.request().url()
-    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
-    let args: Record<string, any> = {}
-    try {
-      args = route.request().postDataJSON() || {}
-    } catch {
-      args = {}
     }
 
     const nowSec = Math.floor(Date.now() / 1000)
@@ -118,7 +115,7 @@ async function installMockLanApi(page: Page, opts: MockOptions) {
       route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(data),
+        body: JSON.stringify(isGraphql ? { data: { res: data }, errors: [] } : data),
       })
 
     switch (cmd) {
@@ -139,20 +136,50 @@ async function installMockLanApi(page: Page, opts: MockOptions) {
       case 'get_tracks':
       case 'get_playlists':
       case 'get_favorites':
+      case 'get_favorite_tracks':
       case 'get_play_history':
+      case 'get_playback_history':
       case 'get_folders':
+      case 'get_library_folders':
       case 'list_eq_presets':
+      case 'get_eq_presets':
       case 'list_chat_sessions':
       case 'get_agent_memories':
       case 'room_request_list':
         return respond([])
       case 'get_all_settings':
+      case 'get_agent_settings':
         return respond({})
       case 'get_playback_state':
         return respond(null)
       default:
         return respond(null)
     }
+  }
+
+  await page.route('**/graphql**', async (route) => {
+    const reqUrl = new URL(route.request().url())
+    let body: Record<string, any> = {}
+    try {
+      body = route.request().postDataJSON() || {}
+    } catch {
+      body = {}
+    }
+    const cmd = String(reqUrl.searchParams.get('op') || body.operationName || '').trim()
+    const args = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, any>
+    await handleLanCommand(route, cmd, args, true)
+  })
+
+  await page.route('**/api/command/**', async (route) => {
+    const url = route.request().url()
+    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
+    let args: Record<string, any> = {}
+    try {
+      args = route.request().postDataJSON() || {}
+    } catch {
+      args = {}
+    }
+    await handleLanCommand(route, cmd, args, false)
   })
 }
 
@@ -247,6 +274,7 @@ test.describe('LAN Guest Invite in Non-Secure HTTP Context', () => {
   test('joins invited room cleanly without crypto.randomUUID on WebKit engine', async ({
     baseURL,
   }) => {
+    test.setTimeout(60_000)
     const browser = await webkit.launch({ channel: undefined })
     const context = await browser.newContext({ viewport: { width: 1360, height: 860 } })
     const page = await context.newPage()

@@ -33,6 +33,13 @@ fn clamp_main_window_size(width: f64, height: f64) -> tauri::LogicalSize<f64> {
     }
 }
 
+pub(crate) fn set_mini_player_on_app(app: &tauri::AppHandle, mini: bool) -> Result<(), String> {
+    let webview = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    set_mini_player(webview.as_ref().window().clone(), mini)
+}
+
 #[tauri::command]
 pub fn set_mini_player(window: tauri::Window, mini: bool) -> Result<(), String> {
     if mini {
@@ -188,6 +195,30 @@ pub fn normalize_os_cover_url(raw: Option<&str>) -> Option<String> {
     None
 }
 
+pub(crate) fn update_os_metadata_with_state(
+    state: &media_controls::OSControlsState,
+    title: &str,
+    artist: &str,
+    album: &str,
+    cover_url: Option<&str>,
+) -> Result<(), String> {
+    let formatted_cover_url = normalize_os_cover_url(cover_url);
+
+    if let Ok(mut controls_guard) = state.controls.lock() {
+        if let Some(controls) = controls_guard.as_mut() {
+            let metadata = souvlaki::MediaMetadata {
+                title: Some(title),
+                artist: Some(artist),
+                album: Some(album),
+                cover_url: formatted_cover_url.as_deref(),
+                ..Default::default()
+            };
+            let _ = controls.set_metadata(metadata);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn update_os_metadata(
     app: tauri::AppHandle,
@@ -199,33 +230,15 @@ pub fn update_os_metadata(
     let Some(state) = app.try_state::<media_controls::OSControlsState>() else {
         return Ok(());
     };
-    let formatted_cover_url = normalize_os_cover_url(cover_url.as_deref());
-
-    if let Ok(mut controls_guard) = state.controls.lock() {
-        if let Some(controls) = controls_guard.as_mut() {
-            let metadata = souvlaki::MediaMetadata {
-                title: Some(&title),
-                artist: Some(&artist),
-                album: Some(&album),
-                cover_url: formatted_cover_url.as_deref(),
-                ..Default::default()
-            };
-            let _ = controls.set_metadata(metadata);
-        }
-    }
-    Ok(())
+    update_os_metadata_with_state(&state, &title, &artist, &album, cover_url.as_deref())
 }
 
-#[tauri::command]
-pub fn update_os_playback_state(
-    app: tauri::AppHandle,
+pub(crate) fn update_os_playback_state_with_state(
+    state: &media_controls::OSControlsState,
     playing: bool,
 ) -> Result<(), String> {
     use souvlaki::MediaPlayback;
 
-    let Some(state) = app.try_state::<media_controls::OSControlsState>() else {
-        return Ok(());
-    };
     if let Ok(mut controls_guard) = state.controls.lock() {
         if let Some(controls) = controls_guard.as_mut() {
             let pb_state = if playing {
@@ -237,6 +250,17 @@ pub fn update_os_playback_state(
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn update_os_playback_state(
+    app: tauri::AppHandle,
+    playing: bool,
+) -> Result<(), String> {
+    let Some(state) = app.try_state::<media_controls::OSControlsState>() else {
+        return Ok(());
+    };
+    update_os_playback_state_with_state(&state, playing)
 }
 
 #[cfg(test)]

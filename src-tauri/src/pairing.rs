@@ -674,6 +674,29 @@ pub fn verify_device_token(app: &AppHandle, token: &str) -> Option<(String, Stri
     Some((device.id, device.permission_level))
 }
 
+/// Look up a paired device token via [`crate::connectors::OmniRuntimeHandles`] (desktop or headless).
+pub fn verify_device_token_with_handles(
+    handles: &crate::connectors::OmniRuntimeHandles,
+    token: &str,
+) -> Option<(String, String)> {
+    if let Some(ref app) = handles.app_handle {
+        return verify_device_token(app, token);
+    }
+    let hash = hash_token(token);
+    let device = handles
+        .with_db_reader(|reader| {
+            crate::db::get_paired_device_by_token_hash(reader, &hash).map_err(|e| e.to_string())
+        })
+        .ok()??;
+    if should_touch_device_last_seen(&device.id) {
+        let _ = handles.with_db_conn(|writer| {
+            let _ = crate::db::touch_paired_device(writer, &device.id);
+            Ok(())
+        });
+    }
+    Some((device.id, device.permission_level))
+}
+
 /// Start a pairing session from the settings UI.
 #[tauri::command]
 pub fn start_pairing_cmd(

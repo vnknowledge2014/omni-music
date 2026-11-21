@@ -75,35 +75,57 @@ describe('call()', () => {
     localStorage.removeItem('omni_server_token')
   })
 
-  it('routes through Tauri IPC when inside the WebView', async () => {
+  it('routes through Tauri gap_execute IPC when inside the WebView', async () => {
     await withTauri(async () => {
-      await call('get_tracks', { a: 1 })
-      expect(tauriInvoke).toHaveBeenCalledWith('get_tracks', { a: 1 })
+      vi.mocked(tauriInvoke).mockResolvedValueOnce({
+        data: { res: [{ id: 'trk-1', title: 'Test' }] },
+        errors: [],
+      })
+      const out = await call<{ id: string }[]>('get_tracks', { id: 'trk-1' })
+      expect(out).toEqual([{ id: 'trk-1', title: 'Test' }])
+      expect(tauriInvoke).toHaveBeenCalledWith(
+        'gap_execute',
+        expect.objectContaining({
+          operationName: 'get_tracks',
+          query: expect.stringContaining('getTracks'),
+          variables: { id: 'trk-1' },
+        }),
+      )
     })
   })
 
-  it('POSTs to the HTTP API in browser mode', async () => {
+  it('POSTs GAP-QL envelopes to /graphql in browser mode', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => [{ id: '1' }],
+      json: async () => ({ data: { res: [{ id: '1' }] }, errors: [] }),
     })
     g.fetch = fetchMock
-    const out = await call<{ id: string }[]>('get_tracks', { q: 'x' })
+    const out = await call<{ id: string }[]>('search_tracks', { query: 'x' })
     expect(out).toEqual([{ id: '1' }])
     const [url, init] = fetchMock.mock.calls[0]
-    expect(url).toContain('/api/command/get_tracks')
+    expect(url).toContain('/graphql?op=search_tracks')
     expect(init.method).toBe('POST')
-    expect(JSON.parse(init.body)).toEqual({ q: 'x' })
+    const parsed = JSON.parse(init.body)
+    expect(parsed.operationName).toBe('search_tracks')
+    expect(parsed.query).toContain('searchTracks')
+    expect(parsed.variables).toEqual({ query: 'x' })
   })
 
-  it('sends the bearer token when configured', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 204, json: async () => null })
+  it('sends the bearer token and Idempotency-Key on mutations when configured', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 204,
+      json: async () => null,
+    })
     g.fetch = fetchMock
     setAuthToken('abc123')
     try {
       await call('audio_stop')
-      expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer abc123')
+      const headers = fetchMock.mock.calls[0][1].headers
+      expect(headers.Authorization).toBe('Bearer abc123')
+      expect(typeof headers['Idempotency-Key']).toBe('string')
+      expect(headers['Idempotency-Key'].length).toBeGreaterThan(10)
     } finally {
       localStorage.removeItem('omni_server_token')
     }
@@ -168,7 +190,7 @@ describe('call()', () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ library_tracks: [], youtube_tracks: [] }),
+      json: async () => ({ data: { res: { local_tracks: [], youtube_tracks: [] } }, errors: [] }),
     })
     g.fetch = fetchMock
 

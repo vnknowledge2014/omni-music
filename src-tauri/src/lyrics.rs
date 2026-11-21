@@ -785,6 +785,29 @@ pub async fn fetch_lyrics(
     track_id: Option<String>,
     file_path: Option<String>,
 ) -> Result<Option<Value>, String> {
+    use tauri::Manager;
+    let db_opt = app.try_state::<crate::db::DbState>();
+    fetch_lyrics_with_opt_app(
+        Some(&app),
+        db_opt.as_deref(),
+        title,
+        artist,
+        duration,
+        track_id,
+        file_path,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_lyrics_with_opt_app(
+    app: Option<&tauri::AppHandle>,
+    db_state: Option<&crate::db::DbState>,
+    title: String,
+    artist: String,
+    duration: Option<f64>,
+    track_id: Option<String>,
+    file_path: Option<String>,
+) -> Result<Option<Value>, String> {
     let clean_title = clean_title_smart(&title, &artist);
 
     let clean_artist = if artist.to_lowercase() == "unknown artist" {
@@ -795,11 +818,13 @@ pub async fn fetch_lyrics(
 
     // Only trust caller-supplied `file_path` if it canonicalizes inside allowed library/app roots;
     // otherwise resolve strictly from SQLite `tracks` via `track_id`.
-    let trusted_caller_path = file_path
-        .as_deref()
-        .and_then(strip_local_media_uri_prefix)
-        .and_then(|cleaned| crate::omni_resolve_path(&app, &cleaned))
-        .and_then(|p| p.to_str().map(String::from));
+    let trusted_caller_path = app.and_then(|app_h| {
+        file_path
+            .as_deref()
+            .and_then(strip_local_media_uri_prefix)
+            .and_then(|cleaned| crate::omni_resolve_path(app_h, &cleaned))
+            .and_then(|p| p.to_str().map(String::from))
+    });
 
     let resolved_path = match trusted_caller_path {
         Some(fp) => Some(fp),
@@ -807,7 +832,7 @@ pub async fn fetch_lyrics(
             if let Some(ref tid) = track_id {
                 let tid_clean = tid.trim();
                 if !tid_clean.is_empty() {
-                    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                    if let Some(db_state) = db_state {
                         if let Ok(conn) = db_state.reader() {
                             crate::db::get_track_by_id(&conn, tid_clean)
                                 .ok()
@@ -829,8 +854,8 @@ pub async fn fetch_lyrics(
     };
 
     // ── Tier 1: Local sidecar .lrc read (Strictly Read-Only & Root-Scoped!) ─
-    if let Some(ref p) = resolved_path {
-        if let Some(sidecar_content) = read_sidecar_lrc_scoped(&app, p) {
+    if let (Some(app_h), Some(p)) = (app, resolved_path.as_ref()) {
+        if let Some(sidecar_content) = read_sidecar_lrc_scoped(app_h, p) {
             let (synced, plain) = parse_lrc_content(&sidecar_content);
             return Ok(Some(serde_json::json!({
                 "id": 0,
@@ -844,7 +869,7 @@ pub async fn fetch_lyrics(
     }
 
     // ── Tier 2: SQLite track_lyrics table ───────────────────────────────
-    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+    if let Some(db_state) = db_state {
         if let Ok(conn) = db_state.reader() {
             let db_lyrics = if let Some(ref tid) = track_id {
                 let tid_clean = tid.trim();
@@ -899,7 +924,7 @@ pub async fn fetch_lyrics(
                     .and_then(|v| v.as_str())
                     .or_else(|| lyrics_val.get("plainLyrics").and_then(|v| v.as_str()));
                 if let Some(content) = lrc_content {
-                    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                    if let Some(db_state) = db_state {
                         if let Ok(conn) = db_state.writer() {
                             let _ = crate::db::save_track_lyrics(
                                 &conn,
@@ -1055,14 +1080,14 @@ pub async fn fetch_lyrics(
     Ok(None)
 }
 
-#[tauri::command]
-pub async fn save_track_lyrics(
-    app: tauri::AppHandle,
-    track_id: String,
-    title: Option<String>,
-    artist: Option<String>,
-    lrc_content: String,
-    source: Option<String>,
+pub(crate) fn save_track_lyrics_with_conn(
+    conn: &rusqlite::Connection,
+    track_id: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    lrc_content: &str,
+    source: Option<&str>,
+    emit: impl FnOnce(&str, serde_json::Value),
 ) -> Result<(), String> {
     let tid = track_id.trim();
     if tid.is_empty() {
@@ -1072,30 +1097,35 @@ pub async fn save_track_lyrics(
     if content.is_empty() {
         return Err("lrc_content cannot be empty".to_string());
     }
+    let src = source.unwrap_or("user");
+    crate::db::save_track_lyrics(conn, tid, title, artist, content, src)
+        .map_err(|e| e.to_string())?;
+    emit("lyrics-updated", serde_json::json!({ "track_id": tid }));
+    Ok(())
+}
 
+#[tauri::command]
+pub async fn save_track_lyrics(
+    app: tauri::AppHandle,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    lrc_content: String,
+    source: Option<String>,
+) -> Result<(), String> {
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         let conn = db_state.writer().map_err(|e| e.to_string())?;
-
-        let src = source.as_deref().unwrap_or("user");
-
-        crate::db::save_track_lyrics(
+        save_track_lyrics_with_conn(
             &conn,
-            tid,
+            &track_id,
             title.as_deref(),
             artist.as_deref(),
-            content,
-            src,
+            &lrc_content,
+            source.as_deref(),
+            |ev, val| {
+                crate::emit_all(&app, ev, val);
+            },
         )
-        .map_err(|e| e.to_string())?;
-
-        // Broadcast to desktop windows and LAN browser SSE subscribers
-        crate::emit_all(
-            &app,
-            "lyrics-updated",
-            serde_json::json!({ "track_id": tid }),
-        );
-
-        Ok(())
     } else {
         Err("Database not ready".to_string())
     }

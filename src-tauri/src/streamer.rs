@@ -1060,15 +1060,22 @@ fn parse_duration_string(s: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn insert_stream_track_with_conn(
+    conn: &rusqlite::Connection,
+    track: &StreamTrack,
+) -> Result<String, String> {
+    let db_track = stream_track_to_db_track(track);
+    db::insert_track(conn, &db_track).map_err(|e| e.to_string())?;
+    Ok(db_track.id)
+}
+
 #[tauri::command]
 pub async fn insert_stream_track(
     state: tauri::State<'_, crate::db::DbState>,
     track: StreamTrack,
 ) -> Result<String, String> {
-    let db_track = stream_track_to_db_track(&track);
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    db::insert_track(&conn, &db_track).map_err(|e| e.to_string())?;
-    Ok(db_track.id)
+    insert_stream_track_with_conn(&conn, &track)
 }
 
 #[tauri::command]
@@ -1080,25 +1087,31 @@ pub async fn stream_youtube_search(
     Ok(results.iter().map(search_result_to_stream).collect())
 }
 
-/// YouTube's own suggestion list for a track, as streamable entries.
-///
-/// This is what backs autoplay for YouTube tracks. `get_similar_track` cannot:
-/// it matches on the local library's `genre` column, which a freshly streamed
-/// YouTube track does not have, so it fell through to a random local song.
-///
-/// Runs on a blocking thread: yt-dlp takes ~3 s, and the HTTP API's runtime has
-/// only four workers shared with long-lived SSE streams.
-///
-/// Returns full `Track`s rather than `StreamTrack`s — the same shape
-/// `global_search` hands back for YouTube hits — so the queue can play an entry
-/// straight away via its stable `id` and `yt:<video_id>` path.
-/// Persist stream tracks returned by YouTube Mix into SQLite so foreign-keyed
-/// features (`playback_history`, `favorites`, `playlist_tracks`, `convert_stream_to_download`)
-/// work identically to `global_search` stream hits.
 pub fn persist_mix_tracks(conn: &rusqlite::Connection, tracks: &[Track]) {
     for track in tracks {
         let _ = db::insert_track(conn, track);
     }
+}
+
+pub(crate) async fn youtube_mix_with_db(
+    db_state: Option<&crate::db::DbState>,
+    video_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<Track>, String> {
+    let results =
+        tokio::task::spawn_blocking(move || crate::downloader::fetch_youtube_mix(&video_id, limit))
+            .await
+            .map_err(|e| format!("Mix task failed: {}", e))??;
+    let tracks: Vec<Track> = results
+        .iter()
+        .map(|r| stream_track_to_db_track(&search_result_to_stream(r)))
+        .collect();
+    if let Some(db_state) = db_state {
+        if let Ok(conn) = db_state.conn.lock() {
+            persist_mix_tracks(&conn, &tracks);
+        }
+    }
+    Ok(tracks)
 }
 
 #[tauri::command]
@@ -1108,20 +1121,8 @@ pub async fn youtube_mix(
     limit: Option<u32>,
 ) -> Result<Vec<Track>, String> {
     use tauri::Manager;
-    let results =
-        tokio::task::spawn_blocking(move || crate::downloader::fetch_youtube_mix(&video_id, limit))
-            .await
-            .map_err(|e| format!("Mix task failed: {}", e))??;
-    let tracks: Vec<Track> = results
-        .iter()
-        .map(|r| stream_track_to_db_track(&search_result_to_stream(r)))
-        .collect();
-    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-        if let Ok(conn) = db_state.conn.lock() {
-            persist_mix_tracks(&conn, &tracks);
-        }
-    }
-    Ok(tracks)
+    let db_opt = app.try_state::<crate::db::DbState>();
+    youtube_mix_with_db(db_opt.as_deref(), video_id, limit).await
 }
 
 #[tauri::command]

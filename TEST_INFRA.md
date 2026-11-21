@@ -36,10 +36,11 @@ The Omni Music test suite provides automated, deterministic, and opaque-box veri
 src/test/
 ├── setup.ts                               # Vitest global environment bootstrap
 ├── e2e_rooms_and_bugs.test.ts             # 4-Tier E2E Master Test Suite (31 Features)
-├── backend.test.ts                        # HTTP/IPC transport layer tests
+├── gap_protocol_e2e.test.ts               # GAP-QL 131-op catalog, batch & transport parity
+├── backend.test.ts                        # GAP-QL / IPC transport layer tests
 ├── audio-utils.test.ts                    # Audio formatting and parsing tests
 ├── trackNormalize.adversarial.test.ts     # Fuzzing and duration healing tests
-└── ...                                    # Additional unit and challenger suites
+└── ...                                    # Additional unit and challenger suites (50 files / 693 tests)
 ```
 
 ---
@@ -136,7 +137,7 @@ npm run check
 
 ### Run Backend Rust Tests
 ```bash
-# Verify Rust unit and integration tests (539 active tests in src-tauri + 1 #[ignore])
+# Verify Rust unit and integration tests (573 active tests in src-tauri + 1 #[ignore])
 OMNI_DISABLE_KEYCHAIN=1 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 

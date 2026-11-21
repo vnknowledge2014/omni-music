@@ -10,10 +10,12 @@ mod audio_engine;
 mod autoeq;
 pub mod bpm;
 mod commands;
+pub mod connectors;
 pub mod db;
 mod downloader;
 mod eq;
 pub mod error;
+pub mod gap_gateway;
 pub mod llm_client;
 pub mod lyrics;
 mod media_controls;
@@ -402,6 +404,9 @@ fn shutdown_app_resources(app: &tauri::AppHandle) {
         let _ = engine.stop_channel(audio_engine::AudioChannel::Personal);
         let _ = engine.stop_channel(audio_engine::AudioChannel::Room);
     }
+    if let Some(handles) = app.try_state::<std::sync::Arc<connectors::OmniRuntimeHandles>>() {
+        handles.trigger_media_cancel("");
+    }
     streamer::cleanup_temp_streams();
     system_one_daemon::stop_daemon(app);
 }
@@ -591,8 +596,52 @@ pub fn run() {
             app.manage(room_state.clone());
             room::start_room_ticker(app.handle().clone(), room_state);
 
+            // ── Graph Agent Protocol (GAP) Stores & Supergraph Engine ─
+            let gap_dir = app_data_dir.join("gap");
+            std::fs::create_dir_all(&gap_dir)?;
+            let gap_clock: std::sync::Arc<dyn gap_core::clock::Clock> =
+                std::sync::Arc::new(gap_core::clock::SystemClock);
+            let gap_stores = gap_gateway::stores::OmniGapStores::open(
+                &gap_dir,
+                std::sync::Arc::clone(&gap_clock),
+            )
+            .map_err(|e| format!("Failed to open GAP stores: {e}"))?;
+            let runtime_handles = connectors::OmniRuntimeHandles::from_app(app.handle().clone());
+            let gap_engine = tauri::async_runtime::block_on(
+                gap_gateway::engine::OmniGapEngine::build_omni_music_engine_arc(
+                    gap_stores,
+                    gap_clock,
+                    std::sync::Arc::clone(&runtime_handles),
+                ),
+            )
+            .map_err(|e| format!("Failed to initialize OmniGapEngine: {e}"))?;
+
+            let app_settings_loaded = app_settings::load(app.handle());
+            if app_settings_loaded.use_system_one {
+                let s1_endpoint = app_settings::resolve_system_one_url(app.handle(), None);
+                match gap_gateway::s1_transport::omni_laya_backend(&s1_endpoint) {
+                    Ok(backend) => {
+                        gap_engine.set_s1_backend(Some(std::sync::Arc::new(backend)));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Skipping S1 discovery backend attach ({}): {}",
+                            s1_endpoint,
+                            e
+                        );
+                    }
+                }
+            }
+
+            app.manage(std::sync::Arc::clone(&runtime_handles));
+            app.manage(std::sync::Arc::clone(&gap_engine));
+
             // ── Embedded HTTP API (loopback, or LAN if opted in) ─────
-            if let Err(e) = server::start(app.handle().clone()) {
+            if let Err(e) = server::start(
+                app.handle().clone(),
+                std::sync::Arc::clone(&gap_engine),
+                std::sync::Arc::clone(&runtime_handles),
+            ) {
                 log::warn!("HTTP API not started: {}", e);
             }
 
@@ -792,6 +841,8 @@ pub fn run() {
             room::room_request_reject,
             room::room_request_remove,
             room::room_report,
+            // Graph Agent Protocol (GAP) unified desktop gateway
+            gap_gateway::ipc::gap_execute,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

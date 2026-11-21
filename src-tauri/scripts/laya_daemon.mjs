@@ -68,8 +68,9 @@ async function getLaya() {
 
 const server = http.createServer(async (req, res) => {
   res.setHeader("Content-Type", "application/json; charset=utf-8");
+  const reqPath = new URL(req.url || "/", "http://localhost").pathname;
 
-  if (req.method === "GET" && (req.url === "/health" || req.url === "/v1/health")) {
+  if (req.method === "GET" && (reqPath === "/health" || reqPath === "/v1/health")) {
     res.writeHead(200);
     res.end(
       JSON.stringify({
@@ -81,7 +82,10 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "POST" && (req.url === "/v1/systemone" || req.url === "/systemone")) {
+  if (
+    req.method === "POST" &&
+    (reqPath === "/v1/systemone" || reqPath === "/systemone" || reqPath === "/systemOne")
+  ) {
     const chunks = [];
     let totalBytes = 0;
     try {

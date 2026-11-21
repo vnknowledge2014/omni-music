@@ -5,6 +5,9 @@ export async function setupTauriMock(page) {
   await page.addInitScript(() => {
     localStorage.setItem('omni_tour_completed', 'true');
     window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {};
+    (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ || {
+      unregisterListener: () => {},
+    };
 
     // Global state for mocks
     window.__mockState = {
@@ -85,12 +88,7 @@ export async function setupTauriMock(page) {
     };
     window.__emitMockEvent = emitMockEvent;
 
-    window.__TAURI_INTERNALS__.invoke = async function (cmd, args) {
-      console.log(`[Tauri Mock] IPC Command: ${cmd}`, args);
-      if (!String(cmd).startsWith('plugin:')) {
-        window.__mockState.invokedCommands.push({ cmd, args: args ?? null });
-      }
-
+    async function dispatchMockCommand(cmd, args) {
       switch (cmd) {
         case 'get_tracks':
         case 'search_tracks':
@@ -152,7 +150,7 @@ export async function setupTauriMock(page) {
 
         case 'save_eq_preset': {
           const presetName = args?.name ?? 'Custom';
-          const bands = args?.bands ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          const bands = args?.gains ?? args?.bands ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
           const existingIdx = window.__mockState.eqPresets.findIndex(p => p.name === presetName);
           const entry = { id: args?.id ?? `eq-${Date.now()}`, name: presetName, bands };
           if (existingIdx >= 0) {
@@ -756,6 +754,8 @@ export async function setupTauriMock(page) {
           }
           return Math.floor(Math.random() * 1000000000);
         }
+        case 'plugin:event|unlisten':
+          return null;
         case 'agent_chat': {
           const m = (args?.prompt || '') as string;
           if (m.includes('bao nhiêu')) {
@@ -780,6 +780,42 @@ export async function setupTauriMock(page) {
           console.warn(`[Tauri Mock] Unhandled command: ${cmd}`);
           return null;
       }
+    }
+
+    window.__TAURI_INTERNALS__.invoke = async function (cmd, args) {
+      console.log(`[Tauri Mock] IPC Command: ${cmd}`, args);
+      if (cmd === 'gap_execute') {
+        const targetCmd = String(args?.operationName ?? args?.operation_name ?? '').trim();
+        const rawVars = args?.variables;
+        const targetArgs =
+          rawVars && typeof rawVars === 'object' && Object.keys(rawVars).length > 0
+            ? rawVars
+            : null;
+        if (targetCmd && !targetCmd.startsWith('plugin:')) {
+          window.__mockState.invokedCommands.push({ cmd: targetCmd, args: targetArgs });
+        }
+        try {
+          const result = await dispatchMockCommand(targetCmd, targetArgs ?? {});
+          return { data: { res: result }, errors: [] };
+        } catch (err) {
+          return {
+            data: null,
+            errors: [
+              {
+                message:
+                  err && typeof err === 'object' && 'message' in err
+                    ? String(err.message)
+                    : String(err),
+                extensions: { code: 'GAP_BRANCH_ERROR' },
+              },
+            ],
+          };
+        }
+      }
+      if (!String(cmd).startsWith('plugin:')) {
+        window.__mockState.invokedCommands.push({ cmd, args: args ?? null });
+      }
+      return dispatchMockCommand(cmd, args);
     };
   });
 }

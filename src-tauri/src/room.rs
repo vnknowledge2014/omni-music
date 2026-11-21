@@ -1105,7 +1105,61 @@ pub fn track_info_from_db(
     (title, artist, duration, cover_url, file_path, source_type, video_id)
 }
 
-fn emit_room_state(app: &tauri::AppHandle, room_id: &str, playback: &RoomPlayback) {
+pub(crate) type RoomEventEmitterFn = dyn Fn(&str, serde_json::Value) + Send + Sync;
+
+#[derive(Clone, Copy)]
+pub(crate) enum RoomCtx<'a> {
+    App(&'a tauri::AppHandle),
+    Headless {
+        db: Option<&'a DbState>,
+        emit: Option<&'a RoomEventEmitterFn>,
+    },
+}
+
+impl<'a> RoomCtx<'a> {
+    pub(crate) fn emit_all(&self, event: &str, payload: serde_json::Value) {
+        match self {
+            Self::App(app) => crate::emit_all(app, event, payload),
+            Self::Headless { emit: Some(f), .. } => f(event, payload),
+            Self::Headless { emit: None, .. } => {}
+        }
+    }
+
+    pub(crate) fn with_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> Option<R> {
+        match self {
+            Self::App(app) => app
+                .try_state::<DbState>()
+                .and_then(|db| db.conn.lock().ok().map(|c| f(&c))),
+            Self::Headless { db: Some(db), .. } => db.conn.lock().ok().map(|c| f(&c)),
+            Self::Headless { db: None, .. } => None,
+        }
+    }
+
+    pub(crate) fn with_db_mut_res<R>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, String>,
+    ) -> Option<Result<R, String>> {
+        match self {
+            Self::App(app) => app
+                .try_state::<DbState>()
+                .and_then(|db| db.conn.lock().ok().map(|mut c| f(&mut c))),
+            Self::Headless { db: Some(db), .. } => db.conn.lock().ok().map(|mut c| f(&mut c)),
+            Self::Headless { db: None, .. } => None,
+        }
+    }
+
+    pub(crate) fn with_reader<R>(&self, f: impl FnOnce(&Connection) -> R) -> Option<R> {
+        match self {
+            Self::App(app) => app
+                .try_state::<DbState>()
+                .and_then(|db| db.reader().ok().map(|c| f(&c))),
+            Self::Headless { db: Some(db), .. } => db.reader().ok().map(|c| f(&c)),
+            Self::Headless { db: None, .. } => None,
+        }
+    }
+}
+
+fn emit_room_state_ctx(ctx: RoomCtx<'_>, room_id: &str, playback: &RoomPlayback) {
     let payload = json!({
         "room_id": room_id,
         "track": playback.track,
@@ -1115,31 +1169,39 @@ fn emit_room_state(app: &tauri::AppHandle, room_id: &str, playback: &RoomPlaybac
         "queue": playback.queue,
         "history": playback.history,
     });
-    crate::emit_all(app, "room-state", payload);
+    ctx.emit_all("room-state", payload);
 }
 
-fn emit_queue_changed(app: &tauri::AppHandle, room_id: &str, queue: &[QueueEntry]) {
+fn emit_room_state(app: &tauri::AppHandle, room_id: &str, playback: &RoomPlayback) {
+    emit_room_state_ctx(RoomCtx::App(app), room_id, playback);
+}
+
+fn emit_queue_changed_ctx(ctx: RoomCtx<'_>, room_id: &str, queue: &[QueueEntry]) {
     let payload = json!({
         "room_id": room_id,
         "queue": queue,
     });
-    crate::emit_all(app, "room-queue-changed", payload);
+    ctx.emit_all("room-queue-changed", payload);
 }
 
-fn emit_requests_changed(app: &tauri::AppHandle, room_id: &str, requests: &[RoomRequestEntry]) {
+fn emit_queue_changed(app: &tauri::AppHandle, room_id: &str, queue: &[QueueEntry]) {
+    emit_queue_changed_ctx(RoomCtx::App(app), room_id, queue);
+}
+
+fn emit_requests_changed_ctx(ctx: RoomCtx<'_>, room_id: &str, requests: &[RoomRequestEntry]) {
     let payload = json!({
         "room_id": room_id,
         "requests": requests,
     });
-    crate::emit_all(app, "room-requests-changed", payload);
+    ctx.emit_all("room-requests-changed", payload);
 }
 
-fn emit_meta_changed(app: &tauri::AppHandle, room_id: &str, meta: &RoomMeta) {
+fn emit_meta_changed_ctx(ctx: RoomCtx<'_>, room_id: &str, meta: &RoomMeta) {
     let payload = json!({
         "room_id": room_id,
         "meta": meta,
     });
-    crate::emit_all(app, "room-meta-changed", payload);
+    ctx.emit_all("room-meta-changed", payload);
 }
 
 fn parse_ip_or_default(ip_opt: Option<&str>) -> IpAddr {
@@ -1162,22 +1224,20 @@ fn ensure_non_write_cannot_claim_desktop(
 
 /// Run a short SQLite write strictly OUTSIDE any `RoomState::rooms` lock.
 fn with_db_conn(app: &tauri::AppHandle, f: impl FnOnce(&Connection)) {
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.conn.lock() {
-            f(&conn);
-        }
-    }
+    RoomCtx::App(app).with_db(f);
+}
+
+fn with_db_conn_ctx(ctx: RoomCtx<'_>, f: impl FnOnce(&Connection)) {
+    ctx.with_db(f);
 }
 
 /// Read track metadata strictly OUTSIDE any `RoomState::rooms` lock (note `DbState::reader()` falls back to `conn.lock()` when read pool is empty).
-fn read_track_info(
-    app: &tauri::AppHandle,
+fn read_track_info_ctx(
+    ctx: RoomCtx<'_>,
     track_id: &str,
 ) -> (String, String, i64, String, Option<String>, Option<String>, Option<String>) {
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.reader() {
-            return track_info_from_db(&conn, track_id);
-        }
+    if let Some(res) = ctx.with_reader(|conn| track_info_from_db(conn, track_id)) {
+        return res;
     }
     ("Track".to_string(), "".to_string(), 0, "".to_string(), None, None, None)
 }
@@ -1311,6 +1371,15 @@ pub fn handle_owner_leave(
     conn_opt: Option<&Connection>,
     dev_id: &str,
 ) {
+    handle_owner_leave_ctx(RoomCtx::App(app), room, conn_opt, dev_id);
+}
+
+pub(crate) fn handle_owner_leave_ctx(
+    ctx: RoomCtx<'_>,
+    room: &mut RoomData,
+    conn_opt: Option<&Connection>,
+    dev_id: &str,
+) {
     if dev_id != room.meta.owner_device_id {
         return;
     }
@@ -1343,8 +1412,7 @@ pub fn handle_owner_leave(
                 [&room.meta.owner_device_id, &room.meta.owner_name, &room.meta.id],
             );
         }
-        crate::emit_all(
-            app,
+        ctx.emit_all(
             "room-owner-changed",
             json!({
                 "room_id": room.meta.id,
@@ -1538,10 +1606,9 @@ pub fn start_room_ticker(app: tauri::AppHandle, state: RoomState) {
 // ── Command Handlers ────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn room_create(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, RoomState>,
+pub(crate) async fn room_create_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     name: String,
     description: Option<String>,
     visibility: Option<String>,
@@ -1666,36 +1733,34 @@ pub async fn room_create(
     }
 
     // Persist to DB if available
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.conn.lock() {
-            let _ = conn.execute(
-                "INSERT INTO rooms (id, name, description, visibility, password_hash, owner_device_id, owner_name, cover_url, max_members, playback_mode, created_at, is_pinned, repeat_mode, sync_volume, request_policy, creator_device_id, creator_secret_hash, linked_playlist_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    &meta.id,
-                    &meta.name,
-                    &meta.description,
-                    &meta.visibility,
-                    &meta.password_hash,
-                    &meta.owner_device_id,
-                    &meta.owner_name,
-                    &meta.cover_url,
-                    meta.max_members,
-                    &meta.playback_mode,
-                    meta.created_at,
-                    if meta.is_pinned { 1 } else { 0 },
-                    &meta.repeat_mode,
-                    if meta.sync_volume { 1 } else { 0 },
-                    &meta.request_policy,
-                    &meta.creator_device_id,
-                    &meta.creator_secret_hash,
-                    &meta.linked_playlist_id,
-                ],
-            );
-        }
-    }
+    ctx.with_db(|conn| {
+        let _ = conn.execute(
+            "INSERT INTO rooms (id, name, description, visibility, password_hash, owner_device_id, owner_name, cover_url, max_members, playback_mode, created_at, is_pinned, repeat_mode, sync_volume, request_policy, creator_device_id, creator_secret_hash, linked_playlist_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                &meta.id,
+                &meta.name,
+                &meta.description,
+                &meta.visibility,
+                &meta.password_hash,
+                &meta.owner_device_id,
+                &meta.owner_name,
+                &meta.cover_url,
+                meta.max_members,
+                &meta.playback_mode,
+                meta.created_at,
+                if meta.is_pinned { 1 } else { 0 },
+                &meta.repeat_mode,
+                if meta.sync_volume { 1 } else { 0 },
+                &meta.request_policy,
+                &meta.creator_device_id,
+                &meta.creator_secret_hash,
+                &meta.linked_playlist_id,
+            ],
+        );
+    });
 
-    crate::emit_all(&app, "room-state", json!({
+    ctx.emit_all( "room-state", json!({
         "room_id": room_id,
         "track": null,
         "position_seconds": 0.0,
@@ -1721,11 +1786,36 @@ pub async fn room_create(
     })
 }
 
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub async fn room_update(
+pub async fn room_create(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    name: String,
+    description: Option<String>,
+    visibility: Option<String>,
+    password: Option<String>,
+    max_members: Option<i32>,
+    playback_mode: Option<String>,
+    owner_device_id: Option<String>,
+    owner_name: Option<String>,
+    cover_url: Option<String>,
+    is_pinned: Option<bool>,
+    repeat_mode: Option<String>,
+    sync_volume: Option<bool>,
+    request_policy: Option<String>,
+    linked_playlist_id: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<RoomCreateResult, String> {
+    room_create_ctx(RoomCtx::App(&app), &state, name, description, visibility, password, max_members, playback_mode, owner_device_id, owner_name, cover_url, is_pinned, repeat_mode, sync_volume, request_policy, linked_playlist_id, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_update_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     name: Option<String>,
     description: Option<String>,
@@ -1858,40 +1948,64 @@ pub async fn room_update(
         (room.meta.clone(), room.playback.clone())
     };
 
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.conn.lock() {
-            let _ = conn.execute(
-                "UPDATE rooms SET name = ?, description = ?, visibility = ?, password_hash = ?, cover_url = ?, max_members = ?, playback_mode = ?, is_pinned = ?, repeat_mode = ?, sync_volume = ?, request_policy = ?, linked_playlist_id = ?
-                 WHERE id = ?",
-                (
-                    &meta.name,
-                    &meta.description,
-                    &meta.visibility,
-                    &meta.password_hash,
-                    &meta.cover_url,
-                    meta.max_members,
-                    &meta.playback_mode,
-                    if meta.is_pinned { 1 } else { 0 },
-                    &meta.repeat_mode,
-                    if meta.sync_volume { 1 } else { 0 },
-                    &meta.request_policy,
-                    &meta.linked_playlist_id,
-                    &meta.id,
-                ),
-            );
-        }
-    }
+    ctx.with_db(|conn| {
+        let _ = conn.execute(
+            "UPDATE rooms SET name = ?, description = ?, visibility = ?, password_hash = ?, cover_url = ?, max_members = ?, playback_mode = ?, is_pinned = ?, repeat_mode = ?, sync_volume = ?, request_policy = ?, linked_playlist_id = ?
+             WHERE id = ?",
+            (
+                &meta.name,
+                &meta.description,
+                &meta.visibility,
+                &meta.password_hash,
+                &meta.cover_url,
+                meta.max_members,
+                &meta.playback_mode,
+                if meta.is_pinned { 1 } else { 0 },
+                &meta.repeat_mode,
+                if meta.sync_volume { 1 } else { 0 },
+                &meta.request_policy,
+                &meta.linked_playlist_id,
+                &meta.id,
+            ),
+        );
+    });
 
-    emit_room_state(&app, &room_id, &playback_clone);
-    emit_meta_changed(&app, &room_id, &meta);
+    emit_room_state_ctx(ctx, &room_id, &playback_clone);
+    emit_meta_changed_ctx(ctx, &room_id, &meta);
     Ok(meta)
 }
 
-#[tauri::command]
+
 #[allow(clippy::too_many_arguments)]
-pub async fn room_delete(
+#[tauri::command]
+pub async fn room_update(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    visibility: Option<String>,
+    password: Option<String>,
+    max_members: Option<i32>,
+    playback_mode: Option<String>,
+    cover_url: Option<String>,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    is_pinned: Option<bool>,
+    repeat_mode: Option<String>,
+    sync_volume: Option<bool>,
+    request_policy: Option<String>,
+    linked_playlist_id: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<RoomMeta, String> {
+    room_update_ctx(RoomCtx::App(&app), &state, room_id, name, description, visibility, password, max_members, playback_mode, cover_url, device_id, member_token, is_pinned, repeat_mode, sync_volume, request_policy, linked_playlist_id, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_delete_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -1963,14 +2077,11 @@ pub async fn room_delete(
         mod_dissolve
     };
 
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.conn.lock() {
-            let _ = conn.execute("DELETE FROM rooms WHERE id = ?", [&room_id]);
-        }
-    }
+    ctx.with_db(|conn| {
+        let _ = conn.execute("DELETE FROM rooms WHERE id = ?", [&room_id]);
+    });
 
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-deleted",
         json!({
             "room_id": room_id,
@@ -1985,9 +2096,25 @@ pub async fn room_delete(
     }))
 }
 
+
 #[tauri::command]
-pub fn room_list(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_delete(
+
+    app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+    reason: Option<String>,
+    admin_bypass: Option<bool>,
+
+) -> Result<serde_json::Value, String> {
+    room_delete_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission, reason, admin_bypass).await
+}
+pub(crate) fn room_list_from_state(
+    state: &RoomState,
     _device_id: Option<String>,
 ) -> Result<Vec<RoomListEntry>, String> {
     let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
@@ -2009,9 +2136,18 @@ pub fn room_list(
     Ok(list)
 }
 
+
 #[tauri::command]
-pub fn room_get(
+pub fn room_list(
+
     state: tauri::State<'_, RoomState>,
+    _device_id: Option<String>,
+
+) -> Result<Vec<RoomListEntry>, String> {
+    room_list_from_state(&state, _device_id)
+}
+pub(crate) fn room_get_from_state(
+    state: &RoomState,
     room_id: String,
 ) -> Result<RoomData, String> {
     let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
@@ -2025,11 +2161,20 @@ pub fn room_get(
     Ok(snapshot)
 }
 
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn room_join(
-    app: tauri::AppHandle,
+pub fn room_get(
+
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+
+) -> Result<RoomData, String> {
+    room_get_from_state(&state, room_id)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_join_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     password: Option<String>,
     device_name: Option<String>,
@@ -2201,17 +2346,14 @@ pub async fn room_join(
     };
 
     if creator_restored {
-        if let Some(db) = app.try_state::<DbState>() {
-            if let Ok(conn) = db.conn.lock() {
-                let _ = conn.execute(
-                    "UPDATE rooms SET owner_device_id = ?, owner_name = ? WHERE id = ?",
-                    [&dev_id, &dev_name, &room_id],
-                );
-            }
-        }
+        ctx.with_db(|conn| {
+            let _ = conn.execute(
+                "UPDATE rooms SET owner_device_id = ?, owner_name = ? WHERE id = ?",
+                [&dev_id, &dev_name, &room_id],
+            );
+        });
 
-        crate::emit_all(
-            &app,
+        ctx.emit_all(
             "room-owner-changed",
             json!({
                 "room_id": room_id,
@@ -2223,8 +2365,7 @@ pub async fn room_join(
     }
 
     // Broadcast member joined
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-member-joined",
         json!({
             "room_id": room_id,
@@ -2242,10 +2383,28 @@ pub async fn room_join(
     }))
 }
 
+
 #[tauri::command]
-pub async fn room_leave(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_join(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    password: Option<String>,
+    device_name: Option<String>,
+    device_id: Option<String>,
+    client_ip: Option<String>,
+    creator_token: Option<String>,
+    admin_bypass: Option<bool>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_join_ctx(RoomCtx::App(&app), &state, room_id, password, device_name, device_id, client_ip, creator_token, admin_bypass, _caller_permission).await
+}
+pub(crate) async fn room_leave_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2264,7 +2423,7 @@ pub async fn room_leave(
         room.members.remove(&dev_id);
 
         if is_owner {
-            handle_owner_leave(&app, room, None, &dev_id);
+            handle_owner_leave_ctx(ctx, room, None, &dev_id);
         } else if room.members.is_empty() {
             room.empty_since = Some(Instant::now());
         }
@@ -2283,7 +2442,7 @@ pub async fn room_leave(
     };
 
     if let Some((new_owner_id, new_owner_name)) = updated_owner {
-        with_db_conn(&app, |conn| {
+        with_db_conn_ctx(ctx, |conn| {
             let _ = conn.execute(
                 "UPDATE rooms SET owner_device_id = ?, owner_name = ? WHERE id = ?",
                 [&new_owner_id, &new_owner_name, &room_id],
@@ -2291,8 +2450,7 @@ pub async fn room_leave(
         });
     }
 
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-member-left",
         json!({
             "room_id": room_id,
@@ -2301,16 +2459,29 @@ pub async fn room_leave(
     );
 
     if let Some(pb) = paused_empty_state {
-        emit_room_state(&app, &room_id, &pb);
+        emit_room_state_ctx(ctx, &room_id, &pb);
     }
 
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_kick(
+pub async fn room_leave(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_leave_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_kick_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     target_device_id: String,
     device_id: Option<String>,
@@ -2335,8 +2506,7 @@ pub async fn room_kick(
     }
     let paused_empty = room.members.is_empty() && pause_empty_room(room);
 
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-member-left",
         json!({
             "room_id": room_id,
@@ -2345,17 +2515,31 @@ pub async fn room_kick(
     );
 
     if paused_empty {
-        emit_room_state(&app, &room_id, &room.playback);
+        emit_room_state_ctx(ctx, &room_id, &room.playback);
     }
 
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn room_set_role(
+pub async fn room_kick(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    target_device_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_kick_ctx(RoomCtx::App(&app), &state, room_id, target_device_id, device_id, member_token, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_set_role_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     target_device_id: String,
     role: String,
@@ -2377,8 +2561,7 @@ pub async fn room_set_role(
 
     if let Some(m) = room.members.get_mut(&target_device_id) {
         m.role = role.clone();
-        crate::emit_all(
-            &app,
+        ctx.emit_all(
             "room-member-joined",
             json!({
                 "room_id": room_id,
@@ -2393,10 +2576,26 @@ pub async fn room_set_role(
     }
 }
 
+
 #[tauri::command]
-pub async fn room_play(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_set_role(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    target_device_id: String,
+    role: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_set_role_ctx(RoomCtx::App(&app), &state, room_id, target_device_id, role, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_play_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2459,20 +2658,33 @@ pub async fn room_play(
     };
 
     if queue_dirty {
-        with_db_conn(&app, |conn| {
+        with_db_conn_ctx(ctx, |conn| {
             let _ = sync_queue_to_db(conn, &room_id, &q_clone);
         });
     }
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_pause(
+pub async fn room_play(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_play_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_pause_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2493,14 +2705,27 @@ pub async fn room_pause(
         room.playback.loading_deadline = None;
     }
 
-    emit_room_state(&app, &room_id, &room.playback);
+    emit_room_state_ctx(ctx, &room_id, &room.playback);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_skip(
+pub async fn room_pause(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_pause_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_skip_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2518,19 +2743,32 @@ pub async fn room_skip(
         (room.playback.queue.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = sync_queue_to_db(conn, &room_id, &q_clone);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_previous(
+pub async fn room_skip(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_skip_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_previous_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2548,19 +2786,32 @@ pub async fn room_previous(
         (room.playback.queue.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = sync_queue_to_db(conn, &room_id, &q_clone);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_seek(
+pub async fn room_previous(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_previous_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_seek_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     seconds: f64,
     device_id: Option<String>,
@@ -2580,14 +2831,28 @@ pub async fn room_seek(
         room.playback.started_at = Some(Instant::now());
     }
 
-    emit_room_state(&app, &room_id, &room.playback);
+    emit_room_state_ctx(ctx, &room_id, &room.playback);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_playback_ready(
+pub async fn room_seek(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    seconds: f64,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_seek_ctx(RoomCtx::App(&app), &state, room_id, seconds, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_playback_ready_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     track_id: Option<String>,
     device_id: Option<String>,
@@ -2622,17 +2887,31 @@ pub async fn room_playback_ready(
             room.playback.started_at = Some(Instant::now());
             room.playback.loading_deadline = None;
             promoted = true;
-            emit_room_state(&app, &room_id, &room.playback);
+            emit_room_state_ctx(ctx, &room_id, &room.playback);
         }
     }
 
     Ok(json!({ "ok": true, "promoted": promoted }))
 }
 
+
 #[tauri::command]
-pub async fn room_set_volume(
+pub async fn room_playback_ready(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    track_id: Option<String>,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_playback_ready_ctx(RoomCtx::App(&app), &state, room_id, track_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_set_volume_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     value: f64,
     device_id: Option<String>,
@@ -2648,14 +2927,28 @@ pub async fn room_set_volume(
 
     room.playback.volume = value.clamp(0.0, 100.0);
 
-    emit_room_state(&app, &room_id, &room.playback);
+    emit_room_state_ctx(ctx, &room_id, &room.playback);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_set_repeat(
+pub async fn room_set_volume(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    value: f64,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_set_volume_ctx(RoomCtx::App(&app), &state, room_id, value, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_set_repeat_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     repeat_mode: String,
     device_id: Option<String>,
@@ -2679,19 +2972,33 @@ pub async fn room_set_repeat(
         (room.meta.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute("UPDATE rooms SET repeat_mode = ? WHERE id = ?", [&rep, &room_id]);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_meta_changed(&app, &room_id, &meta_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_meta_changed_ctx(ctx, &room_id, &meta_clone);
     Ok(json!({ "ok": true, "repeat_mode": rep }))
 }
 
+
 #[tauri::command]
-pub async fn room_queue_add(
+pub async fn room_set_repeat(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    repeat_mode: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_set_repeat_ctx(RoomCtx::App(&app), &state, room_id, repeat_mode, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_queue_add_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     track_id: String,
     device_id: Option<String>,
@@ -2708,7 +3015,7 @@ pub async fn room_queue_add(
     }
 
     let (title, artist, duration, cover_url, file_path, source_type, video_id) =
-        read_track_info(&app, &track_id);
+        read_track_info_ctx(ctx, &track_id);
     let now = now_epoch_secs();
 
     let (q_clone, pb_clone, pos) = {
@@ -2752,22 +3059,36 @@ pub async fn room_queue_add(
         (room.playback.queue.clone(), room.playback.clone(), pos)
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute(
             "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
             (&room_id, &track_id, pos, &dev_id, now),
         );
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_queue_add_batch(
+pub async fn room_queue_add(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    track_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_add_ctx(RoomCtx::App(&app), &state, room_id, track_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_queue_add_batch_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     track_ids: Vec<String>,
     device_id: Option<String>,
@@ -2784,13 +3105,11 @@ pub async fn room_queue_add_batch(
 
     let now = now_epoch_secs();
     let mut resolved_tracks = Vec::with_capacity(track_ids.len());
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.reader() {
-            for track_id in &track_ids {
-                resolved_tracks.push((track_id.clone(), track_info_from_db(&conn, track_id)));
-            }
+    ctx.with_reader(|conn| {
+        for track_id in &track_ids {
+            resolved_tracks.push((track_id.clone(), track_info_from_db(conn, track_id)));
         }
-    }
+    });
 
     let (count, q_clone, pb_clone) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
@@ -2828,19 +3147,33 @@ pub async fn room_queue_add_batch(
         (count, room.playback.queue.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = sync_queue_to_db(conn, &room_id, &q_clone);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true, "added_count": count }))
 }
 
+
 #[tauri::command]
-pub async fn room_queue_remove(
+pub async fn room_queue_add_batch(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    track_ids: Vec<String>,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_add_batch_ctx(RoomCtx::App(&app), &state, room_id, track_ids, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_queue_remove_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     position: i32,
     device_id: Option<String>,
@@ -2876,21 +3209,35 @@ pub async fn room_queue_remove(
     };
 
     if changed {
-        with_db_conn(&app, |conn| {
+        with_db_conn_ctx(ctx, |conn| {
             let _ = sync_queue_to_db(conn, &room_id, &q_clone);
         });
     }
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn room_queue_reorder(
+pub async fn room_queue_remove(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    position: i32,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_remove_ctx(RoomCtx::App(&app), &state, room_id, position, device_id, member_token, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_queue_reorder_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     from: i32,
     to: i32,
@@ -2929,20 +3276,36 @@ pub async fn room_queue_reorder(
     };
 
     if changed {
-        with_db_conn(&app, |conn| {
+        with_db_conn_ctx(ctx, |conn| {
             let _ = sync_queue_to_db(conn, &room_id, &q_clone);
         });
     }
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_queue_clear(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_queue_reorder(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    from: i32,
+    to: i32,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_reorder_ctx(RoomCtx::App(&app), &state, room_id, from, to, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_queue_clear_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -2964,19 +3327,32 @@ pub async fn room_queue_clear(
         (room.playback.queue.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute("DELETE FROM room_queue WHERE room_id = ?", [&room_id]);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_queue_add_playlist(
+pub async fn room_queue_clear(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_clear_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_queue_add_playlist_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     playlist_id: String,
     device_id: Option<String>,
@@ -2993,21 +3369,22 @@ pub async fn room_queue_add_playlist(
 
     let now = now_epoch_secs();
     let mut playlist_tracks = Vec::new();
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(conn) = db.reader() {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([&playlist_id], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            for track_id in rows.flatten() {
-                let info = track_info_from_db(&conn, &track_id);
-                playlist_tracks.push((track_id, info));
-            }
+    if let Some(res) = ctx.with_reader(|conn| -> Result<(), String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&playlist_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for track_id in rows.flatten() {
+            let info = track_info_from_db(conn, &track_id);
+            playlist_tracks.push((track_id, info));
         }
+        Ok(())
+    }) {
+        res?;
     }
 
     let (q_clone, pb_clone) = {
@@ -3045,18 +3422,32 @@ pub async fn room_queue_add_playlist(
         (room.playback.queue.clone(), room.playback.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = sync_queue_to_db(conn, &room_id, &q_clone);
     });
 
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_heartbeat(
+pub async fn room_queue_add_playlist(
+
+    app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    playlist_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_queue_add_playlist_ctx(RoomCtx::App(&app), &state, room_id, playlist_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_heartbeat_from_state(
+    state: &RoomState,
     room_id: String,
     device_id: Option<String>,
     member_token: Option<String>,
@@ -3101,10 +3492,23 @@ pub async fn room_heartbeat(
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_transfer_ownership(
-    app: tauri::AppHandle,
+pub async fn room_heartbeat(
+
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    agent_session_id: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_heartbeat_from_state(&state, room_id, device_id, member_token, agent_session_id, _caller_permission).await
+}
+pub(crate) async fn room_transfer_ownership_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     target_device_id: String,
     device_id: Option<String>,
@@ -3137,15 +3541,14 @@ pub async fn room_transfer_ownership(
         t_name
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute(
             "UPDATE rooms SET owner_device_id = ?, owner_name = ?, creator_device_id = ? WHERE id = ?",
             [&target_device_id, &target_name, &target_device_id, &room_id],
         );
     });
 
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-owner-changed",
         json!({
             "room_id": room_id,
@@ -3158,10 +3561,24 @@ pub async fn room_transfer_ownership(
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_save_as_playlist(
+pub async fn room_transfer_ownership(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    target_device_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_transfer_ownership_ctx(RoomCtx::App(&app), &state, room_id, target_device_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_save_as_playlist_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     playlist_name: String,
     device_id: Option<String>,
@@ -3204,31 +3621,49 @@ pub async fn room_save_as_playlist(
     let playlist_id = uuid::Uuid::new_v4().to_string();
     let now = now_epoch_secs();
 
-    if let Some(db) = app.try_state::<DbState>() {
-        if let Ok(mut conn) = db.conn.lock() {
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO playlists (id, name, description, created_at) VALUES (?1, ?2, '', ?3)",
-                rusqlite::params![&playlist_id, name, now],
-            ).map_err(|e| e.to_string())?;
+    if let Some(res) = ctx.with_db_mut_res(|conn| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO playlists (id, name, description, created_at) VALUES (?1, ?2, '', ?3)",
+            rusqlite::params![&playlist_id, name, now],
+        )
+        .map_err(|e| e.to_string())?;
 
-            for (pos, tid) in track_ids.iter().enumerate() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![&playlist_id, tid, pos as i32],
-                ).map_err(|e| e.to_string())?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
+        for (pos, tid) in track_ids.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&playlist_id, tid, pos as i32],
+            )
+            .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        res?;
     }
 
-    crate::emit_all(&app, "playlist-updated", json!({ "playlistId": playlist_id }));
+    ctx.emit_all( "playlist-updated", json!({ "playlistId": playlist_id }));
 
     Ok(json!({
         "ok": true,
         "playlist_id": playlist_id,
         "track_count": track_ids.len(),
     }))
+}
+
+#[tauri::command]
+pub async fn room_save_as_playlist(
+
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RoomState>,
+    room_id: String,
+    playlist_name: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_save_as_playlist_ctx(RoomCtx::App(&app), &state, room_id, playlist_name, device_id, member_token, _caller_permission).await
 }
 
 // ── Song Request Handlers (Pillar 2 / Feature F03) ──────────────────────────
@@ -3252,11 +3687,10 @@ enum RequestAddOutcome {
     },
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn room_request_add(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, RoomState>,
+pub(crate) async fn room_request_add_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     track_id: String,
     note: Option<String>,
@@ -3277,7 +3711,7 @@ pub async fn room_request_add(
     }
 
     let (title, artist, duration, cover_url, file_path, source_type, video_id) =
-        read_track_info(&app, &track_id);
+        read_track_info_ctx(ctx, &track_id);
     let now = now_epoch_secs();
 
     let outcome = {
@@ -3418,14 +3852,14 @@ pub async fn room_request_add(
             q_clone,
             pb_clone,
         } => {
-            with_db_conn(&app, |conn| {
+            with_db_conn_ctx(ctx, |conn| {
                 let _ = conn.execute(
                     "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
                     (&room_id, &track_id, pos, &dev_id, now),
                 );
             });
-            emit_room_state(&app, &room_id, &pb_clone);
-            emit_queue_changed(&app, &room_id, &q_clone);
+            emit_room_state_ctx(ctx, &room_id, &pb_clone);
+            emit_queue_changed_ctx(ctx, &room_id, &q_clone);
             Ok(json!({ "status": "approved_auto", "track_id": track_id }))
         }
         RequestAddOutcome::Upvoted {
@@ -3434,14 +3868,14 @@ pub async fn room_request_add(
             req_clone,
         } => {
             if let Some(json_str) = upvotes_json {
-                with_db_conn(&app, |conn| {
+                with_db_conn_ctx(ctx, |conn| {
                     let _ = conn.execute(
                         "UPDATE room_requests SET upvotes_json = ? WHERE id = ?",
                         [&json_str, &req_id],
                     );
                 });
             }
-            emit_requests_changed(&app, &room_id, &req_clone);
+            emit_requests_changed_ctx(ctx, &room_id, &req_clone);
             Ok(json!({ "status": "upvoted", "request_id": req_id }))
         }
         RequestAddOutcome::Pending {
@@ -3449,7 +3883,7 @@ pub async fn room_request_add(
             upvotes_json,
             req_clone,
         } => {
-            with_db_conn(&app, |conn| {
+            with_db_conn_ctx(ctx, |conn| {
                 let _ = conn.execute(
                     "INSERT INTO room_requests (id, room_id, track_id, requested_by, requester_name, note, upvotes_json, created_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3465,15 +3899,31 @@ pub async fn room_request_add(
                     ),
                 );
             });
-            emit_requests_changed(&app, &room_id, &req_clone);
+            emit_requests_changed_ctx(ctx, &room_id, &req_clone);
             Ok(json!({ "status": "pending", "request_id": entry.id }))
         }
     }
 }
 
+
 #[tauri::command]
-pub fn room_request_list(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_request_add(
+
+    app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    track_id: String,
+    note: Option<String>,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_request_add_ctx(RoomCtx::App(&app), &state, room_id, track_id, note, device_id, member_token, _caller_permission).await
+}
+pub(crate) fn room_request_list_from_state(
+    state: &RoomState,
     room_id: String,
 ) -> Result<Vec<RoomRequestEntry>, String> {
     let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
@@ -3481,10 +3931,19 @@ pub fn room_request_list(
     Ok(room.requests.clone())
 }
 
+
 #[tauri::command]
-pub async fn room_request_vote(
-    app: tauri::AppHandle,
+pub fn room_request_list(
+
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+
+) -> Result<Vec<RoomRequestEntry>, String> {
+    room_request_list_from_state(&state, room_id)
+}
+pub(crate) async fn room_request_vote_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     request_id: String,
     device_id: Option<String>,
@@ -3526,23 +3985,37 @@ pub async fn room_request_vote(
         (upvotes_count, upvotes_json, room.requests.clone())
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute(
             "UPDATE room_requests SET upvotes_json = ? WHERE id = ?",
             [&upvotes_json, &request_id],
         );
     });
 
-    emit_requests_changed(&app, &room_id, &req_clone);
+    emit_requests_changed_ctx(ctx, &room_id, &req_clone);
 
     Ok(json!({ "ok": true, "upvotes": upvotes_count }))
 }
 
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn room_request_approve(
+pub async fn room_request_vote(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    request_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_request_vote_ctx(RoomCtx::App(&app), &state, room_id, request_id, device_id, member_token, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_request_approve_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     request_id: String,
     mode: Option<String>,
@@ -3573,7 +4046,7 @@ pub async fn room_request_approve(
 
     // Delete handled request and optionally persist track to playlist outside rooms lock
     let mut updated_playlist_id: Option<String> = None;
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute("DELETE FROM room_requests WHERE id = ?", [&request_id]);
         if let Some(pl_id) = save_to_playlist_id.as_ref() {
             if _caller_permission.as_deref() == Some("write") || _caller_permission.is_none() {
@@ -3598,15 +4071,8 @@ pub async fn room_request_approve(
     });
 
     let (title, artist, duration, cover_url, file_path, source_type, video_id) =
-        if let Some(db) = app.try_state::<DbState>() {
-            if let Ok(conn) = db.reader() {
-                track_info_from_db(&conn, &req.track_id)
-            } else {
-                (req.title, req.artist, req.duration, req.cover_url, None, None, None)
-            }
-        } else {
-            (req.title, req.artist, req.duration, req.cover_url, None, None, None)
-        };
+        ctx.with_reader(|conn| track_info_from_db(conn, &req.track_id))
+            .unwrap_or((req.title, req.artist, req.duration, req.cover_url, None, None, None));
 
     let entry = QueueEntry {
         id: req.track_id.clone(),
@@ -3661,24 +4127,41 @@ pub async fn room_request_approve(
         )
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = sync_queue_to_db(conn, &room_id, &q_clone);
     });
 
     if let Some(pl_id) = updated_playlist_id {
-        crate::emit_all(&app, "playlist-updated", json!({ "playlistId": pl_id }));
+        ctx.emit_all( "playlist-updated", json!({ "playlistId": pl_id }));
     }
-    emit_requests_changed(&app, &room_id, &req_clone);
-    emit_room_state(&app, &room_id, &pb_clone);
-    emit_queue_changed(&app, &room_id, &q_clone);
+    emit_requests_changed_ctx(ctx, &room_id, &req_clone);
+    emit_room_state_ctx(ctx, &room_id, &pb_clone);
+    emit_queue_changed_ctx(ctx, &room_id, &q_clone);
 
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_request_reject(
+#[allow(clippy::too_many_arguments)]
+pub async fn room_request_approve(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    request_id: String,
+    mode: Option<String>,
+    save_to_playlist_id: Option<String>,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_request_approve_ctx(RoomCtx::App(&app), &state, room_id, request_id, mode, save_to_playlist_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_request_reject_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     request_id: String,
     device_id: Option<String>,
@@ -3704,19 +4187,33 @@ pub async fn room_request_reject(
         room.requests.clone()
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute("DELETE FROM room_requests WHERE id = ?", [&request_id]);
     });
 
-    emit_requests_changed(&app, &room_id, &req_clone);
+    emit_requests_changed_ctx(ctx, &room_id, &req_clone);
 
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-pub async fn room_request_remove(
+pub async fn room_request_reject(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    request_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_request_reject_ctx(RoomCtx::App(&app), &state, room_id, request_id, device_id, member_token, _caller_permission).await
+}
+pub(crate) async fn room_request_remove_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     request_id: String,
     device_id: Option<String>,
@@ -3755,20 +4252,34 @@ pub async fn room_request_remove(
         room.requests.clone()
     };
 
-    with_db_conn(&app, |conn| {
+    with_db_conn_ctx(ctx, |conn| {
         let _ = conn.execute("DELETE FROM room_requests WHERE id = ?", [&request_id]);
     });
 
-    emit_requests_changed(&app, &room_id, &req_clone);
+    emit_requests_changed_ctx(ctx, &room_id, &req_clone);
 
     Ok(json!({ "ok": true }))
 }
 
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn room_report(
+pub async fn room_request_remove(
+
     app: tauri::AppHandle,
     state: tauri::State<'_, RoomState>,
+    room_id: String,
+    request_id: String,
+    device_id: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_request_remove_ctx(RoomCtx::App(&app), &state, room_id, request_id, device_id, member_token, _caller_permission).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn room_report_ctx(
+    ctx: RoomCtx<'_>,
+    state: &RoomState,
     room_id: String,
     reason: String,
     device_id: Option<String>,
@@ -3844,8 +4355,7 @@ pub async fn room_report(
         )
     };
 
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-reported",
         json!({
             "room_id": room_id,
@@ -3856,8 +4366,7 @@ pub async fn room_report(
             "report_count": report_count,
         }),
     );
-    crate::emit_all(
-        &app,
+    ctx.emit_all(
         "room-reports-changed",
         json!({
             "room_id": room_id,
@@ -3873,6 +4382,23 @@ pub async fn room_report(
     }))
 }
 
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn room_report(
+
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RoomState>,
+    room_id: String,
+    reason: String,
+    device_id: Option<String>,
+    reporter_name: Option<String>,
+    member_token: Option<String>,
+    _caller_permission: Option<String>,
+
+) -> Result<serde_json::Value, String> {
+    room_report_ctx(RoomCtx::App(&app), &state, room_id, reason, device_id, reporter_name, member_token, _caller_permission).await
+}
 // ── Unit Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]

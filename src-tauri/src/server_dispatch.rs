@@ -6,10 +6,397 @@
 //! allowlist in `server::EXPOSED_COMMANDS` gates which ones are routed here at
 //! all; this module then adapts the arguments.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map as JsonMap, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::db::{self, DbState};
+use crate::gap_gateway::caller_ctx::OmniCallerCtx;
+use crate::gap_gateway::engine::OmniGapEngine;
+use crate::gap_gateway::ipc::execute_gap_graphql;
+
+fn camel_to_snake_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for (idx, ch) in input.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn legacy_cmd_to_gap_op(cmd: &str) -> Result<(&'static str, &'static str), String> {
+    match cmd {
+        "get_tracks" => Ok(("query", "getTracks")),
+        "search_tracks" => Ok(("query", "searchTracks")),
+        "get_tracks_by_genre" => Ok(("query", "getTracksByGenre")),
+        "get_genres" => Ok(("query", "getGenres")),
+        "get_albums" => Ok(("query", "getAlbums")),
+        "get_album_tracks" => Ok(("query", "getAlbumTracks")),
+        "get_artists" => Ok(("query", "getArtists")),
+        "get_artist_tracks" => Ok(("query", "getArtistTracks")),
+        "get_playlists" => Ok(("query", "getPlaylists")),
+        "get_playlist_tracks" => Ok(("query", "getPlaylistTracks")),
+        "get_favorite_tracks" => Ok(("query", "getFavoriteTracks")),
+        "get_playback_history" => Ok(("query", "getPlaybackHistory")),
+        "get_daily_mix" => Ok(("query", "getDailyMix")),
+        "get_focus_space" => Ok(("query", "getFocusSpace")),
+        "get_workout_space" => Ok(("query", "getWorkoutSpace")),
+        "get_relax_space" => Ok(("query", "getRelaxSpace")),
+        "get_similar_track" => Ok(("query", "getSimilarTrack")),
+        "get_library_folders" => Ok(("query", "getLibraryFolders")),
+        "get_eq_presets" => Ok(("query", "getEqPresets")),
+        "get_cached_track_eq" => Ok(("query", "getCachedTrackEq")),
+        "get_agent_memories" => Ok(("query", "getAgentMemories")),
+        "global_search" => Ok(("query", "globalSearch")),
+        "create_playlist" => Ok(("mutation", "createPlaylist")),
+        "update_playlist" => Ok(("mutation", "updatePlaylist")),
+        "delete_playlist" => Ok(("mutation", "deletePlaylist")),
+        "add_track_to_playlist" => Ok(("mutation", "addTrackToPlaylist")),
+        "remove_track_from_playlist" => Ok(("mutation", "removeTrackFromPlaylist")),
+        "toggle_favorite" => Ok(("mutation", "toggleFavorite")),
+        "increment_play_count" => Ok(("mutation", "incrementPlayCount")),
+        "batch_edit_metadata" => Ok(("mutation", "batchEditMetadata")),
+        "add_agent_memory" => Ok(("mutation", "addAgentMemory")),
+        "delete_agent_memory" => Ok(("mutation", "deleteAgentMemory")),
+        "clear_agent_memories" => Ok(("mutation", "clearAgentMemories")),
+        "save_eq_preset" => Ok(("mutation", "saveEqPreset")),
+        "delete_eq_preset" => Ok(("mutation", "deleteEqPreset")),
+        "cache_track_eq" => Ok(("mutation", "cacheTrackEq")),
+        "undo_last_agent_action" => Ok(("mutation", "undoLastAgentAction")),
+        "save_track_lyrics" => Ok(("mutation", "saveTrackLyrics")),
+        "search_youtube" => Ok(("query", "searchYoutube")),
+        "youtube_mix" => Ok(("query", "youtubeMix")),
+        "download_youtube" => Ok(("mutation", "downloadYoutube")),
+        "fetch_lyrics" => Ok(("query", "fetchLyrics")),
+        "insert_stream_track" => Ok(("mutation", "insertStreamTrack")),
+        "agent_chat" => Ok(("mutation", "agentChat")),
+        "get_chat_session" => Ok(("query", "getChatSession")),
+        "list_chat_sessions" => Ok(("query", "listChatSessions")),
+        "delete_chat_session" => Ok(("mutation", "deleteChatSession")),
+        "get_session_trajectory" => Ok(("query", "getSessionTrajectory")),
+        "save_agent_message" => Ok(("mutation", "saveAgentMessage")),
+        "analyze_track" => Ok(("query", "analyzeTrack")),
+        "analyze_eq" => Ok(("query", "analyzeEq")),
+        "get_agent_settings" => Ok(("query", "getAgentSettings")),
+        "set_agent_settings" => Ok(("mutation", "setAgentSettings")),
+        "publish_playback_state" => Ok(("mutation", "publishPlaybackState")),
+        "get_playback_state" => Ok(("query", "getPlaybackState")),
+        "send_remote_command" => Ok(("mutation", "sendRemoteCommand")),
+        "audio_stop" => Ok(("mutation", "audioStop")),
+        "revoke_paired_device_cmd" => Ok(("mutation", "revokePairedDeviceCmd")),
+        "room_create" => Ok(("mutation", "roomCreate")),
+        "room_update" => Ok(("mutation", "roomUpdate")),
+        "room_delete" => Ok(("mutation", "roomDelete")),
+        "room_list" => Ok(("query", "roomList")),
+        "room_get" => Ok(("query", "roomGet")),
+        "room_join" => Ok(("mutation", "roomJoin")),
+        "room_leave" => Ok(("mutation", "roomLeave")),
+        "room_kick" => Ok(("mutation", "roomKick")),
+        "room_set_role" => Ok(("mutation", "roomSetRole")),
+        "room_play" => Ok(("mutation", "roomPlay")),
+        "room_playback_ready" => Ok(("mutation", "roomPlaybackReady")),
+        "room_pause" => Ok(("mutation", "roomPause")),
+        "room_skip" => Ok(("mutation", "roomSkip")),
+        "room_previous" => Ok(("mutation", "roomPrevious")),
+        "room_seek" => Ok(("mutation", "roomSeek")),
+        "room_set_volume" => Ok(("mutation", "roomSetVolume")),
+        "room_queue_add" => Ok(("mutation", "roomQueueAdd")),
+        "room_queue_remove" => Ok(("mutation", "roomQueueRemove")),
+        "room_queue_reorder" => Ok(("mutation", "roomQueueReorder")),
+        "room_queue_clear" => Ok(("mutation", "roomQueueClear")),
+        "room_queue_add_playlist" => Ok(("mutation", "roomQueueAddPlaylist")),
+        "get_auth_info" => Ok(("query", "getAuthInfo")),
+        "get_room_share_info" => Ok(("query", "getRoomShareInfo")),
+        "room_heartbeat" => Ok(("mutation", "roomHeartbeat")),
+        "room_set_repeat" => Ok(("mutation", "roomSetRepeat")),
+        "room_queue_add_batch" => Ok(("mutation", "roomQueueAddBatch")),
+        "room_transfer_ownership" => Ok(("mutation", "roomTransferOwnership")),
+        "room_save_as_playlist" => Ok(("mutation", "roomSaveAsPlaylist")),
+        "room_request_add" => Ok(("mutation", "roomRequestAdd")),
+        "room_request_list" => Ok(("query", "roomRequestList")),
+        "room_request_vote" => Ok(("mutation", "roomRequestVote")),
+        "room_request_approve" => Ok(("mutation", "roomRequestApprove")),
+        "room_request_reject" => Ok(("mutation", "roomRequestReject")),
+        "room_request_remove" => Ok(("mutation", "roomRequestRemove")),
+        "room_report" => Ok(("mutation", "roomReport")),
+        other => Err(format!("command '{}' has no GAP HTTP adapter", other)),
+    }
+}
+
+fn should_skip_legacy_subfield(parent_type: &str, field_name: &str) -> bool {
+    matches!(
+        (parent_type, field_name),
+        ("library_Track", "lyrics" | "cachedEq" | "memories")
+            | ("library_Album", "tracks")
+            | ("library_Artist", "tracks")
+            | ("library_Playlist", "tracks")
+    )
+}
+
+fn build_selection_for_type(
+    schema: &apollo_compiler::Schema,
+    type_name: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let Some(apollo_compiler::schema::ExtendedType::Object(obj)) = schema.types.get(type_name)
+    else {
+        return None;
+    };
+
+    let mut parts = Vec::new();
+    for (fname, fdef) in &obj.fields {
+        let fname_str = fname.as_str();
+        if fname_str.starts_with("__") || should_skip_legacy_subfield(type_name, fname_str) {
+            continue;
+        }
+        let child_type = fdef.ty.inner_named_type().as_str();
+        if matches!(
+            schema.types.get(child_type),
+            Some(apollo_compiler::schema::ExtendedType::Object(_))
+        ) {
+            if let Some(sub_sel) = build_selection_for_type(schema, child_type, depth + 1) {
+                parts.push(format!("{fname_str} {sub_sel}"));
+            }
+        } else {
+            parts.push(fname_str.to_owned());
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{{ {} }}", parts.join(" ")))
+    }
+}
+
+fn extract_legacy_arg_value(
+    args_map: &JsonMap<String, Value>,
+    sdl_arg_name: &str,
+    cmd: &str,
+) -> Option<Value> {
+    if let Some(v) = args_map.get(sdl_arg_name) {
+        if !v.is_null() {
+            return Some(v.clone());
+        }
+    }
+    let snake = camel_to_snake_str(sdl_arg_name);
+    if snake != sdl_arg_name {
+        if let Some(v) = args_map.get(&snake) {
+            if !v.is_null() {
+                return Some(v.clone());
+            }
+        }
+    }
+    match (cmd, sdl_arg_name) {
+        ("agent_chat", "prompt") => args_map
+            .get("prompt")
+            .or_else(|| args_map.get("message"))
+            .filter(|v| !v.is_null())
+            .cloned(),
+        ("add_agent_memory", "memoryType") => args_map
+            .get("memoryType")
+            .or_else(|| args_map.get("memory_type"))
+            .or_else(|| args_map.get("type"))
+            .filter(|v| !v.is_null())
+            .cloned(),
+        ("cache_track_eq", "gains") => args_map
+            .get("gains")
+            .or_else(|| args_map.get("bands"))
+            .filter(|v| !v.is_null())
+            .cloned(),
+        ("room_report", "reporterName") => args_map
+            .get("reporterName")
+            .or_else(|| args_map.get("reporter_name"))
+            .or_else(|| args_map.get("deviceName"))
+            .or_else(|| args_map.get("device_name"))
+            .filter(|v| !v.is_null())
+            .cloned(),
+        ("toggle_favorite" | "increment_play_count" | "get_similar_track", "trackId") => {
+            args_map.get("id").filter(|v| !v.is_null()).cloned()
+        }
+        ("revoke_paired_device_cmd", "id") => args_map
+            .get("deviceId")
+            .or_else(|| args_map.get("device_id"))
+            .filter(|v| !v.is_null())
+            .cloned(),
+        ("publish_playback_state", "snapshot") => {
+            args_map.get("state").filter(|v| !v.is_null()).cloned()
+        }
+        ("room_seek", "seconds") => Some(json!(0.0)),
+        ("room_set_volume", "value") => Some(json!(80.0)),
+        ("room_queue_remove", "position") => Some(json!(0)),
+        ("room_queue_reorder", "from" | "to") => Some(json!(0)),
+        _ => None,
+    }
+}
+
+fn format_apollo_ast_type(ty: &apollo_compiler::ast::Type) -> String {
+    match ty {
+        apollo_compiler::ast::Type::Named(name) => name.as_str().to_owned(),
+        apollo_compiler::ast::Type::NonNullNamed(name) => format!("{}!", name.as_str()),
+        apollo_compiler::ast::Type::List(inner) => format!("[{}]", format_apollo_ast_type(inner)),
+        apollo_compiler::ast::Type::NonNullList(inner) => {
+            format!("[{}]!", format_apollo_ast_type(inner))
+        }
+    }
+}
+
+/// Bridges HTTP `POST /api/command/{cmd}` calls through [`OmniGapEngine`] inside `OMNI_CALLER_CTX`.
+pub async fn dispatch_via_gap(
+    engine: &OmniGapEngine,
+    caller: OmniCallerCtx,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let (op_kind, gql_field) = legacy_cmd_to_gap_op(cmd)?;
+    let snapshot = engine.pin_snapshot();
+    let root_name = if op_kind == "mutation" {
+        "Mutation"
+    } else {
+        "Query"
+    };
+    let field_def = match snapshot.schema.types.get(root_name) {
+        Some(apollo_compiler::schema::ExtendedType::Object(obj)) => obj
+            .fields
+            .get(gql_field)
+            .ok_or_else(|| format!("GAP schema missing `{root_name}.{gql_field}`"))?,
+        _ => return Err(format!("GAP schema missing root `{root_name}`")),
+    };
+
+    let empty_map = JsonMap::new();
+    let args_map = args.as_object().unwrap_or(&empty_map);
+
+    let mut var_decls = Vec::new();
+    let mut call_args = Vec::new();
+    let mut vars = JsonMap::new();
+
+    for (idx, input_val) in field_def.arguments.iter().enumerate() {
+        let arg_name = input_val.name.as_str();
+        let val_opt = extract_legacy_arg_value(args_map, arg_name, cmd).or_else(|| {
+            if matches!(input_val.ty.as_ref(), apollo_compiler::ast::Type::NonNullNamed(_))
+                && matches!(input_val.ty.inner_named_type().as_str(), "String" | "ID")
+            {
+                Some(Value::String(String::new()))
+            } else {
+                None
+            }
+        });
+
+        if let Some(val) = val_opt {
+            let var_name = format!("v{idx}");
+            let ty_str = format_apollo_ast_type(input_val.ty.as_ref());
+            var_decls.push(format!("${var_name}: {ty_str}"));
+            call_args.push(format!("{arg_name}: ${var_name}"));
+            vars.insert(var_name, val);
+        }
+    }
+
+    let decl_str = if var_decls.is_empty() {
+        String::new()
+    } else {
+        format!("({})", var_decls.join(", "))
+    };
+    let call_str = if call_args.is_empty() {
+        String::new()
+    } else {
+        format!("({})", call_args.join(", "))
+    };
+    let sel_str = build_selection_for_type(
+        &snapshot.schema,
+        field_def.ty.inner_named_type().as_str(),
+        0,
+    )
+    .map(|s| format!(" {s}"))
+    .unwrap_or_default();
+
+    let document = format!("{op_kind} {decl_str}{{ res: {gql_field}{call_str}{sel_str} }}");
+    let resp = execute_gap_graphql(
+        engine,
+        caller,
+        false,
+        Some(document),
+        None,
+        if vars.is_empty() { None } else { Some(vars) },
+        None,
+        None,
+    )
+    .await;
+
+    if let Some(first_err) = resp.errors.into_iter().next() {
+        let code = first_err.code();
+        let msg = first_err.message().to_owned();
+        if code == gap_core::error::ErrorCode::Forbidden {
+            if msg.starts_with("403") {
+                return Err(msg);
+            }
+            return Err(format!("403: {msg}"));
+        }
+        if code == gap_core::error::ErrorCode::RateLimited {
+            if msg.starts_with("429") {
+                return Err(msg);
+            }
+            return Err(format!("429: {msg}"));
+        }
+        return Err(msg);
+    }
+
+    let mut raw = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("res"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    match cmd {
+        "agent_chat" => {
+            if let Some(reply) = raw.get("reply").cloned() {
+                return Ok(reply);
+            }
+        }
+        "analyze_track" => {
+            if let Some(analysis) = raw.get("analysis").cloned() {
+                return Ok(analysis);
+            }
+        }
+        "download_youtube" => {
+            if let Some(msg) = raw.get("message").filter(|v| v.is_string()).cloned() {
+                return Ok(msg);
+            }
+        }
+        "global_search" => {
+            if let Some(obj) = raw.as_object_mut() {
+                if !obj.contains_key("library_tracks") {
+                    if let Some(local) = obj.remove("local_tracks") {
+                        obj.insert("library_tracks".to_owned(), local);
+                    }
+                }
+            }
+        }
+        "insert_stream_track" => {
+            if let Some(id) = raw.get("id").cloned() {
+                return Ok(id);
+            }
+        }
+        "room_get" => {
+            if let Some(pb) = raw.get_mut("playback").and_then(Value::as_object_mut) {
+                if let Some(tid) = pb.get("trackId").cloned() {
+                    pb.entry("track_id").or_insert(tid);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(raw)
+}
 
 /// Pull a string argument, accepting both camelCase (what the JS client sends)
 /// and snake_case (the Rust parameter name).

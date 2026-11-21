@@ -1215,6 +1215,23 @@ pub fn find_command(name: &str) -> Option<String> {
         })
 }
 
+pub(crate) type DownloadEventSink =
+    std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+fn emit_download_event(
+    app: Option<&tauri::AppHandle>,
+    sink: Option<&DownloadEventSink>,
+    event: &str,
+    payload: serde_json::Value,
+) {
+    if let Some(app_ref) = app {
+        crate::emit_all(app_ref, event, payload.clone());
+    }
+    if let Some(cb) = sink {
+        cb(event, payload);
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // each parameter is a distinct IPC argument
 pub async fn download_youtube(
@@ -1233,10 +1250,6 @@ pub async fn download_youtube(
     // Whether to run the iTunes/MusicBrainz/LLM metadata lookup tiers.
     auto_fix_metadata: Option<bool>,
 ) -> Result<String, String> {
-    // Reject anything that is not an http(s) URL on a supported host BEFORE it
-    // reaches yt-dlp — a leading '-' would otherwise be parsed as a CLI option.
-    let url = validate_media_url(&url)?;
-    let api_key = crate::secrets::resolve_api_key(&api_key);
     let agent_model = crate::app_settings::resolve_model(&app, &agent_model);
     let api_base_url = crate::app_settings::resolve_base_url_opt(&app, api_base_url);
 
@@ -1248,14 +1261,108 @@ pub async fn download_youtube(
         }
     };
 
+    download_youtube_svc(
+        Some(app),
+        None,
+        library_dir,
+        db_config.db_path.clone(),
+        url,
+        agent_model,
+        api_key,
+        api_base_url,
+        is_playlist,
+        playlist_limit,
+        target_playlist,
+        audio_quality,
+        auto_fix_metadata,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_youtube_svc(
+    app: Option<tauri::AppHandle>,
+    sink: Option<DownloadEventSink>,
+    library_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    url: String,
+    agent_model: String,
+    api_key: String,
+    api_base_url: String,
+    is_playlist: bool,
+    playlist_limit: Option<u32>,
+    target_playlist: Option<String>,
+    audio_quality: Option<String>,
+    auto_fix_metadata: Option<bool>,
+) -> Result<String, String> {
+    download_youtube_svc_with_cancel(
+        app,
+        sink,
+        library_dir,
+        db_path,
+        url,
+        agent_model,
+        api_key,
+        api_base_url,
+        is_playlist,
+        playlist_limit,
+        target_playlist,
+        audio_quality,
+        auto_fix_metadata,
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) static TEST_YTDLP_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_youtube_svc_with_cancel(
+    app: Option<tauri::AppHandle>,
+    sink: Option<DownloadEventSink>,
+    library_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    url: String,
+    agent_model: String,
+    api_key: String,
+    api_base_url: String,
+    is_playlist: bool,
+    playlist_limit: Option<u32>,
+    target_playlist: Option<String>,
+    audio_quality: Option<String>,
+    auto_fix_metadata: Option<bool>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return Err("Download canceled".to_string());
+    }
+    // Reject anything that is not an http(s) URL on a supported host BEFORE it
+    // reaches yt-dlp — a leading '-' would otherwise be parsed as a CLI option.
+    let url = validate_media_url(&url)?;
+    let api_key = crate::secrets::resolve_api_key(&api_key);
+
     let raw_dir = library_dir.join(".raw");
     std::fs::create_dir_all(&raw_dir).map_err(|e| e.to_string())?;
 
-    let ytdlp_bin = find_command("yt-dlp").ok_or_else(|| {
-        "yt-dlp không được cài đặt. Vui lòng chạy: uv tool install yt-dlp (hoặc pipx install yt-dlp)".to_string()
-    })?;
+    #[cfg(test)]
+    let ytdlp_override = TEST_YTDLP_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    #[cfg(not(test))]
+    let ytdlp_override: Option<String> = None;
 
-    let db_path = db_config.db_path.clone();
+    let ytdlp_bin = match ytdlp_override {
+        Some(bin) => bin,
+        None => find_command("yt-dlp").ok_or_else(|| {
+            "yt-dlp không được cài đặt. Vui lòng chạy: uv tool install yt-dlp (hoặc pipx install yt-dlp)".to_string()
+        })?,
+    };
 
     // Create a unique task folder for this download session
     let task_id = std::time::SystemTime::now()
@@ -1277,13 +1384,13 @@ pub async fn download_youtube(
     };
     let auto_fix = auto_fix_metadata.unwrap_or(true);
 
-    // We use std::thread::spawn so it doesn't block the Tauri async runtime
+    // We use std::thread::spawn so it doesn't block the async runtime
     // for a long time, and we can just return a "Started" message to the UI.
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         use std::sync::mpsc;
 
-        emit_progress(&app, "downloading", 0.0, &url, "");
+        emit_progress_ctx(app.as_ref(), sink.as_ref(), "downloading", 0.0, &url, "");
 
         // Spawn yt-dlp with stdout piped so we can read progress lines.
         // Resolve ffmpeg path for GUI apps that lack shell PATH.
@@ -1343,13 +1450,14 @@ pub async fn download_youtube(
         {
             Ok(c) => c,
             Err(e) => {
-                emit_progress(&app, "error", 0.0, &url, &format!("yt-dlp error: {}", e));
+                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &format!("yt-dlp error: {}", e));
                 return;
             }
         };
 
         let (tx, rx) = mpsc::channel::<String>();
         let app_worker = app.clone();
+        let sink_worker = sink.clone();
         let task_dir_worker = task_dir.clone();
         let agent_model_worker = agent_model.clone();
         let api_key_worker = api_key.clone();
@@ -1368,7 +1476,8 @@ pub async fn download_youtube(
                 count += 1;
                 let progress_msg = format!("Processing downloaded track #{}", count);
                 let res = process_single_video(
-                    &app_worker,
+                    app_worker.as_ref(),
+                    sink_worker.as_ref(),
                     &task_dir_worker,
                     &video_id,
                     &agent_model_worker,
@@ -1388,7 +1497,12 @@ pub async fn download_youtube(
                     Err(e) => errors.push(e),
                 }
                 // After processing one video, emit an event so the UI updates
-                crate::emit_all(&app_worker, "metadata_fixed", "single_track_processed");
+                emit_download_event(
+                    app_worker.as_ref(),
+                    sink_worker.as_ref(),
+                    "metadata_fixed",
+                    serde_json::json!("single_track_processed"),
+                );
             }
             (success_count, success_tracks, errors)
         });
@@ -1407,41 +1521,80 @@ pub async fn download_youtube(
             })
         });
 
-        // Read stdout line-by-line and parse progress.
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                // yt-dlp progress lines look like:
-                //   [download]  45.2% of   5.23MiB at  1.20MiB/s ETA 00:02
-                if line.contains("[download]") && line.contains('%') {
-                    if let Some(pct_str) = line.split('%').next() {
-                        let pct_str =
-                            pct_str.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
-                        if let Ok(pct) = pct_str.trim().parse::<f64>() {
-                            emit_progress(&app, "downloading", pct.min(100.0), &url, "");
+        // Read stdout line-by-line on a dedicated thread so wait polling can respond to cancellation.
+        let app_stdout = app.clone();
+        let sink_stdout = sink.clone();
+        let url_stdout = url.clone();
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            let tx_out = tx.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    // yt-dlp progress lines look like:
+                    //   [download]  45.2% of   5.23MiB at  1.20MiB/s ETA 00:02
+                    if line.contains("[download]") && line.contains('%') {
+                        if let Some(pct_str) = line.split('%').next() {
+                            let pct_str = pct_str
+                                .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                            if let Ok(pct) = pct_str.trim().parse::<f64>() {
+                                emit_progress_ctx(
+                                    app_stdout.as_ref(),
+                                    sink_stdout.as_ref(),
+                                    "downloading",
+                                    pct.min(100.0),
+                                    &url_stdout,
+                                    "",
+                                );
+                            }
+                        }
+                    }
+                    // Detect conversion phase
+                    if line.contains("[ExtractAudio]") || line.contains("[ffmpeg]") {
+                        emit_progress_ctx(
+                            app_stdout.as_ref(),
+                            sink_stdout.as_ref(),
+                            "converting",
+                            95.0,
+                            &url_stdout,
+                            "",
+                        );
+                    }
+                    // Detect completion of a file via --exec
+                    if line.starts_with("FILE_READY:") {
+                        let video_id = line.trim_start_matches("FILE_READY:").trim().to_string();
+                        if !video_id.is_empty() {
+                            let _ = tx_out.send(video_id);
                         }
                     }
                 }
-                // Detect conversion phase
-                if line.contains("[ExtractAudio]") || line.contains("[ffmpeg]") {
-                    emit_progress(&app, "converting", 95.0, &url, "");
-                }
-                // Detect completion of a file via --exec
-                if line.starts_with("FILE_READY:") {
-                    let video_id = line.trim_start_matches("FILE_READY:").trim().to_string();
-                    if !video_id.is_empty() {
-                        let _ = tx.send(video_id);
-                    }
-                }
-            }
-        }
+            })
+        });
 
+        let mut was_canceled = false;
+        let status = loop {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                was_canceled = true;
+                let _ = child.kill();
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+                Err(e) => break Err(e),
+            }
+        };
+
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
         // Collect the stderr text produced by the drain thread above.
         let stderr_output = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
 
-        let status = child.wait();
         // Close the channel so the worker thread can finish
         drop(tx);
         // Wait for the worker thread to finish processing all files
@@ -1449,6 +1602,19 @@ pub async fn download_youtube(
         let mut success_count = worker_res.0;
         let mut success_tracks = worker_res.1;
         let mut errors = worker_res.2;
+
+        if was_canceled {
+            let _ = std::fs::remove_dir_all(&task_dir);
+            emit_progress_ctx(
+                app.as_ref(),
+                sink.as_ref(),
+                "canceled",
+                0.0,
+                &url,
+                "Download canceled",
+            );
+            return;
+        }
 
         match status {
             Ok(s) if s.success() || s.code() == Some(101) => {
@@ -1463,7 +1629,8 @@ pub async fn download_youtube(
                                 let video_id =
                                     stem.strip_suffix(".info").unwrap_or(stem).to_string();
                                 let res = process_single_video(
-                                    &app,
+                                    app.as_ref(),
+                                    sink.as_ref(),
                                     &task_dir,
                                     &video_id,
                                     &agent_model,
@@ -1490,10 +1657,16 @@ pub async fn download_youtube(
                 // Cleanup task directory
                 let _ = std::fs::remove_dir_all(&task_dir);
 
-                emit_progress(&app, "done", 100.0, &url, "");
-                crate::emit_all(&app, "metadata_fixed", "download_youtube_finished");
-                crate::emit_all(
-                    &app,
+                emit_progress_ctx(app.as_ref(), sink.as_ref(), "done", 100.0, &url, "");
+                emit_download_event(
+                    app.as_ref(),
+                    sink.as_ref(),
+                    "metadata_fixed",
+                    serde_json::json!("download_youtube_finished"),
+                );
+                emit_download_event(
+                    app.as_ref(),
+                    sink.as_ref(),
                     "agent-download-finished",
                     serde_json::json!({
                         "url": url,
@@ -1517,10 +1690,11 @@ pub async fn download_youtube(
                 let msg = format!("yt-dlp lỗi (code {}): {}", code, detail);
                 eprintln!("yt-dlp stderr:\n{}", stderr_output);
                 errors.push(msg.clone());
-                emit_progress(&app, "error", 0.0, &url, &msg);
+                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
                 let _ = std::fs::remove_dir_all(&task_dir);
-                crate::emit_all(
-                    &app,
+                emit_download_event(
+                    app.as_ref(),
+                    sink.as_ref(),
                     "agent-download-finished",
                     serde_json::json!({
                         "url": url,
@@ -1537,10 +1711,11 @@ pub async fn download_youtube(
                 let msg = format!("Failed to wait on yt-dlp: {}", e);
                 eprintln!("{}", msg);
                 errors.push(msg.clone());
-                emit_progress(&app, "error", 0.0, &url, &msg);
+                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
                 let _ = std::fs::remove_dir_all(&task_dir);
-                crate::emit_all(
-                    &app,
+                emit_download_event(
+                    app.as_ref(),
+                    sink.as_ref(),
                     "agent-download-finished",
                     serde_json::json!({
                         "url": url,
@@ -1913,9 +2088,17 @@ pub fn fix_metadata(
     Ok(track_id)
 }
 
-fn emit_progress(app: &tauri::AppHandle, phase: &str, pct: f64, title: &str, error: &str) {
-    crate::emit_all(
+fn emit_progress_ctx(
+    app: Option<&tauri::AppHandle>,
+    sink: Option<&DownloadEventSink>,
+    phase: &str,
+    pct: f64,
+    title: &str,
+    error: &str,
+) {
+    emit_download_event(
         app,
+        sink,
         "download_progress",
         serde_json::json!({
             "phase": phase,
@@ -2125,7 +2308,8 @@ fn rank(
 
 #[allow(clippy::too_many_arguments)]
 fn process_single_video(
-    app: &tauri::AppHandle,
+    app: Option<&tauri::AppHandle>,
+    sink: Option<&DownloadEventSink>,
     task_dir: &std::path::Path,
     video_id: &str,
     agent_model: &str,
@@ -2142,7 +2326,7 @@ fn process_single_video(
         return Err(format!("Could not find info_json for video {}", video_id));
     }
 
-    emit_progress(app, "processing", 100.0, url, progress_msg);
+    emit_progress_ctx(app, sink, "processing", 100.0, url, progress_msg);
 
     let raw_json = info_json.with_extension("").with_extension("raw.json");
     let _ = std::fs::rename(&info_json, &raw_json);
@@ -2208,8 +2392,9 @@ fn process_single_video(
                         "UPDATE tracks SET video_id = ?1 WHERE title = ?2 AND video_id IS NULL",
                         rusqlite::params![video_id, existing],
                     );
-                    crate::emit_all(
+                    emit_download_event(
                         app,
+                        sink,
                         "download-duplicate",
                         serde_json::json!({ "title": existing, "kept": "existing" }),
                     );
@@ -2224,8 +2409,9 @@ fn process_single_video(
                     // old one instead of leaving two rows that look identical.
                     let _ = std::fs::remove_file(&path);
                     let _ = conn.execute("DELETE FROM tracks WHERE id = ?1", rusqlite::params![id]);
-                    crate::emit_all(
+                    emit_download_event(
                         app,
+                        sink,
                         "download-duplicate",
                         serde_json::json!({ "title": existing, "kept": "new" }),
                     );

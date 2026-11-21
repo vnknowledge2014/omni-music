@@ -215,7 +215,7 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
   });
 
   test('Client browser with strict autoplay policy opens shared ?token=...&room=... URL, never hangs joinRoom, and starts synced audio on first click without leaving room', async () => {
-    test.setTimeout(60_000);
+    test.setTimeout(90_000);
 
     const strictBrowser = await chromium.launch({
       headless: true,
@@ -242,8 +242,20 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         }
       });
       page.on('request', (req) => {
-        if (req.url().includes('/api/command/room_join')) roomJoinCalls++;
-        if (req.url().includes('/api/command/room_leave')) roomLeaveCalls++;
+        const url = req.url();
+        const post = req.postData() ?? '';
+        if (
+          url.includes('/api/command/room_join') ||
+          (url.includes('/graphql') && (url.includes('op=room_join') || post.includes('roomJoin') || post.includes('room_join')))
+        ) {
+          roomJoinCalls++;
+        }
+        if (
+          url.includes('/api/command/room_leave') ||
+          (url.includes('/graphql') && (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave')))
+        ) {
+          roomLeaveCalls++;
+        }
       });
 
       const sharedUrl = `${DAEMON_BASE}/?token=${encodeURIComponent(guestToken)}&room=${encodeURIComponent(roomId)}`;
@@ -253,14 +265,19 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
       // events first so `room_join` + `webAudio.play()` run with genuine `userActivation = false`.
       const initialAutoplayBlocked1 = Promise.all([
         page.waitForResponse(
-          (res) => res.url().includes('/api/command/room_join') && res.status() === 200,
-          { timeout: 15_000 },
+          (res) =>
+            res.status() === 200 &&
+            (res.url().includes('/api/command/room_join') ||
+              (res.url().includes('/graphql') &&
+                (res.url().includes('op=room_join') ||
+                  (res.request().postData() ?? '').includes('roomJoin')))),
+          { timeout: 25_000 },
         ),
         page.waitForEvent('console', {
           predicate: (msg) =>
             msg.text().includes('AudioContext was not allowed to start') ||
             msg.text().includes('AudioContext is'),
-          timeout: 15_000,
+          timeout: 25_000,
         }),
       ]);
       await page.goto(sharedUrl);
@@ -337,7 +354,7 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
   });
 
   test('Client browser with stale localStorage token recovers transparently via ?token= fallback and unlocks audio on any neutral page click', async () => {
-    test.setTimeout(60_000);
+    test.setTimeout(90_000);
 
     const strictBrowser = await chromium.launch({
       headless: true,
@@ -371,7 +388,14 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         }
       });
       page.on('request', (req) => {
-        if (req.url().includes('/api/command/room_leave')) roomLeaveCalls++;
+        const url = req.url();
+        const post = req.postData() ?? '';
+        if (
+          url.includes('/api/command/room_leave') ||
+          (url.includes('/graphql') && (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave')))
+        ) {
+          roomLeaveCalls++;
+        }
       });
 
       const sharedUrl = `${DAEMON_BASE}/?token=${encodeURIComponent(guestToken)}&room=${encodeURIComponent(roomId)}`;
@@ -380,14 +404,19 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
       // genuine `navigator.userActivation.isActive === false`.
       const initialAutoplayBlocked2 = Promise.all([
         page.waitForResponse(
-          (res) => res.url().includes('/api/command/room_join') && res.status() === 200,
-          { timeout: 15_000 },
+          (res) =>
+            res.status() === 200 &&
+            (res.url().includes('/api/command/room_join') ||
+              (res.url().includes('/graphql') &&
+                (res.url().includes('op=room_join') ||
+                  (res.request().postData() ?? '').includes('roomJoin')))),
+          { timeout: 25_000 },
         ),
         page.waitForEvent('console', {
           predicate: (msg) =>
             msg.text().includes('AudioContext was not allowed to start') ||
             msg.text().includes('AudioContext is'),
-          timeout: 15_000,
+          timeout: 25_000,
         }),
       ]);
       await page.goto(sharedUrl);

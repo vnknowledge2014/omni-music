@@ -25,8 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use axum::{
+    body::Body,
     extract::{ConnectInfo, Query, State, WebSocketUpgrade},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -36,12 +37,21 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tokio::sync::broadcast;
 
+use crate::connectors::OmniRuntimeHandles;
+use crate::gap_gateway::caller_ctx::OmniCallerCtx;
+use crate::gap_gateway::engine::OmniGapEngine;
+use crate::gap_gateway::http::GapHttpGateway;
+
+/// Static asset callback used by headless test routers when no `AppHandle` is present.
+pub type StaticAssetResolverFn =
+    Arc<dyn Fn(&str) -> Option<(Vec<u8>, &'static str)> + Send + Sync>;
+
 /// Default loopback port for the HTTP API.
 pub const DEFAULT_PORT: u16 = 37711;
 
 #[derive(Clone)]
 pub struct ServerState {
-    pub app: AppHandle,
+    pub app: Option<AppHandle>,
     pub token: String,
     pub guest_token: Arc<std::sync::RwLock<String>>,
     pub chat_limiter: Arc<std::sync::Mutex<crate::pairing::IpRateLimiter>>,
@@ -52,6 +62,12 @@ pub struct ServerState {
     pub events: broadcast::Sender<String>,
     /// Ephemeral PAKE pairing sessions for remote CLI agents.
     pub pairing_state: crate::pairing::PairingState,
+    /// Shared GAP HTTP gateway (`GraphQL`, `MCP`, `AG-UI`, `A2A`, health/metrics).
+    pub gap_http: Arc<GapHttpGateway>,
+    /// Runtime handles powering GAP connectors and `events_tx` SSE forwarding.
+    pub handles: Arc<OmniRuntimeHandles>,
+    /// Optional fallback static asset resolver when running headless in tests.
+    pub test_assets: Option<StaticAssetResolverFn>,
 }
 
 /// Handle kept in Tauri state so the frontend can report the URL/token.
@@ -148,13 +164,11 @@ pub fn load_or_create_guest_token(app: &AppHandle) -> Result<String, String> {
     Ok(token)
 }
 
-#[tauri::command]
-pub fn rotate_guest_token(
-    app: AppHandle,
-    handle: tauri::State<'_, ServerHandle>,
+pub(crate) fn rotate_guest_token_in_dir(
+    dir: &std::path::Path,
+    handle: &ServerHandle,
 ) -> Result<String, String> {
-    let dir = crate::effective_app_data_dir(&app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join("guest_token");
 
     let new_token = uuid::Uuid::new_v4().to_string();
@@ -168,6 +182,15 @@ pub fn rotate_guest_token(
         *g = new_token.clone();
     }
     Ok(new_token)
+}
+
+#[tauri::command]
+pub fn rotate_guest_token(
+    app: AppHandle,
+    handle: tauri::State<'_, ServerHandle>,
+) -> Result<String, String> {
+    let dir = crate::effective_app_data_dir(&app)?;
+    rotate_guest_token_in_dir(&dir, &handle)
 }
 
 fn unauthorized() -> Response {
@@ -199,24 +222,46 @@ fn token_matches(expected: &str, provided: &str) -> bool {
 /// room roles (`owner`/`dj`/`listener`), and blocks `is_pinned` mutations.
 /// Paired device tokens are capped at their stored level (`read`, `playback`, or
 /// `write`, with `is_guest_token = false` and `paired_device_id = Some(dev_id)`).
+fn caller_ctx_from_auth(
+    permission: &str,
+    is_guest_token: bool,
+    paired_device_id: Option<&str>,
+    client_ip: std::net::IpAddr,
+) -> OmniCallerCtx {
+    if is_guest_token {
+        OmniCallerCtx::guest(client_ip)
+    } else if let Some(dev_id) = paired_device_id.filter(|s| !s.trim().is_empty()) {
+        OmniCallerCtx::paired(dev_id, permission, client_ip)
+    } else if permission == "write" {
+        OmniCallerCtx::admin_web(client_ip)
+    } else {
+        OmniCallerCtx::paired("anonymous", permission, client_ip)
+    }
+}
+
 fn authorize_detailed(
     state: &ServerState,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Option<(String, bool, Option<String>)> {
+    let guest_enabled = state
+        .app
+        .as_ref()
+        .map(crate::app_settings::guest_access_enabled)
+        .unwrap_or_else(|| crate::app_settings::guest_access_enabled_in_dir(&state.handles.app_data_dir()));
     let check_token = |t: &str| {
         let t = t.trim();
         if token_matches(&state.token, t) {
             return Some(("write".to_string(), false, None));
         }
-        if crate::app_settings::guest_access_enabled(&state.app) {
+        if guest_enabled {
             if let Ok(guest_guard) = state.guest_token.read() {
                 if token_matches(&guest_guard, t) {
                     return Some(("read".to_string(), true, None));
                 }
             }
         }
-        crate::pairing::verify_device_token(&state.app, t)
+        crate::pairing::verify_device_token_with_handles(&state.handles, t)
             .map(|(dev_id, perm)| (perm, false, Some(dev_id)))
     };
 
@@ -724,7 +769,16 @@ async fn command_handler(
         }
     };
 
-    match crate::server_dispatch::dispatch(&state.app, &cmd, args).await {
+    let caller = caller_ctx_from_auth(
+        &permission,
+        is_guest_token,
+        paired_device_id.as_deref(),
+        client_ip,
+    );
+
+    match crate::server_dispatch::dispatch_via_gap(&state.gap_http.engine, caller, &cmd, args)
+        .await
+    {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(e) => {
             if e.starts_with("429") || e.contains("Rate limit") || e.contains("Too many") {
@@ -830,10 +884,11 @@ async fn events_handler(
             .into_response();
     };
 
-    use futures_util_shim::stream_from_broadcast;
+    use futures_util_shim::stream_from_dual_broadcast;
     let rx = state.events.subscribe();
+    let rx_gap = state.handles.events_tx.subscribe();
     let stream = GuardedSseStream {
-        inner: Box::pin(stream_from_broadcast(rx)),
+        inner: Box::pin(stream_from_dual_broadcast(rx, rx_gap)),
         _guard: guard,
     };
     let body = axum::body::Body::from_stream(stream);
@@ -862,8 +917,9 @@ mod futures_util_shim {
     /// leaked connections accumulated until the server stopped answering.
     const KEEPALIVE_SECONDS: u64 = 15;
 
-    pub fn stream_from_broadcast(
+    pub fn stream_from_dual_broadcast(
         rx: broadcast::Receiver<String>,
+        rx_gap: broadcast::Receiver<(String, serde_json::Value)>,
     ) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> {
         let events = BroadcastStream::new(rx).map(|msg| match msg {
             Ok(payload) => Ok(format!("data: {}\n\n", payload).into_bytes()),
@@ -875,12 +931,31 @@ mod futures_util_shim {
             .into_bytes()),
         });
 
+        let gap_events = BroadcastStream::new(rx_gap).filter_map(|msg| match msg {
+            Ok((ev, payload)) => {
+                if crate::is_host_local_event(&ev) {
+                    return None;
+                }
+                let json_str = serde_json::json!({
+                    "event": ev,
+                    "payload": payload,
+                })
+                .to_string();
+                Some(Ok(format!("data: {}\n\n", json_str).into_bytes()))
+            }
+            Err(BroadcastStreamRecvError::Lagged(missed)) => Some(Ok(format!(
+                "data: {{\"event\":\"sse-lagged\",\"payload\":{{\"missed\":{}}}}}\n\n",
+                missed
+            )
+            .into_bytes())),
+        });
+
         let keepalive = IntervalStream::new(tokio::time::interval(Duration::from_secs(
             KEEPALIVE_SECONDS,
         )))
         .map(|_| Ok(b": ping\n\n".to_vec()));
 
-        events.merge(keepalive)
+        events.merge(gap_events).merge(keepalive)
     }
 }
 
@@ -909,7 +984,11 @@ async fn file_handler(
         &q.path
     };
 
-    let file_path = match crate::omni_resolve_path(&state.app, raw_path) {
+    let file_path = match state
+        .app
+        .as_ref()
+        .and_then(|app| crate::omni_resolve_path(app, raw_path))
+    {
         Some(p) => p,
         None => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
     };
@@ -1528,7 +1607,9 @@ async fn start_pairing_handler(
     if token_matches(&state.token, provided_token) {
         let resp = crate::pairing::start_pairing(&state.pairing_state, req);
         (StatusCode::OK, Json(resp)).into_response()
-    } else if crate::pairing::verify_device_token(&state.app, provided_token).is_some() {
+    } else if crate::pairing::verify_device_token_with_handles(&state.handles, provided_token)
+        .is_some()
+    {
         (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -1570,12 +1651,16 @@ async fn pairing_ws_handler(
             .into_response();
     }
 
-    ws.on_upgrade(move |socket| {
-        crate::pairing::handle_pairing_socket(
-            state.app.clone(),
-            state.pairing_state.clone(),
-            socket,
+    let Some(app) = state.app.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Pairing websocket requires desktop host" })),
         )
+            .into_response();
+    };
+    let pairing_state = state.pairing_state.clone();
+    ws.on_upgrade(move |socket| {
+        crate::pairing::handle_pairing_socket(app, pairing_state, socket)
     })
 }
 
@@ -1606,25 +1691,197 @@ async fn static_handler(State(state): State<Arc<ServerState>>, uri: axum::http::
         path = "/index.html".to_string();
     }
 
-    let resolver = state.app.asset_resolver();
-    let asset = resolver.get(path.clone()).or_else(|| {
-        // SPA fallback: unknown non-asset routes render the app shell.
-        if path.contains('.') {
-            None
-        } else {
-            resolver.get("/index.html".to_string())
-        }
-    });
+    if let Some(ref app) = state.app {
+        let resolver = app.asset_resolver();
+        let asset = resolver.get(path.clone()).or_else(|| {
+            // SPA fallback: unknown non-asset routes render the app shell.
+            if path.contains('.') {
+                None
+            } else {
+                resolver.get("/index.html".to_string())
+            }
+        });
 
-    match asset {
-        Some(a) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, a.mime_type)
-            .header(header::CACHE_CONTROL, cache_control_for(&path))
-            .body(axum::body::Body::from(a.bytes))
-            .unwrap(),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        return match asset {
+            Some(a) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, a.mime_type)
+                .header(header::CACHE_CONTROL, cache_control_for(&path))
+                .body(axum::body::Body::from(a.bytes))
+                .unwrap(),
+            None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
     }
+
+    if let Some(ref resolver) = state.test_assets {
+        let asset = resolver(&path).or_else(|| {
+            if path.contains('.') {
+                None
+            } else {
+                resolver("/index.html")
+            }
+        });
+        return match asset {
+            Some((bytes, mime)) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CACHE_CONTROL, cache_control_for(&path))
+                .body(axum::body::Body::from(bytes))
+                .unwrap(),
+            None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+    }
+
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+// ── GAP HTTP handlers ─────────────────────────────────────────────────
+
+async fn graphql_handler(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (permission, is_guest_token, paired_device_id) =
+        match authorize_request(&state, addr, &headers, None) {
+            Ok(res) => res,
+            Err(resp) => return *resp,
+        };
+    let client_ip = extract_client_ip(addr, &headers);
+    let caller = caller_ctx_from_auth(
+        &permission,
+        is_guest_token,
+        paired_device_id.as_deref(),
+        client_ip,
+    );
+    crate::gap_gateway::http::handle_graphql_http(
+        Arc::clone(&state.gap_http),
+        caller,
+        headers,
+        body,
+        &state.chat_limiter,
+        &state.heavy_limiter,
+    )
+    .await
+}
+
+async fn graphql_stream_handler(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (permission, is_guest_token, paired_device_id) =
+        match authorize_request(&state, addr, &headers, None) {
+            Ok(res) => res,
+            Err(resp) => return *resp,
+        };
+    let client_ip = extract_client_ip(addr, &headers);
+    let caller = caller_ctx_from_auth(
+        &permission,
+        is_guest_token,
+        paired_device_id.as_deref(),
+        client_ip,
+    );
+    crate::gap_gateway::http::handle_graphql_stream_http(
+        Arc::clone(&state.gap_http),
+        caller,
+        headers,
+        body,
+        &state.chat_limiter,
+        &state.heavy_limiter,
+    )
+    .await
+}
+
+async fn ag_ui_chat_handler(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (permission, is_guest_token, paired_device_id) =
+        match authorize_request(&state, addr, &headers, None) {
+            Ok(res) => res,
+            Err(resp) => return *resp,
+        };
+    let client_ip = extract_client_ip(addr, &headers);
+    let caller = caller_ctx_from_auth(
+        &permission,
+        is_guest_token,
+        paired_device_id.as_deref(),
+        client_ip,
+    );
+    crate::gap_gateway::http::handle_ag_ui_chat_http(
+        Arc::clone(&state.gap_http),
+        caller,
+        headers,
+        body,
+        &state.chat_limiter,
+    )
+    .await
+}
+
+async fn healthz_handler(State(state): State<Arc<ServerState>>) -> Response {
+    crate::gap_gateway::http::handle_healthz_http(Arc::clone(&state.gap_http)).await
+}
+
+async fn readyz_handler(State(state): State<Arc<ServerState>>) -> Response {
+    crate::gap_gateway::http::handle_readyz_http(Arc::clone(&state.gap_http)).await
+}
+
+async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Response {
+    crate::gap_gateway::http::handle_metrics_http(Arc::clone(&state.gap_http)).await
+}
+
+/// Single composite fallback:
+/// 1) Mounted GAP `HttpModule` facades (`/mcp`, `/ag-ui`, `/.well-known/agent-card.json`,
+///    `/a2a`, `/message:send`, `/message:stream`, `/tasks`), enforcing `authorize_request` (`401`)
+///    and executing inside `OMNI_CALLER_CTX`.
+/// 2) Explicit `404 Not Found` for unknown `/api/*`, `/graphql*`, `/healthz`, `/readyz`, `/metrics`.
+/// 3) Fall through to SPA `static_handler` (`/` and UI routes).
+async fn composite_fallback_handler(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request<Body>,
+) -> Response {
+    let path = req.uri().path().to_owned();
+
+    if state.gap_http.matches_module_prefix(&path) {
+        let (permission, is_guest_token, paired_device_id) =
+            match authorize_request(&state, addr, req.headers(), None) {
+                Ok(res) => res,
+                Err(resp) => return *resp,
+            };
+        let client_ip = extract_client_ip(addr, req.headers());
+        let caller = caller_ctx_from_auth(
+            &permission,
+            is_guest_token,
+            paired_device_id.as_deref(),
+            client_ip,
+        );
+        return state
+            .gap_http
+            .handle_module_exchange(
+                req,
+                caller,
+                paired_device_id.as_deref(),
+                &state.chat_limiter,
+                &state.heavy_limiter,
+            )
+            .await;
+    }
+
+    if is_api_path(&path)
+        || path == "/graphql"
+        || path.starts_with("/graphql/")
+        || matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics")
+    {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+
+    static_handler(State(state), req.uri().clone()).await
 }
 
 /// How long a browser may reuse a static asset without asking again.
@@ -1657,8 +1914,14 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/stream", get(stream_handler))
         .route("/api/pairing/start", post(start_pairing_handler))
         .route("/api/pairing/ws", get(pairing_ws_handler))
-        // Anything not under /api is the web UI.
-        .fallback(get(static_handler))
+        .route("/graphql", post(graphql_handler))
+        .route("/graphql/stream", post(graphql_stream_handler))
+        .route("/api/ag-ui/chat", post(ag_ui_chat_handler))
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_handler))
+        // Single composite fallback: mounted GAP modules -> 404 API/GAP -> static SPA UI.
+        .fallback(composite_fallback_handler)
         // The token is the actual access control; CORS stays permissive so a
         // dev server on another port can talk to the app.
         .layer(
@@ -1672,7 +1935,11 @@ pub fn router(state: Arc<ServerState>) -> Router {
 }
 
 /// Start the API. Binds loopback, or every interface when LAN access is on.
-pub fn start(app: AppHandle) -> Result<(), String> {
+pub fn start(
+    app: AppHandle,
+    engine: Arc<OmniGapEngine>,
+    handles: Arc<OmniRuntimeHandles>,
+) -> Result<(), String> {
     let token = load_or_create_token(&app)?;
     let guest_token_raw = load_or_create_guest_token(&app)?;
     let guest_token = Arc::new(std::sync::RwLock::new(guest_token_raw));
@@ -1704,8 +1971,18 @@ pub fn start(app: AppHandle) -> Result<(), String> {
     let pairing_state = crate::pairing::PairingState::new();
     app.manage(pairing_state.clone());
 
+    let detected_lan_ip = if lan { lan_ip() } else { None };
+    let gap_http = Arc::new(GapHttpGateway::new(
+        engine,
+        Arc::clone(&handles),
+        port,
+        lan,
+        detected_lan_ip.as_deref(),
+        &[],
+    )?);
+
     let state = Arc::new(ServerState {
-        app: app.clone(),
+        app: Some(app.clone()),
         token,
         guest_token,
         chat_limiter,
@@ -1714,6 +1991,9 @@ pub fn start(app: AppHandle) -> Result<(), String> {
         sse_ip_counts,
         events,
         pairing_state,
+        gap_http,
+        handles,
+        test_assets: None,
     });
 
     // Run the API on its OWN multi-threaded runtime, on its own OS thread.
@@ -1798,10 +2078,11 @@ pub fn broadcast_event(app: &AppHandle, event: &str, payload: &impl serde::Seria
 /// changed the toggle since launch and a restart is needed for it to take
 /// effect. Separating the two is what lets the UI say so instead of showing a
 /// LAN link that nothing is listening on.
-#[tauri::command]
-pub fn get_server_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -> Value {
-    let want_lan = crate::app_settings::lan_access(&app);
-    let guest_enabled = crate::app_settings::guest_access_enabled(&app);
+pub(crate) fn get_server_info_svc(
+    want_lan: bool,
+    guest_enabled: bool,
+    handle: &ServerHandle,
+) -> Value {
     let guest_tok = handle.guest_token.read().map(|g| g.clone()).unwrap_or_default();
     let ip = if handle.lan { lan_ip() } else { None };
 
@@ -1823,8 +2104,6 @@ pub fn get_server_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -
                 urlencoding::encode(&guest_tok)
             )
         }),
-        // Ready to paste into another device's address bar: the token has to
-        // ride along on first load or the page renders an empty library.
         "lanUrl": ip.as_ref().map(|ip| {
             format!(
                 "http://{}:{}/?token={}",
@@ -1834,6 +2113,13 @@ pub fn get_server_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -
             )
         }),
     })
+}
+
+#[tauri::command]
+pub fn get_server_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -> Value {
+    let want_lan = crate::app_settings::lan_access(&app);
+    let guest_enabled = crate::app_settings::guest_access_enabled(&app);
+    get_server_info_svc(want_lan, guest_enabled, &handle)
 }
 
 #[tauri::command]
@@ -1855,14 +2141,7 @@ pub fn get_auth_info(args: Option<Value>) -> Value {
     })
 }
 
-/// Safe room-invite origin and guest-token metadata for building shareable room
-/// deep-links from Desktop, Admin Web, Paired Devices, or Café Guests.
-///
-/// SECURITY: NEVER exposes `handle.token` (the master write token). Exposes
-/// `guestToken` ONLY when `guestEnabled` is actively `true`.
-#[tauri::command]
-pub fn get_room_share_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -> Value {
-    let guest_enabled = crate::app_settings::guest_access_enabled(&app);
+pub(crate) fn get_room_share_info_svc(guest_enabled: bool, handle: &ServerHandle) -> Value {
     let guest_tok = if guest_enabled {
         handle
             .guest_token
@@ -1889,12 +2168,18 @@ pub fn get_room_share_info(app: AppHandle, handle: tauri::State<'_, ServerHandle
     })
 }
 
-/// Open the web UI in the user's default browser, token included.
+/// Safe room-invite origin and guest-token metadata for building shareable room
+/// deep-links from Desktop, Admin Web, Paired Devices, or Café Guests.
 ///
-/// Saves the user from hunting for the token file — the reason a bare visit to
-/// the port previously showed an empty library and a bearer-token error.
+/// SECURITY: NEVER exposes `handle.token` (the master write token). Exposes
+/// `guestToken` ONLY when `guestEnabled` is actively `true`.
 #[tauri::command]
-pub fn open_web_ui(handle: tauri::State<'_, ServerHandle>) -> Result<String, String> {
+pub fn get_room_share_info(app: AppHandle, handle: tauri::State<'_, ServerHandle>) -> Value {
+    let guest_enabled = crate::app_settings::guest_access_enabled(&app);
+    get_room_share_info_svc(guest_enabled, &handle)
+}
+
+pub(crate) fn open_web_ui_for_handle(handle: &ServerHandle) -> Result<String, String> {
     let url = format!(
         "http://127.0.0.1:{}/?token={}",
         handle.port,
@@ -1913,6 +2198,15 @@ pub fn open_web_ui(handle: tauri::State<'_, ServerHandle>) -> Result<String, Str
         .spawn()
         .map_err(|e| format!("Không mở được trình duyệt: {}", e))?;
     Ok(url)
+}
+
+/// Open the web UI in the user's default browser, token included.
+///
+/// Saves the user from hunting for the token file — the reason a bare visit to
+/// the port previously showed an empty library and a bearer-token error.
+#[tauri::command]
+pub fn open_web_ui(handle: tauri::State<'_, ServerHandle>) -> Result<String, String> {
+    open_web_ui_for_handle(&handle)
 }
 
 #[cfg(test)]

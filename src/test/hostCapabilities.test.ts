@@ -79,11 +79,12 @@ describe('web/desktop command parity', () => {
     expect(contradictory, 'these are reachable from the browser after all').toEqual([])
   })
 
-  it('partitions all registered Tauri commands cleanly into HTTP-exposed (91) + desktop-only (38) = 129', () => {
+  it('partitions all registered Tauri commands cleanly into HTTP-exposed (93) + desktop-only (39) = 132', () => {
     const exposed = exposedCommands()
     const registered = registeredTauriCommands()
 
-    expect(DESKTOP_ONLY_COMMANDS.length).toBe(38)
+    expect(DESKTOP_ONLY_COMMANDS.length).toBe(39)
+    expect(isDesktopOnly('gap_execute')).toBe(true)
     expect(DESKTOP_ONLY_FALLBACK).toBe('This feature is only available in the desktop app')
 
     const nonExistentDesktopOnly = DESKTOP_ONLY_COMMANDS.filter((c) => !registered.has(c))

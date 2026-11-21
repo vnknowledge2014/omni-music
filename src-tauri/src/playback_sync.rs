@@ -131,10 +131,10 @@ pub fn accepts_publish(
 
 /// Publish the active device's state and mirror it to every other client.
 #[tauri::command]
-pub fn publish_playback_state(
-    app: AppHandle,
-    state: tauri::State<'_, PlaybackSyncState>,
+pub(crate) fn publish_playback_state_with_emitter(
+    state: &PlaybackSyncState,
     snapshot: PlaybackSnapshot,
+    emit: impl FnOnce(&str, serde_json::Value),
 ) -> Result<(), String> {
     if snapshot.device_id.trim().is_empty() {
         return Err("device_id is required".to_string());
@@ -149,8 +149,6 @@ pub fn publish_playback_state(
 
     {
         let mut guard = state.snapshot.lock().map_err(|e| e.to_string())?;
-        // Losing this race is normal, not an error: report success and let the
-        // active device keep the session.
         if !accepts_publish(guard.as_ref(), &stamped, stamped.updated_at) {
             return Ok(());
         }
@@ -166,15 +164,25 @@ pub fn publish_playback_state(
         *guard = Some(stamped.clone());
     }
 
-    // Mirrored to the WebView and to every browser over SSE.
-    crate::emit_all(&app, "playback-state", stamped);
+    if let Ok(val) = serde_json::to_value(stamped) {
+        emit("playback-state", val);
+    }
     Ok(())
 }
 
-/// Current snapshot, or a paused snapshot retaining `last_known_queue` when paused >30s.
 #[tauri::command]
-pub fn get_playback_state(
+pub fn publish_playback_state(
+    app: AppHandle,
     state: tauri::State<'_, PlaybackSyncState>,
+    snapshot: PlaybackSnapshot,
+) -> Result<(), String> {
+    publish_playback_state_with_emitter(&state, snapshot, |ev, val| {
+        crate::emit_all(&app, ev, val);
+    })
+}
+
+pub(crate) fn get_playback_state_from_state(
+    state: &PlaybackSyncState,
 ) -> Result<Option<PlaybackSnapshot>, String> {
     let guard = state.snapshot.lock().map_err(|e| e.to_string())?;
     let last_q = state
@@ -213,10 +221,17 @@ pub fn get_playback_state(
     })
 }
 
-/// Return the live queue if a fresh snapshot exists, or `last_known_queue` when paused >30s.
-pub fn current_or_last_queue(app: &AppHandle) -> Option<Vec<serde_json::Value>> {
-    use tauri::Manager;
-    let state = app.try_state::<PlaybackSyncState>()?;
+/// Current snapshot, or a paused snapshot retaining `last_known_queue` when paused >30s.
+#[tauri::command]
+pub fn get_playback_state(
+    state: tauri::State<'_, PlaybackSyncState>,
+) -> Result<Option<PlaybackSnapshot>, String> {
+    get_playback_state_from_state(&state)
+}
+
+pub(crate) fn current_or_last_queue_from_state(
+    state: &PlaybackSyncState,
+) -> Option<Vec<serde_json::Value>> {
     if let Ok(guard) = state.snapshot.lock() {
         let now_secs = now();
         if let Some(ref s) = *guard {
@@ -226,6 +241,13 @@ pub fn current_or_last_queue(app: &AppHandle) -> Option<Vec<serde_json::Value>> 
         }
     }
     state.last_known_queue.lock().ok().and_then(|g| g.clone())
+}
+
+/// Return the live queue if a fresh snapshot exists, or `last_known_queue` when paused >30s.
+pub fn current_or_last_queue(app: &AppHandle) -> Option<Vec<serde_json::Value>> {
+    use tauri::Manager;
+    let state = app.try_state::<PlaybackSyncState>()?;
+    current_or_last_queue_from_state(&state)
 }
 
 /// The device currently making sound, if any is fresh.
@@ -290,21 +312,16 @@ pub fn is_remote_command_allowed(command: &str) -> bool {
 ///
 /// Broadcast verbatim; only the active device acts on it. Keeping the routing
 /// here rather than in each client keeps "who obeys what" in one place.
-#[tauri::command]
-pub fn send_remote_command(
-    app: AppHandle,
-    state: tauri::State<'_, PlaybackSyncState>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_remote_command_with_emitter(
+    state: &PlaybackSyncState,
     command: String,
     from_device_id: Option<String>,
     target_device_id: Option<String>,
     value: Option<f64>,
     payload: Option<serde_json::Value>,
+    emit: impl FnOnce(&str, serde_json::Value),
 ) -> Result<(), String> {
-    // `value` carries a number; `payload` carries anything a number cannot
-    // express — the track to queue, the new order of the queue. Without it a
-    // passive device could only ask for transport changes, so every queue
-    // action it took was applied locally and then overwritten by the owner's
-    // next snapshot: the click looked like it worked and then undid itself.
     if !is_remote_command_allowed(&command) {
         return Err(format!("unsupported remote command: {}", command));
     }
@@ -320,12 +337,10 @@ pub fn send_remote_command(
 
     let from = from_device_id.unwrap_or_default();
     let Some(target) = resolve_remote_target_or_desktop(target_device_id, owner, &from) else {
-        // Nobody to address: the only candidate is the sender itself.
         return Ok(());
     };
 
-    crate::emit_all(
-        &app,
+    emit(
         "playback-remote-command",
         serde_json::json!({
             "command": command,
@@ -336,6 +351,29 @@ pub fn send_remote_command(
         }),
     );
     Ok(())
+}
+
+#[tauri::command]
+pub fn send_remote_command(
+    app: AppHandle,
+    state: tauri::State<'_, PlaybackSyncState>,
+    command: String,
+    from_device_id: Option<String>,
+    target_device_id: Option<String>,
+    value: Option<f64>,
+    payload: Option<serde_json::Value>,
+) -> Result<(), String> {
+    send_remote_command_with_emitter(
+        &state,
+        command,
+        from_device_id,
+        target_device_id,
+        value,
+        payload,
+        |ev, val| {
+            crate::emit_all(&app, ev, val);
+        },
+    )
 }
 
 /// Decide which device a remote command is addressed to.

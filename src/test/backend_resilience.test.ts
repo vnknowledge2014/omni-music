@@ -116,7 +116,9 @@ describe('backend transport resilience', () => {
     await vi.advanceTimersByTimeAsync(20_000)
 
     expect(seenSignal).toBeUndefined()
-    resolveFetch(new Response(JSON.stringify({ ok: true }), { status: 200 }))
-    await expect(longPromise).resolves.toEqual({ ok: true })
+    resolveFetch(
+      new Response(JSON.stringify({ data: { res: { reply: 'hello back' } } }), { status: 200 }),
+    )
+    await expect(longPromise).resolves.toBe('hello back')
   })
 })

@@ -4,6 +4,10 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tauri::Manager;
 
+#[path = "agent_gap.rs"]
+mod agent_gap;
+pub use agent_gap::*;
+
 fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -300,7 +304,7 @@ pub fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
 /// Tier 1: DuckDuckGo HTML (`html.duckduckgo.com/html/`)
 /// Tier 2: Wikipedia MediaWiki Search API (`vi.wikipedia.org` + `en.wikipedia.org`)
 /// Tier 3: Headless `obscura` DOM scrape fallback.
-fn perform_web_search(query: &str) -> Result<Vec<String>, bool> {
+pub(crate) fn perform_web_search(query: &str) -> Result<Vec<String>, bool> {
     let encoded_query = urlencoding::encode(query);
     let mut combined: Vec<String> = Vec::new();
 
@@ -1222,6 +1226,16 @@ pub fn is_prompt_injection_tainted(text: &str) -> bool {
 /// spoof attempts sanitized inside third-party payloads so genuine attacks are still caught.
 pub fn unwrap_trusted_spotlight_framing(text: &str) -> String {
     let trimmed = text.trim();
+    if let Some(after_gap) = trimmed.strip_prefix("<gap:untrusted") {
+        if let Some(open_end) = after_gap.find('>') {
+            let mut inner = after_gap[open_end + 1..].trim_start_matches(['\r', '\n']);
+            if let Some(close_idx) = inner.rfind("</gap:untrusted>") {
+                inner = inner[..close_idx].trim_end_matches(['\r', '\n']);
+            }
+            return inner.to_string();
+        }
+        return String::new();
+    }
     let Some(after_open) = trimmed.strip_prefix("<<UNTRUSTED_DATA") else {
         return trimmed.to_string();
     };
@@ -1316,6 +1330,28 @@ pub fn undo_last_action_with_conn(
     let Some(entry) = entry else {
         return Ok("Không có thao tác nào gần đây để hoàn tác.".to_string());
     };
+    undo_entry_with_conn(conn, &entry, app_handle)
+}
+
+/// Compensate a specific `agent_undo_log` entry by id (used by Cordis 2-Phase Saga `@compensate`).
+pub(crate) fn undo_entry_by_id_with_conn(
+    conn: &rusqlite::Connection,
+    entry_id: i64,
+    app_handle: Option<&tauri::AppHandle>,
+) -> Result<String, String> {
+    let entry = crate::db::get_undo_entry_by_id(conn, entry_id)
+        .map_err(|e| format!("Lỗi đọc lịch sử hoàn tác: {}", e))?;
+    let Some(entry) = entry else {
+        return Err(format!("Không tìm thấy bản ghi hoàn tác id={entry_id} (hoặc đã hoàn tác)"));
+    };
+    undo_entry_with_conn(conn, &entry, app_handle)
+}
+
+fn undo_entry_with_conn(
+    conn: &rusqlite::Connection,
+    entry: &crate::db::UndoLogEntry,
+    app_handle: Option<&tauri::AppHandle>,
+) -> Result<String, String> {
     let payload: Value =
         serde_json::from_str(&entry.undo_payload_json).unwrap_or_else(|_| json!({}));
 
@@ -1525,6 +1561,30 @@ pub fn undo_last_action_with_conn(
                         "target": gains_csv,
                     }),
                 );
+            }
+            Ok(format!("Đã hoàn tác: {}", entry.description))
+        }
+        "batch_update_metadata" => {
+            let items = payload
+                .get("tracks")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for item in items {
+                let track_id = item.get("track_id").and_then(|v| v.as_str()).unwrap_or("");
+                if track_id.is_empty() {
+                    continue;
+                }
+                let title = item.get("title").and_then(|v| v.as_str()).map(String::from);
+                let artist = item.get("artist").and_then(|v| v.as_str()).map(String::from);
+                let album = item.get("album").and_then(|v| v.as_str()).map(String::from);
+                let genre = item.get("genre").and_then(|v| v.as_str()).map(String::from);
+                let year = item.get("year").and_then(|v| v.as_u64()).map(|y| y as u32);
+                crate::scanner::single_edit_metadata(conn, track_id, title, artist, album, genre, year)
+                    .map_err(|e| format!("Không thể hoàn tác batch metadata: {}", e))?;
+            }
+            if let Some(app) = app_handle {
+                crate::emit_all(app, "metadata_fixed", "agent_undo_batch_metadata");
             }
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
@@ -7215,6 +7275,7 @@ pub(crate) fn resolve_room_id_for_action(
 /// actually has a matching tool. It previously promised "AI Sync" with no
 /// tool behind it, and the model duly reported success without doing
 /// anything — the exact hallucination the prompt itself forbids.
+#[cfg_attr(not(test), allow(dead_code))]
 const AGENT_SYSTEM_PROMPT: &str = r#"You are Omni Music's smart AI assistant. You speak Vietnamese by default (unless user uses English). You have these capabilities:
 
 1. **Playback Control** (tool: playback_control):
@@ -7895,6 +7956,7 @@ pub fn select_tools_for_caller(
 
 /// Build a focused `[ACTIVE HARNESS MODULE]` block (`google-research/harness2` pattern)
 /// combining domain-specific tactical rules and Experience Reflector lessons from SQLite.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_dynamic_harness_guidance(
     route: &crate::system_one::AgentIntentRoute,
     learned_lessons: &[String],
@@ -8665,6 +8727,21 @@ pub fn run_agent_loop_with_trajectory(
 
 use crate::db::{resolve_chat_caller_device, resolve_list_chat_owner};
 
+pub(crate) fn get_chat_session_with_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    device_id: Option<&str>,
+    caller_permission: Option<&str>,
+) -> Result<Vec<crate::db::ChatMessageRec>, String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let caller_dev = resolve_chat_caller_device(device_id, caller_permission)?;
+    crate::db::verify_chat_session_ownership(conn, trimmed, caller_dev, caller_permission)?;
+    crate::db::get_chat_history(conn, trimmed, 50).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_chat_session(
     app: tauri::AppHandle,
@@ -8672,27 +8749,37 @@ pub fn get_chat_session(
     device_id: Option<String>,
     caller_permission: Option<String>,
 ) -> Result<Vec<crate::db::ChatMessageRec>, String> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
+    if session_id.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let caller_dev =
-        resolve_chat_caller_device(device_id.as_deref(), caller_permission.as_deref())?;
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
-            crate::db::verify_chat_session_ownership(
+            get_chat_session_with_conn(
                 &conn,
-                trimmed,
-                caller_dev,
+                &session_id,
+                device_id.as_deref(),
                 caller_permission.as_deref(),
-            )?;
-            crate::db::get_chat_history(&conn, trimmed, 50).map_err(|e| e.to_string())
+            )
         } else {
             Err("Failed to lock database".to_string())
         }
     } else {
         Err("Failed to get DbState".to_string())
     }
+}
+
+pub(crate) fn list_chat_sessions_with_conn(
+    conn: &rusqlite::Connection,
+    limit: Option<u32>,
+    device_id: Option<&str>,
+    caller_permission: Option<&str>,
+) -> Result<Vec<crate::db::ChatSession>, String> {
+    let lim = limit.unwrap_or(20).clamp(1, 200);
+    let owner_opt = resolve_list_chat_owner(device_id, caller_permission)?;
+    let Some(owner) = owner_opt else {
+        return Ok(Vec::new());
+    };
+    crate::db::list_chat_sessions_for_owner(conn, owner, lim).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -8702,20 +8789,31 @@ pub fn list_chat_sessions(
     device_id: Option<String>,
     caller_permission: Option<String>,
 ) -> Result<Vec<crate::db::ChatSession>, String> {
-    let lim = limit.unwrap_or(20).clamp(1, 200);
-    let owner_opt = resolve_list_chat_owner(device_id.as_deref(), caller_permission.as_deref())?;
-    let Some(owner) = owner_opt else {
-        return Ok(Vec::new());
-    };
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
-            crate::db::list_chat_sessions_for_owner(&conn, owner, lim).map_err(|e| e.to_string())
+            list_chat_sessions_with_conn(
+                &conn,
+                limit,
+                device_id.as_deref(),
+                caller_permission.as_deref(),
+            )
         } else {
             Err("Failed to lock database".to_string())
         }
     } else {
         Err("Failed to get DbState".to_string())
     }
+}
+
+pub(crate) fn delete_chat_session_with_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    device_id: Option<&str>,
+    caller_permission: Option<&str>,
+) -> Result<(), String> {
+    let caller_dev = resolve_chat_caller_device(device_id, caller_permission)?;
+    crate::db::verify_chat_session_ownership(conn, session_id, caller_dev, caller_permission)?;
+    crate::db::delete_chat_session(conn, session_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -8725,23 +8823,47 @@ pub fn delete_chat_session(
     device_id: Option<String>,
     caller_permission: Option<String>,
 ) -> Result<(), String> {
-    let caller_dev =
-        resolve_chat_caller_device(device_id.as_deref(), caller_permission.as_deref())?;
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
-            crate::db::verify_chat_session_ownership(
+            delete_chat_session_with_conn(
                 &conn,
                 &session_id,
-                caller_dev,
+                device_id.as_deref(),
                 caller_permission.as_deref(),
-            )?;
-            crate::db::delete_chat_session(&conn, &session_id).map_err(|e| e.to_string())
+            )
         } else {
             Err("Failed to lock database".to_string())
         }
     } else {
         Err("Failed to get DbState".to_string())
     }
+}
+
+pub(crate) fn get_session_trajectory_with_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    limit: Option<usize>,
+    device_id: Option<&str>,
+    caller_permission: Option<&str>,
+) -> Result<Vec<crate::db::TrajectoryEventRec>, String> {
+    let lim = limit.unwrap_or(50).clamp(1, 500) as u32;
+    let caller_dev = resolve_chat_caller_device(device_id, caller_permission)?;
+    let resolved_sid = if session_id.trim().is_empty() {
+        match crate::db::get_latest_chat_session_id_for_owner(conn, caller_dev)
+            .ok()
+            .flatten()
+        {
+            Some(sid) => sid,
+            None if caller_permission.is_none() || caller_permission == Some("write") => {
+                "omni-a2a-default-session".to_string()
+            }
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        session_id.trim().to_string()
+    };
+    crate::db::verify_chat_session_ownership(conn, &resolved_sid, caller_dev, caller_permission)?;
+    crate::db::get_session_trajectory_events(conn, &resolved_sid, lim).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -8752,35 +8874,15 @@ pub fn get_session_trajectory(
     device_id: Option<String>,
     caller_permission: Option<String>,
 ) -> Result<Vec<crate::db::TrajectoryEventRec>, String> {
-    let lim = limit.unwrap_or(50).clamp(1, 500) as u32;
-    let caller_dev =
-        resolve_chat_caller_device(device_id.as_deref(), caller_permission.as_deref())?;
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
-            let resolved_sid = if session_id.trim().is_empty() {
-                match crate::db::get_latest_chat_session_id_for_owner(&conn, caller_dev)
-                    .ok()
-                    .flatten()
-                {
-                    Some(sid) => sid,
-                    None if caller_permission.is_none()
-                        || caller_permission.as_deref() == Some("write") =>
-                    {
-                        "omni-a2a-default-session".to_string()
-                    }
-                    None => return Ok(Vec::new()),
-                }
-            } else {
-                session_id.trim().to_string()
-            };
-            crate::db::verify_chat_session_ownership(
+            get_session_trajectory_with_conn(
                 &conn,
-                &resolved_sid,
-                caller_dev,
+                &session_id,
+                limit,
+                device_id.as_deref(),
                 caller_permission.as_deref(),
-            )?;
-            crate::db::get_session_trajectory_events(&conn, &resolved_sid, lim)
-                .map_err(|e| e.to_string())
+            )
         } else {
             Err("Failed to lock database".to_string())
         }
@@ -8838,144 +8940,6 @@ pub(crate) fn normalize_a2a_session_id(
     }
 }
 
-/// Attempt the System-1 Laya fast-path for simple, high-confidence player/
-/// library commands. Returns `Some(response)` if the tool was executed and the
-/// caller should skip the LLM loop entirely; `None` otherwise.
-#[allow(clippy::too_many_arguments)]
-fn try_system_one_fast_path(
-    app: &tauri::AppHandle,
-    prompt: &str,
-    context_json: Option<&str>,
-    agent_model: &str,
-    api_base_url: &str,
-    api_key: &str,
-    caller_dev: &str,
-    caller_perm: &str,
-    session_id: &str,
-    _is_external: bool,
-) -> Option<String> {
-    let settings = crate::app_settings::load(app);
-    if !settings.use_system_one {
-        return None;
-    }
-    let endpoint = crate::app_settings::resolve_system_one_url(app, None);
-    if !crate::system_one::check_remote_health(&endpoint, 600) {
-        return None;
-    }
-
-    let context_value: Option<serde_json::Value> =
-        context_json.and_then(|s| serde_json::from_str(s).ok());
-    let ctx_ref = context_value.as_ref();
-    let decision = crate::system_one::query_laya_for_intent(prompt, ctx_ref, &endpoint)?;
-
-    // Safety and confidence gate.
-    let min_confidence = if decision.needs_llm {
-        1.0 // never take the fast-path if Laya thinks we need reasoning
-    } else if decision.confidence >= 0.90 {
-        0.90
-    } else if decision.confidence >= 0.70 {
-        0.70
-    } else {
-        1.0
-    };
-    if decision.confidence < min_confidence || decision.needs_llm || decision.is_injection_suspected
-    {
-        return None;
-    }
-
-    log::info!(
-        "System-1 fast-path: intent={} confidence={:.3} tool={} args={}",
-        decision.primary_intent,
-        decision.confidence,
-        decision.tool,
-        decision.args
-    );
-
-    // Execute the tool with the same runtime permission checks as the LLM path.
-    let tool_result = execute_tool_contained(
-        &decision.tool,
-        std::panic::AssertUnwindSafe(|| {
-            execute_tool(
-                &decision.tool,
-                &decision.args,
-                Some(app),
-                agent_model,
-                api_base_url,
-                api_key,
-                caller_dev,
-                caller_perm,
-                decision.is_injection_suspected,
-                session_id,
-            )
-        }),
-    );
-
-    // Never swallow tool errors, permission denials, "No track found", queue outputs,
-    // or specific "Now playing:" confirmations with generic `decision.reply`.
-    let trimmed_res = tool_result.trim();
-    let is_tool_err = classify_tool_outcome(&tool_result) == "error"
-        || trimmed_res.starts_with("Error")
-        || trimmed_res.starts_with("Permission denied")
-        || trimmed_res.contains("No track found")
-        || trimmed_res.contains("Không tìm thấy");
-
-    let ai_response = if is_tool_err || decision.tool == "queue_manage" || trimmed_res.len() > 80 {
-        tool_result
-    } else if trimmed_res.starts_with("Now playing:")
-        || trimmed_res.starts_with("Now streaming from YouTube:")
-    {
-        trimmed_res.to_string()
-    } else if decision.reply.trim().is_empty() {
-        tool_result
-    } else {
-        decision.reply
-    };
-
-    // Persist the AI turn with structured metadata.
-    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-        if let Ok(conn) = db_state.conn.lock() {
-            let meta = serde_json::json!({
-                "source": "system_one",
-                "intent": decision.primary_intent,
-                "confidence": decision.confidence,
-                "tool": decision.tool,
-                "args": decision.args,
-                "backend": decision.backend,
-            });
-            let _ = crate::db::save_chat_message_scoped(
-                &conn,
-                session_id,
-                "agent",
-                &ai_response,
-                Some(&meta.to_string()),
-                caller_dev,
-            );
-            let sys1_turn_id = format!("sys1_{}", uuid::Uuid::new_v4());
-            let _ = crate::db::append_trajectory_event(
-                &conn,
-                session_id,
-                &sys1_turn_id,
-                0,
-                "complete",
-                &meta.to_string(),
-            );
-        }
-    }
-
-    // Emit lightweight turn metadata (not `omni-agent-system-response`, which would append
-    // a duplicate chat bubble alongside the `agent_chat` RPC return value).
-    crate::emit_all(
-        app,
-        "omni-agent-turn-meta",
-        serde_json::json!({
-            "session_id": session_id,
-            "source": "system_one",
-        }),
-    );
-
-    Some(ai_response)
-}
-
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn agent_chat(
@@ -9014,521 +8978,38 @@ pub async fn agent_chat_with_permission(
     device_id: Option<String>,
     caller_permission: &str,
 ) -> Result<String, String> {
-    if prompt.trim().is_empty() {
-        return Err("Empty prompt: provide a non-empty 'prompt' or 'message' field.".to_string());
-    }
-    let caller_dev =
-        resolve_chat_caller_device(device_id.as_deref(), Some(caller_permission))?.to_string();
-    // The WebView no longer holds the secret: an empty value means
-    // "use the key stored in the OS keychain".
-    let api_key = crate::secrets::resolve_api_key(&api_key);
-    // An empty model/base-url means "use what the app is configured with", so
-    // a browser client does not have to know (or duplicate) that setting.
-    let agent_model = crate::app_settings::resolve_model(&app, &agent_model);
-    let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
-    let caller_perm = caller_permission.to_string();
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        use crate::db::{
-            append_trajectory_event, get_chat_history, get_tool_guidance_lessons,
-            save_chat_message_scoped, search_agent_memory,
-        };
-
-        // Detect external A2A / CLI invocations (which omit session_id or context_json).
-        // Desktop & Web UI callers always pass a non-empty `session_id` and `context_json: Some(...)`
-        // (even when no track is playing), whereas external CLI/MCP callers omit `context_json` (`None`)
-        // or pass an empty `session_id`. Also never treat internal `[SYSTEM_EVENT]` follow-ups as external turns.
-        let is_external = is_external_chat_invocation(
-            &session_id,
-            context_json.as_deref(),
-            &prompt,
-        );
-
-        // External CLI / A2A callers without explicit session_id MUST default directly
-        // to `omni-a2a-default-session` (or `omni-a2a-<device_id>` when non-write callers
-        // explicitly pass `omni-a2a-default-session`) to prevent 403 ownership collisions.
-        let session_id = normalize_a2a_session_id(&session_id, &caller_perm, &caller_dev);
-
-        // Build context
-        let mut context_str = AGENT_SYSTEM_PROMPT.to_string();
-
-        // Reconcile local `context_json` with cross-device `PlaybackSyncState`:
-        // if `context_json` is absent OR reports `isPlaying == false` while another
-        // connected device has a fresh, actively playing snapshot, prefer the live sound source.
-        // Only expose main host speaker snapshot to `write` and `playback` callers (not `read` guests).
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let sync_snapshot = if caller_perm == "write" || caller_perm == "playback" {
-            app.try_state::<crate::playback_sync::PlaybackSyncState>()
-                .and_then(|pb| pb.snapshot.lock().ok().and_then(|g| g.clone()))
-        } else {
-            None
-        };
-        cache_personal_client_queue_from_context(&caller_dev, context_json.as_deref());
-        let mut resolved_ctx = reconcile_live_player_context(
-            context_json.as_deref(),
-            sync_snapshot.as_ref(),
-            now_secs,
-        );
-        if let Some(room_state) = app.try_state::<crate::room::RoomState>() {
-            if let Ok(rooms_guard) = room_state.rooms.lock() {
-                resolved_ctx =
-                    enrich_context_with_active_room(resolved_ctx, &rooms_guard, &caller_dev);
-            }
-        }
-
-        if let Some(ref json_str) = resolved_ctx {
-            context_str.push_str(&format!("\nApp Context (Current Track/State): {}", json_str));
-        }
-
-        if caller_perm != "read" {
-            if let Some(engine) = app.try_state::<crate::audio_engine::AudioEngine>() {
-                let eq_gains = engine.get_eq_gains();
-                context_str.push_str(&format!("\nCurrent EQ Gains (10 bands in dB): {:?}", eq_gains));
-            }
-        }
-
-        // Advertise live capability status so the model cannot promise a feature
-        // this machine cannot run, even if it never calls the tool.
-        match crate::lyrics::check_ai_sync_available() {
-            Ok(()) => context_str.push_str("\nAI Auto-Sync availability: AVAILABLE."),
-            Err(e) => context_str.push_str(&format!(
-                "\nAI Auto-Sync availability: UNAVAILABLE — {}. If the user asks for AI Sync you \
-                 MUST tell them this exact reason and MUST NOT claim it was done.",
-                e
-            )),
-        }
-
-        // Route intent & inject dynamic Harness2 module + Experience Reflector lessons
-        let intent_route = crate::system_one::route_agent_intent(&prompt, None);
-        let mut history_len = 0;
-        let is_system_event_turn = prompt.trim_start().starts_with("[SYSTEM_EVENT]");
-        let mut session_tainted =
-            intent_route.is_injection_suspected || is_prompt_injection_tainted(&prompt);
-
-        // DB interactions
-        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-            if let Ok(conn) = db_state.conn.lock() {
-                // Inject `[Previous Turn Tool Trace]` from the most recent `"agent"` turn so
-                // follow-up diagnostic questions ("lỗi gì?") report exact tool outcomes instead of hallucinating.
-                if let Ok(prior_recs) = get_chat_history(&conn, &session_id, 20) {
-                    if let Some(prev_trace) = extract_previous_turn_tool_trace(&prior_recs) {
-                        context_str.push_str(&format!("\n\n{}", prev_trace));
-                    }
-                }
-
-                // Only autonomous `[SYSTEM_EVENT]` continuation turns inherit taint from recent
-                // trajectory events before routing the System-1 fast-path.
-                if !session_tainted && is_system_event_turn {
-                    if let Ok(events) =
-                        crate::db::get_session_trajectory_events(&conn, &session_id, 15)
-                    {
-                        if events.iter().any(is_trajectory_event_tainted) {
-                            session_tainted = true;
-                        }
-                    }
-                }
-
-                let learned_lessons = get_tool_guidance_lessons(
-                    &conn,
-                    Some(&intent_route.primary_intent),
-                    4,
-                )
-                .unwrap_or_default();
-                context_str.push_str(&build_dynamic_harness_guidance(
-                    &intent_route,
-                    &learned_lessons,
-                ));
-
-                // Retrieve memories via FTS5 BM25
-                if let Ok(memories) = search_agent_memory(&conn, &prompt, 3) {
-                    if !memories.is_empty() {
-                        context_str.push_str("\n\nRelated Long-term Memories:\n");
-                        for mem in memories {
-                            context_str.push_str(&format!("- {}\n", mem));
-                        }
-                    }
-                }
-
-                crate::db::verify_chat_session_ownership(
-                    &conn,
-                    &session_id,
-                    &caller_dev,
-                    Some(&caller_perm),
-                )?;
-                let _ = crate::db::create_chat_session_scoped(&conn, &session_id, &caller_dev);
-                // Save user message, auto-title new sessions, & append trajectory event
-                let _ = save_chat_message_scoped(
-                    &conn,
-                    &session_id,
-                    "user",
-                    &prompt,
-                    None,
-                    &caller_dev,
-                );
-                let _ = crate::db::update_chat_session_title_if_default(&conn, &session_id, &prompt);
-                let user_turn_id = format!("user_{}", uuid::Uuid::new_v4());
-                let _ = append_trajectory_event(
-                    &conn,
-                    &session_id,
-                    &user_turn_id,
-                    0,
-                    "user_prompt",
-                    &serde_json::json!({ "prompt": &prompt, "is_external": is_external, "device_id": &caller_dev })
-                        .to_string(),
-                );
-
-                // Fetch history
-                if let Ok(recs) = get_chat_history(&conn, &session_id, 20) {
-                    history_len = recs.len();
-                    // We'll append these after the system message
-                }
-            }
-        } else {
-            context_str.push_str(&build_dynamic_harness_guidance(&intent_route, &[]));
-        }
-
-        // Mirror external A2A user prompt immediately in the Agent UI Chat pane (only for write/desktop callers).
-        if is_external && caller_perm == "write" {
-            crate::emit_all(
-                &app,
-                "agent-external-chat-turn",
-                serde_json::json!({
-                    "phase": "start",
-                    "session_id": &session_id,
-                    "prompt": &prompt,
-                }),
-            );
-        }
-
-        // ── System-1 Laya fast-path (skipped whenever session is tainted!) ──
-        if !session_tainted {
-            if let Some(fast_response) = try_system_one_fast_path(
-                &app,
-                &prompt,
-                resolved_ctx.as_deref(),
-                &agent_model,
-                &api_base_url,
-                &api_key,
-                &caller_dev,
-                &caller_perm,
-                &session_id,
-                is_external,
-            ) {
-                if is_external && caller_perm == "write" {
-                    crate::emit_all(
-                        &app,
-                        "agent-external-chat-turn",
-                        serde_json::json!({
-                            "phase": "complete",
-                            "session_id": &session_id,
-                            "prompt": &prompt,
-                            "response": &fast_response,
-                            "source": "system_one",
-                            "metadata": serde_json::json!({"source": "system_one"}),
-                        }),
-                    );
-                }
-                return Ok(fast_response);
-            }
-        }
-
-        let mut messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: context_str,
-            tool_calls: None,
-            tool_call_id: None,
-        }];
-
-        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-            if let Ok(conn) = db_state.conn.lock() {
-                if let Ok(recs) = get_chat_history(&conn, &session_id, 20) {
-                    for rec in recs {
-                        messages.push(ChatMessage {
-                            // The DB stores "agent" (the frontend keys off it), but
-                            // chat-completions APIs only accept "assistant".
-                            role: to_api_role(&rec.role),
-                            content: rec.content,
-                            tool_calls: None,
-                            tool_call_id: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        // `messages` now contains System + History + Latest User Prompt (because we
-        // saved it before fetching history). If the database was unavailable the
-        // history is empty, and sending only the system prompt would make the model
-        // guess what was asked — append the prompt directly rather than lose it.
-        let carries_prompt = messages
-            .iter()
-            .any(|m| m.role == "user" && m.content == prompt);
-        if !carries_prompt {
-            log::warn!("Chat history did not contain the prompt; appending it directly");
-            messages.push(ChatMessage {
-                role: "user".to_string(),
-                content: prompt.clone(),
-                tool_calls: None,
-                tool_call_id: None,
-            });
-        }
-
-        let requester = caller_dev.clone();
-        let (ai_response, trajectory_meta) = match run_agent_loop_with_trajectory(
-            messages.clone(),
-            &agent_model,
-            &api_base_url,
-            &api_key,
-            &app,
-            &requester,
-            Some(&session_id),
-            Some(&caller_perm),
-            resolved_ctx.as_deref(),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                if is_external && caller_perm == "write" {
-                    crate::emit_all(
-                        &app,
-                        "agent-external-chat-turn",
-                        serde_json::json!({
-                            "phase": "error",
-                            "session_id": &session_id,
-                            "prompt": &prompt,
-                            "error": &err,
-                        }),
-                    );
-                }
-                return Err(err);
-            }
-        };
-
-        // Save AI response with structured trajectory metadata (`deepseek-harness` pattern)
-        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-            if let Ok(conn) = db_state.conn.lock() {
-                let meta_str = trajectory_meta.to_string();
-                let _ = save_chat_message_scoped(
-                    &conn,
-                    &session_id,
-                    "agent",
-                    &ai_response,
-                    Some(&meta_str),
-                    &caller_dev,
-                );
-            }
-        }
-
-        if is_external && caller_perm == "write" {
-            crate::emit_all(
-                &app,
-                "agent-external-chat-turn",
-                serde_json::json!({
-                    "phase": "complete",
-                    "session_id": &session_id,
-                    "prompt": &prompt,
-                    "response": &ai_response,
-                    "metadata": &trajectory_meta,
-                }),
-            );
-        }
-
-    // Auto Summarization (Sliding Window Compression)
-    if history_len >= 20 && caller_perm == "write" {
-        // Background thread to summarize
-        let sys = messages[0].content.clone();
-        let hist_to_summarize: Vec<ChatMessage> = messages.into_iter().skip(1).collect();
-        let api_base_clone = api_base_url.clone();
-        let model_clone = agent_model.clone();
-        let session_id_clone = session_id.clone();
-        let app_clone = app.clone();
-        let api_key_clone = api_key.clone();
-
-        std::thread::spawn(move || {
-            log::info!("Triggering background summarization for session {}", session_id_clone);
-            let summary_prompt = "Extract ONLY durable long-term user preferences, audio hardware/headphones/speakers, EQ preferences, and favorite artists/genres/songs from this conversation. STRICTLY OMIT transient UI or playback state (e.g., which UI tab is open, current repeat/shuffle/volume settings, currently playing track status checks, temporary empty favorites, or test/probe playlist names like Probe* or ClaudeTest). If there are no durable facts, output NOTHING. Output ONLY plain concise lines, no markdown, no intro.".to_string();
-
-            // Format history as readable chat
-            let history_text: String = hist_to_summarize.iter().map(|m| {
-                format!("{}: {}", m.role, m.content)
-            }).collect::<Vec<_>>().join("\n");
-
-            let summary_req = vec![
-                ChatMessage {
-                    role: "system".to_string(),
-                    content: sys,
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
-                ChatMessage {
-                    role: "user".to_string(),
-                    content: format!("Conversation history:\n{}\n\n{}", history_text, summary_prompt),
-                    tool_calls: None,
-                    tool_call_id: None,
-                }
-            ];
-
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .unwrap_or_else(|_| reqwest::blocking::Client::new());
-            let mut base_sum = api_base_clone.trim().trim_end_matches('/').to_string();
-            if base_sum.contains("localhost") {
-                base_sum = base_sum.replace("localhost", "127.0.0.1");
-            }
-            let is_ollama_cloud_sum = crate::llm_client::is_ollama_cloud_url(&base_sum);
-            let is_openai_sum = model_clone.starts_with("openai/") || is_ollama_cloud_sum;
-            let url = if is_openai_sum {
-                crate::llm_client::normalize_openai_chat_completions_url(&base_sum)
-            } else {
-                format!(
-                    "{}/api/chat",
-                    if base_sum.is_empty() {
-                        "http://127.0.0.1:11434"
-                    } else {
-                        &base_sum
-                    }
-                )
-            };
-            let stripped_model = model_clone.strip_prefix("ollama/")
-                .or_else(|| model_clone.strip_prefix("openai/"))
-                .unwrap_or(&model_clone);
-            let req_body = if is_openai_sum {
-                serde_json::json!({
-                    "model": stripped_model,
-                    "messages": summary_req,
-                    "stream": false,
-                    "temperature": 0.3
-                })
-            } else {
-                serde_json::json!({
-                    "model": stripped_model,
-                    "messages": summary_req,
-                    "stream": false,
-                    "options": { "temperature": 0.3 }
-                })
-            };
-
-            let mut req_builder = client.post(&url).json(&req_body);
-            if !api_key_clone.trim().is_empty() {
-                req_builder = req_builder.bearer_auth(api_key_clone.trim());
-            }
-            if let Ok(res) = req_builder.send() {
-                if let Ok(chat_res) = res.json::<serde_json::Value>() {
-                    // Try OpenAI format first, then Ollama format
-                    let content = chat_res.get("choices")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("message"))
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .or_else(|| {
-                            chat_res.get("message")
-                                .and_then(|m| m.get("content"))
-                                .and_then(|c| c.as_str())
-                        });
-                    if let Some(content) = content {
-                        let trimmed_summary = content.trim();
-                        // PHASE 1: Write summary, prune old messages, and read candidate memories.
-                        // Lock is acquired and DROPPED in this tight sub-scope (< 1ms).
-                        let candidate_memories: Option<Vec<(String, String)>> = {
-                            if let Some(db_state) = app_clone.try_state::<crate::db::DbState>() {
-                                if let Ok(conn) = db_state.conn.lock() {
-                                    if !trimmed_summary.is_empty()
-                                        && !trimmed_summary.eq_ignore_ascii_case("nothing")
-                                        && !trimmed_summary.eq_ignore_ascii_case("none")
-                                    {
-                                        let _ = crate::db::add_agent_memory(&conn, "summary", trimmed_summary);
-                                    }
-                                    // Delete old messages in turn-pair-aligned window (even keep_last = 6)
-                                    let _ = crate::db::delete_old_chat_messages(&conn, &session_id_clone, 6);
-
-                                    // --- BEGIN DREAM CONSOLIDATION CANDIDATE CHECK ---
-                                    if let Ok(memories) = crate::db::get_consolidatable_memory(&conn) {
-                                        if memories.len() > 5 {
-                                            Some(memories)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }; // <--- `conn` MutexGuard is dropped here! Database is 100% UNLOCKED.
-
-                        // PHASE 2: If we have candidate memories, call LLM with ZERO DB locks held.
-                        if let Some(memories) = candidate_memories {
-                            log::info!("Triggering Dream Consolidation for {} memories (DB lock released)", memories.len());
-                            let dream_prompt = "You are a memory optimizer. Deduplicate and consolidate the following memories into a concise list of durable long-term user preferences, audio gear (headphones/speakers), EQ tastes, and favorite music/artists. STRICTLY DISCARD transient UI state (current tab, repeat/shuffle mode, temporary empty lists) and test/probe artifacts (e.g. Probe*, ClaudeTest). Output each consolidated fact on a new line. Output ONLY raw plain text, no markdown.".to_string();
-                            let memory_text = memories.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
-
-                            let dream_req = vec![
-                                ChatMessage {
-                                    role: "system".to_string(),
-                                    content: dream_prompt,
-                                    tool_calls: None,
-                                    tool_call_id: None,
-                                },
-                                ChatMessage {
-                                    role: "user".to_string(),
-                                    content: memory_text,
-                                    tool_calls: None,
-                                    tool_call_id: None,
-                                }
-                            ];
-
-                            let dream_body = if is_openai_sum {
-                                serde_json::json!({ "model": stripped_model, "messages": dream_req, "stream": false, "temperature": 0.2 })
-                            } else {
-                                serde_json::json!({ "model": stripped_model, "messages": dream_req, "stream": false, "options": { "temperature": 0.2 } })
-                            };
-
-                            let mut d_req_builder = client.post(&url).json(&dream_body);
-                            if !api_key_clone.trim().is_empty() {
-                                d_req_builder = d_req_builder.bearer_auth(api_key_clone.trim());
-                            }
-                            if let Ok(d_res) = d_req_builder.send() {
-                                if let Ok(d_chat_res) = d_res.json::<serde_json::Value>() {
-                                    let d_content = d_chat_res.get("choices")
-                                        .and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content")).and_then(|c| c.as_str())
-                                        .or_else(|| d_chat_res.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()));
-
-                                    if let Some(new_mem) = d_content {
-                                        // PHASE 3: Optimistic commit transaction (< 1ms).
-                                        if let Some(db_state) = app_clone.try_state::<crate::db::DbState>() {
-                                            if let Ok(conn) = db_state.conn.lock() {
-                                                match crate::db::replace_consolidated_memory_optimistic(&conn, &memories, new_mem) {
-                                                    Ok(true) => {
-                                                        log::info!("Dream Consolidation committed successfully via optimistic transaction.");
-                                                    }
-                                                    Ok(false) => {
-                                                        log::warn!("Dream Consolidation aborted: one or more candidate memories were modified or deleted concurrently.");
-                                                    }
-                                                    Err(e) => {
-                                                        log::error!("Dream Consolidation optimistic transaction failed: {}", e);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    Ok(ai_response)
-    })
+    agent_chat_with_permission_gap(
+        app,
+        session_id,
+        prompt,
+        context_json,
+        agent_model,
+        api_base_url,
+        api_key,
+        device_id,
+        caller_permission,
+    )
     .await
-    .map_err(|e| format!("Task panicked: {}", e))?
+}
+
+pub(crate) fn save_agent_message_with_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    content: &str,
+    device_id: Option<&str>,
+    caller_permission: Option<&str>,
+) -> Result<(), String> {
+    let caller_dev = resolve_chat_caller_device(device_id, caller_permission)?;
+    crate::db::verify_chat_session_ownership(conn, session_id, caller_dev, caller_permission)?;
+    let _ = crate::db::save_chat_message_scoped(
+        conn,
+        session_id,
+        "agent",
+        content,
+        None,
+        caller_dev,
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -9539,25 +9020,18 @@ pub async fn save_agent_message(
     device_id: Option<String>,
     caller_permission: Option<String>,
 ) -> Result<(), String> {
-    let caller_dev =
-        resolve_chat_caller_device(device_id.as_deref(), caller_permission.as_deref())?;
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
-            crate::db::verify_chat_session_ownership(
+            save_agent_message_with_conn(
                 &conn,
                 &session_id,
-                caller_dev,
+                &content,
+                device_id.as_deref(),
                 caller_permission.as_deref(),
             )?;
-            let _ = crate::db::save_chat_message_scoped(
-                &conn,
-                &session_id,
-                "agent",
-                &content,
-                None,
-                caller_dev,
-            );
         }
+    } else {
+        let _ = resolve_chat_caller_device(device_id.as_deref(), caller_permission.as_deref())?;
     }
     Ok(())
 }
@@ -9571,66 +9045,53 @@ pub async fn process_download_followup(
     url: String,
     device_id: Option<String>,
 ) -> Result<(), String> {
-    if target_playlist.is_empty() || success_tracks.is_empty() {
-        return Ok(());
-    }
-
-    let mut added_tracks = Vec::new();
-    let mut failed_tracks = Vec::new();
-    let mut resolved_owner_dev = device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-        if let Ok(conn) = db_state.conn.lock() {
-            if resolved_owner_dev.is_none() && !session_id.trim().is_empty() {
-                resolved_owner_dev = conn
-                    .query_row(
-                        "SELECT owner_device_id FROM chat_sessions WHERE id = ?1",
-                        [session_id.trim()],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .ok()
-                    .filter(|s| !s.trim().is_empty());
+    let message_opt = {
+        let db_opt = app.try_state::<crate::db::DbState>();
+        if let Some(db_state) = db_opt {
+            if let Ok(conn) = db_state.conn.lock() {
+                process_download_followup_with_conn(
+                    &conn,
+                    &session_id,
+                    success_tracks,
+                    &target_playlist,
+                    &url,
+                    device_id.as_deref(),
+                )?
+            } else {
+                None
             }
-
-            // Find playlist id
-            let mut pl_id = None;
-            if let Ok(lists) = crate::db::get_playlists(&conn) {
-                if let Some(pl) = lists
-                    .into_iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&target_playlist))
-                {
-                    pl_id = Some(pl.id);
-                }
-            }
-
-            if let Some(playlist_id) = pl_id {
-                for track_name in success_tracks {
-                    // Try to find the track in DB
-                    let mut found_id = None;
-                    if let Ok(tracks) = crate::db::search_tracks(&conn, &track_name) {
-                        if !tracks.is_empty() {
-                            found_id = Some(tracks[0].id.clone());
-                        }
-                    }
-
-                    if let Some(track_id) = found_id {
-                        match crate::db::add_track_to_playlist(&conn, &playlist_id, &track_id) {
-                            Ok(_) => added_tracks.push(track_name),
-                            Err(_) => failed_tracks.push(track_name),
-                        }
-                    } else {
-                        failed_tracks.push(track_name);
-                    }
-                }
-            }
+        } else {
+            process_download_followup_build_message(&target_playlist, &url, Vec::new(), Vec::new())
         }
-    }
+    };
+    let Some(message) = message_opt else {
+        return Ok(());
+    };
 
-    // Build the success message
+    // Emit event to update UI
+    crate::emit_all(
+        &app,
+        "omni-agent-system-response",
+        serde_json::json!({
+            "role": "agent",
+            "content": message,
+            "session_id": session_id,
+        }),
+    );
+    crate::emit_all(&app, "metadata_fixed", "playlist_updated");
+
+    Ok(())
+}
+
+fn process_download_followup_build_message(
+    target_playlist: &str,
+    url: &str,
+    added_tracks: Vec<String>,
+    failed_tracks: Vec<String>,
+) -> Option<String> {
+    if target_playlist.is_empty() {
+        return None;
+    }
     let mut message = format!("Quá trình tải nhạc từ link {} đã hoàn tất.\n", url);
     if !added_tracks.is_empty() {
         message.push_str(&format!(
@@ -9647,31 +9108,85 @@ pub async fn process_download_followup(
             failed_tracks.join(", ")
         ));
     }
+    Some(message)
+}
 
-    // Save to chat history under the originating requester device_id
+pub(crate) fn process_download_followup_with_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    success_tracks: Vec<String>,
+    target_playlist: &str,
+    url: &str,
+    device_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    if target_playlist.is_empty() || success_tracks.is_empty() {
+        return Ok(None);
+    }
+
+    let mut added_tracks = Vec::new();
+    let mut failed_tracks = Vec::new();
+    let mut resolved_owner_dev = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if resolved_owner_dev.is_none() && !session_id.trim().is_empty() {
+        resolved_owner_dev = conn
+            .query_row(
+                "SELECT owner_device_id FROM chat_sessions WHERE id = ?1",
+                [session_id.trim()],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+
+    let mut pl_id = None;
+    if let Ok(lists) = crate::db::get_playlists(conn) {
+        if let Some(pl) = lists
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(target_playlist))
+        {
+            pl_id = Some(pl.id);
+        }
+    }
+
+    if let Some(playlist_id) = pl_id {
+        for track_name in success_tracks {
+            let mut found_id = None;
+            if let Ok(tracks) = crate::db::search_tracks(conn, &track_name) {
+                if !tracks.is_empty() {
+                    found_id = Some(tracks[0].id.clone());
+                }
+            }
+
+            if let Some(track_id) = found_id {
+                match crate::db::add_track_to_playlist(conn, &playlist_id, &track_id) {
+                    Ok(_) => added_tracks.push(track_name),
+                    Err(_) => failed_tracks.push(track_name),
+                }
+            } else {
+                failed_tracks.push(track_name);
+            }
+        }
+    }
+
+    let Some(message) =
+        process_download_followup_build_message(target_playlist, url, added_tracks, failed_tracks)
+    else {
+        return Ok(None);
+    };
+
     let effective_dev = resolved_owner_dev.unwrap_or_else(|| "desktop".to_string());
-    let _ = save_agent_message(
-        app.clone(),
-        session_id.clone(),
-        message.clone(),
-        Some(effective_dev),
-        Some("write".to_string()),
-    )
-    .await;
-
-    // Emit event to update UI
-    crate::emit_all(
-        &app,
-        "omni-agent-system-response",
-        serde_json::json!({
-            "role": "agent",
-            "content": message,
-            "session_id": session_id,
-        }),
+    let _ = save_agent_message_with_conn(
+        conn,
+        session_id,
+        &message,
+        Some(&effective_dev),
+        Some("write"),
     );
-    crate::emit_all(&app, "metadata_fixed", "playlist_updated");
 
-    Ok(())
+    Ok(Some(message))
 }
 
 #[cfg(test)]

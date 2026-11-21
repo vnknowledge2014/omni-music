@@ -489,9 +489,10 @@ describe('Track B: UI Zero-Emoji, Desktop/Room Audio Sync, A2A Isolation & IME H
       }
     })
 
-    it('preserves exact 38 DESKTOP_ONLY_COMMANDS in hostCapabilities.ts', async () => {
-      const { DESKTOP_ONLY_COMMANDS } = await import('../lib/hostCapabilities')
-      expect(DESKTOP_ONLY_COMMANDS.length).toBe(38)
+    it('preserves exact 39 DESKTOP_ONLY_COMMANDS in hostCapabilities.ts (38 domain + gap_execute)', async () => {
+      const { DESKTOP_ONLY_COMMANDS, isDesktopOnly } = await import('../lib/hostCapabilities')
+      expect(DESKTOP_ONLY_COMMANDS.length).toBe(39)
+      expect(isDesktopOnly('gap_execute')).toBe(true)
     })
 
     it('enforces IME composition guards in chat, download, settings, room, playlist, and search inputs', () => {

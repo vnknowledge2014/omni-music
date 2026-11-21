@@ -1,5 +1,6 @@
 <script lang="ts">
   import { setAuthToken, apiBaseUrl } from '../backend'
+  import { buildGapRequest, extractGapEnvelopeError } from '../gapClient'
   import { KeyRound, TriangleAlert } from '@lucide/svelte'
   import { i18n } from '../i18n/index.svelte.ts'
 
@@ -21,10 +22,15 @@
     try {
       // Verify BEFORE storing, so a wrong token cannot leave the app in a
       // half-broken state showing an empty library.
-      const res = await fetch(`${apiBaseUrl()}/api/command/get_playlists`, {
+      const gapReq = buildGapRequest('get_playlists')
+      const res = await fetch(`${apiBaseUrl()}/graphql?op=get_playlists`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${value}` },
-        body: '{}',
+        body: JSON.stringify({
+          query: gapReq.query,
+          operationName: gapReq.operationName,
+          variables: gapReq.variables,
+        }),
       })
       if (res.status === 401) {
         error = i18n.t('token_gate.error_invalid')
@@ -33,6 +39,16 @@
       if (!res.ok) {
         error = i18n.t('token_gate.error_server', { status: res.status })
         return
+      }
+      try {
+        const envelope = await res.json()
+        const gapErr = extractGapEnvelopeError(envelope)
+        if (gapErr?.status === 401) {
+          error = i18n.t('token_gate.error_invalid')
+          return
+        }
+      } catch {
+        /* ignore parse fallback when status was already 200 */
       }
       setAuthToken(value)
       onAuthorised()

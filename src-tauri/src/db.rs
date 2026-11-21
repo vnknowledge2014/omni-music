@@ -2023,6 +2023,30 @@ pub fn peek_latest_undo_entry(conn: &Connection) -> Result<Option<UndoLogEntry>>
     Ok(entry)
 }
 
+pub fn get_undo_entry_by_id(conn: &Connection, id: i64) -> Result<Option<UndoLogEntry>> {
+    let entry: Option<UndoLogEntry> = conn
+        .query_row(
+            "SELECT id, session_id, action_kind, description, undo_payload_json, undone, created_at
+             FROM agent_undo_log
+             WHERE id = ?1 AND undone = 0
+             LIMIT 1",
+            params![id],
+            |row| {
+                Ok(UndoLogEntry {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    action_kind: row.get(2)?,
+                    description: row.get(3)?,
+                    undo_payload_json: row.get(4)?,
+                    undone: row.get::<_, i64>(5)? != 0,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(entry)
+}
+
 pub fn mark_undo_entry_completed(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
         "UPDATE agent_undo_log SET undone = 1 WHERE id = ?1",
@@ -2674,7 +2698,7 @@ pub fn get_genres(conn: &Connection) -> Result<Vec<String>> {
 }
 
 /// Map a joined `tracks` result set row to the flat `Track` struct.
-fn track_row_mapper(row: &Row) -> Result<Track> {
+pub(crate) fn track_row_mapper(row: &Row) -> Result<Track> {
     Ok(Track {
         id: row.get(0)?,
         title: row.get(1)?,

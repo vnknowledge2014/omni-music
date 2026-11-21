@@ -68,6 +68,8 @@ export const DESKTOP_ONLY_COMMANDS = [
   // Local System-1 Laya daemon (desktop-only)
   'get_system_one_status',
   'set_system_one_enabled',
+  // Unified Graph Agent Protocol (GAP-QL) desktop IPC gateway
+  'gap_execute',
 ] as const
 
 export type DesktopOnlyCommand = (typeof DESKTOP_ONLY_COMMANDS)[number]

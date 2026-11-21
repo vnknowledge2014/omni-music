@@ -19,29 +19,78 @@ pub async fn analyze_track(
     file_path: Option<String>,
     video_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let dir = crate::effective_app_data_dir(&app).unwrap_or_default();
+    analyze_track_with_ctx(
+        Some(&app),
+        &dir,
+        title,
+        artist,
+        model,
+        api_key,
+        api_base_url,
+        track_id,
+        file_path,
+        video_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn analyze_track_with_ctx(
+    app: Option<&tauri::AppHandle>,
+    app_data_dir: &std::path::Path,
+    title: String,
+    artist: String,
+    model: String,
+    api_key: String,
+    api_base_url: String,
+    track_id: Option<String>,
+    file_path: Option<String>,
+    video_id: Option<String>,
+) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
-    let model = crate::app_settings::resolve_model(&app, &model);
-    let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
-    let settings = crate::app_settings::load(&app);
-    let sys1_url = if settings.use_system_one {
-        Some(crate::app_settings::resolve_system_one_url(
-            &app,
-            settings.system_one_url.as_deref(),
-        ))
+    let (model, api_base_url, sys1_url) = if let Some(app_h) = app {
+        let m = crate::app_settings::resolve_model(app_h, &model);
+        let u = crate::app_settings::resolve_base_url(app_h, &api_base_url);
+        let settings = crate::app_settings::load(app_h);
+        let s1 = if settings.use_system_one {
+            Some(crate::app_settings::resolve_system_one_url(
+                app_h,
+                settings.system_one_url.as_deref(),
+            ))
+        } else {
+            None
+        };
+        (m, u, s1)
     } else {
-        None
+        let m = crate::app_settings::resolve_model_in_dir(app_data_dir, &model);
+        let u = crate::app_settings::resolve_base_url_in_dir(app_data_dir, &api_base_url);
+        let settings = crate::app_settings::load_in_dir(app_data_dir);
+        let s1 = if settings.use_system_one {
+            Some(crate::app_settings::resolve_system_one_url_in_dir(
+                app_data_dir,
+                settings.system_one_url.as_deref(),
+            ))
+        } else {
+            None
+        };
+        (m, u, s1)
     };
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
 
-    let detected_bpm = crate::bpm::resolve_and_detect_bpm(
-        &app,
-        track_id.as_deref(),
-        file_path.as_deref(),
-        video_id.as_deref(),
-        &title,
-        &artist,
-    )
-    .await;
+    let detected_bpm = if let Some(app_h) = app {
+        crate::bpm::resolve_and_detect_bpm(
+            app_h,
+            track_id.as_deref(),
+            file_path.as_deref(),
+            video_id.as_deref(),
+            &title,
+            &artist,
+        )
+        .await
+    } else {
+        None
+    };
 
     let title_for_s1 = title.clone();
     let artist_for_s1 = artist.clone();
@@ -139,10 +188,52 @@ pub async fn analyze_eq(
     api_base_url: String,
     track_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let dir = crate::effective_app_data_dir(&app).unwrap_or_default();
+    let db_opt = app.try_state::<crate::db::DbState>();
+    analyze_eq_with_ctx(
+        Some(&app),
+        &dir,
+        db_opt.as_deref(),
+        title,
+        artist,
+        album,
+        genre,
+        model,
+        api_key,
+        api_base_url,
+        track_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn analyze_eq_with_ctx(
+    app: Option<&tauri::AppHandle>,
+    app_data_dir: &std::path::Path,
+    db_state: Option<&crate::db::DbState>,
+    title: String,
+    artist: String,
+    album: String,
+    genre: String,
+    model: String,
+    api_key: String,
+    api_base_url: String,
+    track_id: Option<String>,
+) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
-    let model = crate::app_settings::resolve_model(&app, &model);
-    let api_base_url = crate::app_settings::resolve_base_url(&app, &api_base_url);
-    let sys1_url = crate::app_settings::load(&app).system_one_url;
+    let (model, api_base_url, sys1_url) = if let Some(app_h) = app {
+        (
+            crate::app_settings::resolve_model(app_h, &model),
+            crate::app_settings::resolve_base_url(app_h, &api_base_url),
+            crate::app_settings::load(app_h).system_one_url,
+        )
+    } else {
+        (
+            crate::app_settings::resolve_model_in_dir(app_data_dir, &model),
+            crate::app_settings::resolve_base_url_in_dir(app_data_dir, &api_base_url),
+            crate::app_settings::load_in_dir(app_data_dir).system_one_url,
+        )
+    };
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
 
     let sys1_eq = tokio::task::spawn_blocking({
@@ -220,7 +311,7 @@ Example: {{"bands": [2, 1.5, 0, -1, 0, 1.5, 2, 3, 2.5, 1], "reason": "Tăng bass
                         .collect();
 
                     if let Some(ref tid) = track_id {
-                        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                        if let Some(db_state) = db_state {
                             if let Ok(conn) = db_state.conn.lock() {
                                 let bands_f32: Vec<f32> = blended.iter().map(|&b| b as f32).collect();
                                 let _ = crate::db::cache_track_eq(&conn, tid, &bands_f32);
@@ -242,7 +333,7 @@ Example: {{"bands": [2, 1.5, 0, -1, 0, 1.5, 2, 3, 2.5, 1], "reason": "Tăng bass
     }
 
     if let Some(ref tid) = track_id {
-        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        if let Some(db_state) = db_state {
             if let Ok(conn) = db_state.conn.lock() {
                 let bands_f32: Vec<f32> = sys1_eq.bands.iter().map(|&b| b as f32).collect();
                 let _ = crate::db::cache_track_eq(&conn, tid, &bands_f32);

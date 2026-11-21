@@ -107,22 +107,22 @@ async function setupGuestMockApi(
       request_policy: 'approval',
       sync_volume: false,
     },
-    members: [
-      {
+    members: {
+      'host-dev': {
         device_id: 'host-dev',
-        name: 'Host',
+        device_name: 'Host',
         role: 'owner',
         joined_at: nowSec - 60,
-        last_seen: nowSec,
+        last_seen_at: nowSec,
       },
-      {
+      'guest-dev': {
         device_id: 'guest-dev',
-        name: 'Guest',
+        device_name: 'Guest',
         role: 'listener',
         joined_at: nowSec,
-        last_seen: nowSec,
+        last_seen_at: nowSec,
       },
-    ],
+    } as Record<string, any>,
     queue: [
       {
         id: 'qi-1',
@@ -166,32 +166,50 @@ async function setupGuestMockApi(
     })
   })
 
-  await page.route('**/api/command/**', async (route) => {
-    const url = route.request().url()
-    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
-    let args: Record<string, any> = {}
-    try {
-      args = route.request().postDataJSON() || {}
-    } catch {
-      args = {}
-    }
+  const handleGuestCommand = async (
+    route: import('@playwright/test').Route,
+    cmd: string,
+    args: Record<string, any>,
+    isGraphql: boolean,
+  ) => {
     opts.recordedCommands.push({ cmd, args })
 
     const jsonOk = async (body: unknown) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(body),
+        body: JSON.stringify(isGraphql ? { data: { res: body }, errors: [] } : body),
+      })
+    }
+
+    const jsonErr = async (status: number, message: string) => {
+      await route.fulfill({
+        status,
+        contentType: 'application/json',
+        body: JSON.stringify(
+          isGraphql
+            ? {
+                data: null,
+                errors: [
+                  {
+                    message,
+                    extensions: {
+                      code: status === 403 ? 'GAP_FORBIDDEN' : 'GAP_INTERNAL',
+                    },
+                  },
+                ],
+              }
+            : { error: message },
+        ),
       })
     }
 
     if (cmd === 'publish_playback_state') {
       opts.httpErrors.push({ cmd, status: 403 })
-      await route.fulfill({
-        status: 403,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: "command 'publish_playback_state' requires 'playback' permission, have 'read'" }),
-      })
+      await jsonErr(
+        403,
+        "command 'publish_playback_state' requires 'playback' permission, have 'read'",
+      )
       return
     }
 
@@ -205,11 +223,24 @@ async function setupGuestMockApi(
       await jsonOk([playingTrack])
       return
     }
-    if (cmd === 'get_playlists' || cmd === 'get_albums' || cmd === 'get_artists' || cmd === 'get_favorites') {
+    if (
+      cmd === 'get_playlists' ||
+      cmd === 'get_albums' ||
+      cmd === 'get_artists' ||
+      cmd === 'get_favorites' ||
+      cmd === 'get_favorite_tracks' ||
+      cmd === 'get_genres' ||
+      cmd === 'get_playback_history' ||
+      cmd === 'get_eq_presets' ||
+      cmd === 'get_daily_mix' ||
+      cmd === 'get_focus_space' ||
+      cmd === 'get_workout_space' ||
+      cmd === 'get_relax_space'
+    ) {
       await jsonOk([])
       return
     }
-    if (cmd === 'get_settings') {
+    if (cmd === 'get_settings' || cmd === 'get_agent_settings') {
       await jsonOk({ lan_access: true, guest_access_enabled: true })
       return
     }
@@ -223,7 +254,14 @@ async function setupGuestMockApi(
       })
       return
     }
-    if (cmd === 'get_chat_sessions' || cmd === 'get_chat_history' || cmd === 'get_chat_memories') {
+    if (
+      cmd === 'get_chat_sessions' ||
+      cmd === 'list_chat_sessions' ||
+      cmd === 'get_chat_history' ||
+      cmd === 'get_chat_session' ||
+      cmd === 'get_chat_memories' ||
+      cmd === 'get_agent_memories'
+    ) {
       await jsonOk([])
       return
     }
@@ -244,6 +282,14 @@ async function setupGuestMockApi(
       return
     }
     if (cmd === 'room_join') {
+      const joinedDevId = String(args.deviceId || args.device_id || 'guest-dev')
+      roomState.members[joinedDevId] = {
+        device_id: joinedDevId,
+        device_name: String(args.deviceName || args.device_name || 'Guest'),
+        role: 'listener',
+        joined_at: nowSec,
+        last_seen_at: nowSec,
+      }
       await jsonOk({
         room: roomState,
         role: 'listener',
@@ -251,8 +297,16 @@ async function setupGuestMockApi(
       })
       return
     }
-    if (cmd === 'room_get_state') {
+    if (cmd === 'room_get_state' || cmd === 'room_get') {
       await jsonOk(roomState)
+      return
+    }
+    if (cmd === 'room_request_list') {
+      await jsonOk([])
+      return
+    }
+    if (cmd === 'get_playback_state') {
+      await jsonOk(null)
       return
     }
     if (cmd === 'room_heartbeat') {
@@ -262,11 +316,7 @@ async function setupGuestMockApi(
     if (cmd === 'global_search') {
       if (opts.failGlobalSearch()) {
         opts.httpErrors.push({ cmd, status: 500 })
-        await route.fulfill({
-          status: 500,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'YouTube search unavailable: timed out' }),
-        })
+        await jsonErr(500, 'YouTube search unavailable: timed out')
         return
       }
       await jsonOk({
@@ -289,6 +339,31 @@ async function setupGuestMockApi(
     }
 
     await jsonOk({})
+  }
+
+  await page.route('**/graphql**', async (route) => {
+    const reqUrl = new URL(route.request().url())
+    let body: Record<string, any> = {}
+    try {
+      body = route.request().postDataJSON() || {}
+    } catch {
+      body = {}
+    }
+    const cmd = String(reqUrl.searchParams.get('op') || body.operationName || '').trim()
+    const args = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, any>
+    await handleGuestCommand(route, cmd, args, true)
+  })
+
+  await page.route('**/api/command/**', async (route) => {
+    const url = route.request().url()
+    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
+    let args: Record<string, any> = {}
+    try {
+      args = route.request().postDataJSON() || {}
+    } catch {
+      args = {}
+    }
+    await handleGuestCommand(route, cmd, args, false)
   })
 }
 

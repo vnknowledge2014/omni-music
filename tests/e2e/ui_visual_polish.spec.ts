@@ -735,11 +735,20 @@ async function seedRichMockData(page: Page, opts?: { isGuest?: boolean; selfDevi
         };
 
         const origInvoke = (window as any).__TAURI_INTERNALS__.invoke;
-        (window as any).__TAURI_INTERNALS__.invoke = async function (cmd: string, args: any) {
+        (window as any).__TAURI_INTERNALS__.invoke = async function (rawCmd: string, rawArgs: any) {
+          const isGap = rawCmd === 'gap_execute';
+          const cmd = isGap
+            ? String(rawArgs?.operationName ?? rawArgs?.operation_name ?? '').trim()
+            : rawCmd;
+          const args = isGap ? (rawArgs?.variables ?? {}) : rawArgs;
+          const wrap = (val: any) => (isGap ? { data: { res: val }, errors: [] } : val);
+
           if (cmd === 'get_auth_info') {
-            return guest
-              ? { permission: 'guest', is_guest: true }
-              : { permission: 'write', is_guest: false };
+            return wrap(
+              guest
+                ? { permission: 'guest', is_guest: true }
+                : { permission: 'write', is_guest: false },
+            );
           }
           if (cmd === 'room_join') {
             const rid = args?.roomId ?? args?.room_id;
@@ -756,21 +765,21 @@ async function seedRichMockData(page: Page, opts?: { isGuest?: boolean; selfDevi
                 joined_at: now,
                 last_seen_at: now,
               };
-              return { role, member_token: 'mock-tok-' + devId, room: r };
+              return wrap({ role, member_token: 'mock-tok-' + devId, room: r });
             }
           }
           if (cmd === 'get_chat_session') {
-            return [
+            return wrap([
               { role: 'user', content: 'Phát nhạc acoustic nhẹ nhàng cho phòng nhé' },
               {
                 role: 'agent',
                 content: 'Đã chuyển sang danh sách Acoustic Chill và đồng bộ âm lượng dễ chịu cho phòng nghe.',
                 source: 'llm',
               },
-            ];
+            ]);
           }
           if (cmd === 'global_search') {
-            return {
+            return wrap({
               library_tracks: ms.tracks,
               youtube_tracks: [
                 {
@@ -782,9 +791,9 @@ async function seedRichMockData(page: Page, opts?: { isGuest?: boolean; selfDevi
                   thumbnail_url: '',
                 },
               ],
-            };
+            });
           }
-          return origInvoke.call(this, cmd, args);
+          return origInvoke.call(this, rawCmd, rawArgs);
         };
       }, 5);
     },
@@ -888,17 +897,13 @@ async function setupWebGuestMock(page: Page, selfId = 'guest-phone-1') {
     await route.fulfill({ status: 204, body: '' });
   });
 
-  await page.route('**/api/command/**', async (route) => {
-    const url = new URL(route.request().url());
-    const cmd = url.pathname.split('/').pop() || '';
-    let resp: any = null;
+  const resolveGuestHttpMock = (cmd: string) => {
     switch (cmd) {
       case 'get_auth_info':
-        resp = { permission: 'playback', is_guest: true };
-        break;
+        return { permission: 'playback', is_guest: true };
       case 'get_tracks':
       case 'search_tracks':
-        resp = [
+        return [
           {
             id: '1',
             title: 'Nàng Thơ (Acoustic Live Session)',
@@ -918,25 +923,19 @@ async function setupWebGuestMock(page: Page, selfId = 'guest-phone-1') {
             source_type: 'stream',
           },
         ];
-        break;
       case 'room_list':
-        resp = [publicPatronRoom.meta];
-        break;
+        return [publicPatronRoom.meta];
       case 'room_get':
-        resp = publicPatronRoom;
-        break;
+        return publicPatronRoom;
       case 'room_join':
-        resp = { role: 'listener', member_token: 'mock-guest-member', room: publicPatronRoom };
-        break;
+        return { role: 'listener', member_token: 'mock-guest-member', room: publicPatronRoom };
       case 'room_request_list':
-        resp = { requests: [] };
-        break;
+        return [];
       case 'get_chat_session':
-        resp = [
+        return [
           { role: 'user', content: 'Đặt EQ Acoustic cho tai nghe cá nhân của mình' },
           { role: 'agent', content: 'Đã áp dụng preset Acoustic cho tai nghe của bạn.', source: 'llm' },
         ];
-        break;
       case 'get_eq_presets':
       case 'get_playlists':
       case 'get_artists':
@@ -949,12 +948,33 @@ async function setupWebGuestMock(page: Page, selfId = 'guest-phone-1') {
       case 'get_relax_space':
       case 'get_playback_history':
       case 'list_chat_sessions':
-        resp = [];
-        break;
+        return [];
       default:
-        resp = { ok: true };
-        break;
+        return { ok: true };
     }
+  };
+
+  await page.route('**/graphql**', async (route) => {
+    const url = new URL(route.request().url());
+    let body: any = {};
+    try {
+      body = route.request().postDataJSON() || {};
+    } catch {
+      body = {};
+    }
+    const cmd = String(url.searchParams.get('op') || body?.operationName || '').trim();
+    const resp = resolveGuestHttpMock(cmd);
+    await route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: { res: resp }, errors: [] }),
+    });
+  });
+
+  await page.route('**/api/command/**', async (route) => {
+    const url = new URL(route.request().url());
+    const cmd = url.pathname.split('/').pop() || '';
+    const resp = resolveGuestHttpMock(cmd);
     await route.fulfill({
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -1237,22 +1257,28 @@ test.describe('Full UI/UX Visual Polish & Computed CSS Geometry Audit', () => {
         ];
         ms.favoriteTrackIds = ['1', '2'];
         const orig = (window as any).__TAURI_INTERNALS__.invoke;
-        (window as any).__TAURI_INTERNALS__.invoke = async function (cmd: string, args: any) {
-          if (cmd === 'get_albums') return ms.albums;
-          if (cmd === 'get_album_tracks') return ms.tracks.slice(0, 2);
-          if (cmd === 'get_favorite_tracks') return ms.tracks.slice(0, 2);
-          if (cmd === 'get_library_folders') return [['f1', '/Users/mike/Music/Lossless']];
+        (window as any).__TAURI_INTERNALS__.invoke = async function (rawCmd: string, rawArgs: any) {
+          const isGap = rawCmd === 'gap_execute';
+          const cmd = isGap
+            ? String(rawArgs?.operationName ?? rawArgs?.operation_name ?? '').trim()
+            : rawCmd;
+          const wrap = (val: any) => (isGap ? { data: { res: val }, errors: [] } : val);
+
+          if (cmd === 'get_albums') return wrap(ms.albums);
+          if (cmd === 'get_album_tracks') return wrap(ms.tracks.slice(0, 2));
+          if (cmd === 'get_favorite_tracks') return wrap(ms.tracks.slice(0, 2));
+          if (cmd === 'get_library_folders') return wrap([['f1', '/Users/mike/Music/Lossless']]);
           if (cmd === 'get_agent_memories') {
-            return [
+            return wrap([
               {
                 id: 'mem-1',
                 type: 'preference',
                 content: 'Thích nhạc Acoustic, Indie Việt và Lo-Fi buổi sáng.',
                 created_at: Math.floor(Date.now() / 1000) - 3600,
               },
-            ];
+            ]);
           }
-          return orig.call(this, cmd, args);
+          return orig.call(this, rawCmd, rawArgs);
         };
       }, 5);
     });

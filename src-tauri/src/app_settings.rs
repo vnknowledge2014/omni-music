@@ -287,6 +287,171 @@ pub fn set_guest_access(app: AppHandle, enabled: bool) -> Result<bool, String> {
     Ok(enabled)
 }
 
+/// Read stored settings from a concrete app-data directory (without touching global cache).
+pub(crate) fn load_in_dir(dir: &std::path::Path) -> AgentSettings {
+    let path = dir.join("settings.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AgentSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_in_dir(dir: &std::path::Path, settings: &AgentSettings) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join("settings.json");
+    let body = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())
+}
+
+pub(crate) fn resolve_model_in_dir(dir: &std::path::Path, supplied: &str) -> String {
+    if !supplied.trim().is_empty() {
+        return supplied.to_string();
+    }
+    let m = load_in_dir(dir).agent_model;
+    if m.trim().is_empty() {
+        DEFAULT_MODEL.to_string()
+    } else {
+        m
+    }
+}
+
+pub(crate) fn resolve_base_url_in_dir(dir: &std::path::Path, supplied: &str) -> String {
+    if !supplied.trim().is_empty() {
+        return supplied.to_string();
+    }
+    let u = load_in_dir(dir).api_base_url;
+    if u.trim().is_empty() {
+        DEFAULT_BASE_URL.to_string()
+    } else {
+        u
+    }
+}
+
+pub(crate) fn resolve_system_one_url_in_dir(
+    dir: &std::path::Path,
+    supplied: Option<&str>,
+) -> String {
+    if let Some(u) = supplied.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::system_one::normalize_system_one_url(u);
+    }
+    if let Ok(env_url) = std::env::var("OMNI_SYSTEM_ONE_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return crate::system_one::normalize_system_one_url(trimmed);
+        }
+    }
+    let u = load_in_dir(dir).system_one_url.unwrap_or_default();
+    if u.trim().is_empty() {
+        DEFAULT_SYSTEM_ONE_URL.to_string()
+    } else {
+        crate::system_one::normalize_system_one_url(&u)
+    }
+}
+
+pub(crate) fn lan_access_in_dir(dir: &std::path::Path) -> bool {
+    if std::env::var("OMNI_LAN").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    load_in_dir(dir).lan_access
+}
+
+pub(crate) fn guest_access_enabled_in_dir(dir: &std::path::Path) -> bool {
+    load_in_dir(dir).guest_access_enabled
+}
+
+pub(crate) fn set_lan_access_in_dir(dir: &std::path::Path, enabled: bool) -> Result<bool, String> {
+    let mut current = load_in_dir(dir);
+    current.lan_access = enabled;
+    save_in_dir(dir, &current)?;
+    Ok(enabled)
+}
+
+pub(crate) fn set_guest_access_in_dir(
+    dir: &std::path::Path,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut current = load_in_dir(dir);
+    current.guest_access_enabled = enabled;
+    save_in_dir(dir, &current)?;
+    Ok(enabled)
+}
+
+pub(crate) fn set_agent_settings_in_dir(
+    dir: &std::path::Path,
+    agent_model: Option<String>,
+    api_base_url: Option<String>,
+) -> Result<AgentSettings, String> {
+    let mut current = load_in_dir(dir);
+    if let Some(m) = agent_model {
+        if !m.trim().is_empty() {
+            current.agent_model = m.trim().to_string();
+        }
+    }
+    if let Some(u) = api_base_url {
+        if !u.trim().is_empty() {
+            current.api_base_url = u.trim().trim_end_matches('/').to_string();
+        }
+    }
+    save_in_dir(dir, &current)?;
+    Ok(current)
+}
+
+pub(crate) async fn get_system_one_status_in_dir(
+    dir: std::path::PathBuf,
+) -> Result<SystemOneStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_in_dir(&dir);
+        let configured_url =
+            resolve_system_one_url_in_dir(&dir, settings.system_one_url.as_deref());
+        let installed = crate::system_one_daemon::resolve_laya_entry(Some(&dir)).is_some();
+        let healthy = if settings.use_system_one {
+            crate::system_one::check_remote_health(&configured_url, 800)
+        } else {
+            false
+        };
+        SystemOneStatus {
+            enabled: settings.use_system_one,
+            reachable: healthy,
+            installed,
+            url: configured_url,
+        }
+    })
+    .await
+    .map_err(|e| format!("System-1 status check failed: {}", e))
+}
+
+pub(crate) async fn set_system_one_enabled_in_dir(
+    dir: std::path::PathBuf,
+    enabled: bool,
+    system_one_url: Option<String>,
+) -> Result<AgentSettings, String> {
+    let mut current = load_in_dir(&dir);
+    current.use_system_one = enabled;
+    if let Some(url) = system_one_url {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            current.system_one_url = if enabled {
+                Some(DEFAULT_SYSTEM_ONE_URL.to_string())
+            } else {
+                None
+            };
+        } else {
+            current.system_one_url = Some(crate::system_one::normalize_system_one_url(trimmed));
+        }
+    } else if enabled
+        && current
+            .system_one_url
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        current.system_one_url = Some(DEFAULT_SYSTEM_ONE_URL.to_string());
+    }
+    save_in_dir(&dir, &current)?;
+    Ok(current)
+}
+
 #[tauri::command]
 pub fn set_agent_settings(
     app: AppHandle,

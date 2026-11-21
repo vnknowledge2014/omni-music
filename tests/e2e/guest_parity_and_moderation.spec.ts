@@ -25,6 +25,7 @@ function getFreePort(): Promise<number> {
 interface RecordedLlmCall {
   prompt: string;
   toolNames: string[];
+  systemPrompt: string;
 }
 
 async function apiCall(
@@ -87,9 +88,10 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
             const toolNames = tools.map((t) => t?.function?.name).filter(Boolean);
             const lastMsg = messages[messages.length - 1] || {};
             const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+            const systemPrompt = String(messages.find((m) => m.role === 'system')?.content || '');
 
             if (lastMsg.role !== 'tool') {
-              recordedLlmCalls.push({ prompt: String(lastUser), toolNames });
+              recordedLlmCalls.push({ prompt: String(lastUser), toolNames, systemPrompt });
             }
 
             let responsePayload: any;
@@ -110,8 +112,11 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
                       id: 'call_eq_1',
                       type: 'function',
                       function: {
-                        name: 'audio_eq',
-                        arguments: { action: 'apply_preset', target: 'Acoustic' },
+                        name: 'gap_mutate',
+                        arguments: {
+                          query:
+                            'mutation { clientPlaybackAction(action: "apply_preset", preset: "Acoustic") }',
+                        },
                       },
                     },
                   ],
@@ -127,12 +132,10 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
                       id: 'call_rm_create_1',
                       type: 'function',
                       function: {
-                        name: 'room_manage',
+                        name: 'gap_mutate',
                         arguments: {
-                          action: 'create',
-                          name: 'Phòng AI Bàn 9',
-                          visibility: 'public',
-                          playback_mode: 'sync',
+                          query:
+                            'mutation { roomCreate(name: "Phòng AI Bàn 9", visibility: "public", playbackMode: "sync") }',
                         },
                       },
                     },
@@ -364,13 +367,20 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
     );
     await expect(guestPage.locator('.context-pane .chat-messages')).toContainText('Acoustic');
 
-    // Verify tool set exposed to online Guest included personal & room tools, and excluded host-destructive tools
+    // Verify GAP meta-tools exposed to online Guest enforce Cedar guest boundaries
+    // (excludes gap_task per Rule 13) and never expose host-destructive operations in schema discovery.
     expect(recordedLlmCalls.length).toBeGreaterThanOrEqual(1);
     const guestOfferedTools = recordedLlmCalls[0].toolNames;
-    expect(guestOfferedTools).toContain('audio_eq');
-    expect(guestOfferedTools).not.toContain('delete_track');
-    expect(guestOfferedTools).not.toContain('download_track');
-    expect(guestOfferedTools).not.toContain('playlist_manage');
+    expect(guestOfferedTools).toContain('gap_search');
+    expect(guestOfferedTools).toContain('gap_describe');
+    expect(guestOfferedTools).toContain('gap_query');
+    expect(guestOfferedTools).toContain('gap_mutate');
+    expect(guestOfferedTools).not.toContain('gap_task');
+    const schemaSection = recordedLlmCalls[0].systemPrompt.split('[GAP_RELEVANT_SCHEMA')[1] || '';
+    expect(schemaSection.length).toBeGreaterThan(0);
+    expect(schemaSection).not.toContain('deleteTrack');
+    expect(schemaSection).not.toContain('downloadYoutube');
+    expect(schemaSection).not.toContain('createPlaylist');
 
     // Verify Desktop/Host PlaybackSyncState was NOT mutated by Guest's personal actions
     const hostPlaybackState = await apiCall(adminToken, 'get_playback_state');

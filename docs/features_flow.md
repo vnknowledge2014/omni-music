@@ -6,13 +6,14 @@ In addition to conversational AI turns, Omni Music features a **CLI-first contro
 
 ---
 
-## 1. 39-Tool AI Agent, Harness², Network Quarantine & Lock-Free Dream OCC
+## 1. 5-Meta-Tool GAP AI Librarian, Pre-Routed Schema Discovery, Cedar + ApprovalGate & Lock-Free Dream OCC
 
-Omni Music pairs a sub-millisecond calibrated **System-1** router (`system_one.rs`) — plus an optional local `@receptron/laya` ONNX fast-brain daemon (`system_one_daemon.rs` -> `try_system_one_fast_path`, emitting `omni-agent-turn-meta` metadata for untainted high-confidence playback/search intents) — with a **39-tool System-2 ReAct Agent** (`agent.rs`). All 39 tools (including `room_manage` for Collaborative Listening Rooms) are registered in a single strongly-typed `ToolId` enum (`ToolSpec` table), enforcing compile-time and unit-tested alignment with **Harness²** contextual recovery domains, action-level RBAC, and **`SAFE_READ_ONLY_TOOLS`**.
+Omni Music pairs a sub-millisecond calibrated **System-1** router (`system_one.rs`, `s1_transport.rs`) — plus an optional local `@receptron/laya` ONNX fast-brain daemon (`system_one_daemon.rs` -> `try_system_one_fast_path`, emitting `omni-agent-turn-meta` metadata for untainted high-confidence playback/search intents) — with a **5-Meta-Tool GAP `0.1.0-rc.1` System-2 Agent** (`agent.rs`, `agent_gap.rs`) operating over **7 Native Graph Connectors (`139` GAP-QL operations)** guarded by `policies/omni_music.cedar`. Instead of injecting a 39-tool flat JSON schema into every prompt, Turn 1 pre-injects Top-5 Cedar-visible operations via `[GAP_RELEVANT_SCHEMA]` and exposes only **`gap_search`**, **`gap_describe`**, **`gap_query`**, **`gap_mutate`**, and **`gap_task`** (`gap_task` hidden from `read`-tier guests).
 
 ### Runtime Context & Execution Protections
+- **Requester Device Binding, Client Action Targeting & `member_token` Privacy (`agent_gap.rs`, `librarian.rs`, `sync.rs`)**: Binds `caller.paired_device_id` to the requesting chat client's `device_id`, routes playback/EQ actions (`sync.clientPlaybackAction` -> `"agent-audio-eq"`) to the requester first without disturbing the desktop host when a guest/browser chats, tracks single-use `record_agent_room_token_grant`, redacts raw `member_token` values from LLM text, and emits `"agent-room-action"` and `"agent-navigate"` live UI events.
 - **Live Player Context Reconciliation & Authoritative Recency Anchor**: Cross-device playback state is actively reconciled (`reconcile_live_player_context`) across LAN snapshots. Before generating LLM turns, `attach_live_player_recency_anchor` prepends `[LIVE_PLAYER_CONTEXT — AUTHORITATIVE RIGHT NOW OVER OLDER CHAT HISTORY]` to the prompt, eliminating recency-bias hallucinations over 20-turn chat histories.
-- **Calibrated Prompt-Injection Network Quarantine**: System-1 evaluates single-sample prompt injection risk (`inj_logit` starting at `-3.0`, pattern shifts `+3.5`) with calibrated threshold crossing `>= 0.50` (`is_injection_suspected = inj_prob >= 0.5`). When suspected (either in the current prompt or prior session history/trajectory), `try_system_one_fast_path` is bypassed and the agent enters strict quarantine: all network-egress tools (`web_search`, `image_search`, `search_youtube`, `search_lyrics`) and state mutations are blocked, permitting only `SAFE_READ_ONLY_TOOLS`.
+- **Cedar Default-Deny, C1/C2 Guards, `TrustTier::T2` Spotlighting & Ed25519 `ApprovalGate`**: `OmniGapEngine` enforces Cedar (`omni_music.cedar`), `sanitize_graphql_inputs` C1/C2 checks on inline AST args/variables/defaults, and `<gap:untrusted>` spotlighting on `TrustTier::T2` `media` responses plus `<<UNTRUSTED_DATA>>` wrapping. System-1 evaluates single-sample prompt injection risk (`inj_logit` starting at `-3.0`, pattern shifts `+3.5`, threshold `inj_prob >= 0.50`); when suspected, `try_system_one_fast_path` is bypassed and `gap_mutate` / `gap_task` / T2 egress operations are quarantined. Destructive mutations (`deleteTrack`, `deleteTrackPermanently`, `clearAgentMemories`) pause at `ErrorCode::ApprovalRequired` and resume cleanly once signed with `{app_data_dir}/gap/approval_ed25519.key`.
 - **Zero-API-Key 3-Tier `web_search` Pipeline**: `perform_web_search` cascades gracefully without requiring external API keys:
   1. *Tier 1 (DuckDuckGo HTML)*: Scrapes search snippets from `html.duckduckgo.com/html/`.
   2. *Tier 2 (Wikipedia MediaWiki API)*: Queries `vi.wikipedia.org` and `en.wikipedia.org` REST APIs.
@@ -22,30 +23,32 @@ Omni Music pairs a sub-millisecond calibrated **System-1** router (`system_one.r
 ```mermaid
 sequenceDiagram
     participant User as Desktop UI / OmniMusicCLI
-    participant S1 as System-1 (system_one.rs)
-    participant Agent as System-2 Agent (agent.rs)
-    participant Guard as Quarantine & Harness² Gate
+    participant S1 as System-1 (system_one.rs + laya_daemon)
+    participant Agent as GAP Agent (agent.rs + agent_gap.rs)
+    participant Engine as OmniGapEngine + Cedar + ApprovalGate
     participant LLM as LLM Provider (Ollama / OpenAI / Anthropic)
-    participant DB as SQLite WAL (ReadOnlyPool / Writer)
+    participant Conn as 7 Native Connectors (139 ops) & DBs
 
-    User->>Agent: Prompt (Tauri IPC or POST /api/command/agent_chat)
-    Agent->>Agent: Reconcile live player context & attach recency anchor
-    Agent->>S1: Classify intent & evaluate injection risk (inj_prob >= 0.50)
-    Agent->>DB: Recall FTS5 memories via ReadOnlyPool (non-blocking)
-    loop Multi-Turn ReAct
-        Agent->>LLM: Context + gated tool definitions
-        LLM-->>Agent: Tool call(s)
-        Agent->>Guard: Verify ToolId & Prompt-Injection Quarantine state
-        alt Untrusted Data / Injection Detected (inj_prob >= 0.50) & Tool NOT in SAFE_READ_ONLY_TOOLS
-            Guard-->>Agent: Block mutating / network-capable tool call
+    User->>Agent: Prompt (Tauri gap_execute / POST /graphql / POST /api/command/agent_chat)
+    Agent->>Agent: Reconcile live player context, attach recency anchor & bind paired_device_id
+    Agent->>S1: Classify intent, evaluate inj_prob (>= 0.50) & build Top-5 [GAP_RELEVANT_SCHEMA]
+    Agent->>Conn: Recall FTS5 memories & context.db nodes via ReadOnlyPool (non-blocking)
+    loop Multi-Turn ReAct (5 GAP Meta-Tools)
+        Agent->>LLM: Context + [GAP_RELEVANT_SCHEMA] + gap_search/describe/query/mutate/task
+        LLM-->>Agent: Meta-tool call(s)
+        Agent->>Engine: Cedar eval + C1/C2 AST checks + T2 Quarantine + ApprovalGate
+        alt Injection / Unauthorized / Host-Desktop Gate
+            Engine-->>Agent: 403 Forbidden (Cedar / Quarantine)
+        else ApprovalRequired (deleteTrack / clearAgentMemories)
+            Engine-->>User: Pause task -> wait Ed25519 ApprovalProof -> resume via idempotency_key
         else Permitted
             Agent-->>User: Emit agent-tool-status { phase: "start", tool }
-            Guard->>DB: Execute tool (snapshot undo if mutating)
-            Note over Guard,Agent: Wrap external/tag text in <<UNTRUSTED_DATA>>
+            Engine->>Conn: Execute connector op (@compensate Undo snapshot if mutating)
+            Note over Engine,Agent: Spotlight T2 media via <gap:untrusted> & <<UNTRUSTED_DATA>>
             Agent-->>User: Emit agent-tool-status { phase: "done", tool }
         end
     end
-    Agent-->>User: Final response + trajectory events
+    Agent-->>User: Final response + redacted member_tokens + trajectory events
 ```
 
 ### Session Isolation & Event Flow Invariant
@@ -57,13 +60,13 @@ sequenceDiagram
 - **Tool Event Session Contract**: Asynchronous tasks initiated by the AI (music downloading, Shazam recognition, metadata editing, delete confirmation, AI lyrics synchronization) explicitly attach `agent_session_id`. If `agent_session_id` is empty/missing (indicating manual user action on the UI), subsequent `[SYSTEM_EVENT]` follow-up LLM invocations are immediately aborted, preventing background LLM call storms and duplicate chat bubbles.
 - **YouTube URL & Video ID Integrity Guard (`validate_download_url`)**:
   - Validates YouTube video ID regex `^[a-zA-Z0-9_-]{11}$` and playlist regex `^[a-zA-Z0-9_-]{12,}$`.
-  - Detects and rejects placeholder tokens (`placeholder`, `fake_video_id`, `bittersweet_video_id`, `sample_id`), instructing the model to invoke `search_youtube` first with the track title and artist.
+  - Detects and rejects placeholder tokens (`placeholder`, `fake_video_id`, `bittersweet_video_id`, `sample_id`), instructing the model to invoke `media.searchYoutube` first with the track title and artist.
 
 ### Lock-Free Optimistic Dream Consolidation
 When `agent_memory` exceeds its consolidation threshold, a background Dream task compacts redundant memories without blocking playback or LAN requests:
-1. Acquires a brief lock (<1 ms) to snapshot candidate rows and record their state, then **immediately drops the SQLite lock**. Transient UI state (current tab, repeat/shuffle mode, temporary empty lists) and test/probe artifacts (`Probe*`, `ClaudeTest`) are strictly filtered out during summarization (`agent.rs:5480–5501`) and consolidation (`agent.rs:5587–5642`), preserving only durable user preferences and acoustic tastes.
+1. Acquires a brief lock (<1 ms) to snapshot candidate rows and record their state, then **immediately drops the SQLite lock**. Transient UI state (current tab, repeat/shuffle mode, temporary empty lists) and test/probe artifacts (`Probe*`, `ClaudeTest`) are strictly filtered out during summarization and consolidation, preserving only durable user preferences and acoustic tastes.
 2. Performs the slow `5–30s` LLM HTTP summarization call with **zero database locks held**.
-3. Re-acquires the writer lock for `<1 ms` and commits the consolidated memory inside a transaction **only if** no concurrent memory mutations invalidated the snapshot (Optimistic Concurrency Control).
+3. Re-acquires the writer lock for `<1 ms` and commits the consolidated memory inside a transaction **only if** no concurrent memory mutations invalidated the snapshot (Optimistic Concurrency Control), pairing with `SqliteContextStore` (`{app_data_dir}/gap/context.db`) `SUPERSEDES` lineage edges.
 
 ---
 
@@ -123,23 +126,23 @@ graph TD
 
 ## 4. Two-Phase Cached Smart AI Auto-EQ
 
-When Smart AI Auto-EQ is enabled (`src/lib/audio.svelte.ts` -> `get_cached_track_eq` in `commands/audio.rs` + `analyze_eq` in `commands/ai.rs` + `system_one.rs`):
+When Smart AI Auto-EQ is enabled (`src/lib/audio.svelte.ts` -> `get_cached_track_eq` via GAP `audio` connector + `analyze_eq` via GAP `media` / `commands/ai.rs` + `system_one.rs`):
 
 ```mermaid
 sequenceDiagram
     participant UI as audio.svelte.ts
-    participant Cache as get_cached_track_eq (ReadOnlyPool)
-    participant AI as analyze_eq (commands/ai.rs)
+    participant Cache as audio.getCachedTrackEq (ReadOnlyPool)
+    participant AI as media.analyzeEq (commands/ai.rs)
     participant S1 as System-1 (system_one.rs)
     participant LLM as Configured LLM (app_settings.rs)
 
     Note over UI: Phase 1 — Instant Zero-Lag Tuning
     UI->>UI: Apply trackEqMemoryCache or computeSystemOneHeuristic() immediately
-    UI->>Cache: invoke('get_cached_track_eq', { trackId })
+    UI->>Cache: call('get_cached_track_eq', { trackId })
     alt SQLite track_eq_cache Hit
         Cache-->>UI: Stored 10-band curve -> 300ms cosine interpolation (Done)
     else Cache Miss -> Phase 2 (after 2.5s debounce if still on same track)
-        UI->>AI: invoke('analyze_eq', { trackId, title, artist, genre })
+        UI->>AI: call('analyze_eq', { trackId, title, artist, genre })
         AI->>LLM: Resolve model via app_settings.rs & request 10-band curve
         AI->>S1: Compute calibrated compute_smart_eq_profile()
         AI->>AI: Blend 70% System-2 LLM + 30% System-1 curve (clamped [-12, +12] dB)
@@ -214,7 +217,7 @@ Omni Music supports multi-listener **Collaborative & Café Listening Rooms** (`s
 - **25s Heartbeat, 90s Auto-Succession, Manual Transfer & Creator Return**:
   - Joined clients send `room_heartbeat` every `25s` and fire a `fetch(..., { keepalive: true })` `room_leave` beacon on `pagehide`.
   - `sweep_stale_members` runs every `15s` (`MEMBER_STALE_TIMEOUT_SECS = 90`). When a non-pinned room's owner leaves or times out, ownership deterministically succeeds to the earliest `(joined_at, device_id)` `dj`, or earliest `listener` (`"room-owner-changed"`, `reason: "auto_succession"`). Hosts can also manually delegate via `room_transfer_ownership` (`reason: "manual_transfer"`), and the original creator rejoining a non-pinned room with a valid `creator_token` automatically reclaims `"owner"` while demoting the acting host to `"dj"` (`reason: "creator_returned"`).
-- **AI Agent Room Management (`room_manage`) & Live UI Editing (`edit-room-dialog`)**: `room_manage` supports `list`, `create`, `update`, `join`, `leave`, `delete`, `request_song`, `approve_request`, and `reject_request` with action-level RBAC, live `"agent-room-action"` synchronization, and live room context injection (`OmniContextPane.svelte`). Inside `RoomView.svelte`, Room Owners (and Store Admins in pinned rooms) can open `<dialog closedby="any">` (`edit-room-dialog`) to edit `name`, `description` (including clearing to `""`), `visibility`, `password`, `playback_mode`, `max_members`, and `cover_url`, broadcasting `"room-meta-changed"` SSE updates live to all active room listeners and `RoomsView.svelte` directory cards.
+- **AI Agent Room Management (`rooms.*` GAP Connector) & Live UI Editing (`edit-room-dialog`)**: Through the 5 GAP Meta-Tools (`gap_query` / `gap_mutate` over the `rooms` connector), the AI Librarian executes `rooms.*` operations (`roomList`, `roomCreate`, `roomUpdate`, `roomJoin`, `roomLeave`, `roomDelete`, `roomRequestAdd`, `roomRequestApprove`, `roomRequestReject`, etc.) with Cedar action-level RBAC, single-use `record_agent_room_token_grant` + raw `member_token` redaction, live `"agent-room-action"` synchronization, and live room context injection (`OmniContextPane.svelte`). Inside `RoomView.svelte`, Room Owners (and Store Admins in pinned rooms) can open `<dialog closedby="any">` (`edit-room-dialog`) to edit `name`, `description` (including clearing to `""`), `visibility`, `password`, `playback_mode`, `max_members`, and `cover_url`, broadcasting `"room-meta-changed"` SSE updates live to all active room listeners and `RoomsView.svelte` directory cards.
 - **Shareable Room Invite Links (`?token=...&room=...`), Browser Autoplay Recovery & Moderation**: `get_room_share_info` constructs full LAN invite links (`http://<lan_ip>:37711/?token=<guest_token>&room=<room_id>`). When a guest browser opens a shared link cold without prior interaction, `backend.ts` promotes the URL token atomically (`signalAuthFailure(failedToken)` ignores stale concurrent `401` responses from previous `localStorage` tokens), joins the room immediately, catches `DOMException('NotAllowedError')` without tearing down the room stream, surfaces a 1-tap `room-unlock-audio-btn` banner, and unlocks `AudioContext` + seeks to live server position on the very first tap/keypress anywhere in the page. Guests can also submit room reports (`room_report`), enabling Admin Moderators to inspect private rooms without passwords and dissolve violating rooms (`admin_bypass`).
 
 ```mermaid

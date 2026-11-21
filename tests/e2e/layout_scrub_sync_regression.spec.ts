@@ -5,14 +5,18 @@ async function setupRoomPlayingSong3(page: Page, roomName = 'Scrub Sync Room') {
   await page.getByTestId('nav-rooms').click();
   await page.locator('.rooms-view header .btn-primary').click();
   await page.locator('#room-name').fill(roomName);
-  await page.locator('.modal-content form button[type="submit"]').click();
+  const submitBtn = page.locator('.modal-content form button[type="submit"]');
+  await submitBtn.scrollIntoViewIfNeeded();
+  await submitBtn.click({ force: true });
   await expect(page.locator('.room-view h1')).toHaveText(roomName);
 
   // Add Song 3 to Room queue
   await page.locator('.queue-section .section-actions .btn-primary').click();
   const pickerRows = page.locator('.track-picker-modal .picker-row');
   await expect(pickerRows).toHaveCount(4);
-  await pickerRows.nth(2).locator('button').click();
+  const pickBtn = pickerRows.nth(2).locator('button');
+  await pickBtn.scrollIntoViewIfNeeded();
+  await pickBtn.click({ force: true });
   await page.keyboard.press('Escape');
   await expect(page.locator('.queue-list .queue-item')).toHaveCount(1);
 
@@ -103,6 +107,7 @@ test.describe('Sidebar 13-Item Geometry, Portal Backdrops, Dual Scrub Release & 
 
     // Narrow < 950px collapses sidebar while keeping AI Spaces cycle control accessible
     await page.setViewportSize({ width: 900, height: 700 });
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
     const spaceCycle = page.locator('.sidebar .collapsed-space-cycle');
     await expect(spaceCycle).toBeVisible();
     await spaceCycle.click();

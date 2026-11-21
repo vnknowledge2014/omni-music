@@ -24,15 +24,15 @@ The script exits with code `0` when everything passes. If any suite fails, it ex
 |---|---|---|
 | Static checks | `npm run check`, `npm run build` | Network/Tauri asset builds |
 | Static checks | `cargo clippy` backend + Obscura | Full crate graph |
-| Unit tests | `npm test` (688 Vitest across 49 suites) | Already passes in sandbox too |
-| Unit tests | `OMNI_DISABLE_KEYCHAIN=1 cargo test` backend (539 active tests + 1 `#[ignore]`) | Keychain timing/signature issues |
+| Unit tests | `npm test` (693 Vitest across 50 suites, incl. `gap_protocol_e2e.test.ts`) | Already passes in sandbox too |
+| Unit tests | `OMNI_DISABLE_KEYCHAIN=1 cargo test` backend (573 active tests + 1 `#[ignore]`) | Keychain timing/signature issues |
 | Unit tests | `cargo test --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace` (417 tests) | V8 isolate spawning |
 | Self-test | `OMNI_DISABLE_KEYCHAIN=1 OMNI_PORT=38712 python3 tests/e2e_pairing.py --self-test` | Binds isolated mock server on `127.0.0.1:38712` (never collides with live `:37711`) |
 | Offline PAKE | `python3 tests/adversarial_pake_verification.py` | Cryptographic & constant-time PAKE v2 verification |
 | Live server | `python3 tests/adversarial_challenge.py` | Connects to `:37711` |
 | Live server | `python3 tests/challenger_stress_harness.py` | Connects to `:37711` |
 | Live server | `python3 tests/challenger_m2_r2_empirical_test.py` | Connects to `:37711` |
-| CLI live | `python3 tests/test_omnimusic_cli_adversarial.py` | Spawns `omnimusic` + connects to `:37711` |
+| CLI live | `python3 tests/test_omnimusic_cli_adversarial.py` (49 checks) | Spawns `omnimusic` + connects to `:37711` |
 | Browser E2E | `OMNI_HOST=127.0.0.1 OMNI_PORT=37711 npx playwright test` (96 tests across 14 spec files; 48 tests across 11 specs in mocked CI) | Binds `127.0.0.1:5180` + isolated test ports (`:38788`, `:38798`, `:38799`) and launches Chromium/WebKit |
 
 ---
@@ -136,13 +136,18 @@ You are still inside a sandbox. Run the script directly in the host Terminal app
 
 ### `Connection refused` to `127.0.0.1:37711`
 
-The desktop app did not start in time or is bound to a different port. Check:
+The desktop app did not start in time or is bound to a different port. Check both the legacy health route and GAP readiness endpoint:
 
 ```bash
 curl http://127.0.0.1:37711/api/health
+curl http://127.0.0.1:37711/readyz
 ```
 
 If that fails, launch the app manually and use `SKIP_DESKTOP=1`.
+
+### `tests/e2e/shared_room_invite_autoplay.spec.ts` autoplay test fails when run with `--trace=on`
+
+Never pass `--trace=on` to `npx playwright test tests/e2e/shared_room_invite_autoplay.spec.ts`. Playwright CDP screencast tracing synthetically sets `navigator.userActivation = true` on the page, masking real browser `DOMException('NotAllowedError')` autoplay blocking.
 
 ### `npx playwright test` fails with `listen EPERM`
 
@@ -202,8 +207,8 @@ cargo test --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace
 # 3. Start desktop app (if not already running)
 npm run tauri dev &
 
-# 4. Wait for health endpoint
-until curl -fsS http://127.0.0.1:37711/api/health; do sleep 1; done
+# 4. Wait for health & GAP readiness endpoints
+until curl -fsS http://127.0.0.1:37711/api/health && curl -fsS http://127.0.0.1:37711/readyz; do sleep 1; done
 
 # 5. Live adversarial / pairing / CLI suites
 python3 tests/e2e_pairing.py --self-test
@@ -229,9 +234,9 @@ npx playwright test
    ✅ PASS
 ▶ Obscura workspace clippy (zero warnings)
    ✅ PASS
-▶ Frontend Vitest (49 files / 688 tests)
+▶ Frontend Vitest (50 files / 693 tests)
    ✅ PASS
-▶ Rust backend tests (539 tests)
+▶ Rust backend tests (573 active tests + 1 ignored)
    ✅ PASS
 ▶ Obscura workspace tests (417 tests)
    ✅ PASS
@@ -245,7 +250,7 @@ npx playwright test
    ✅ PASS
 ▶ M2-R2 empirical test
    ✅ PASS
-▶ OmniMusicCLI adversarial suite (v0.3.1)
+▶ OmniMusicCLI adversarial suite (v0.3.1, 49/49 checks)
    ✅ PASS
 ▶ Playwright E2E (14 spec files / 96 tests; 11 files / 48 tests with CI filter)
    ✅ PASS

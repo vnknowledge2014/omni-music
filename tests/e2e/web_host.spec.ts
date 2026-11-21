@@ -252,7 +252,10 @@ test.describe('Web host (real desktop app as backend)', () => {
     const libTracks = await fetchLibraryTracks();
     const apiCalls: string[] = [];
     page.on('request', (r) => {
-      if (r.url().includes('/api/command/')) apiCalls.push(r.url());
+      const url = r.url();
+      if (url.includes('/graphql') || url.includes('/api/command/')) {
+        apiCalls.push(`${url} ${r.postData() ?? ''}`);
+      }
     });
 
     await page.goto(`${BASE}/?token=${token()}`);

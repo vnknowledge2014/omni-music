@@ -301,19 +301,23 @@ describe('Shared Room Invite URL Autoplay & AudioContext Unlock', () => {
 
     let joinCalls = 0
     g.fetch = vi.fn().mockImplementation(async (url: string) => {
-      if (url.includes('/api/command/room_join')) {
+      if (url.includes('op=room_join')) {
         joinCalls++
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            role: 'listener',
-            member_token: 'mem-tok-guest',
-            room: roomPayload,
+            data: {
+              res: {
+                role: 'listener',
+                member_token: 'mem-tok-guest',
+                room: roomPayload,
+              },
+            },
           }),
         }
       }
-      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      return { ok: true, status: 200, json: async () => ({ data: { res: { ok: true } } }) }
     })
 
     const service = new RoomSyncService()
@@ -379,16 +383,16 @@ describe('Shared Room Invite URL Autoplay & AudioContext Unlock', () => {
           json: async () => ({ error: 'invalid token' }),
         }
       }
-      if (url.endsWith('/get_tracks')) {
-        return { ok: true, status: 200, json: async () => [{ id: 'trk-1' }] }
+      if (url.includes('op=get_tracks')) {
+        return { ok: true, status: 200, json: async () => ({ data: { res: [{ id: 'trk-1' }] } }) }
       }
-      if (url.endsWith('/get_playback_state')) {
-        return { ok: true, status: 200, json: async () => null }
+      if (url.includes('op=get_playback_state')) {
+        return { ok: true, status: 200, json: async () => ({ data: { res: null } }) }
       }
       return {
         ok: true,
         status: 200,
-        json: async () => ({ permission: 'playback', is_guest: true }),
+        json: async () => ({ data: { res: { permission: 'playback', is_guest: true } } }),
       }
     })
 

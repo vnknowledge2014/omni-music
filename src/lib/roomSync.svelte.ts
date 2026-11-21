@@ -1,4 +1,5 @@
 import { call, subscribe, isTauri, fileUrl, apiBaseUrl, authToken, type UnlistenFn } from './backend'
+import { buildGapRequest } from './gapClient'
 import { deviceId, deviceName, setRoomSyncActive } from './deviceSync'
 import { safeLocalGet, safeLocalSet } from './storage'
 import { setRoomPlaybackCoordinator } from './deviceSync'
@@ -1281,17 +1282,20 @@ export class RoomSyncService {
         if (!this.currentRoom || isTauri()) return
         const roomId = this.currentRoom.meta.id
         const memberToken = this.getMemberToken(roomId)
-        const url = `${apiBaseUrl()}/api/command/room_leave`
+        const gapReq = buildGapRequest('room_leave', {
+          roomId,
+          deviceId: this.effectiveDeviceId(),
+          memberToken,
+        })
+        const url = `${apiBaseUrl()}/graphql?op=room_leave`
         const token = authToken()
         const headers: Record<string, string> = { 'Content-Type': 'application/json' }
         if (token) headers['Authorization'] = `Bearer ${token}`
+        if (gapReq.idempotencyKey) headers['Idempotency-Key'] = gapReq.idempotencyKey
         const body = JSON.stringify({
-          roomId,
-          room_id: roomId,
-          deviceId: this.effectiveDeviceId(),
-          device_id: this.effectiveDeviceId(),
-          memberToken,
-          member_token: memberToken,
+          query: gapReq.query,
+          operationName: gapReq.operationName,
+          variables: gapReq.variables,
         })
         try {
           fetch(url, { method: 'POST', headers, body, keepalive: true })

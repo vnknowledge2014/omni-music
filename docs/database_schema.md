@@ -1,6 +1,6 @@
 # Omni Music Database & Persistence Schema
 
-**Omni Music** (`src-tauri/src/db.rs`) uses a normalized **SQLite** database running in **Write-Ahead Logging (`WAL`)** mode, paired with a concurrent **`ReadOnlyPool`** (`DEFAULT_READ_POOL_SIZE = 4`) and two **FTS5** full-text virtual tables. Application-level preferences and secrets are stored alongside SQLite in `settings.json` (`src-tauri/src/app_settings.rs`) and the OS Keychain (`src-tauri/src/secrets.rs`).
+**Omni Music** (`src-tauri/src/db.rs`) uses a normalized **SQLite** database (`library.db`) running in **Write-Ahead Logging (`WAL`)** mode, paired with a concurrent **`ReadOnlyPool`** (`DEFAULT_READ_POOL_SIZE = 4`) and two **FTS5** full-text virtual tables. Alongside `library.db`, the **Graph Agent Protocol (`GAP 0.1.0-rc.1`)** gateway (`src-tauri/src/gap_gateway/stores.rs`) maintains **4 isolated SQLite WAL databases** in `{app_data_dir}/gap/` (`context.db`, `tasks.db`, `audit.db`, `idempotency.db`) so GAP engine mutations and audit trails never contend with audio library queries. Application-level preferences and secrets are stored alongside SQLite in `settings.json` (`src-tauri/src/app_settings.rs`), the OS Keychain (`src-tauri/src/secrets.rs`), and `{app_data_dir}/gap/approval_ed25519.key`.
 
 ---
 
@@ -274,9 +274,23 @@ erDiagram
 
 ---
 
-## 3. Non-SQLite Configuration & Secret Storage (`app_settings`, Tokens & Keychain)
+### 2.4 Graph Agent Protocol (`GAP 0.1.0-rc.1`) Durable Stores (`{app_data_dir}/gap/`)
 
-To keep sensitive credentials out of SQLite dumps and FTS indexes, shared backend configuration and tokens are stored outside `library.db`:
+Opened by `OmniGapStores` (`src-tauri/src/gap_gateway/stores.rs`), the GAP runtime isolates protocol bookkeeping across **4 separate SQLite WAL files** so independent writers never contend with each other or with `library.db`:
+
+| Database File | Backing Store Type (`gap-store`) | Purpose & Key Invariants |
+|---|---|---|
+| `{app_data_dir}/gap/context.db` | `SqliteContextStore` | Semantic memory & context graph nodes supporting `SUPERSEDES` lineage edges for optimistic Dream consolidation alongside `agent_memory`. |
+| `{app_data_dir}/gap/tasks.db` | `SqliteTaskStore` | Durable `TaskEngine` state (`Working`, `InputRequired` for human approval pauses, `Completed`, `Failed`, `Canceled`) for long-running background operations (scans, downloads, lyric alignment). |
+| `{app_data_dir}/gap/audit.db` | `SqliteAuditLog` | Append-only GAP execution and Cedar authorization audit trail. |
+| `{app_data_dir}/gap/idempotency.db` | `SqliteIdempotencyStore` | Mutation deduplication store preventing duplicate side effects across retries using request `Idempotency-Key` headers. |
+
+---
+
+## 3. Non-SQLite Configuration & Secret Storage (`app_settings`, Tokens, Ed25519 Key & Keychain)
+
+To keep sensitive credentials out of SQLite dumps and FTS indexes, shared backend configuration, signing keys, and tokens are stored outside `library.db`:
 - **`app_settings` (`{app_data_dir}/settings.json` via `src-tauri/src/app_settings.rs`)**: Persists shared `AgentSettings` (`agent_model`, `api_base_url`, `lan_access`, `guest_access_enabled` defaulting to `true`, `use_system_one` defaulting to `false`, and optional `system_one_url` defaulting to `http://127.0.0.1:8788/v1/systemone`) so both Desktop and Web/LAN hosts resolve identical LLM and network configuration. When local System-1 Laya is enabled, `system_one_daemon.rs` materializes `{app_data_dir}/laya/laya_daemon.mjs`, `daemon.log`, and the lazy ONNX cache directory `{app_data_dir}/laya/model/`. Per-client UI preferences (theme, locale, crossfade, Smart Auto-EQ toggle, room `member_token`/`creator_token`, and `omni_saved_room_presets`) are stored in client `localStorage`.
 - **Master & Café Guest Bearer Tokens (`{app_data_dir}/server_token` & `{app_data_dir}/guest_token` via `src-tauri/src/server.rs`)**: Provisioned with `0600` POSIX permissions. `server_token` grants admin `"write"` access; `guest_token` (rotatable via Desktop-only `rotate_guest_token` and toggleable via `set_guest_access`) grants isolated `"read"` access + per-room Guest Room participation (`is_guest_room_command`) without touching café playlists or the main speaker.
+- **GAP Ed25519 Approval Signing Key (`{app_data_dir}/gap/approval_ed25519.key` via `src-tauri/src/gap_gateway/stores.rs`)**: Persistent 32-byte Ed25519 signing seed (`0600` POSIX permissions) used by the single-owner Desktop `ApprovalGate` (`four_eyes = false`) to cryptographically sign human confirmations (`ApprovalProof`) for irreversible mutations (`deleteTrack`, `deleteTrackPermanently`, `clearAgentMemories`).
 - **OS Keychain & `0600` Secret Mirror (`src-tauri/src/secrets.rs`)**: Stores `llm_api_key` in the platform credential store (macOS Keychain / Windows Credential Manager / Secret Service) bounded by a `3s` `READ_TIMEOUT` worker thread, mirroring resolved keys to a `0600`-permissioned local secret file so unsigned dev rebuilds do not hang on macOS `SecurityAgent`. Setting `OMNI_DISABLE_KEYCHAIN=1` cleanly bypasses keystore and secret-file reads (`KeyStatus::NotConfigured`) for deterministic headless CI/test execution.

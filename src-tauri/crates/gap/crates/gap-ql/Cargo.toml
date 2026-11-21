@@ -1,0 +1,18 @@
+[package]
+name = "gap-ql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GAP-QL GraphQL profile parser, validator, directives, and complexity cost model (L1)."
+
+[dependencies]
+apollo-compiler.workspace = true
+gap-core.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -15,6 +15,13 @@ import { listen as tauriListen } from '@tauri-apps/api/event'
 import { isDesktopOnly, getDesktopOnlyMessage } from './hostCapabilities'
 import { safeLocalGet, safeLocalRemove, safeLocalSet } from './storage'
 import { safeRandomUuid } from './uuid'
+import {
+  buildGapBatchRequest,
+  buildGapRequest,
+  extractGapEnvelopeError,
+  type GapBatchCallItem,
+  type GapGraphqlEnvelope,
+} from './gapClient'
 
 export type UnlistenFn = () => void | Promise<void>
 export interface BackendEvent<T> {
@@ -259,39 +266,35 @@ export class BackendError extends Error {
 const DEFAULT_HTTP_COMMAND_TIMEOUT_MS = 12_000
 const LONG_RUNNING_HTTP_COMMANDS = new Set([
   'agent_chat',
+  'align_lyrics_with_ai',
   'analyze_track',
   'analyze_eq',
+  'convert_stream_to_download',
   'download_youtube',
   'fetch_lyrics',
   'fix_metadata',
   'global_search',
   'insert_stream_track',
+  'process_download_followup',
   'scan_folder',
   'search_youtube',
   'youtube_mix',
 ])
 
-/**
- * Invoke a backend command. Mirrors Tauri's `invoke` signature so call sites
- * are a drop-in replacement.
- */
-export async function call<T = unknown>(
-  cmd: string,
-  args?: Record<string, unknown>,
-): Promise<T> {
-  if (isTauri()) {
-    return tauriInvoke<T>(cmd, args)
-  }
-
-  if (isDesktopOnly(cmd)) {
-    throw new BackendError(getDesktopOnlyMessage(), 403)
-  }
-
-  const timeoutMs = LONG_RUNNING_HTTP_COMMANDS.has(cmd) ? 0 : DEFAULT_HTTP_COMMAND_TIMEOUT_MS
-
+async function executeGapHttp(
+  opLabel: string,
+  payload: {
+    query: string
+    operationName: string
+    variables: Record<string, unknown>
+    idempotencyKey?: string
+  },
+  timeoutMs: number,
+): Promise<unknown> {
   const executeAttempt = async (): Promise<{ usedToken: string; res: Response }> => {
     const usedToken = authToken()
-    const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
+    const controller =
+      timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
     let didTimeout = false
     const timer =
       controller !== null
@@ -302,13 +305,18 @@ export async function call<T = unknown>(
         : null
 
     try {
-      const res = await fetch(`${apiBaseUrl()}/api/command/${encodeURIComponent(cmd)}`, {
+      const res = await fetch(`${apiBaseUrl()}/graphql?op=${encodeURIComponent(opLabel)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(usedToken ? { Authorization: `Bearer ${usedToken}` } : {}),
+          ...(payload.idempotencyKey ? { 'Idempotency-Key': payload.idempotencyKey } : {}),
         },
-        body: JSON.stringify(args ?? {}),
+        body: JSON.stringify({
+          query: payload.query,
+          operationName: payload.operationName,
+          variables: payload.variables,
+        }),
         ...(controller ? { signal: controller.signal } : {}),
       })
       return { usedToken, res }
@@ -333,19 +341,25 @@ export async function call<T = unknown>(
   }
 
   if (!res.ok) {
-    // The server returns { error: "..." } to mirror Tauri's Err(String).
     let detail = `HTTP ${res.status}`
+    let effectiveStatus = res.status
     try {
       const body = await res.json()
-      if (body && typeof body.error === 'string') detail = body.error
+      const gapErr = extractGapEnvelopeError(body, res.status)
+      if (gapErr) {
+        detail = gapErr.message
+        effectiveStatus = gapErr.status
+      } else if (body && typeof body.error === 'string') {
+        detail = body.error
+      }
     } catch {
       /* non-JSON error body */
     }
-    if (res.status === 401) {
+    if (res.status === 401 || effectiveStatus === 401) {
       // A stale or absent token must not surface as "0 tracks" — tell the app.
       signalAuthFailure(usedToken)
     }
-    throw new BackendError(detail, res.status)
+    throw new BackendError(detail, effectiveStatus)
   }
 
   sseFailures = 0
@@ -353,8 +367,106 @@ export async function call<T = unknown>(
     ensureSse()
   }
 
-  if (res.status === 204) return undefined as T
-  return (await res.json()) as T
+  if (res.status === 204) return undefined
+
+  const body = (await res.json()) as GapGraphqlEnvelope<Record<string, unknown>> | null
+  const gapErr = extractGapEnvelopeError(body, 400)
+  if (
+    gapErr &&
+    (!body?.data ||
+      (opLabel !== 'batch' && (body.data.res === undefined || body.data.res === null)))
+  ) {
+    if (gapErr.status === 401) {
+      signalAuthFailure(usedToken)
+    }
+    throw new BackendError(gapErr.message, gapErr.status)
+  }
+
+  return body
+}
+
+/**
+ * Invoke a backend command over Graph Agent Protocol (GAP-QL).
+ *
+ * - Inside Tauri WebView: executes via `gap_execute` IPC.
+ * - In Browser/LAN/Tunnel: sends GAP-QL `POST /graphql?op=<cmd>`.
+ */
+export async function call<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const gapReq = buildGapRequest(cmd, args)
+
+  if (isTauri()) {
+    const envelope = await tauriInvoke<GapGraphqlEnvelope<Record<string, unknown>>>(
+      'gap_execute',
+      {
+        query: gapReq.query,
+        operationName: gapReq.operationName,
+        variables: gapReq.variables,
+        ...(gapReq.idempotencyKey ? { idempotencyKey: gapReq.idempotencyKey } : {}),
+      },
+    )
+    const gapErr = extractGapEnvelopeError(envelope)
+    if (gapErr) {
+      throw new BackendError(gapErr.message, gapErr.status)
+    }
+    if (envelope && typeof envelope === 'object' && 'data' in envelope) {
+      return gapReq.normalizeResult(envelope.data?.res) as T
+    }
+    return envelope as T
+  }
+
+  if (isDesktopOnly(cmd)) {
+    throw new BackendError(getDesktopOnlyMessage(), 403)
+  }
+
+  const timeoutMs = LONG_RUNNING_HTTP_COMMANDS.has(cmd) ? 0 : DEFAULT_HTTP_COMMAND_TIMEOUT_MS
+  const body = await executeGapHttp(cmd, gapReq, timeoutMs)
+  if (body === undefined) return undefined as T
+  if (body && typeof body === 'object' && 'data' in (body as Record<string, unknown>)) {
+    return gapReq.normalizeResult((body as GapGraphqlEnvelope).data?.res) as T
+  }
+  return body as T
+}
+
+/**
+ * Execute multiple read-only commands in a single aliased GAP-QL GraphQL request.
+ */
+export async function callBatch<T extends unknown[] = unknown[]>(
+  calls: readonly GapBatchCallItem[],
+): Promise<T> {
+  if (calls.length === 0) return [] as unknown as T
+  const batchReq = buildGapBatchRequest(calls)
+
+  if (isTauri()) {
+    const envelope = await tauriInvoke<GapGraphqlEnvelope<Record<string, unknown>>>(
+      'gap_execute',
+      {
+        query: batchReq.query,
+        operationName: batchReq.operationName,
+        variables: batchReq.variables,
+      },
+    )
+    const gapErr = extractGapEnvelopeError(envelope)
+    if (gapErr) {
+      throw new BackendError(gapErr.message, gapErr.status)
+    }
+    return batchReq.extractResults(envelope?.data) as T
+  }
+
+  for (const item of calls) {
+    if (isDesktopOnly(item.cmd)) {
+      throw new BackendError(getDesktopOnlyMessage(), 403)
+    }
+  }
+
+  const hasLongRunning = calls.some((item) => LONG_RUNNING_HTTP_COMMANDS.has(item.cmd))
+  const timeoutMs = hasLongRunning ? 0 : DEFAULT_HTTP_COMMAND_TIMEOUT_MS
+  const body = (await executeGapHttp('batch', batchReq, timeoutMs)) as
+    | GapGraphqlEnvelope<Record<string, unknown>>
+    | undefined
+  return batchReq.extractResults(body?.data) as T
 }
 
 // ── Events ───────────────────────────────────────────────────────────
@@ -861,14 +973,19 @@ function ensureSse() {
     }
 
     if (typeof fetch === 'function') {
+      const gapReq = buildGapRequest('get_auth_info')
       void Promise.resolve(
-        fetch(`${apiBaseUrl()}/api/command/get_auth_info`, {
+        fetch(`${apiBaseUrl()}/graphql?op=get_auth_info`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: '{}',
+          body: JSON.stringify({
+            query: gapReq.query,
+            operationName: gapReq.operationName,
+            variables: gapReq.variables,
+          }),
         }),
       )
         .then((res) => {

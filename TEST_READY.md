@@ -56,10 +56,10 @@ All 46 test cases execute cleanly under Vitest (`environment: 'node'`) without m
 - **R-SSE**: Validates room SSE events (`room-created`, `room-state`, `room-member-joined`, `room-member-left`, `room-queue-changed`, `room-requests-changed`, `room-owner-changed`, `room-meta-changed`, `room-reported`, `room-reports-changed`, `room-deleted`).
 - **R-Store**: Validates `roomSync` drift correction threshold (> 2.0s drift triggers seek), shared invite URL autoplay unlock (`NotAllowedError` banner + gesture unlock), and live `updateRoom` / `room-meta-changed` directory & in-room synchronization.
 - **R-UI-Rooms & R-UI-Room**: Validates role capability matrices (`owner`, `dj`, `listener`), in-room Owner metadata editing (`edit-room-dialog`), unified Search Both (Library + YouTube), and visibility filtering.
-- **R-Nav & R-Cap**: Confirms room commands are available on LAN/web clients and not restricted by the **39 `DESKTOP_ONLY_COMMANDS`**.
+- **R-Nav & R-Cap**: Confirms room commands are available on LAN/web clients via GAP-QL (`POST /graphql?op=<cmd>`) and not restricted by the **39 `DESKTOP_ONLY_COMMANDS`** (`38` desktop-only domain ops + `gap_execute`).
 - **R-i18n**: Confirms room localization keys and validates cross-locale symmetry (**736 keys** across `en`, `vi`, `zh`).
 - **R-MutEx**: Validates 4-way mutual exclusion between Room mode, personal playback, and Spotify-Connect device sync publishing.
-- **R-Agent**: Validates agent tool invocation schemas for `room_manage` (`list`, `create`, `join`, `leave`, `delete`, `request_song`, `approve_request`).
+- **R-Agent**: Validates 5-Meta-Tool GAP agent invocations (`gap_query` / `gap_mutate` across `rooms.*` connector ops: `list`, `create`, `join`, `leave`, `delete`, `request_add`, `request_approve`).
 - **R-Clean**: Validates **2-hour (`7200s`)** auto-cleanup rule for empty non-pinned rooms alongside `is_pinned` café room immunity.
 
 ### Tier 2: Boundary & Corner Cases (7 tests)

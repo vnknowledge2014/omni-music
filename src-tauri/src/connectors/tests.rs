@@ -1,0 +1,1688 @@
+//! Comprehensive Milestone 3 integration, batching, Saga, @join, and RBAC parity tests
+//! covering all 7 domain connectors (93 EXPOSED + 38 DESKTOP_ONLY + 8 Agent-only = 139 ops).
+//!
+//! Uses strictly isolated `tempfile::TempDir` storage (`OmniRuntimeHandles::for_test`) and
+//! `OMNI_DISABLE_KEYCHAIN=1`; NEVER reads or mutates the user desktop `library.db`.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use gap_core::clock::SystemClock;
+use gap_core::context::RequestContext;
+use gap_core::error::{ErrorCode, GapError};
+use gap_core::snapshot::{OpKind, SideEffectLevel, TrustTier};
+use gap_core::traits::{DiscoveryRequest, DiscoveryService, GraphqlEngine, GraphqlRequest};
+use gap_exec::saga::{SagaOutcome, SagaStep};
+use gap_ngc_sdk::connector::{CallScope, Connector};
+use gap_proto::ngc::v1::{
+    CancelTaskRequest, GetTaskRequest, StartTaskRequest, TaskState, WatchTaskRequest,
+};
+use gap_sec::authz::{
+    AuthzAction, AuthzContext, CompiledPolicySet, DEFAULT_CEDAR_SCHEMA, DecisionKind,
+    ResourceAttributes,
+};
+use gap_store::tasks::TaskStatus as StoreTaskStatus;
+use gap_store::types::{Caller as StoreCaller, Direction, TraverseQuery, TraverseStrategy};
+use gap_store::ContextStore;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::media::MediaConnector;
+use super::OmniRuntimeHandles;
+use crate::db;
+use crate::gap_gateway::{
+    OMNI_CEDAR_POLICIES, OmniCallerCtx, OmniGapEngine, OmniGapStores, classification_for_operation,
+    omni_tenant_id,
+};
+use crate::server::{EXPOSED_COMMANDS, is_exposed, is_guest_command_allowed, required_permission_for_command};
+
+const DESKTOP_ONLY_COMMANDS_SPEC: &[&str] = &[
+    "scan_folder",
+    "import_files",
+    "delete_track",
+    "fix_metadata",
+    "remove_library_folder",
+    "convert_stream_to_download",
+    "process_download_followup",
+    "resolve_stream_matches",
+    "prefetch_stream",
+    "set_api_key",
+    "has_api_key",
+    "clear_api_key",
+    "stream_youtube_search",
+    "set_mini_player",
+    "install_siri_shortcut",
+    "get_pending_deep_link",
+    "update_os_metadata",
+    "update_os_playback_state",
+    "open_web_ui",
+    "get_server_info",
+    "set_lan_access",
+    "set_guest_access",
+    "rotate_guest_token",
+    "audio_play",
+    "audio_pause",
+    "audio_resume",
+    "audio_seek",
+    "audio_set_volume",
+    "audio_set_eq_band",
+    "audio_switch_source",
+    "fingerprint_stream",
+    "shazam_recognize",
+    "shazam_stop",
+    "align_lyrics_with_ai",
+    "list_paired_devices_cmd",
+    "start_pairing_cmd",
+    "get_system_one_status",
+    "set_system_one_enabled",
+];
+
+const AGENT_ONLY_OPS: &[(&str, &str)] = &[
+    ("sync.clientPlaybackAction", "playback"),
+    ("sync.clientQueueAction", "playback"),
+    ("sync.clientNavigateUi", "playback"),
+    ("sync.clientSleepTimer", "playback"),
+    ("media.webSearch", "read"),
+    ("media.imageSearch", "read"),
+    ("media.searchHeadphoneEq", "read"),
+    ("librarian.learnReasoning", "write"),
+];
+
+fn snake_to_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn camel_to_snake(s: &str) -> String {
+    let bare = s.split_once('.').map_or(s, |(_, r)| r);
+    let mut out = String::with_capacity(bare.len() + 6);
+    for (idx, ch) in bare.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+async fn setup_test_engine() -> (TempDir, Arc<OmniRuntimeHandles>, OmniGapEngine) {
+    // Never touch real keychain during automated tests.
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().expect("create TempDir");
+    let handles = OmniRuntimeHandles::for_test(dir.path()).expect("init headless runtime");
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).expect("open gap stores");
+    let engine = OmniGapEngine::build_omni_music_engine(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch OmniGapEngine");
+    (dir, handles, engine)
+}
+
+fn ip() -> IpAddr {
+    "127.0.0.1".parse().unwrap()
+}
+
+fn ctx_for(engine: &OmniGapEngine, caller: &OmniCallerCtx, is_agent: bool) -> RequestContext {
+    engine.build_request_context(caller, is_agent)
+}
+
+async fn gql(engine: &OmniGapEngine, ctx: &RequestContext, query: &str, vars: Option<Value>) -> Value {
+    let mut req = GraphqlRequest {
+        query: Some(query.to_owned()),
+        ..Default::default()
+    };
+    if let Some(Value::Object(map)) = vars {
+        req.variables = map;
+    }
+    let resp = engine.execute(ctx, req).await;
+    assert!(
+        resp.errors.is_empty(),
+        "unexpected GraphQL errors for `{query}`: {:?}",
+        resp.errors
+    );
+    resp.data.expect("response data missing")
+}
+
+async fn gql_err(engine: &OmniGapEngine, ctx: &RequestContext, query: &str, vars: Option<Value>) -> Vec<GapError> {
+    let mut req = GraphqlRequest {
+        query: Some(query.to_owned()),
+        ..Default::default()
+    };
+    if let Some(Value::Object(map)) = vars {
+        req.variables = map;
+    }
+    let resp = engine.execute(ctx, req).await;
+    assert!(
+        !resp.errors.is_empty(),
+        "expected GraphQL errors for `{query}`, got data={:?}",
+        resp.data
+    );
+    resp.errors
+}
+
+fn insert_sample_track(conn: &rusqlite::Connection, id: &str, title: &str, artist: &str, album: &str, path: &str) {
+    let track = db::Track {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        album: album.to_owned(),
+        duration: 180,
+        cover_url: String::new(),
+        file_path: path.to_owned(),
+        is_favorite: false,
+        play_count: 0,
+        genre: Some("Electronic".to_owned()),
+        source_type: db::SourceType::File,
+        video_id: None,
+        year: Some(2024),
+    };
+    db::insert_track(conn, &track).expect("insert sample track");
+}
+
+fn minimal_mp3_bytes() -> Vec<u8> {
+    // Valid MPEG-1 Layer-3 frame (128kbps, 44.1kHz, 417 bytes/frame) repeated 4x so lofty probes cleanly.
+    let mut frame = vec![0u8; 417];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x64;
+    let mut out = Vec::with_capacity(417 * 4);
+    for _ in 0..4 {
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+#[tokio::test]
+async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let snap = engine.pin_snapshot();
+
+    assert_eq!(snap.branches.len(), 7, "must expose exactly 7 branches");
+    let branch_names: BTreeMap<String, TrustTier> = snap
+        .branches
+        .values()
+        .map(|b| (b.id.as_str().to_owned(), b.trust))
+        .collect();
+    assert_eq!(branch_names.get("library"), Some(&TrustTier::T0));
+    assert_eq!(branch_names.get("audio"), Some(&TrustTier::T0));
+    assert_eq!(branch_names.get("sync"), Some(&TrustTier::T0));
+    assert_eq!(branch_names.get("rooms"), Some(&TrustTier::T0));
+    assert_eq!(branch_names.get("media"), Some(&TrustTier::T2));
+    assert_eq!(branch_names.get("librarian"), Some(&TrustTier::T0));
+    assert_eq!(branch_names.get("system"), Some(&TrustTier::T0));
+
+    let all_ops: Vec<(String, gap_core::snapshot::TrustTier, &gap_core::snapshot::BranchDescriptor, &gap_core::snapshot::OperationDescriptor)> = snap
+        .branches
+        .values()
+        .flat_map(|b| b.operations.iter().map(move |op| (op.id.as_str().to_owned(), b.trust, b.as_ref(), op.as_ref())))
+        .collect();
+
+    // Exact 139 operations count
+    assert_eq!(
+        all_ops.len(),
+        139,
+        "expected exactly 139 operations (93 exposed + 38 desktop + 8 agent), got {}",
+        all_ops.len()
+    );
+
+    let op_by_bare: BTreeMap<String, String> = all_ops
+        .iter()
+        .map(|(full, _, _, _)| {
+            let bare = full
+                .split_once('.')
+                .map_or(full.as_str(), |(_, r)| r)
+                .to_owned();
+            (bare, full.clone())
+        })
+        .collect();
+
+    assert_eq!(EXPOSED_COMMANDS.len(), 93);
+    assert_eq!(DESKTOP_ONLY_COMMANDS_SPEC.len(), 38);
+    assert_eq!(AGENT_ONLY_OPS.len(), 8);
+
+    // Every EXPOSED command must appear in Snapshot and NOT be host:desktop.
+    for cmd in EXPOSED_COMMANDS {
+        let camel = snake_to_camel(cmd);
+        let full = op_by_bare
+            .get(&camel)
+            .unwrap_or_else(|| panic!("missing EXPOSED command `{cmd}` (`{camel}`) in snapshot"));
+        assert_ne!(
+            classification_for_operation(full, &camel),
+            "host:desktop",
+            "EXPOSED command `{full}` must NOT be host:desktop"
+        );
+    }
+
+    // Every DESKTOP_ONLY command must appear in Snapshot and BE host:desktop.
+    for cmd in DESKTOP_ONLY_COMMANDS_SPEC {
+        let camel = snake_to_camel(cmd);
+        let full = op_by_bare
+            .get(&camel)
+            .unwrap_or_else(|| panic!("missing DESKTOP_ONLY command `{cmd}` (`{camel}`) in snapshot"));
+        assert_eq!(
+            classification_for_operation(full, &camel),
+            "host:desktop",
+            "DESKTOP_ONLY command `{full}` must be classified host:desktop"
+        );
+    }
+
+    // Every Agent-only tool must appear in Snapshot under its exact branch.
+    for &(full, _tier) in AGENT_ONLY_OPS {
+        assert!(
+            all_ops.iter().any(|(k, _, _, _)| k == full),
+            "missing Agent-only op `{full}` in snapshot"
+        );
+    }
+
+    // Check cross-branch JoinEdges are compiled into Snapshot.
+    assert!(
+        snap.joins.lookup("rooms_RoomPlayback", "track").is_some(),
+        "JoinEdge rooms_RoomPlayback.track missing"
+    );
+    assert!(
+        snap.joins.lookup("library_Track", "memories").is_some(),
+        "JoinEdge library_Track.memories missing"
+    );
+
+    // Multilingual discovery verification (EN / VI / ZH).
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let cases = [
+        ("tạo playlist nhạc chill", "library.createPlaylist"),
+        ("听歌识曲", "audio.shazamRecognize"),
+        ("nhận diện bài hát shazam", "audio.shazamRecognize"),
+        ("Tạo phòng nghe nhạc", "rooms.roomCreate"),
+        ("download YouTube MP3", "media.downloadYoutube"),
+        ("save preference to memory", "librarian.addAgentMemory"),
+        ("tạo mã ghép đôi thiết bị", "system.startPairingCmd"),
+    ];
+    for (intent, expected_op) in cases {
+        let res = engine
+            .resolve(
+                &desktop_ctx,
+                DiscoveryRequest {
+                    intent: intent.to_owned(),
+                    scopes: Vec::new(),
+                    top_k: 5,
+                },
+            )
+            .await
+            .expect("discovery resolves");
+        let ops: Vec<String> = res.candidates.iter().map(|c| c.element_id.clone()).collect();
+        assert!(
+            ops.iter().any(|o| o == expected_op),
+            "intent `{intent}` did not surface `{expected_op}` in top-5: {ops:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m3_exhaustive_rbac_matrix_139_x_6_and_approval_gate() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let snap = engine.pin_snapshot();
+    let policy = CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[OMNI_CEDAR_POLICIES])
+        .expect("compile Cedar");
+    let tenant = omni_tenant_id();
+
+    let desktop = OmniCallerCtx::desktop(ip()).to_principal();
+    let admin_web = OmniCallerCtx::admin_web(ip()).to_principal();
+    let paired_read = OmniCallerCtx::paired("dev-r", "read", ip()).to_principal();
+    let paired_playback = OmniCallerCtx::paired("dev-p", "playback", ip()).to_principal();
+    let paired_write = OmniCallerCtx::paired("dev-w", "write", ip()).to_principal();
+    let guest = OmniCallerCtx::guest(ip()).to_principal();
+
+    let agent_only_tiers: BTreeMap<&str, &str> = AGENT_ONLY_OPS.iter().copied().collect();
+    let authz_ctx = AuthzContext::minimal(tenant.clone());
+
+    let mut checked_pairs = 0usize;
+
+    for branch in snap.branches.values() {
+        for op_entry in &branch.operations {
+            let op_str = op_entry.id.as_str();
+            let bare_field = op_str.split_once('.').map_or(op_str, |(_, r)| r);
+            let trust = branch.trust;
+            let classification = classification_for_operation(op_str, bare_field);
+
+            let mut res = ResourceAttributes::operation(
+                op_str,
+                tenant.clone(),
+                branch.id.as_str(),
+                trust,
+                op_entry.side_effect.level,
+            );
+            res.classification = classification.to_owned();
+
+            let action = match op_entry.kind {
+                OpKind::Query => AuthzAction::Execute,
+                OpKind::Mutation => AuthzAction::Mutate,
+                _ => AuthzAction::Execute,
+            };
+
+            let snake = camel_to_snake(op_str);
+            let is_agent_tool = agent_only_tiers.contains_key(op_str);
+
+            // Ground-truth oracle derived from `server.rs`:
+            let callers = [
+                ("desktop", &desktop),
+                ("admin-web", &admin_web),
+                ("paired(read)", &paired_read),
+                ("paired(playback)", &paired_playback),
+                ("paired(write)", &paired_write),
+                ("guest", &guest),
+            ];
+
+            for (role_label, principal) in callers {
+                let expected_allow = if classification == "host:desktop" {
+                    role_label == "desktop"
+                } else if is_agent_tool {
+                    let tier = agent_only_tiers[op_str];
+                    match role_label {
+                        "desktop" | "admin-web" | "paired(write)" => true,
+                        "paired(playback)" => tier == "read" || tier == "playback",
+                        "paired(read)" => tier == "read",
+                        "guest" => {
+                            tier == "read"
+                                || matches!(
+                                    op_str,
+                                    "sync.clientPlaybackAction"
+                                        | "sync.clientQueueAction"
+                                        | "sync.clientNavigateUi"
+                                        | "sync.clientSleepTimer"
+                                )
+                        }
+                        _ => false,
+                    }
+                } else {
+                    assert!(
+                        is_exposed(&snake),
+                        "non-desktop non-agent op `{op_str}` (`{snake}`) MUST be in EXPOSED_COMMANDS"
+                    );
+                    let needed = required_permission_for_command(&snake);
+                    match role_label {
+                        "desktop" | "admin-web" | "paired(write)" => true,
+                        "paired(playback)" => needed == "read" || needed == "playback",
+                        "paired(read)" => needed == "read",
+                        "guest" => is_guest_command_allowed(&snake),
+                        _ => false,
+                    }
+                };
+
+                let eval = policy.evaluate_single(principal, action, &res, &authz_ctx);
+                let actual_allow = eval.decision == DecisionKind::Allow;
+                assert_eq!(
+                    actual_allow,
+                    expected_allow,
+                    "RBAC mismatch for op `{op_str}` (`{snake}`, class={classification}, side_effect={:?}) x caller `{role_label}`: Cedar={actual_allow}, server.rs_oracle={expected_allow}",
+                    op_entry.side_effect
+                );
+                checked_pairs += 1;
+            }
+        }
+    }
+
+    assert_eq!(checked_pairs, 139 * 6);
+
+    // Runtime execution checks through OmniGapEngine::execute for critical subtle boundaries:
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
+    let read_ctx = ctx_for(&engine, &OmniCallerCtx::paired("p-r", "read", ip()), false);
+    let play_ctx = ctx_for(&engine, &OmniCallerCtx::paired("p-p", "playback", ip()), false);
+    let web_ctx = ctx_for(&engine, &OmniCallerCtx::admin_web(ip()), false);
+
+    // `getPlaybackState` & `audioStop` are playback-tier (denied to paired(read) & guest, allowed to playback)
+    let e = gql_err(&engine, &read_ctx, "query { getPlaybackState }", None).await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+    let e = gql_err(&engine, &guest_ctx, "mutation { audioStop }", None).await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+    let pb_res = gql(&engine, &play_ctx, "query { getPlaybackState }", None).await;
+    assert!(pb_res.get("getPlaybackState").is_some());
+
+    // `roomSaveAsPlaylist` is write-only (denied to paired(playback) & guest)
+    let e = gql_err(
+        &engine,
+        &play_ctx,
+        "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Mix\") }",
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+
+    // `revokePairedDeviceCmd` & `setAgentSettings` are HTTP-exposed write (allowed to admin-web, denied to playback)
+    let e = gql_err(
+        &engine,
+        &play_ctx,
+        "mutation { revokePairedDeviceCmd(id: \"nonexistent\") }",
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+    let revoke_ok = gql(
+        &engine,
+        &web_ctx,
+        "mutation { revokePairedDeviceCmd(id: \"nonexistent\") }",
+        None,
+    )
+    .await;
+    assert_eq!(revoke_ok["revokePairedDeviceCmd"]["ok"], true);
+
+    // `host:desktop` op (`getServerInfo`) blocked to `admin-web`
+    let e = gql_err(&engine, &web_ctx, "query { getServerInfo }", None).await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+
+    // Agent ApprovalGate: `agent:desktop` proposing `deleteTrack` pauses for ApprovalRequired; `agent:web` gets Forbidden/UnknownField
+    let agent_desktop = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), true);
+    let agent_web = ctx_for(&engine, &OmniCallerCtx::admin_web(ip()), true);
+    let e = gql_err(
+        &engine,
+        &agent_desktop,
+        "mutation { deleteTrack(id: \"t1\") }",
+        None,
+    )
+    .await;
+    assert_eq!(e[0].code(), ErrorCode::ApprovalRequired);
+    let e = gql_err(
+        &engine,
+        &agent_web,
+        "mutation { deleteTrack(id: \"t1\") }",
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+    // Agent calling T2 `downloadYoutube` also requires approval
+    let e = gql_err(
+        &engine,
+        &agent_desktop,
+        "mutation { downloadYoutube(url: \"https://youtube.com/watch?v=abc123def45\") }",
+        None,
+    )
+    .await;
+    assert_eq!(e[0].code(), ErrorCode::ApprovalRequired);
+}
+
+#[tokio::test]
+async fn m3_library_crud_sql_batching_saga_and_lofty_undo() {
+    let (dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    // Write a real valid MP3 frame file in TempDir so lofty tag editing & rollback are genuinely tested.
+    let mp3_path = dir.path().join("track_lofty_test.mp3");
+    std::fs::write(&mp3_path, minimal_mp3_bytes()).expect("write synthetic mp3");
+    {
+        use lofty::prelude::{Accessor, TagExt, TaggedFileExt};
+        let mut tf = lofty::probe::Probe::open(&mp3_path)
+            .expect("probe open")
+            .read()
+            .expect("probe read");
+        let tag_type = tf.primary_tag_type();
+        tf.insert_tag(lofty::tag::Tag::new(tag_type));
+        let tag = tf.primary_tag_mut().unwrap();
+        tag.set_title("Orig Title".to_owned());
+        tag.set_artist("Orig Artist".to_owned());
+        tag.set_album("Orig Album".to_owned());
+        tag.set_genre("Ambient".to_owned());
+        tag.save_to_path(&mp3_path, lofty::config::WriteOptions::default())
+            .expect("save initial ID3");
+    }
+
+    let mp3_str = mp3_path.to_string_lossy().to_string();
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-lofty", "Orig Title", "Orig Artist", "Orig Album", &mp3_str);
+            insert_sample_track(conn, "trk-2", "Midnight Jazz", "Orig Artist", "Orig Album", "/nonexistent/2.mp3");
+            Ok(())
+        })
+        .expect("seed tracks");
+
+    // Seed Track.lyrics + Track.cachedEq
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { saveTrackLyrics(trackId: "trk-lofty", lrcContent: "[00:01.00]Hello", source: "manual") }"#,
+        None,
+    )
+    .await;
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { cacheTrackEq(trackId: "trk-lofty", presetName: "Warm", gains: [2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], source: "manual") }"#,
+        None,
+    )
+    .await;
+
+    // Create playlist & add tracks
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "Night Mix", description: "chill") { id name } }"#,
+        None,
+    )
+    .await;
+    let pl_id = created["createPlaylist"]["id"].as_str().unwrap().to_owned();
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation Add($pl: ID!, $t: ID!) { addTrackToPlaylist(playlistId: $pl, trackId: $t) }"#,
+        Some(json!({ "pl": pl_id, "t": "trk-lofty" })),
+    )
+    .await;
+
+    // Verify intra-branch SQL WHERE IN batching across Albums, Artists, Playlists, Track.lyrics, Track.cachedEq
+    let hydrated = gql(
+        &engine,
+        &desktop_ctx,
+        r#"
+        query {
+            getAlbums { id title tracks { id title } }
+            getArtists { id name tracks { id title } }
+            getPlaylists { id name tracks { id title } }
+            getTracks(id: "trk-lofty") { id title lyrics { lrc_content source } cachedEq }
+        }
+        "#,
+        None,
+    )
+    .await;
+    assert_eq!(hydrated["getAlbums"][0]["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(hydrated["getArtists"][0]["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(hydrated["getPlaylists"][0]["tracks"][0]["id"], "trk-lofty");
+    assert_eq!(hydrated["getTracks"][0]["lyrics"]["lrc_content"], "[00:01.00]Hello");
+    assert_eq!(hydrated["getTracks"][0]["cachedEq"][0], 2.0);
+
+    // Mutate lofty physical tags + DB metadata via `batchEditMetadata`, verify change, then Undo & assert full restoration!
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { batchEditMetadata(trackIds: ["trk-lofty"], artist: "Edited Artist", album: "Edited Album", genre: "Techno") }"#,
+        None,
+    )
+    .await;
+    {
+        use lofty::prelude::{Accessor, TaggedFileExt};
+        let tf = lofty::probe::Probe::open(&mp3_path).unwrap().read().unwrap();
+        let tag = tf.primary_tag().unwrap();
+        assert_eq!(tag.artist().as_deref(), Some("Edited Artist"));
+        assert_eq!(tag.album().as_deref(), Some("Edited Album"));
+    }
+
+    // Undo via librarian.undoLastAgentAction -> restores BOTH SQLite & physical lofty ID3 tags!
+    let undo_res = gql(
+        &engine,
+        &desktop_ctx,
+        "mutation { undoLastAgentAction }",
+        None,
+    )
+    .await;
+    assert!(undo_res["undoLastAgentAction"]["message"]
+        .as_str()
+        .is_some_and(|s| s.contains("Đã hoàn tác")));
+    {
+        use lofty::prelude::{Accessor, TaggedFileExt};
+        let tf = lofty::probe::Probe::open(&mp3_path).unwrap().read().unwrap();
+        let tag = tf.primary_tag().unwrap();
+        assert_eq!(tag.artist().as_deref(), Some("Orig Artist"));
+        assert_eq!(tag.album().as_deref(), Some("Orig Album"));
+    }
+    let after_undo = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { getTracks(id: "trk-lofty") { id artist album } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(after_undo["getTracks"][0]["artist"], "Orig Artist");
+
+    // Cordis 2-Phase Saga @compensate rollback test:
+    // Step 1 creates playlist; Step 2 fails (`updatePlaylist` non-existent? Better: `deletePlaylist` non-existent or invalid arg).
+    // Wait: let's fail Step 2 via missing required field in `library.removeTrackFromPlaylist` so Step 1 triggers `@compensate`!
+    let saga_steps = vec![
+        SagaStep {
+            step_id: "create-temp-pl".to_owned(),
+            target_branch: "library".to_owned(),
+            operation: "library.createPlaylist".to_owned(),
+            arguments: json!({ "name": "Temp Saga Playlist" }),
+            compensate_operation: String::new(), // auto-resolved from compensation_map -> library.deletePlaylist
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-saga-create-1".to_owned()),
+        },
+        SagaStep {
+            step_id: "fail-step".to_owned(),
+            target_branch: "library".to_owned(),
+            operation: "library.updatePlaylist".to_owned(),
+            arguments: json!({ "id": "definitely-missing-pl" }), // missing required `name` triggers failure
+            compensate_operation: String::new(),
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-saga-fail-2".to_owned()),
+        },
+    ];
+    let outcome = engine
+        .execute_saga(&desktop_ctx, "m3-saga-1", "library", &saga_steps, false)
+        .await
+        .expect("saga runner executes");
+    assert!(
+        matches!(outcome, SagaOutcome::Failed { .. }),
+        "expected Failed (with reverse rollback) saga outcome, got {outcome:?}"
+    );
+    let pls = gql(&engine, &desktop_ctx, "query { getPlaylists { id name } }", None).await;
+    assert!(
+        !pls["getPlaylists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Temp Saga Playlist"),
+        "Saga @compensate must have deleted Temp Saga Playlist"
+    );
+}
+
+#[tokio::test]
+async fn m3_cross_branch_join_room_track_and_track_memories() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-join-1", "Sunset Boulevard", "Neon Wave", "Synth Nights", "/tmp/join1.mp3");
+            Ok(())
+        })
+        .expect("seed track");
+
+    // 1. Add memory tied to `trk-join-1` for `library_Track.memories` @join
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { addAgentMemory(memoryType: "note", content: "Best played at night", trackId: "trk-join-1", scope: "global") }"#,
+        None,
+    )
+    .await;
+
+    let tracks_with_mem = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { getTracks(id: "trk-join-1") { id title memories { id type content } } }"#,
+        None,
+    )
+    .await;
+    let mems = tracks_with_mem["getTracks"][0]["memories"]
+        .as_array()
+        .expect("memories array");
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0]["content"], "Best played at night");
+
+    // 2. Create room: first inspect idle null-key edge case (`playback.track` == Null without calling upstream)
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "Join Room") }"#,
+        None,
+    )
+    .await;
+    let room_id = created["roomCreate"]["room"]["meta"]["id"]
+        .as_str()
+        .expect("room id")
+        .to_owned();
+
+    let idle_room = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query R($id: ID!) { roomGet(roomId: $id) { meta { id name } playback { trackId track { id title artist } } } }"#,
+        Some(json!({ "id": room_id })),
+    )
+    .await;
+    assert!(idle_room["roomGet"]["playback"]["trackId"].is_null());
+    assert!(idle_room["roomGet"]["playback"]["track"].is_null());
+
+    // 3. Queue track + play -> cross-branch @join populates `playback.track`
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation Q($r: ID!, $t: ID!) { roomQueueAdd(roomId: $r, trackId: $t) }"#,
+        Some(json!({ "r": room_id, "t": "trk-join-1" })),
+    )
+    .await;
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation P($r: ID!) { roomPlay(roomId: $r) }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+
+    let playing_room = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query R($id: ID!) { roomGet(roomId: $id) { meta { id } playback { trackId is_playing track { id title artist } } } }"#,
+        Some(json!({ "id": room_id })),
+    )
+    .await;
+    assert_eq!(playing_room["roomGet"]["playback"]["trackId"], "trk-join-1");
+    assert_eq!(playing_room["roomGet"]["playback"]["track"]["id"], "trk-join-1");
+    assert_eq!(
+        playing_room["roomGet"]["playback"]["track"]["title"],
+        "Sunset Boulevard"
+    );
+}
+
+#[tokio::test]
+async fn m3_rooms_v2_lifecycle_and_anti_spoofing() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
+
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-r1", "Cafe Acoustic", "Guitarist", "Morning", "/tmp/r1.mp3");
+            Ok(())
+        })
+        .expect("seed room track");
+
+    // Host creates room
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "Cafe Room", isPinned: true, requestPolicy: "approval") }"#,
+        None,
+    )
+    .await;
+    let room_id = created["roomCreate"]["room"]["meta"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Guest attempting to set isPinned: true on create MUST fail due to verified _caller_permission != write
+    let spoof_err = gql_err(
+        &engine,
+        &guest_ctx,
+        r#"mutation { roomCreate(name: "Spoof Pin", ownerDeviceId: "g1", isPinned: true) }"#,
+        None,
+    )
+    .await;
+    assert!(
+        spoof_err[0].code() == ErrorCode::Forbidden || spoof_err[0].message().contains("is_pinned"),
+        "expected guest pin failure, got {:?}",
+        spoof_err
+    );
+
+    // Guest joins room and receives constant-time verified member_token
+    let join1 = gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation J($r: ID!) { roomJoin(roomId: $r, deviceId: "guest-phone-1", deviceName: "Phone 1") }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    let tok1 = join1["roomJoin"]["member_token"]
+        .as_str()
+        .expect("member token")
+        .to_owned();
+
+    // Wrong member_token MUST fail roomRequestAdd
+    let bad_req = gql_err(
+        &engine,
+        &guest_ctx,
+        r#"mutation A($r: ID!) { roomRequestAdd(roomId: $r, trackId: "trk-r1", deviceId: "guest-phone-1", memberToken: "wrong-token") }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    assert!(bad_req[0].message().contains("member_token") || bad_req[0].code() == ErrorCode::Forbidden);
+
+    // Valid member_token submits request
+    let add_req = gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation A($r: ID!, $tok: String!) { roomRequestAdd(roomId: $r, trackId: "trk-r1", deviceId: "guest-phone-1", memberToken: $tok, note: "please!") }"#,
+        Some(json!({ "r": room_id, "tok": tok1 })),
+    )
+    .await;
+    let req_id = add_req["roomRequestAdd"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Second guest joins & votes
+    let join2 = gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation J($r: ID!) { roomJoin(roomId: $r, deviceId: "guest-phone-2", deviceName: "Phone 2") }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    let tok2 = join2["roomJoin"]["member_token"].as_str().unwrap().to_owned();
+    let vote = gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation V($r: ID!, $req: ID!, $tok: String!) { roomRequestVote(roomId: $r, requestId: $req, deviceId: "guest-phone-2", memberToken: $tok) }"#,
+        Some(json!({ "r": room_id, "req": req_id, "tok": tok2 })),
+    )
+    .await;
+    assert_eq!(vote["roomRequestVote"]["upvotes"].as_f64(), Some(2.0));
+
+    // Host approves -> plays next / queues, and queries list
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation App($r: ID!, $req: ID!) { roomRequestApprove(roomId: $r, requestId: $req, mode: "append") }"#,
+        Some(json!({ "r": room_id, "req": req_id })),
+    )
+    .await;
+    let reqs = gql(
+        &engine,
+        &guest_ctx,
+        r#"query L($r: ID!) { roomRequestList(roomId: $r) { id } }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    assert_eq!(reqs["roomRequestList"].as_array().unwrap().len(), 0);
+
+    // Share info + Café guest-token gating toggle (`setGuestAccess` false/true)
+    let share = gql(&engine, &guest_ctx, "query { getRoomShareInfo }", None).await;
+    assert_eq!(share["getRoomShareInfo"]["guestEnabled"], true);
+    assert_eq!(share["getRoomShareInfo"]["guestToken"], "test-guest-token");
+    gql(&engine, &desktop_ctx, "mutation { setGuestAccess(enabled: false) }", None).await;
+    let share_off = gql(&engine, &guest_ctx, "query { getRoomShareInfo }", None).await;
+    assert_eq!(share_off["getRoomShareInfo"]["guestEnabled"], false);
+    assert!(share_off["getRoomShareInfo"]["guestToken"].is_null());
+    gql(&engine, &desktop_ctx, "mutation { setGuestAccess(enabled: true) }", None).await;
+    let share_on = gql(&engine, &guest_ctx, "query { getRoomShareInfo }", None).await;
+    assert_eq!(share_on["getRoomShareInfo"]["guestEnabled"], true);
+    assert_eq!(share_on["getRoomShareInfo"]["guestToken"], "test-guest-token");
+
+    gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation Hb($r: ID!, $tok: String!) { roomHeartbeat(roomId: $r, deviceId: "guest-phone-2", memberToken: $tok) }"#,
+        Some(json!({ "r": room_id, "tok": tok2 })),
+    )
+    .await;
+    gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation Lv($r: ID!, $tok: String!) { roomLeave(roomId: $r, deviceId: "guest-phone-2", memberToken: $tok) }"#,
+        Some(json!({ "r": room_id, "tok": tok2 })),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn m3_sync_librarian_system_and_media_runtime_contracts() {
+    let (dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
+    let paired_a = ctx_for(&engine, &OmniCallerCtx::paired("dev-a", "read", ip()), false);
+    let paired_b = ctx_for(&engine, &OmniCallerCtx::paired("dev-b", "read", ip()), false);
+    let paired_play = ctx_for(&engine, &OmniCallerCtx::paired("dev-p", "playback", ip()), false);
+
+    // 1. `sync` targeted SSE isolation: guest action MUST carry guest device_id and NEVER target desktop
+    let mut rx = handles.subscribe_events();
+    let sse_res = gql(
+        &engine,
+        &guest_ctx,
+        r#"mutation { clientNavigateUi(tab: "rooms", targetDeviceId: "guest-browser-1") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(sse_res["clientNavigateUi"]["targetDeviceId"], "guest-browser-1");
+    let (ev_name, ev_payload) = rx.try_recv().expect("SSE event emitted");
+    assert_eq!(ev_name, "agent-navigate");
+    assert_eq!(ev_payload["target_device_id"], "guest-browser-1");
+
+    // Guest trying to target "desktop" host speakers is denied
+    let desktop_hijack = gql_err(
+        &engine,
+        &guest_ctx,
+        r#"mutation { clientPlaybackAction(action: "pause", targetDeviceId: "desktop") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(desktop_hijack[0].code(), ErrorCode::Forbidden);
+
+    // Cross-device playback snapshot
+    gql(
+        &engine,
+        &paired_play,
+        r#"mutation { publishPlaybackState(deviceId: "dev-p", isPlaying: true, positionSeconds: 12.5, volume: 0.7) }"#,
+        None,
+    )
+    .await;
+    let pb = gql(&engine, &paired_play, "query { getPlaybackState }", None).await;
+    assert_eq!(pb["getPlaybackState"]["device_id"], "dev-p");
+    assert_eq!(pb["getPlaybackState"]["is_playing"], true);
+
+    // 2. `librarian` owner_device_id session isolation & SqliteContextStore ScopeSpec/SUPERSEDES sync
+    let chat_a = gql(
+        &engine,
+        &paired_a,
+        r#"mutation { agentChat(sessionId: "sess-a", prompt: "Hi AI", deviceId: "dev-a") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(chat_a["agentChat"]["ownerDeviceId"], "dev-a");
+
+    let e = gql_err(
+        &engine,
+        &paired_b,
+        r#"query { getChatSession(sessionId: "sess-a", deviceId: "dev-b") { id } }"#,
+        None,
+    )
+    .await;
+    assert!(e[0].code() == ErrorCode::Forbidden || e[0].message().contains("403"));
+
+    // Add memory synced to SqliteContextStore with ScopeSpec::Private & SUPERSEDES edge
+    let m1 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { addAgentMemory(memoryType: "preference", content: "Old preference", scope: "global") }"#,
+        None,
+    )
+    .await;
+    let m1_id = m1["addAgentMemory"]["id"].as_str().unwrap().to_owned();
+    let m1_node = m1["addAgentMemory"]["contextNodeId"].as_str().unwrap().to_owned();
+
+    let m2 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation Sup($old: ID!) { addAgentMemory(memoryType: "preference", content: "Updated preference", scope: "global", supersedesId: $old) }"#,
+        Some(json!({ "old": m1_id })),
+    )
+    .await;
+    let m2_node = m2["addAgentMemory"]["contextNodeId"].as_str().unwrap().to_owned();
+
+    let trav = engine
+        .stores()
+        .context
+        .traverse(
+            &gap_core::ids::TenantScope::new(omni_tenant_id()),
+            &StoreCaller::new("desktop"),
+            &TraverseQuery {
+                from: gap_store::types::NodeId::new(&m2_node).unwrap(),
+                edge_types: Some(vec![gap_store::types::EdgeType::new("SUPERSEDES").unwrap()]),
+                direction: Direction::Outbound,
+                max_depth: 1,
+                strategy: TraverseStrategy::Bfs,
+                as_of: None,
+                scopes: None,
+                first: 10,
+                visited_cap: Some(100),
+                after: None,
+            },
+        )
+        .expect("context traverse");
+    assert!(
+        trav.nodes.iter().any(|n| n.id.as_str() == m1_node),
+        "SUPERSEDES edge must traverse from m2 -> m1 in SqliteContextStore"
+    );
+
+    // 3. `system`: verified getAuthInfo ignores client spoofs; isolated settings + pairing + revoke
+    let auth_guest = gql(&engine, &guest_ctx, "query { getAuthInfo }", None).await;
+    assert_eq!(auth_guest["getAuthInfo"]["permission"], "read");
+    assert_eq!(auth_guest["getAuthInfo"]["is_guest"], true);
+
+    gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { setAgentSettings(agentModel: "qwen3-coder", apiBaseUrl: "http://127.0.0.1:11434/v1") }"#,
+        None,
+    )
+    .await;
+    let cfg = gql(&engine, &desktop_ctx, "query { getAgentSettings }", None).await;
+    assert_eq!(cfg["getAgentSettings"]["agent_model"], "qwen3-coder");
+
+    let pair_res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { startPairingCmd(permissionLevel: "playback", deviceName: "iPad") }"#,
+        None,
+    )
+    .await;
+    assert!(pair_res["startPairingCmd"]["code"].as_str().is_some());
+
+    // 4. `media`: T2 dry-run URL validation + NGC Task lifecycle
+    let dry = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation @dryRun { downloadYoutube(url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(
+        dry["downloadYoutube"]["wouldDownload"],
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+
+    let bad_url = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { downloadYoutube(url: "--exec=rm -rf /") }"#,
+        None,
+    )
+    .await;
+    assert!(!bad_url.is_empty());
+
+    // Also test MediaConnector direct NGC task RPC cancellation contract
+    let media_conn = MediaConnector::new(Arc::clone(&handles));
+    let _ = dir.path();
+    let scope = || CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(10));
+    let err_start = media_conn
+        .start_task(
+            StartTaskRequest {
+                ctx: None,
+                operation: "downloadYoutube".to_owned(),
+                message: Some(crate::connectors::map_to_prost_struct(
+                    json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" })
+                        .as_object()
+                        .unwrap(),
+                )),
+                context_id: String::new(),
+                expect_artifacts: Vec::new(),
+            },
+            scope(),
+        )
+        .await;
+    // Note: without a watched library folder configured, start_task fails cleanly with domain error
+    // "Vui lòng chọn thư mục Library trước khi tải!" (verifying pre-flight validation).
+    assert!(err_start.is_err());
+
+    // Verify unknown task returns clean error on get_task & cancel_task
+    assert!(
+        media_conn
+            .get_task(
+                GetTaskRequest {
+                    ctx: None,
+                    task_id: "missing-task".to_owned()
+                },
+                scope()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        media_conn
+            .cancel_task(
+                CancelTaskRequest {
+                    ctx: None,
+                    task_id: "missing-task".to_owned(),
+                    reason: "test".to_owned()
+                },
+                scope()
+            )
+            .await
+            .is_err()
+    );
+    let _ = TaskState::Working;
+}
+
+#[tokio::test]
+async fn m3_regression_delete_track_confinement_and_agent_approval_roundtrip() {
+    let (dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let agent_desktop = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), true);
+    let web_ctx = ctx_for(&engine, &OmniCallerCtx::admin_web(ip()), false);
+
+    let lib_dir = dir.path().join("music_lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    handles
+        .with_db_conn(|conn| {
+            db::add_library_folder(conn, &lib_dir.to_string_lossy()).map_err(|e| e.to_string())
+        })
+        .unwrap();
+    crate::invalidate_allowed_roots_cache();
+
+    // 1. Untracked file in app_data_dir (e.g. server_token / library.db) MUST NOT be deletable via deleteTrack.
+    let secret_file = dir.path().join("server_token");
+    std::fs::write(&secret_file, "super-secret-token").unwrap();
+    let e_secret = gql_err(
+        &engine,
+        &desktop_ctx,
+        "mutation($fp: String) { deleteTrack(filePath: $fp) }",
+        Some(json!({ "fp": secret_file.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(e_secret[0].code(), ErrorCode::Forbidden);
+    assert!(secret_file.exists(), "untracked app_data_dir file must remain untouched");
+
+    // 2. Untracked file inside library folder MUST NOT be deletable via deleteTrack.
+    let untracked_in_lib = lib_dir.join("notes.txt");
+    std::fs::write(&untracked_in_lib, "keep me").unwrap();
+    let e_untracked = gql_err(
+        &engine,
+        &desktop_ctx,
+        "mutation($fp: String) { deleteTrack(filePath: $fp) }",
+        Some(json!({ "fp": untracked_in_lib.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(e_untracked[0].code(), ErrorCode::Forbidden);
+    assert!(untracked_in_lib.exists());
+
+    // 3. Registered track: agent:desktop proposes -> ApprovalRequired -> desktop human approves -> re-execute deletes file & row!
+    let tracked_mp3 = lib_dir.join("registered.mp3");
+    std::fs::write(&tracked_mp3, minimal_mp3_bytes()).unwrap();
+    let tracked_str = tracked_mp3.to_string_lossy().to_string();
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-del-1", "Delete Me", "Artist", "Album", &tracked_str);
+            Ok(())
+        })
+        .unwrap();
+
+    let proposal = engine
+        .execute(
+            &agent_desktop,
+            GraphqlRequest {
+                query: Some(r#"mutation { deleteTrack(id: "trk-del-1") }"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(proposal.errors[0].code(), ErrorCode::ApprovalRequired);
+    let pending = proposal.extensions["gap"]["pendingApprovals"]
+        .as_array()
+        .expect("pendingApprovals array");
+    let task_id = pending[0]["task_id"].as_str().expect("task_id");
+    let approval_id = pending[0]["approval_id"].as_str().expect("approval_id");
+    let pending_idem = pending[0]["idempotency_key"].as_str().expect("idempotency_key");
+
+    let decide = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(format!(
+                    r#"mutation {{ gap {{ decideApproval(taskId: "{task_id}", approvalId: "{approval_id}", decision: APPROVE, note: "approved") {{ id state }} }} }}"#
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(decide.errors.is_empty(), "{:?}", decide.errors);
+    let proof_json = decide.extensions["gap"]["approvalProof"].clone();
+
+    // Negative test: re-executing with a DIFFERENT idempotencyKey MUST NOT accept the proof
+    let mut mismatch_exts = serde_json::Map::new();
+    mismatch_exts.insert(
+        "gap".to_owned(),
+        json!({ "idempotencyKey": "wrong-idem-key", "approvalProof": proof_json.clone() }),
+    );
+    let mismatch_exec = engine
+        .execute(
+            &agent_desktop,
+            GraphqlRequest {
+                query: Some(r#"mutation { deleteTrack(id: "trk-del-1") }"#.to_owned()),
+                extensions: mismatch_exts,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(mismatch_exec.errors[0].code(), ErrorCode::Forbidden);
+
+    // Matching idempotencyKey + verified ApprovalProof succeeds and deletes the registered track
+    let mut exts = serde_json::Map::new();
+    exts.insert(
+        "gap".to_owned(),
+        json!({ "idempotencyKey": pending_idem, "approvalProof": proof_json }),
+    );
+
+    let exec_approved = engine
+        .execute(
+            &agent_desktop,
+            GraphqlRequest {
+                query: Some(r#"mutation { deleteTrack(id: "trk-del-1") }"#.to_owned()),
+                extensions: exts,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(exec_approved.errors.is_empty(), "{:?}", exec_approved.errors);
+    assert_eq!(exec_approved.data.unwrap()["deleteTrack"], json!(true));
+    assert!(!tracked_mp3.exists(), "registered track file should be removed");
+    let still_exists = handles
+        .with_db_reader(|conn| db::get_track_by_id(conn, "trk-del-1").map_err(|e| e.to_string()))
+        .unwrap();
+    assert!(still_exists.is_none());
+
+    // 4. resolveStreamMatches blocked to non-desktop admin-web
+    let e_stream = gql_err(
+        &engine,
+        &web_ctx,
+        r#"query { resolveStreamMatches(videoIds: ["dQw4w9WgXcQ"]) }"#,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e_stream[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+
+    // 5. Agent destructive boundaries & paired(read) agent scope boundaries
+    let e_del_pl = gql_err(
+        &engine,
+        &agent_desktop,
+        r#"mutation { deletePlaylist(playlistId: "pl-x") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(e_del_pl[0].code(), ErrorCode::ApprovalRequired);
+
+    let e_clear_mem = gql_err(
+        &engine,
+        &agent_desktop,
+        "mutation { clearAgentMemories }",
+        None,
+    )
+    .await;
+    assert_eq!(e_clear_mem[0].code(), ErrorCode::ApprovalRequired);
+
+    let agent_paired_read = ctx_for(
+        &engine,
+        &OmniCallerCtx::paired("cli-read", "read", ip()),
+        true,
+    );
+    let e_pr_pl = gql_err(
+        &engine,
+        &agent_paired_read,
+        r#"mutation { createPlaylist(name: "No") { id } }"#,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e_pr_pl[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+    let e_pr_sync = gql_err(
+        &engine,
+        &agent_paired_read,
+        r#"mutation { sendRemoteCommand(command: "pause") }"#,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e_pr_sync[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+}
+
+#[tokio::test]
+async fn m3_regression_memory_guest_isolation_private_scope_and_track_filter() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let paired_a = ctx_for(&engine, &OmniCallerCtx::paired("dev-a", "write", ip()), false);
+    let paired_b = ctx_for(&engine, &OmniCallerCtx::paired("dev-b", "write", ip()), false);
+    let paired_playback = ctx_for(&engine, &OmniCallerCtx::paired("dev-p", "playback", ip()), false);
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
+
+    // Paired playback cannot call write-tier addAgentMemory (RBAC parity with server.rs)
+    let e_pb = gql_err(
+        &engine,
+        &paired_playback,
+        r#"mutation { addAgentMemory(memoryType: "note", content: "nope") }"#,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        e_pb[0].code(),
+        ErrorCode::Forbidden | ErrorCode::UnknownField
+    ));
+
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-bass", "Neon Bass", "Synth", "Night", "/m/bass.mp3");
+            Ok(())
+        })
+        .unwrap();
+
+    // Global track-linked memory whose content intentionally omits "trk-bass"
+    let g_add = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { addAgentMemory(memoryType: "note", content: "boost sub bass slightly", scope: "global", trackId: "trk-bass") }"#,
+        None,
+    )
+    .await;
+    let g_id = g_add["addAgentMemory"]["id"].as_str().unwrap().to_owned();
+
+    // Private memory from paired dev-a
+    let a_add = gql(
+        &engine,
+        &paired_a,
+        r#"mutation { addAgentMemory(memoryType: "preference", content: "dev-a confidential preset", scope: "private") }"#,
+        None,
+    )
+    .await;
+    let a_id = a_add["addAgentMemory"]["id"].as_str().unwrap().to_owned();
+    assert!(a_id.starts_with("priv_"));
+
+    // Private memory from paired dev-b
+    let _b_add = gql(
+        &engine,
+        &paired_b,
+        r#"mutation { addAgentMemory(memoryType: "preference", content: "dev-b secret mood", scope: "private") }"#,
+        None,
+    )
+    .await;
+
+    // 1. Cafe Guest MUST receive [] (never leak host or paired memories)
+    let guest_mems = gql(&engine, &guest_ctx, "query { getAgentMemories { id content } }", None).await;
+    assert_eq!(guest_mems["getAgentMemories"], json!([]));
+
+    // 2. Direct getAgentMemories(trackId: "trk-bass") finds the global track-linked memory!
+    let by_track = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { getAgentMemories(trackId: "trk-bass") { id content trackId } }"#,
+        None,
+    )
+    .await;
+    let by_track_arr = by_track["getAgentMemories"].as_array().unwrap();
+    assert!(by_track_arr.iter().any(|m| m["id"] == g_id && m["trackId"] == "trk-bass"));
+
+    // 3. dev-a sees Global + dev-a's Private memory, NEVER dev-b's Private memory!
+    let a_mems = gql(&engine, &paired_a, "query { getAgentMemories { id content scope } }", None).await;
+    let a_arr = a_mems["getAgentMemories"].as_array().unwrap();
+    assert!(a_arr.iter().any(|m| m["content"] == "boost sub bass slightly"));
+    assert!(a_arr.iter().any(|m| m["content"] == "dev-a confidential preset"));
+    assert!(!a_arr.iter().any(|m| m["content"] == "dev-b secret mood"));
+
+    // 4. dev-b sees Global + dev-b's Private memory, NEVER dev-a's Private memory!
+    let b_mems = gql(&engine, &paired_b, "query { getAgentMemories { id content scope } }", None).await;
+    let b_arr = b_mems["getAgentMemories"].as_array().unwrap();
+    assert!(b_arr.iter().any(|m| m["content"] == "dev-b secret mood"));
+    assert!(!b_arr.iter().any(|m| m["content"] == "dev-a confidential preset"));
+
+    // 5. dev-b cannot delete dev-a's Private memory!
+    let _ = gql(
+        &engine,
+        &paired_b,
+        "mutation($id: ID!) { deleteAgentMemory(id: $id) }",
+        Some(json!({ "id": a_id })),
+    )
+    .await;
+    let a_after = gql(&engine, &paired_a, "query { getAgentMemories { id content } }", None).await;
+    assert!(a_after["getAgentMemories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"] == "dev-a confidential preset"));
+}
+
+#[tokio::test]
+async fn m3_regression_sync_host_spoofing_and_cross_device_isolation() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
+    let paired_p1 = ctx_for(&engine, &OmniCallerCtx::paired("tab-1", "playback", ip()), false);
+
+    // Guest targeting "host" or "desktop" is rejected
+    let e_guest_host = gql_err(
+        &engine,
+        &guest_ctx,
+        r#"mutation { clientPlaybackAction(action: "pause", targetDeviceId: "host") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(e_guest_host[0].code(), ErrorCode::Forbidden);
+
+    let e_guest_desk = gql_err(
+        &engine,
+        &guest_ctx,
+        r#"mutation { clientNavigateUi(tab: "rooms", targetDeviceId: "desktop") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(e_guest_desk[0].code(), ErrorCode::Forbidden);
+
+    // Paired playback targeting "host" or another paired device is rejected
+    let e_p_host = gql_err(
+        &engine,
+        &paired_p1,
+        r#"mutation { clientSleepTimer(minutes: 5, targetDeviceId: "host") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(e_p_host[0].code(), ErrorCode::Forbidden);
+
+    let e_p_other = gql_err(
+        &engine,
+        &paired_p1,
+        r#"mutation { clientSleepTimer(minutes: 5, targetDeviceId: "tab-2") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(e_p_other[0].code(), ErrorCode::Forbidden);
+
+    // Paired playback without explicit target pins strictly to verified paired_device_id
+    let ok_self = gql(
+        &engine,
+        &paired_p1,
+        r#"mutation { clientSleepTimer(minutes: 10) }"#,
+        None,
+    )
+    .await;
+    assert_eq!(ok_self["clientSleepTimer"]["targetDeviceId"], "tab-1");
+}
+
+#[tokio::test]
+async fn m3_regression_audio_dry_run_and_audio_rooms_saga_compensation() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    // 1. Audio @dryRun does NOT mutate eq_presets!
+    let dry_res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation @dryRun { saveEqPreset(name: "DryPreset", gains: [1,2,3,4,5,5,4,3,2,1]) }"#,
+        None,
+    )
+    .await;
+    assert_eq!(dry_res["saveEqPreset"]["wouldSaveEqPreset"], "DryPreset");
+    let presets_after_dry = gql(&engine, &desktop_ctx, "query { getEqPresets { name } }", None).await;
+    assert!(presets_after_dry["getEqPresets"].as_array().unwrap().is_empty());
+
+    // 2. Audio Saga: saveEqPreset -> failing step triggers @compensate audio.deleteEqPreset
+    let audio_steps = vec![
+        SagaStep {
+            step_id: "save-eq".to_owned(),
+            target_branch: "audio".to_owned(),
+            operation: "audio.saveEqPreset".to_owned(),
+            arguments: json!({
+                "name": "SagaEQ",
+                "gains": [2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0]
+            }),
+            compensate_operation: String::new(),
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-audio-saga-save-1".to_owned()),
+        },
+        SagaStep {
+            step_id: "fail-save-eq".to_owned(),
+            target_branch: "audio".to_owned(),
+            operation: "audio.saveEqPreset".to_owned(),
+            arguments: json!({ "name": "BadEQ", "gains": [1.0] }), // fails validation -> rolls back SagaEQ
+            compensate_operation: String::new(),
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-audio-saga-fail-2".to_owned()),
+        },
+    ];
+    let audio_saga = engine
+        .execute_saga(&desktop_ctx, "m3-audio-saga", "audio", &audio_steps, false)
+        .await
+        .expect("audio saga executes");
+    match audio_saga {
+        SagaOutcome::Failed {
+            needs_manual_intervention,
+            ..
+        } => assert!(!needs_manual_intervention),
+        other => panic!("expected Failed with clean rollback, got {other:?}"),
+    }
+    let presets_after_saga = gql(&engine, &desktop_ctx, "query { getEqPresets { name } }", None).await;
+    assert!(
+        !presets_after_saga["getEqPresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "SagaEQ"),
+        "Saga @compensate must have deleted SagaEQ"
+    );
+
+    // 3. Rooms Saga: roomCreate -> failing roomJoin rolls back roomCreate via rooms.roomDelete
+    let room_steps = vec![
+        SagaStep {
+            step_id: "create-room".to_owned(),
+            target_branch: "rooms".to_owned(),
+            operation: "rooms.roomCreate".to_owned(),
+            arguments: json!({ "name": "Temp Saga Room", "ownerDeviceId": "desktop" }),
+            compensate_operation: String::new(),
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-rooms-saga-create-1".to_owned()),
+        },
+        SagaStep {
+            step_id: "fail-join".to_owned(),
+            target_branch: "rooms".to_owned(),
+            operation: "rooms.roomJoin".to_owned(),
+            arguments: json!({ "roomId": "nonexistent-room-id", "deviceId": "web-2" }),
+            compensate_operation: String::new(),
+            side_effect: SideEffectLevel::Reversible,
+            idempotency_key: Some("m3-rooms-saga-fail-2".to_owned()),
+        },
+    ];
+    let room_saga = engine
+        .execute_saga(&desktop_ctx, "m3-rooms-saga", "rooms", &room_steps, false)
+        .await
+        .expect("rooms saga executes");
+    match room_saga {
+        SagaOutcome::Failed {
+            needs_manual_intervention,
+            ..
+        } => assert!(!needs_manual_intervention),
+        other => panic!("expected Failed with clean roomDelete rollback, got {other:?}"),
+    }
+    let rooms_left = gql(&engine, &desktop_ctx, "query { roomList { id name } }", None).await;
+    assert!(
+        !rooms_left["roomList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "Temp Saga Room"),
+        "Saga @compensate must have deleted Temp Saga Room"
+    );
+    let _ = &handles;
+}
+
+#[tokio::test]
+async fn m3_regression_media_live_watch_task_and_persistent_cancel_task() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let media_conn = MediaConnector::new(Arc::clone(&handles));
+    let scope = || CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(10));
+
+    let tid = media_conn.insert_test_task("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    let tid_str = tid.to_string();
+
+    let mut stream = media_conn
+        .watch_task(
+            WatchTaskRequest {
+                ctx: None,
+                task_id: tid_str.clone(),
+                from_seq: 1,
+            },
+            scope(),
+        )
+        .await
+        .expect("watch_task succeeds");
+
+    // 1. Initial Working snapshot arrives
+    let ev1 = stream.next().await.expect("initial event").expect("ok");
+    assert_eq!(ev1.state, TaskState::Working as i32);
+    assert_eq!(ev1.seq, 1);
+
+    // 2. Live progress update streams through broadcast receiver
+    media_conn.push_test_progress(&tid_str, "downloading 50%");
+    let ev2 = stream.next().await.expect("progress event").expect("ok");
+    assert_eq!(ev2.seq, 2);
+    assert_eq!(ev2.message, "downloading 50%");
+
+    // 3. cancel_task streams terminal Canceled event AND updates tasks.db
+    let canceled = media_conn
+        .cancel_task(
+            CancelTaskRequest {
+                ctx: None,
+                task_id: tid_str.clone(),
+                reason: "user canceled".to_owned(),
+            },
+            scope(),
+        )
+        .await
+        .expect("cancel_task succeeds");
+    assert_eq!(canceled.state, TaskState::Canceled as i32);
+
+    let ev3 = stream.next().await.expect("canceled event").expect("ok");
+    assert_eq!(ev3.state, TaskState::Canceled as i32);
+    assert_eq!(ev3.message, "user canceled");
+    assert!(stream.next().await.is_none(), "stream must close after terminal state");
+
+    // Verify durable tasks.db persisted Canceled state
+    let te = handles.task_engine().expect("TaskEngine present");
+    let tenant = gap_core::ids::TenantScope::new(omni_tenant_id());
+    let rec = te
+        .store()
+        .get_task(&tenant, tid)
+        .expect("get_task")
+        .expect("task row");
+    assert_eq!(rec.status, StoreTaskStatus::Canceled);
+    let _ = &engine;
+}
+
+#[tokio::test]
+async fn m6_regression_insert_stream_track_preserves_integer_duration_across_prost_struct() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let admin_ctx = OmniCallerCtx::admin_web(ip());
+
+    let res = crate::server_dispatch::dispatch_via_gap(
+        &engine,
+        admin_ctx,
+        "insert_stream_track",
+        json!({
+            "track": {
+                "video_id": "dQw4w9WgXcQ",
+                "title": "Demo",
+                "artist": "Artist",
+                "duration": 195,
+                "thumbnail_url": ""
+            }
+        }),
+    )
+    .await
+    .expect("insert_stream_track via dispatch_via_gap should succeed with integer duration");
+
+    let inserted_id = res.as_str().expect("inserted track ID string");
+    assert!(!inserted_id.trim().is_empty(), "expected non-empty track ID");
+}

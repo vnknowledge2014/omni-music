@@ -273,17 +273,18 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
 
     const play1Gate: { resolve?: () => void } = {}
     let playCallCount = 0
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd === 'audio_play') {
+    vi.mocked(invoke).mockImplementation(async (cmd, args: any) => {
+      const op = cmd === 'gap_execute' ? args?.operationName : cmd
+      if (op === 'audio_play') {
         playCallCount++
         if (playCallCount === 1) {
-          return await new Promise<null>((resolve) => {
-            play1Gate.resolve = () => resolve(null)
+          return await new Promise<any>((resolve) => {
+            play1Gate.resolve = () => resolve({ data: { res: null }, errors: [] })
           })
         }
-        return null
+        return { data: { res: null }, errors: [] }
       }
-      return undefined as any
+      return { data: { res: null }, errors: [] } as any
     })
 
     const onPlaybackReady = vi.fn()
@@ -325,13 +326,14 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
     // If pause() runs while another slow audio_play is pending, resolution immediately invokes audio_pause
     playCallCount = 0
     const play3Gate: { resolve?: () => void } = {}
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd === 'audio_play') {
-        return await new Promise<null>((resolve) => {
-          play3Gate.resolve = () => resolve(null)
+    vi.mocked(invoke).mockImplementation(async (cmd, args: any) => {
+      const op = cmd === 'gap_execute' ? args?.operationName : cmd
+      if (op === 'audio_play') {
+        return await new Promise<any>((resolve) => {
+          play3Gate.resolve = () => resolve({ data: { res: null }, errors: [] })
         })
       }
-      return undefined as any
+      return { data: { res: null }, errors: [] } as any
     })
     const track3 = { id: 'track-3', title: 'Slow 3', artist: 'C', duration: 200, cover_url: '' }
     const p3 = engine.syncPlayback(track3, 0, true, 80, async () => '/music/slow-3.mp3')
@@ -340,7 +342,13 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
     play3Gate.resolve?.()
     await p3
     expect(onPlaybackReady).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith('audio_pause', { channel: 'room' })
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+      'gap_execute',
+      expect.objectContaining({
+        operationName: 'audio_pause',
+        variables: { channel: 'room' },
+      }),
+    )
 
     engine.destroy()
   })
@@ -353,7 +361,7 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
       eventMap[eventName].push(cb as (ev: { payload: unknown }) => void)
       return () => {}
     })
-    vi.mocked(invoke).mockResolvedValue(null as any)
+    vi.mocked(invoke).mockResolvedValue({ data: { res: null }, errors: [] } as any)
 
     vi.resetModules()
     const { audioState } = await import('../lib/audio.svelte')
@@ -367,7 +375,13 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
       file_path: '/music/first.mp3',
       duration: '3:00',
     })
-    const firstPlayArgs = vi.mocked(invoke).mock.calls.findLast((c) => c[0] === 'audio_play')?.[1] as any
+    const firstPlayCall = vi.mocked(invoke).mock.calls.findLast((c) => {
+      const op = c[0] === 'gap_execute' ? (c[1] as any)?.operationName : c[0]
+      return op === 'audio_play'
+    })
+    const firstPlayArgs = (
+      firstPlayCall?.[0] === 'gap_execute' ? (firstPlayCall[1] as any)?.variables : firstPlayCall?.[1]
+    ) as any
     const gen1 = firstPlayArgs.playGen as number
     expect(gen1).toBeGreaterThan(0)
 
@@ -379,7 +393,15 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
       file_path: '/music/second.mp3',
       duration: '3:30',
     })
-    const secondPlayArgs = vi.mocked(invoke).mock.calls.findLast((c) => c[0] === 'audio_play')?.[1] as any
+    const secondPlayCall = vi.mocked(invoke).mock.calls.findLast((c) => {
+      const op = c[0] === 'gap_execute' ? (c[1] as any)?.operationName : c[0]
+      return op === 'audio_play'
+    })
+    const secondPlayArgs = (
+      secondPlayCall?.[0] === 'gap_execute'
+        ? (secondPlayCall[1] as any)?.variables
+        : secondPlayCall?.[1]
+    ) as any
     const gen2 = secondPlayArgs.playGen as number
     expect(gen2).toBeGreaterThan(gen1)
 
@@ -476,20 +498,22 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
     g.window = winTarget
     g.document = docTarget
     g.fetch = vi.fn(async (url: string) => {
-      if (String(url).includes('/api/command/get_auth_info')) {
+      if (String(url).includes('op=get_auth_info')) {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ permission: 'admin', is_guest: false, can_playback: true }),
+          json: async () => ({
+            data: { res: { permission: 'admin', is_guest: false, can_playback: true } },
+          }),
         }
       }
-      if (String(url).includes('/api/command/get_playback_state')) {
+      if (String(url).includes('op=get_playback_state')) {
         const payload = await new Promise((resolve) => {
           resolveDelayedSnapshot = resolve
         })
-        return { ok: true, status: 200, json: async () => payload }
+        return { ok: true, status: 200, json: async () => ({ data: { res: payload } }) }
       }
-      return { ok: true, status: 200, json: async () => null }
+      return { ok: true, status: 200, json: async () => ({ data: { res: null } }) }
     })
 
     vi.resetModules()

@@ -36,6 +36,7 @@ src-tauri/omni.db
 src-tauri/Library/
 src-tauri/target/
 src-tauri/crates/obscura/target/
+src-tauri/crates/gap/target/
 
 # Media artifacts
 *.webm
