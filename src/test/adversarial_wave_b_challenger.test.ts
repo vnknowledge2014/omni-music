@@ -27,20 +27,24 @@ describe('Adversarial Challenge: Wave B Bug Fixes (B1–B14)', () => {
   // 1. Audio Bridge & audio_stop Contract Across Boundaries (B2, B4, B5)
   // ==========================================================================
   describe('1. Audio Bridge & audio_stop Contract', () => {
-    it('verifies audio_stop in Rust backend: command, server dispatch, and RBAC exposure', () => {
+    it('verifies audio_stop in Rust backend: command, GAP schema, and RBAC exposure', () => {
       // 1. Check commands/audio.rs contains audio_stop
       const audioCmdsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/commands/audio.rs'), 'utf8')
       expect(audioCmdsSrc).toContain('pub async fn audio_stop(')
       expect(audioCmdsSrc).toContain('streamer.abort_channel_download(ch.is_room()).await')
       expect(audioCmdsSrc).toContain('engine.stop_channel(ch)')
 
-      // 2. Check server_dispatch.rs dispatches "audio_stop"
-      const dispatchSrc = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/server_dispatch.rs'), 'utf8')
-      expect(dispatchSrc).toContain('"audio_stop" => {')
-      expect(dispatchSrc).toContain('crate::commands::audio::audio_stop(')
+      // 2. Check legacy server_dispatch.rs is deleted and gapOperations.ts maps audio_stop -> mutation audioStop
+      expect(fs.existsSync(path.join(REPO_ROOT, 'src-tauri/src/server_dispatch.rs'))).toBe(false)
+      const gapOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/gapOperations.ts'), 'utf8')
+      expect(gapOpsSrc).toContain("cmd: 'audio_stop'")
+      expect(gapOpsSrc).toContain("gqlField: 'audioStop'")
 
-      // 3. Check server.rs exposes "audio_stop" and maps to "playback" permission
+      // 3. Check server.rs exposes "audio_stop" and maps to "playback" permission (no legacy routes)
       const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/server.rs'), 'utf8')
+      expect(serverSrc).not.toContain('.route("/api/command/{cmd}"')
+      expect(serverSrc).not.toContain('.route("/api/events"')
+      expect(serverSrc).not.toContain('.route("/api/ag-ui/chat"')
       const exposedMatch = /EXPOSED_COMMANDS[^=]*=\s*&?\[(.*?)\];/s.exec(serverSrc)
       expect(exposedMatch).not.toBeNull()
       const exposedCommands = new Set([...exposedMatch![1].matchAll(/"([a-z_0-9]+)"/g)].map(m => m[1]))
@@ -50,9 +54,13 @@ describe('Adversarial Challenge: Wave B Bug Fixes (B1–B14)', () => {
       expect(permMatch).not.toBeNull()
       expect(permMatch![0]).toContain('"audio_stop"')
 
-      // 4. Check lib.rs registers audio_stop in generate_handler!
+      // 4. Check lib.rs registers ONLY gap_execute in generate_handler! (all commands go through GAP)
       const libSrc = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/lib.rs'), 'utf8')
-      expect(libSrc).toContain('commands::audio::audio_stop')
+      expect(libSrc).not.toContain('mod server_dispatch;')
+      const handlerMatch = /generate_handler!\[(.*?)\]/s.exec(libSrc)
+      expect(handlerMatch).not.toBeNull()
+      expect(handlerMatch![1]).toContain('gap_gateway::ipc::gap_execute')
+      expect(handlerMatch![1]).not.toContain('commands::audio::audio_stop')
 
       // 5. Check hostCapabilities.ts does NOT mark audio_stop as desktop-only
       expect((DESKTOP_ONLY_COMMANDS as readonly string[]).includes('audio_stop')).toBe(false)

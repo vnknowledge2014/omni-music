@@ -46,7 +46,7 @@ tauri-plugin-log = "2"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-fs = "2.5.1"
 lofty = "0.22.2"
-rusqlite = { version = "0.41.0", features = ["backup", "blob", "bundled", "functions", "limits", "serde_json", "uuid"] }
+rusqlite = { version = "0.43.0", features = ["backup", "blob", "bundled", "functions", "limits", "serde_json", "uuid"] }
 walkdir = "2"
 rayon = "1.10"
 notify = "7.0"
@@ -66,22 +66,24 @@ obscura = { git = "https://github.com/h4ckf0r0day/obscura", version = "0.1.0" }
 rusty-chromaprint = "0.3.0"
 lazy_static = "1.5.0"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "ws"] }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "query", "ws"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 apollo-compiler = "1.33.1"
 arc-swap = "1.9.3"
 blake3 = "1.8.7"
 futures-util = "0.3.34"
-prost-types = "0.14.4"
+prost-types = "0.14.6"
 tracing = "0.1.44"
 
-# Vendored Graph Agent Protocol (GAP) 0.1.0-rc.1 crates (Apache-2.0)
+# Vendored Graph Agent Protocol (GAP) v1.2.6 (commit 8081f24206) crates (Apache-2.0)
 gap-core = { path = "crates/gap/crates/gap-core" }
 gap-proto = { path = "crates/gap/crates/gap-proto" }
 gap-ql = { path = "crates/gap/crates/gap-ql" }
 gap-index = { path = "crates/gap/crates/gap-index" }
+gap-ingest = { path = "crates/gap/crates/gap-ingest" }
 gap-store = { path = "crates/gap/crates/gap-store" }
 gap-sec = { path = "crates/gap/crates/gap-sec" }
 gap-balance = { path = "crates/gap/crates/gap-balance" }
@@ -91,7 +93,10 @@ gap-ngc-sdk = { path = "crates/gap/crates/gap-ngc-sdk" }
 gap-snapshot = { path = "crates/gap/crates/gap-snapshot" }
 gap-exec = { path = "crates/gap/crates/gap-exec" }
 gap-s1 = { path = "crates/gap/crates/gap-s1" }
-gap-transport = { path = "crates/gap/crates/gap-transport" }
+gap-transport = { path = "crates/gap/crates/gap-transport", default-features = false }
+gap-net = { path = "crates/gap/crates/gap-net" }
+gap-models = { path = "crates/gap/crates/gap-models" }
+gap-server = { path = "crates/gap/crates/gap-server", default-features = false, features = ["embed-minimal", "s1"] }
 gap-mcp = { path = "crates/gap/adapters/gap-mcp" }
 gap-agui = { path = "crates/gap/adapters/gap-agui" }
 gap-a2a = { path = "crates/gap/adapters/gap-a2a" }

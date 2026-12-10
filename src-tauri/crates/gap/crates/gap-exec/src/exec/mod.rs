@@ -41,7 +41,10 @@ use assembly::{
     too_large_error,
 };
 pub use assembly::{NoopResponseRedactor, ResponseRedactor};
-pub use error::{GraphqlError, GraphqlErrorExtensions, map_ngc_error, sanitize_connector_message};
+pub use error::{
+    GraphqlError, GraphqlErrorExtensions, map_ngc_error, map_ngc_error_with_redactor,
+    sanitize_connector_message, sanitize_connector_message_with_redactor,
+};
 
 /// Default maximum concurrent `Fetch` nodes per request (`RUN-015`).
 pub const DEFAULT_MAX_PARALLEL_FETCHES: usize = 8;
@@ -156,8 +159,27 @@ pub struct CostSummary {
     pub actual: u64,
 }
 
-/// GAP response metadata serialized under `extensions` (`GQL-050`, `GQL-051`, `Brief §3.2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Step- or field-level branch/trust provenance (`CMP-007`, `CMP-028`, `SEC-083`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseProvenance {
+    /// Pipeline/task step identifier when produced inside `gap.pipeline`/`runPipeline`/`submitTask`/`decideApproval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Field path when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Branch slug that produced this payload.
+    pub branch: String,
+    /// Operation identifier on the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Trust tier (`"T0"`, `"T1"`, `"T2"`).
+    pub trust: String,
+}
+
+/// GAP response metadata serialized under `extensions` (`GQL-050`, `GQL-051`, `REC-006`, `Brief §3.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GapExtensions {
     /// Snapshot generation that served the request (`GQL-050`, `INV-01`).
@@ -166,6 +188,12 @@ pub struct GapExtensions {
     pub cost: CostSummary,
     /// `true` iff `data` is present (`Some`) and at least one error was recorded (`GQL-051`).
     pub partial: bool,
+    /// Optional `REC-009` W3C VC v2.0 `GapExecutionReceipt` or `PendingReceipt` JSON (`REC-006`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<serde_json::Value>,
+    /// Step-level branch/trust provenance for pipeline/task outputs (`CMP-007`, `CMP-028`, `SEC-083`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<ResponseProvenance>,
 }
 
 /// Typed GraphQL execution result returned by [`ExecLayer`] (`RUN-001`, `GQL-050`, `GQL-051`, `Brief §3.2`).
@@ -182,7 +210,7 @@ pub struct ExecResponse {
     pub extensions: GapExtensions,
 }
 
-fn ast_default_to_json(val: &AstValue) -> Result<serde_json::Value, GraphqlError> {
+pub(crate) fn ast_default_to_json(val: &AstValue) -> Result<serde_json::Value, GraphqlError> {
     match val {
         AstValue::Null => Ok(serde_json::Value::Null),
         AstValue::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
@@ -302,7 +330,7 @@ fn validate_bound_json_against_type(
     }
 }
 
-fn bind_arg_value(
+pub(crate) fn bind_arg_value(
     arg_val: &ArgValue,
     expected_ty: Option<&Type>,
     default_val: Option<&AstValue>,
@@ -412,7 +440,7 @@ fn validate_selection_directives(
     Ok(())
 }
 
-fn lookup_root_query_field<'a>(
+pub(crate) fn lookup_root_query_field<'a>(
     schema: &'a Schema,
     operation_name: &str,
 ) -> Option<&'a FieldDefinition> {
@@ -426,7 +454,7 @@ fn lookup_root_query_field<'a>(
     }
 }
 
-fn bind_fetch_arguments(
+pub(crate) fn bind_fetch_arguments(
     fetch: &Fetch,
     field_def: &FieldDefinition,
     schema: &Schema,
@@ -473,7 +501,7 @@ fn bind_fetch_arguments(
     Ok(bound)
 }
 
-fn build_proto_selection(
+pub(crate) fn build_proto_selection(
     selections: &[SelectionField],
     variables: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<ProtoSelectionField> {
@@ -484,6 +512,36 @@ fn build_proto_selection(
             continue;
         }
         let child_fields = build_proto_selection(&sel.children, variables);
+        out.push(ProtoSelectionField {
+            name: sel.name.clone(),
+            alias: sel.alias.clone().unwrap_or_default(),
+            args: None,
+            children: (!child_fields.is_empty()).then_some(ProtoSelection {
+                fields: child_fields,
+            }),
+        });
+    }
+    out
+}
+
+pub(crate) fn build_proto_selection_for_batch(
+    selections: &[SelectionField],
+    batch_variables: &[&serde_json::Map<String, serde_json::Value>],
+) -> Vec<ProtoSelectionField> {
+    let mut out = Vec::new();
+    for sel in selections {
+        if sel.name == "__typename" {
+            continue;
+        }
+        let active_vars: Vec<&serde_json::Map<String, serde_json::Value>> = batch_variables
+            .iter()
+            .copied()
+            .filter(|vars| eval_directives_included(&sel.directives, vars).unwrap_or(false))
+            .collect();
+        if active_vars.is_empty() {
+            continue;
+        }
+        let child_fields = build_proto_selection_for_batch(&sel.children, &active_vars);
         out.push(ProtoSelectionField {
             name: sel.name.clone(),
             alias: sel.alias.clone().unwrap_or_default(),
@@ -571,23 +629,38 @@ fn prepare_plan_fetches<'a>(
             ErrorCode::UnsupportedFeature,
             "`PlanNode::Gate` is not supported in gap-exec v0",
         )),
+        PlanNode::DataflowPipeline(pipe) => {
+            active_root_keys.insert(pipe.response_key.as_str());
+            Ok(())
+        }
+        PlanNode::DataflowBind(_) => Err(GraphqlError::new(
+            ErrorCode::UnsupportedFeature,
+            "`PlanNode::DataflowBind` requires an enclosing `DataflowPipeline`",
+        )),
+        PlanNode::BatchBind(_) => Err(GraphqlError::new(
+            ErrorCode::UnsupportedFeature,
+            "`PlanNode::BatchBind` requires an enclosing `DataflowPipeline`",
+        )),
     }
 }
 
-/// Computes `(call_deadline_instant, deadline_unix_ms)` per `RUN-030` (`Brief §3.3`):
+/// Computes `(call_deadline_instant, deadline_unix_ms, request_deadline_bound)` per `RUN-030` (`Brief §3.3`):
 ///
 /// `margin = max(margin_floor, margin_fraction * remaining)`
 /// `call_deadline = min(request.deadline - margin, now + branch.limits.timeout_ms)`
 ///
+/// `request_deadline_bound` is `true` when `request.deadline - margin <= now + branch.limits.timeout_ms`,
+/// meaning the per-call deadline was capped by the outer request budget rather than the branch timeout.
+///
 /// Returns `Err(GraphqlError(GAP_DEADLINE_EXCEEDED))` when `request.deadline - margin <= now` or
 /// `branch.limits.timeout_ms == 0`.
-fn compute_per_call_deadline(
+pub(crate) fn compute_per_call_deadline_with_origin(
     request_deadline: Instant,
     limits: &ExecLimits,
     branch_timeout_ms: u32,
     clock: &dyn Clock,
     response_key: &str,
-) -> Result<(Instant, i64), GraphqlError> {
+) -> Result<(Instant, i64, bool), GraphqlError> {
     let now = Instant::now();
     let Some(remaining) = request_deadline.checked_duration_since(now) else {
         return Err(
@@ -622,16 +695,35 @@ fn compute_per_call_deadline(
 
     let net_remaining = remaining - margin;
     let branch_cap = Duration::from_millis(u64::from(branch_timeout_ms));
+    let request_deadline_bound = net_remaining <= branch_cap;
     let call_budget = net_remaining.min(branch_cap);
 
     let call_deadline = now + call_budget;
     let budget_ms = i64::try_from(call_budget.as_millis()).unwrap_or(i64::MAX);
     let deadline_unix_ms = clock.unix_millis().saturating_add(budget_ms);
 
+    Ok((call_deadline, deadline_unix_ms, request_deadline_bound))
+}
+
+/// Computes `(call_deadline_instant, deadline_unix_ms)` per `RUN-030` (`Brief §3.3`).
+pub(crate) fn compute_per_call_deadline(
+    request_deadline: Instant,
+    limits: &ExecLimits,
+    branch_timeout_ms: u32,
+    clock: &dyn Clock,
+    response_key: &str,
+) -> Result<(Instant, i64), GraphqlError> {
+    let (call_deadline, deadline_unix_ms, _) = compute_per_call_deadline_with_origin(
+        request_deadline,
+        limits,
+        branch_timeout_ms,
+        clock,
+        response_key,
+    )?;
     Ok((call_deadline, deadline_unix_ms))
 }
 
-fn operation_base_weight(snapshot: &Snapshot, fetch: &Fetch) -> u64 {
+pub(crate) fn operation_base_weight(snapshot: &Snapshot, fetch: &Fetch) -> u64 {
     snapshot
         .branches
         .get(&fetch.branch_uid)
@@ -658,11 +750,15 @@ struct NodeExecOutcome {
     top_level_nulled: bool,
     too_large: Option<GraphqlError>,
     actual_cost: u64,
+    receipt: Option<serde_json::Value>,
 }
 
 impl NodeExecOutcome {
     fn merge(&mut self, other: Self, budget: &ResponseSizeBudget) {
         self.actual_cost = self.actual_cost.saturating_add(other.actual_cost);
+        if self.receipt.is_none() && other.receipt.is_some() {
+            self.receipt = other.receipt;
+        }
         if self.too_large.is_none() && other.too_large.is_some() {
             self.too_large = other.too_large;
         }
@@ -704,16 +800,22 @@ pub struct ExecLayer {
     registry: Arc<ConnectorRegistry>,
     clock: Arc<dyn Clock>,
     redactor: Arc<dyn ResponseRedactor>,
+    secret_redactor: Arc<gap_sec::vault::Redactor>,
+    pipeline_deps: crate::pipeline::PipelineRuntimeDeps,
 }
 
 impl ExecLayer {
     /// Creates an [`ExecLayer`] backed by `registry`, [`SystemClock`], and [`NoopResponseRedactor`].
     #[must_use]
     pub fn new(registry: Arc<ConnectorRegistry>) -> Self {
+        let deps = crate::pipeline::PipelineRuntimeDeps::new(Arc::clone(&registry));
+        let secret_redactor = Arc::clone(&deps.secret_redactor);
         Self {
             registry,
             clock: Arc::new(SystemClock),
             redactor: Arc::new(NoopResponseRedactor),
+            secret_redactor,
+            pipeline_deps: deps,
         }
     }
 
@@ -721,6 +823,7 @@ impl ExecLayer {
     /// `CallContext.deadline_unix_ms` (`RUN-030`, `Brief §3.3`).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.pipeline_deps.clock = Arc::clone(&clock);
         self.clock = clock;
         self
     }
@@ -728,8 +831,37 @@ impl ExecLayer {
     /// Injects a [`ResponseRedactor`] (`RUN-061` authorization/PII redaction seam).
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<dyn ResponseRedactor>) -> Self {
+        self.pipeline_deps.redactor = Arc::clone(&redactor);
         self.redactor = redactor;
         self
+    }
+
+    /// Injects the shared gateway [`gap_sec::vault::Redactor`] used to scrub connector errors
+    /// and pipeline receipts (`SEC-041`, `ADR-034`, `INV-15`).
+    #[must_use]
+    pub fn with_secret_redactor(mut self, secret_redactor: Arc<gap_sec::vault::Redactor>) -> Self {
+        self.pipeline_deps.secret_redactor = Arc::clone(&secret_redactor);
+        self.secret_redactor = secret_redactor;
+        self
+    }
+
+    /// Replaces the [`PipelineRuntimeDeps`](crate::pipeline::PipelineRuntimeDeps) used when
+    /// executing [`PlanNode::DataflowPipeline`] nodes (`FLOW-006`..`FLOW-012`).
+    #[must_use]
+    pub fn with_pipeline_deps(mut self, deps: crate::pipeline::PipelineRuntimeDeps) -> Self {
+        self.secret_redactor = Arc::clone(&deps.secret_redactor);
+        self.pipeline_deps = deps;
+        self
+    }
+
+    /// Executes a compiled pipeline using the configured runtime dependencies (`FLOW-006`..`FLOW-012`).
+    pub async fn execute_pipeline(
+        &self,
+        ctx: crate::pipeline::PipelineExecContext,
+    ) -> crate::pipeline::PipelineExecResult {
+        crate::pipeline::PipelineExecutor::new(self.pipeline_deps.clone())
+            .execute(&ctx)
+            .await
     }
 
     /// Borrows the underlying [`ConnectorRegistry`].
@@ -848,6 +980,8 @@ impl ExecLayer {
                     actual: outcome.actual_cost,
                 },
                 partial,
+                receipt: outcome.receipt,
+                provenance: Vec::new(),
             },
         }
     }
@@ -865,6 +999,8 @@ impl ExecLayer {
                 generation,
                 cost: CostSummary { planned, actual },
                 partial: false,
+                receipt: None,
+                provenance: Vec::new(),
             },
         }
     }
@@ -877,15 +1013,7 @@ impl ExecLayer {
         Box::pin(async move {
             match node {
                 PlanNode::Fetch(fetch) => self.execute_fetch(fetch, ctx).await,
-                PlanNode::Parallel { nodes } => {
-                    let futures = nodes.iter().map(|child| self.execute_node(child, ctx));
-                    let child_outcomes = join_all(futures).await;
-                    let mut combined = NodeExecOutcome::default();
-                    for child_out in child_outcomes {
-                        combined.merge(child_out, &ctx.budget);
-                    }
-                    combined
-                }
+                PlanNode::Parallel { nodes } => self.execute_parallel_nodes(nodes, ctx).await,
                 PlanNode::Sequence { nodes } => {
                     let mut combined = NodeExecOutcome::default();
                     for child in nodes {
@@ -901,7 +1029,9 @@ impl ExecLayer {
                 | PlanNode::Join(_)
                 | PlanNode::Traverse(_)
                 | PlanNode::Mutate(_)
-                | PlanNode::Gate(_) => NodeExecOutcome {
+                | PlanNode::Gate(_)
+                | PlanNode::DataflowBind(_)
+                | PlanNode::BatchBind(_) => NodeExecOutcome {
                     top_level_nulled: true,
                     errors: vec![GraphqlError::new(
                         ErrorCode::UnsupportedFeature,
@@ -909,8 +1039,379 @@ impl ExecLayer {
                     )],
                     ..NodeExecOutcome::default()
                 },
+                PlanNode::DataflowPipeline(pipe) => {
+                    let principal = gap_core::context::Principal::new(
+                        "exec-layer",
+                        gap_core::context::PrincipalKind::Agent,
+                        ctx.request.snapshot.tenant_id.clone(),
+                    );
+                    let mut pctx = crate::pipeline::PipelineExecContext::new(
+                        Arc::clone(&ctx.request.snapshot),
+                        Arc::clone(&ctx.request.plan),
+                        (**pipe).clone(),
+                        principal,
+                        ctx.request.deadline,
+                    );
+                    pctx.variables = ctx.request.variables.clone();
+                    pctx.cancel = ctx.exec_cancel.clone();
+                    pctx.limits = ctx.request.limits;
+
+                    let pipe_res =
+                        crate::pipeline::PipelineExecutor::new(self.pipeline_deps.clone())
+                            .execute(&pctx)
+                            .await;
+                    let mut fields = serde_json::Map::new();
+                    let val = serde_json::to_value(&pipe_res).unwrap_or(serde_json::Value::Null);
+                    fields.insert(pipe.response_key.clone(), val);
+                    NodeExecOutcome {
+                        fields,
+                        errors: pipe_res.errors,
+                        top_level_nulled: false,
+                        too_large: None,
+                        actual_cost: pipe_res.actual_cost,
+                        receipt: pipe_res.receipt,
+                    }
+                }
             }
         })
+    }
+
+    async fn execute_parallel_nodes<'a>(
+        &'a self,
+        nodes: &'a [PlanNode],
+        ctx: &'a ExecRunCtx<'a>,
+    ) -> NodeExecOutcome {
+        let mut peer_groups: BTreeMap<gap_core::ids::BranchUid, Vec<usize>> = BTreeMap::new();
+        for (idx, child) in nodes.iter().enumerate() {
+            if let PlanNode::Fetch(fetch) = child
+                && fetch.pushdown.is_empty()
+                && ctx
+                    .prepared
+                    .get(&(std::ptr::from_ref::<Fetch>(fetch) as usize))
+                    .is_some_and(|p| p.included)
+                && ctx
+                    .request
+                    .snapshot
+                    .branches
+                    .get(&fetch.branch_uid)
+                    .is_some_and(|bd| {
+                        bd.protocol == gap_core::snapshot::Protocol::Custom
+                            && bd.status == gap_core::snapshot::BranchStatus::Active
+                            && bd.subgraph_query
+                    })
+            {
+                peer_groups.entry(fetch.branch_uid).or_default().push(idx);
+            }
+        }
+
+        let mut coalesced_idx_to_branch: BTreeMap<usize, gap_core::ids::BranchUid> =
+            BTreeMap::new();
+        let mut branches_to_coalesce: Vec<(gap_core::ids::BranchUid, Vec<&Fetch>)> = Vec::new();
+        for (uid, idxs) in peer_groups {
+            if idxs.len() >= 2 {
+                let mut fetches = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    coalesced_idx_to_branch.insert(idx, uid);
+                    if let PlanNode::Fetch(ref f) = nodes[idx] {
+                        fetches.push(f);
+                    }
+                }
+                branches_to_coalesce.push((uid, fetches));
+            }
+        }
+
+        if branches_to_coalesce.is_empty() {
+            let futures = nodes.iter().map(|child| self.execute_node(child, ctx));
+            let child_outcomes = join_all(futures).await;
+            let mut combined = NodeExecOutcome::default();
+            for child_out in child_outcomes {
+                combined.merge(child_out, &ctx.budget);
+            }
+            return combined;
+        }
+
+        let uncoalesced_futs = nodes.iter().enumerate().filter_map(|(idx, child)| {
+            if coalesced_idx_to_branch.contains_key(&idx) {
+                None
+            } else {
+                Some(self.execute_node(child, ctx))
+            }
+        });
+        let coalesced_futs = branches_to_coalesce
+            .into_iter()
+            .map(|(uid, fetches)| self.execute_coalesced_peer_fetches(uid, fetches, ctx));
+
+        let (uncoalesced_outcomes, coalesced_outcomes) =
+            tokio::join!(join_all(uncoalesced_futs), join_all(coalesced_futs));
+        let mut combined = NodeExecOutcome::default();
+        for child_out in uncoalesced_outcomes {
+            combined.merge(child_out, &ctx.budget);
+        }
+        for group_outs in coalesced_outcomes {
+            for out in group_outs {
+                combined.merge(out, &ctx.budget);
+            }
+        }
+        combined
+    }
+
+    async fn execute_coalesced_peer_fetches<'a>(
+        &'a self,
+        branch_uid: gap_core::ids::BranchUid,
+        fetches: Vec<&'a Fetch>,
+        ctx: &'a ExecRunCtx<'a>,
+    ) -> Vec<NodeExecOutcome> {
+        let mut subqueries = Vec::with_capacity(fetches.len());
+        let mut meta = Vec::with_capacity(fetches.len());
+        for fetch in &fetches {
+            let key = std::ptr::from_ref::<Fetch>(*fetch) as usize;
+            let Some(prep) = ctx.prepared.get(&key) else {
+                return fetches.iter().map(|_| NodeExecOutcome::default()).collect();
+            };
+            let Some(field_def) =
+                lookup_root_query_field(&ctx.request.snapshot.schema, &fetch.operation)
+            else {
+                return fetches
+                    .iter()
+                    .map(|f| NodeExecOutcome {
+                        top_level_nulled: true,
+                        errors: vec![GraphqlError::new(
+                            ErrorCode::UnknownField,
+                            format!("unknown root field `Query.{}`", f.operation),
+                        )],
+                        ..NodeExecOutcome::default()
+                    })
+                    .collect();
+            };
+            subqueries.push(serde_json::json!({
+                "alias": fetch.response_key,
+                "operation": fetch.operation,
+                "arguments": prep.bound_args,
+            }));
+            meta.push((*fetch, field_def));
+        }
+
+        let branch_timeout_ms = ctx.request.snapshot.branches.get(&branch_uid).map_or_else(
+            || BranchLimits::default().timeout_ms,
+            |b| b.limits.timeout_ms,
+        );
+        let Ok((call_deadline, deadline_unix_ms)) = compute_per_call_deadline(
+            ctx.request.deadline,
+            &ctx.request.limits,
+            branch_timeout_ms,
+            &*self.clock,
+            &fetches[0].response_key,
+        ) else {
+            return meta
+                .iter()
+                .map(|(f, fd)| {
+                    let root_path = vec![PathSegment::Field(f.response_key.clone())];
+                    let err = GraphqlError::new(
+                        ErrorCode::DeadlineExceeded,
+                        "request deadline exceeded before branch call",
+                    )
+                    .with_path(root_path.clone());
+                    let fail_out = pre_stream_failed_fetch_outcome(
+                        err,
+                        fd.ty.is_non_null(),
+                        &root_path,
+                        &ctx.budget,
+                    );
+                    Self::assembly_to_node_outcome(f, fail_out, 0)
+                })
+                .collect();
+        };
+
+        let _permit = match tokio::select! {
+            biased;
+            () = ctx.exec_cancel.cancelled() => Err(GraphqlError::new(ErrorCode::Cancelled, "request cancelled")),
+            res = ctx.parallel_sem.acquire() => res.map_err(|_| GraphqlError::new(ErrorCode::Internal, "parallel semaphore closed")),
+        } {
+            Ok(p) => p,
+            Err(err) => {
+                return meta
+                    .iter()
+                    .map(|(f, fd)| {
+                        let root_path = vec![PathSegment::Field(f.response_key.clone())];
+                        let fail_out = pre_stream_failed_fetch_outcome(
+                            err.clone().with_path(root_path.clone()),
+                            fd.ty.is_non_null(),
+                            &root_path,
+                            &ctx.budget,
+                        );
+                        Self::assembly_to_node_outcome(f, fail_out, 0)
+                    })
+                    .collect();
+            }
+        };
+
+        let remaining_cost_units = u32::try_from(
+            ctx.request
+                .plan
+                .cost
+                .effective_budget
+                .unwrap_or(ctx.request.plan.cost.planned_cost),
+        )
+        .unwrap_or(u32::MAX);
+        let mut args_map = serde_json::Map::new();
+        args_map.insert(
+            "subqueries".to_owned(),
+            serde_json::Value::Array(subqueries),
+        );
+
+        let coalesce_req = QueryRequest {
+            ctx: Some(CallContext {
+                tenant_id: ctx.request.snapshot.tenant_id.as_str().to_owned(),
+                request_id: String::new(),
+                traceparent: String::new(),
+                deadline_unix_ms,
+                remaining_cost_units,
+                principal: None,
+                hop_count: 0,
+                trace_path: Vec::new(),
+                idempotency_key: String::new(),
+                snapshot_generation: ctx.request.snapshot.generation,
+            }),
+            operation: "gap.peer.subgraph_query".to_owned(),
+            arguments: Some(json_map_to_prost_struct(&args_map)),
+            selection: None,
+            predicate: None,
+            order_by: Vec::new(),
+            page: None,
+            foreach: Vec::new(),
+            as_of: String::new(),
+        };
+
+        let mut call_metadata = BTreeMap::new();
+        if gap_ngc_sdk::peer::is_peer_receipt_collection_active() {
+            call_metadata.insert(
+                gap_ngc_sdk::peer::HDR_REQUEST_PEER_RECEIPT.to_owned(),
+                "true".to_owned(),
+            );
+        }
+        let call_scope = CallScope {
+            deadline: call_deadline,
+            cancel: ctx.exec_cancel.child_token(),
+            request_id: String::new(),
+            tenant_id: ctx.request.snapshot.tenant_id.as_str().to_owned(),
+            traceparent: String::new(),
+            metadata: call_metadata,
+        };
+
+        let sensitive_secrets: Vec<&str> = self
+            .registry
+            .get(&branch_uid)
+            .map_or_else(Vec::new, |b| b.sensitive_values());
+
+        let stream = match self
+            .registry
+            .open_query(&branch_uid, coalesce_req, call_scope)
+            .await
+        {
+            Ok(s) => s,
+            Err(BranchQueryError::Registry(gap_err)) => {
+                return meta
+                    .iter()
+                    .map(|(f, fd)| {
+                        let root_path = vec![PathSegment::Field(f.response_key.clone())];
+                        let gql_err =
+                            GraphqlError::from(gap_err.clone()).with_path(root_path.clone());
+                        let fail_out = pre_stream_failed_fetch_outcome(
+                            gql_err,
+                            fd.ty.is_non_null(),
+                            &root_path,
+                            &ctx.budget,
+                        );
+                        Self::assembly_to_node_outcome(f, fail_out, 0)
+                    })
+                    .collect();
+            }
+            Err(BranchQueryError::Connector(ngc_err)) => {
+                return meta
+                    .iter()
+                    .map(|(f, fd)| {
+                        let root_path = vec![PathSegment::Field(f.response_key.clone())];
+                        let gql_err = map_ngc_error_with_redactor(
+                            &ngc_err,
+                            Some(root_path.clone()),
+                            &sensitive_secrets,
+                            Some(self.secret_redactor.as_ref()),
+                        );
+                        let fail_out = pre_stream_failed_fetch_outcome(
+                            gql_err,
+                            fd.ty.is_non_null(),
+                            &root_path,
+                            &ctx.budget,
+                        );
+                        let bw = operation_base_weight(&ctx.request.snapshot, f);
+                        Self::assembly_to_node_outcome(f, fail_out, bw)
+                    })
+                    .collect();
+            }
+        };
+
+        let collected = match gap_ngc_sdk::foreach::ForeachCollector::new(fetches.len())
+            .collect_stream(stream)
+            .await
+        {
+            Ok(c) => c,
+            Err(ngc_err) => {
+                return meta
+                    .iter()
+                    .map(|(f, fd)| {
+                        let root_path = vec![PathSegment::Field(f.response_key.clone())];
+                        let gql_err = map_ngc_error_with_redactor(
+                            &ngc_err,
+                            Some(root_path.clone()),
+                            &sensitive_secrets,
+                            Some(self.secret_redactor.as_ref()),
+                        );
+                        let fail_out = pre_stream_failed_fetch_outcome(
+                            gql_err,
+                            fd.ty.is_non_null(),
+                            &root_path,
+                            &ctx.budget,
+                        );
+                        let bw = operation_base_weight(&ctx.request.snapshot, f);
+                        Self::assembly_to_node_outcome(f, fail_out, bw)
+                    })
+                    .collect();
+            }
+        };
+
+        let mut outcomes = Vec::with_capacity(fetches.len());
+        for (pos, (fetch, field_def)) in meta.into_iter().enumerate() {
+            let base_weight = operation_base_weight(&ctx.request.snapshot, fetch);
+            let items: Vec<gap_ngc_sdk::connector::NgcResult<gap_proto::ngc::v1::QueryResponse>> =
+                collected
+                    .slot_as_query_responses(pos)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Ok)
+                    .collect();
+            let sub_stream: gap_ngc_sdk::connector::BoxStream<gap_proto::ngc::v1::QueryResponse> =
+                Box::pin(futures_util::stream::iter(items));
+            let assembly_out = consume_and_project_fetch(
+                FetchAssemblyInput {
+                    snapshot: &ctx.request.snapshot,
+                    fetch,
+                    root_field_ty: &field_def.ty,
+                    variables: &ctx.request.variables,
+                    sensitive_secrets: &sensitive_secrets,
+                    secret_redactor: Some(self.secret_redactor.as_ref()),
+                    redactor: &*self.redactor,
+                    budget: &ctx.budget,
+                },
+                sub_stream,
+            )
+            .await;
+            outcomes.push(Self::assembly_to_node_outcome(
+                fetch,
+                assembly_out,
+                base_weight,
+            ));
+        }
+        outcomes
     }
 
     async fn execute_fetch<'a>(
@@ -1040,13 +1541,20 @@ impl ExecLayer {
             as_of: String::new(),
         };
 
+        let mut call_metadata = BTreeMap::new();
+        if gap_ngc_sdk::peer::is_peer_receipt_collection_active() {
+            call_metadata.insert(
+                gap_ngc_sdk::peer::HDR_REQUEST_PEER_RECEIPT.to_owned(),
+                "true".to_owned(),
+            );
+        }
         let call_scope = CallScope {
             deadline: call_deadline,
             cancel: ctx.exec_cancel.child_token(),
             request_id: String::new(),
             tenant_id: ctx.request.snapshot.tenant_id.as_str().to_owned(),
             traceparent: String::new(),
-            metadata: BTreeMap::new(),
+            metadata: call_metadata,
         };
 
         let sensitive_secrets: Vec<&str> = self
@@ -1073,7 +1581,12 @@ impl ExecLayer {
                 return Self::assembly_to_node_outcome(fetch, fail_out, 0);
             }
             Err(BranchQueryError::Connector(ngc_err)) => {
-                let gql_err = map_ngc_error(&ngc_err, Some(root_path.clone()), &sensitive_secrets);
+                let gql_err = map_ngc_error_with_redactor(
+                    &ngc_err,
+                    Some(root_path.clone()),
+                    &sensitive_secrets,
+                    Some(self.secret_redactor.as_ref()),
+                );
                 let fail_out = pre_stream_failed_fetch_outcome(
                     gql_err,
                     root_is_non_null,
@@ -1091,6 +1604,7 @@ impl ExecLayer {
                 root_field_ty: &field_def.ty,
                 variables: &ctx.request.variables,
                 sensitive_secrets: &sensitive_secrets,
+                secret_redactor: Some(self.secret_redactor.as_ref()),
                 redactor: &*self.redactor,
                 budget: &ctx.budget,
             },
@@ -1120,6 +1634,7 @@ impl ExecLayer {
                     top_level_nulled: false,
                     too_large: None,
                     actual_cost: base_weight.saturating_add(rows_observed),
+                    receipt: None,
                 }
             }
             FetchAssemblyOutcome::PropagateTopNull {
@@ -1131,6 +1646,7 @@ impl ExecLayer {
                 top_level_nulled: true,
                 too_large: None,
                 actual_cost: base_weight.saturating_add(rows_observed),
+                receipt: None,
             },
             FetchAssemblyOutcome::TooLarge {
                 error,
@@ -1141,6 +1657,7 @@ impl ExecLayer {
                 top_level_nulled: true,
                 too_large: Some(error),
                 actual_cost: base_weight.saturating_add(rows_observed),
+                receipt: None,
             },
         }
     }
@@ -1158,5 +1675,334 @@ impl Service<ExecRequest> for ExecLayer {
     fn call(&mut self, req: ExecRequest) -> Self::Future {
         let this = self.clone();
         Box::pin(async move { Ok(this.execute(req).await) })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures_util::stream;
+    use gap_core::clock::ManualClock;
+    use gap_core::error::{ErrorCode, NgcErrorCode, NgcErrorInfo};
+    use gap_core::ids::{BranchId, BranchUid};
+    use gap_core::snapshot::{
+        BranchDescriptor, BranchLimits, BranchStatus, Capabilities, Endpoint, Protocol, Snapshot,
+        TrustTier,
+    };
+    use gap_ngc_sdk::core::ServerConfig;
+    use gap_ngc_sdk::error::{json_map_to_prost_struct, ngc_error_to_proto};
+    use gap_ngc_sdk::mock::MockConnector;
+    use gap_proto::ngc::v1::{Complete, QueryResponse, RowSetChunk, query_response};
+    use serde_json::json;
+
+    use super::*;
+    use crate::InProcess;
+
+    fn build_coalesced_peer_snapshot() -> (Arc<Snapshot>, BranchUid, Arc<Plan>) {
+        let sdl = r#"
+            type Row { value: String! }
+            type Query {
+                itemsA: [Row!]
+                itemsB: [Row!]
+            }
+        "#;
+        let schema = Schema::parse_and_validate(sdl, "coalesce_unit.graphql")
+            .expect("valid schema")
+            .into_inner();
+        let peer_uid = BranchUid::from_unix_ms(55, [0x55; 10]);
+        let mut snap = Snapshot::empty(1);
+        snap.schema = Arc::new(schema);
+        snap.branches.insert(
+            peer_uid,
+            Arc::new(BranchDescriptor {
+                id: BranchId::new("peer").expect("peer id"),
+                uid: peer_uid,
+                protocol: Protocol::Custom,
+                trust: TrustTier::T1,
+                endpoint: Endpoint {
+                    uri: "https://peer.internal:8443".to_owned(),
+                    transport: "grpc".to_owned(),
+                },
+                capabilities: Capabilities::default(),
+                limits: BranchLimits::default(),
+                spec_hash: [0x11; 32],
+                pinned_desc_hash: [0x22; 32],
+                synopsis: "peer".to_owned(),
+                operations: Vec::new(),
+                node_categories: Vec::new(),
+                edge_predicates: Vec::new(),
+                status: BranchStatus::Active,
+                subgraph_query: true,
+            }),
+        );
+        let plan = Arc::new(Plan {
+            root: PlanNode::Parallel {
+                nodes: vec![
+                    PlanNode::Fetch(Fetch {
+                        branch: BranchId::new("peer").expect("peer"),
+                        branch_uid: peer_uid,
+                        operation: "itemsA".to_owned(),
+                        arguments: BTreeMap::new(),
+                        selection: vec![SelectionField::leaf("value")],
+                        response_key: "itemsA".to_owned(),
+                        directives: Vec::new(),
+                        pushdown: gap_plan::Pushdown::default(),
+                    }),
+                    PlanNode::Fetch(Fetch {
+                        branch: BranchId::new("peer").expect("peer"),
+                        branch_uid: peer_uid,
+                        operation: "itemsB".to_owned(),
+                        arguments: BTreeMap::new(),
+                        selection: vec![SelectionField::leaf("value")],
+                        response_key: "itemsB".to_owned(),
+                        directives: Vec::new(),
+                        pushdown: gap_plan::Pushdown::default(),
+                    }),
+                ],
+            },
+            operation_name: None,
+            cost: gap_plan::PlanCost {
+                planned_cost: 2,
+                effective_budget: None,
+                warnings: Vec::new(),
+            },
+            branches: vec![BranchId::new("peer").expect("peer")],
+            policy_version: 1,
+        });
+        (Arc::new(snap), peer_uid, plan)
+    }
+
+    fn row_val(v: &str) -> prost_types::Struct {
+        json_map_to_prost_struct(json!({ "value": v }).as_object().expect("json object"))
+    }
+
+    async fn run_coalesced(
+        items: Vec<gap_ngc_sdk::connector::NgcResult<QueryResponse>>,
+    ) -> ExecResponse {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let (snap, peer_uid, plan) = build_coalesced_peer_snapshot();
+        let saw_coalesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_coalesced);
+        let mock = MockConnector::new().on_query(move |req, _scope| {
+            assert_eq!(req.operation, "gap.peer.subgraph_query");
+            saw_flag.store(true, std::sync::atomic::Ordering::Release);
+            Ok(Box::pin(stream::iter(items.clone())))
+        });
+        let branch = Arc::new(InProcess::from_connector(
+            mock,
+            ServerConfig::default().with_clock(clock.clone()),
+        ));
+        let registry = Arc::new(
+            ConnectorRegistry::builder()
+                .register(peer_uid, branch, 8)
+                .build(),
+        );
+        let exec = ExecLayer::new(registry).with_clock(clock);
+        let resp = exec
+            .execute(ExecRequest::new(
+                snap,
+                plan,
+                Instant::now() + Duration::from_secs(5),
+            ))
+            .await;
+        assert!(
+            saw_coalesced.load(std::sync::atomic::Ordering::Acquire),
+            "test must exercise execute_coalesced_peer_fetches"
+        );
+        resp
+    }
+
+    // spec: NGC-020, NGC-096, FED-007
+    #[tokio::test]
+    async fn coalesced_peer_fetches_enforce_foreach_collector_and_truncate_on_missing_complete() {
+        let complete = || {
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Complete(Complete {
+                    upstream_calls: 1,
+                    ..Complete::default()
+                })),
+            })
+        };
+
+        // 1. Unknown foreach_index -> rejected as BranchError (not coerced to 0 or dropped).
+        let resp_unknown = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 99,
+                    rows: vec![row_val("evil")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            complete(),
+        ])
+        .await;
+        assert!(
+            !resp_unknown.errors.is_empty()
+                && resp_unknown
+                    .errors
+                    .iter()
+                    .all(|e| e.code() == ErrorCode::BranchError),
+            "unknown foreach_index must fail with BranchError: {resp_unknown:?}"
+        );
+        assert_eq!(
+            resp_unknown.data,
+            Some(json!({ "itemsA": null, "itemsB": null }))
+        );
+
+        // 2. Double close on index 0 -> rejected as BranchError.
+        let resp_double = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("a1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: Vec::new(),
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 1,
+                    rows: vec![row_val("b1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            complete(),
+        ])
+        .await;
+        assert_eq!(resp_double.errors[0].code(), ErrorCode::BranchError);
+        assert_eq!(
+            resp_double.data,
+            Some(json!({ "itemsA": null, "itemsB": null }))
+        );
+
+        // 3. Row after close on index 0 -> rejected as BranchError.
+        let resp_after_close = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("a1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("smuggled")],
+                    last_for_index: false,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 1,
+                    rows: vec![row_val("b1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            complete(),
+        ])
+        .await;
+        assert_eq!(resp_after_close.errors[0].code(), ErrorCode::BranchError);
+        assert_eq!(
+            resp_after_close.data,
+            Some(json!({ "itemsA": null, "itemsB": null }))
+        );
+
+        // 4. Missing close on index 1 -> rejected as BranchError.
+        let resp_missing_close = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("a1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 1,
+                    rows: vec![row_val("b1")],
+                    last_for_index: false,
+                    error: None,
+                })),
+            }),
+            complete(),
+        ])
+        .await;
+        assert_eq!(resp_missing_close.errors[0].code(), ErrorCode::BranchError);
+        assert_eq!(
+            resp_missing_close.data,
+            Some(json!({ "itemsA": null, "itemsB": null }))
+        );
+
+        // 5. Missing Complete -> treated as truncated (ResponseTooLarge), never silently clean.
+        let resp_no_complete = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("a1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 1,
+                    rows: vec![row_val("b1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+        ])
+        .await;
+        assert_eq!(resp_no_complete.data, None);
+        assert_eq!(
+            resp_no_complete.errors[0].code(),
+            ErrorCode::ResponseTooLarge
+        );
+
+        // 6. Per-index error on index 1 fails only itemsB; itemsA succeeds with partial = true.
+        let err1 = NgcErrorInfo::new(NgcErrorCode::NotFound, "itemsB missing");
+        let resp_partial = run_coalesced(vec![
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: vec![row_val("a1")],
+                    last_for_index: true,
+                    error: None,
+                })),
+            }),
+            Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 1,
+                    rows: Vec::new(),
+                    last_for_index: true,
+                    error: Some(ngc_error_to_proto(&err1)),
+                })),
+            }),
+            complete(),
+        ])
+        .await;
+        assert!(resp_partial.extensions.partial);
+        assert_eq!(resp_partial.errors.len(), 1);
+        assert_eq!(
+            resp_partial.data,
+            Some(json!({ "itemsA": [{ "value": "a1" }], "itemsB": null }))
+        );
     }
 }

@@ -12,18 +12,19 @@ use std::sync::Arc;
 use gap_core::error::NgcErrorInfo;
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_proto::ngc::v1::{
-    Capabilities, DescribeRequest, DescribeResponse, MetaSummary, MutateRequest, MutateResponse,
-    OpKind as ProtoOpKind, Protocol, QueryRequest, QueryResponse, Selection, SideEffectHint,
+    Capabilities, DescribeRequest, DescribeResponse, Event, MetaSummary, MutateRequest,
+    MutateResponse, OpKind as ProtoOpKind, Protocol, QueryRequest, QueryResponse, Selection,
+    SideEffectHint, SubscribeRequest,
 };
 use serde_json::{Map as JsonMap, Value, json};
 use tauri::Manager;
 
 use crate::connectors::{
-    OmniRuntimeHandles, arg_str, arg_string_vec, arg_u32, caller_meta_and_sanitize,
-    default_limits, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden, ngc_from_domain_err,
-    ngc_internal, ngc_invalid, ok_foreach_stream, ok_json_scalar_stream, ok_object_stream,
-    ok_scalar_list_stream, ok_single_object_stream, op_desc, prost_struct_to_map, req_str,
-    selection_has_field, strip_branch,
+    OmniRuntimeHandles, arg_str, arg_string_vec, arg_u32, broadcast_events_stream,
+    caller_meta_and_sanitize, default_limits, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
+    ngc_from_domain_err, ngc_internal, ngc_invalid, now_unix_ms, ok_foreach_stream,
+    ok_object_stream, ok_scalar_list_stream, ok_single_object_stream, op_desc, prost_struct_to_map,
+    req_str, selection_has_field, strip_branch,
 };
 
 const SDL: &str = r#"
@@ -90,6 +91,23 @@ type GlobalSearchResult {
     youtube_tracks: [Track!]!
 }
 
+type StreamMatchEntry {
+    video_id: ID!
+    track_id: ID!
+}
+
+type StreamMatchResult {
+    matches: [StreamMatchEntry!]!
+}
+
+type LibraryEvent {
+    event: String!
+    playlist_id: ID
+    track_id: ID
+    detail: String
+    timestamp_ms: Float!
+}
+
 type Query {
     getTracks(id: ID, ids: [ID!]): [Track!]!
     searchTracks(query: String): [Track!]!
@@ -110,7 +128,11 @@ type Query {
     getSimilarTrack(trackId: ID, track_id: ID): Track
     getLibraryFolders: [LibraryFolder!]!
     globalSearch(query: String, source: String, ytLimit: Int, yt_limit: Int): GlobalSearchResult!
-    resolveStreamMatches(videoIds: [ID!], video_ids: [ID!]): JSON!
+    resolveStreamMatches(videoIds: [ID!], video_ids: [ID!]): StreamMatchResult!
+}
+
+type Subscription {
+    libraryUpdated: LibraryEvent!
 }
 
 type Mutation {
@@ -619,9 +641,14 @@ impl Connector for LibraryConnector {
                 ex("全局搜索本地与YouTube音乐", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
             ], "", false, vec![]),
             op_desc("resolveStreamMatches", ProtoOpKind::Query, SideEffectHint::SeNone, "Desktop-only cached fingerprint match lookup from video IDs to local track IDs.", vec![
-                ex("resolve youtube stream matches local files", "{ resolveStreamMatches(videoIds: [\"abc\"]) }"),
-                ex("đối chiếu video stream với file nhạc cục bộ", "{ resolveStreamMatches(videoIds: [\"abc\"]) }"),
-                ex("解析在线视频与本地曲目匹配", "{ resolveStreamMatches(videoIds: [\"abc\"]) }"),
+                ex("resolve youtube stream matches local files", "{ resolveStreamMatches(videoIds: [\"abc\"]) { matches { video_id track_id } } }"),
+                ex("đối chiếu video stream với file nhạc cục bộ", "{ resolveStreamMatches(videoIds: [\"abc\"]) { matches { video_id track_id } } }"),
+                ex("解析在线视频与本地曲目匹配", "{ resolveStreamMatches(videoIds: [\"abc\"]) { matches { video_id track_id } } }"),
+            ], "", false, vec![]),
+            op_desc("libraryUpdated", ProtoOpKind::Subscription, SideEffectHint::SeNone, "Stream real-time local library, playlist, favorites, and metadata update events.", vec![
+                ex("subscribe to library updates", "subscription { libraryUpdated { event playlist_id track_id detail timestamp_ms } }"),
+                ex("theo dõi cập nhật thư viện nhạc theo thời gian thực", "subscription { libraryUpdated { event playlist_id track_id detail timestamp_ms } }"),
+                ex("订阅本地音乐库实时更新事件", "subscription { libraryUpdated { event playlist_id track_id detail timestamp_ms } }"),
             ], "", false, vec![]),
             op_desc("createPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Create a new playlist with undo compensation.", vec![
                 ex("create new playlist", "mutation { createPlaylist(name: \"Chill\") { id name } }"),
@@ -707,6 +734,7 @@ impl Connector for LibraryConnector {
                     foreach_batch: true,
                     dry_run: true,
                     idempotency: true,
+                    subscribe: true,
                     ..Capabilities::default()
                 }),
                 limits: Some(default_limits()),
@@ -1109,8 +1137,8 @@ impl Connector for LibraryConnector {
                     return Err(ngc_forbidden("resolveStreamMatches is desktop-only"));
                 }
                 let video_ids = arg_string_vec(&args, &["videoIds", "video_ids"]).unwrap_or_default();
-                let pairs: HashMap<String, String> = if video_ids.is_empty() {
-                    HashMap::new()
+                let pairs: BTreeMap<String, String> = if video_ids.is_empty() {
+                    BTreeMap::new()
                 } else {
                     self.handles
                         .with_db_reader(|conn| {
@@ -1121,7 +1149,16 @@ impl Connector for LibraryConnector {
                         .into_iter()
                         .collect()
                 };
-                ok_json_scalar_stream("resolveStreamMatches", json!(pairs))
+                let matches: Vec<Value> = pairs
+                    .into_iter()
+                    .map(|(video_id, track_id)| {
+                        json!({
+                            "video_id": video_id,
+                            "track_id": track_id,
+                        })
+                    })
+                    .collect();
+                ok_single_object_stream(Some(json!({ "matches": matches })))
             }
             other => Err(ngc_invalid(format!("unknown library query: {other}"))),
         }
@@ -1735,5 +1772,125 @@ impl Connector for LibraryConnector {
             }
             other => Err(ngc_invalid(format!("unknown library mutation: {other}"))),
         }
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> NgcResult<BoxStream<Event>> {
+        let mut args = prost_struct_to_map(request.arguments.as_ref());
+        let _caller = caller_meta_and_sanitize(&mut args)?;
+        let op = strip_branch(&request.operation, "library");
+        if op != "libraryUpdated" {
+            return Err(ngc_invalid(format!("unknown library subscription: {op}")));
+        }
+        let rx = self.handles.subscribe_events();
+        Ok(broadcast_events_stream(rx, scope.cancel, |ev_name, payload| {
+            if crate::is_host_local_event(ev_name)
+                || !matches!(
+                    ev_name,
+                    "library-updated"
+                        | "playlists_changed"
+                        | "playlist-updated"
+                        | "favorites-updated"
+                        | "metadata_fixed"
+                        | "audio-library-updated"
+                        | "custom_presets_changed"
+                        | "agent-favorite-toggled"
+                        | "apply-lyrics"
+                        | "lyrics-updated"
+                        | "fingerprint-progress"
+                        | "shazam-state"
+                )
+            {
+                return None;
+            }
+            let playlist_id = if ev_name == "playlist-updated" {
+                payload.as_str().map(str::to_owned).or_else(|| {
+                    payload
+                        .get("playlistId")
+                        .or_else(|| payload.get("playlist_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            } else {
+                None
+            };
+            let track_id = if matches!(
+                ev_name,
+                "favorites-updated" | "agent-favorite-toggled" | "apply-lyrics" | "lyrics-updated"
+            ) {
+                payload.as_str().map(str::to_owned).or_else(|| {
+                    payload
+                        .get("trackId")
+                        .or_else(|| payload.get("track_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            } else {
+                None
+            };
+            let detail = match &payload {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                other => Some(other.to_string()),
+            };
+            Some(json!({
+                "event": ev_name,
+                "playlist_id": playlist_id,
+                "track_id": track_id,
+                "detail": detail,
+                "timestamp_ms": now_unix_ms() as f64,
+            }))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn library_subscribe_forwards_audio_library_and_ui_updates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let handles = OmniRuntimeHandles::for_test(dir.path()).unwrap();
+        let conn = LibraryConnector::new(Arc::clone(&handles));
+        let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+        let cancel = scope.cancel.clone();
+        let mut stream = conn
+            .subscribe(
+                SubscribeRequest {
+                    operation: "library.libraryUpdated".to_owned(),
+                    ..Default::default()
+                },
+                scope,
+            )
+            .await
+            .unwrap();
+
+        handles.emit_event("audio-position", json!([1.0, true]));
+        handles.emit_event("audio-library-updated", Value::Null);
+        handles.emit_event("agent-favorite-toggled", json!({ "track_id": "t-99" }));
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let m1 = prost_struct_to_map(ev1.payload.as_ref());
+        assert_eq!(m1.get("event").and_then(Value::as_str), Some("audio-library-updated"));
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let m2 = prost_struct_to_map(ev2.payload.as_ref());
+        assert_eq!(m2.get("event").and_then(Value::as_str), Some("agent-favorite-toggled"));
+        assert_eq!(m2.get("track_id").and_then(Value::as_str), Some("t-99"));
+        cancel.cancel();
     }
 }

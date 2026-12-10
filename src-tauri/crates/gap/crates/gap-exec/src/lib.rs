@@ -53,6 +53,7 @@
     clippy::unimplemented
 )]
 
+pub mod bend_fold;
 pub mod bulkhead;
 pub mod columnar;
 pub mod connector_layer;
@@ -60,17 +61,28 @@ pub mod exec;
 pub mod join;
 pub(crate) mod lockfree;
 pub mod mutate;
+pub mod pipeline;
+pub mod response;
 pub mod saga;
 pub mod shadow;
+pub mod subscribe;
 pub mod tasks;
 pub mod traverse;
 
+pub use bend_fold::{BendFoldError, ConfluentMonoid, TreeFoldStats, bend_tree_map_reduce};
 pub use connector_layer::{
-    BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, InProcess, RegisteredBranch,
+    BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, ConnectorRegistryHandle, InProcess,
+    RegisteredBranch,
 };
 pub use exec::{
     CostSummary, DEFAULT_DEADLINE_MARGIN_FLOOR_MS, DEFAULT_DEADLINE_MARGIN_FRACTION,
     DEFAULT_MAX_PARALLEL_FETCHES, DEFAULT_MAX_RESPONSE_BYTES, ExecLayer, ExecLimits, ExecRequest,
     ExecResponse, GapExtensions, GraphqlError, GraphqlErrorExtensions, NoopResponseRedactor,
     ResponseRedactor, map_ngc_error, sanitize_connector_message,
+};
+pub use response::{
+    AccumulatedPipelineResponse, PendingStepApproval, ResponseAccumulator, StepExecutionAccounting,
+    StepOutcomeKind, StepOutcomeUpdate, gql051_partial, gql051_partial_flag, has_populated_data,
+    pipeline_result_has_populated_progress, pipeline_result_partial, refresh_response_partial,
+    value_has_populated_data,
 };

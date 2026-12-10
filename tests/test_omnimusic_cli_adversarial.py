@@ -138,29 +138,49 @@ def graphql_call(query: str, variables: dict | None = None, is_mutation: bool = 
 
 def snapshot_initial_playback_state():
     try:
-        env = graphql_call("query { res: getPlaybackState }")
+        env = graphql_call(
+            "query { res: getPlaybackState { device_id device_name track { id title artist album duration duration_seconds cover cover_url rawCoverUrl file_path source source_type video_id youtube_id bpm genre year track_number play_count is_favorite lyrics eq_gains } position_seconds duration_seconds is_playing volume shuffle repeat_mode updated_at updated_at_ms queue { id title artist album duration duration_seconds cover cover_url rawCoverUrl file_path source source_type video_id youtube_id bpm genre year track_number play_count is_favorite lyrics eq_gains } } }"
+        )
         return (env or {}).get("data", {}).get("res")
     except Exception as e:
         print(f"[*] Warning: could not snapshot raw get_playback_state: {e}")
         return None
 
 
+def _coerce_playback_snapshot(snapshot: dict) -> dict:
+    snap = dict(snapshot)
+    def _coerce_track(t):
+        if not isinstance(t, dict):
+            return t
+        out = dict(t)
+        out.pop("path", None)
+        if isinstance(out.get("duration"), (int, float)):
+            out.setdefault("duration_seconds", out["duration"])
+            out["duration"] = str(out["duration"])
+        return out
+    if isinstance(snap.get("track"), dict):
+        snap["track"] = _coerce_track(snap["track"])
+    if isinstance(snap.get("queue"), list):
+        snap["queue"] = [_coerce_track(x) for x in snap["queue"]]
+    return snap
+
+
 def restore_playback_snapshot(snapshot):
     try:
         if snapshot is not None:
             graphql_call(
-                "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
-                {"s": snapshot},
+                "mutation($s: sync_PlaybackSnapshotInput) { res: publishPlaybackState(snapshot: $s) { ok } }",
+                {"s": _coerce_playback_snapshot(snapshot)},
                 is_mutation=True,
             )
             if not snapshot.get("is_playing", False):
                 graphql_call(
-                    'mutation { res: sendRemoteCommand(command: "pause") }',
+                    'mutation { res: sendRemoteCommand(command: "pause") { ok } }',
                     is_mutation=True,
                 )
         else:
             graphql_call(
-                "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
+                "mutation($s: sync_PlaybackSnapshotInput) { res: publishPlaybackState(snapshot: $s) { ok } }",
                 {
                     "s": {
                         "device_id": "restored-idle",
@@ -177,7 +197,7 @@ def restore_playback_snapshot(snapshot):
                 is_mutation=True,
             )
             graphql_call(
-                'mutation { res: sendRemoteCommand(command: "pause") }',
+                'mutation { res: sendRemoteCommand(command: "pause") { ok } }',
                 is_mutation=True,
             )
     except Exception as e:
@@ -187,7 +207,7 @@ def restore_playback_snapshot(snapshot):
 def ensure_fresh_playback_snapshot():
     try:
         graphql_call(
-            "mutation($s: JSON) { res: publishPlaybackState(snapshot: $s) }",
+            "mutation($s: sync_PlaybackSnapshotInput) { res: publishPlaybackState(snapshot: $s) { ok } }",
             {
                 "s": {
                     "device_id": "test-device",
@@ -203,8 +223,9 @@ def ensure_fresh_playback_snapshot():
                         "title": "Kings & Queens",
                         "artist": "Ava Max",
                         "album": "Heaven & Hell",
-                        "duration": 162,
-                        "path": "/path/1.mp3",
+                        "duration": "162",
+                        "duration_seconds": 162,
+                        "file_path": "/path/1.mp3",
                     },
                 }
             },
@@ -626,7 +647,9 @@ def test_native_gap_protocol():
         report("gap_describe", False, f"rc {rc}, out: {out[:120]}, err: {err}")
 
     # 4. gap query (multi-field aliased GAP-QL)
-    rc, out, err = run_cmd(["omnimusic", "gap", "query", "{ auth: getAuthInfo genres: getGenres }", "--json"])
+    rc, out, err = run_cmd(
+        ["omnimusic", "gap", "query", "{ auth: getAuthInfo { permission is_guest } genres: getGenres }", "--json"]
+    )
     if rc == 0:
         d = json.loads(out).get("data", {}).get("data", {})
         if d.get("auth", {}).get("permission") == "write" and isinstance(d.get("genres"), list):
@@ -641,7 +664,7 @@ def test_native_gap_protocol():
         "omnimusic",
         "gap",
         "mutate",
-        'mutation { sendRemoteCommand(command: "pause") }',
+        'mutation { sendRemoteCommand(command: "pause") { ok } }',
         "--dry-run",
         "--json",
     ])
@@ -687,7 +710,7 @@ def test_native_gap_protocol():
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "gap_query", "arguments": {"query": "{ getAuthInfo }"}},
+            "params": {"name": "gap_query", "arguments": {"query": "{ getAuthInfo { permission is_guest } }"}},
         })
         srv_name = init_res.get("result", {}).get("serverInfo", {}).get("name")
         meta_names = {t["name"] for t in tools_res.get("result", {}).get("tools", [])}
@@ -740,7 +763,7 @@ def test_native_gap_protocol():
     try:
         req = urllib.request.Request(
             f"{HTTP_BASE}/graphql",
-            data=json.dumps({"query": "{ getAuthInfo }"}).encode("utf-8"),
+            data=json.dumps({"query": "{ getAuthInfo { permission is_guest } }"}).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {token}",
@@ -772,6 +795,38 @@ def test_native_gap_protocol():
             False,
             f"a2a=({a2a_status}, {a2a_body[:120]}), gql=({gql_status}, {gql_body[:120]})",
         )
+
+    # 9. Verify purged legacy REST/SSE/AG-UI routes return 404 JSON
+    dead_ok = True
+    dead_notes = []
+    for method, dead_path in (
+        ("POST", "/api/command/get_tracks"),
+        ("GET", "/api/events"),
+        ("POST", "/api/ag-ui/chat"),
+    ):
+        req = urllib.request.Request(
+            f"{HTTP_BASE}{dead_path}",
+            data=(b"{}" if method == "POST" else None),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                dead_ok = False
+                dead_notes.append(f"{method} {dead_path} -> {resp.status}")
+        except urllib.error.HTTPError as he:
+            ct = he.headers.get("Content-Type", "")
+            if he.code != 404 or "application/json" not in ct.lower():
+                dead_ok = False
+                dead_notes.append(f"{method} {dead_path} -> {he.code} ({ct})")
+    if dead_ok:
+        report(
+            "gap_purged_legacy_routes_404_json",
+            True,
+            "POST /api/command/*, GET /api/events, POST /api/ag-ui/chat all return 404 JSON",
+        )
+    else:
+        report("gap_purged_legacy_routes_404_json", False, "; ".join(dead_notes))
 
 
 def main():

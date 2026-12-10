@@ -18,6 +18,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use futures_util::stream;
@@ -47,6 +48,8 @@ use crate::gap_gateway::{
 pub(crate) type HeadlessEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub type MediaCancelHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub type FederationToggleHook = Arc<dyn Fn(bool) + Send + Sync>;
+pub type FederationTokenHook = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// Shared runtime service container usable in Tauri desktop, embedded HTTP server,
 /// and isolated headless `TempDir` integration tests.
@@ -69,6 +72,11 @@ pub struct OmniRuntimeHandles {
     pub task_engine: Arc<RwLock<Option<Arc<TaskEngine>>>>,
     pub gap_engine: Arc<RwLock<Option<std::sync::Weak<OmniGapEngine>>>>,
     pub media_cancel_hook: Arc<RwLock<Option<MediaCancelHook>>>,
+    pub federation_inbound_enabled: Arc<AtomicBool>,
+    pub federation_inbound_initialized: Arc<AtomicBool>,
+    pub federation_peer_token: Arc<RwLock<Option<String>>>,
+    pub federation_toggle_hook: Arc<RwLock<Option<FederationToggleHook>>>,
+    pub federation_token_hook: Arc<RwLock<Option<FederationTokenHook>>>,
     pub(crate) headless_emitter: HeadlessEventEmitter,
 }
 
@@ -112,6 +120,11 @@ impl OmniRuntimeHandles {
             task_engine: Arc::new(RwLock::new(None)),
             gap_engine: Arc::new(RwLock::new(None)),
             media_cancel_hook: Arc::new(RwLock::new(None)),
+            federation_inbound_enabled: Arc::new(AtomicBool::new(false)),
+            federation_inbound_initialized: Arc::new(AtomicBool::new(false)),
+            federation_peer_token: Arc::new(RwLock::new(None)),
+            federation_toggle_hook: Arc::new(RwLock::new(None)),
+            federation_token_hook: Arc::new(RwLock::new(None)),
             headless_emitter,
         })
     }
@@ -177,6 +190,11 @@ impl OmniRuntimeHandles {
             task_engine: Arc::new(RwLock::new(None)),
             gap_engine: Arc::new(RwLock::new(None)),
             media_cancel_hook: Arc::new(RwLock::new(None)),
+            federation_inbound_enabled: Arc::new(AtomicBool::new(false)),
+            federation_inbound_initialized: Arc::new(AtomicBool::new(false)),
+            federation_peer_token: Arc::new(RwLock::new(None)),
+            federation_toggle_hook: Arc::new(RwLock::new(None)),
+            federation_token_hook: Arc::new(RwLock::new(None)),
             headless_emitter,
         }))
     }
@@ -191,6 +209,73 @@ impl OmniRuntimeHandles {
         if let Ok(guard) = self.media_cancel_hook.read() {
             if let Some(ref hook) = *guard {
                 hook(task_id);
+            }
+        }
+    }
+
+    /// Registers a runtime callback invoked whenever inbound federation is toggled.
+    pub fn set_federation_toggle_hook(&self, hook: FederationToggleHook) {
+        if let Ok(mut guard) = self.federation_toggle_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Registers a runtime callback invoked whenever the federation peer bearer token changes.
+    pub fn set_federation_token_hook(&self, hook: FederationTokenHook) {
+        if let Ok(mut guard) = self.federation_token_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    #[must_use]
+    pub fn has_federation_inbound_state(&self) -> bool {
+        self.federation_inbound_initialized.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_federation_inbound_enabled(&self) -> bool {
+        self.federation_inbound_enabled.load(Ordering::Acquire)
+    }
+
+    /// Updates in-memory inbound federation state and notifies the registered toggle hook.
+    pub fn set_federation_inbound_enabled(&self, enabled: bool) {
+        self.federation_inbound_enabled
+            .store(enabled, Ordering::Release);
+        self.federation_inbound_initialized
+            .store(true, Ordering::Release);
+        if let Ok(guard) = self.federation_toggle_hook.read() {
+            if let Some(ref hook) = *guard {
+                hook(enabled);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn federation_peer_token(&self) -> Option<String> {
+        self.federation_peer_token
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Updates the in-memory federation peer bearer token, registers it with redactors,
+    /// and notifies the registered token hook.
+    pub fn set_federation_peer_token(&self, token: Option<String>) {
+        let cleaned = token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        if let Some(ref tok) = cleaned {
+            crate::secrets::register_redactor_secret(tok);
+            if let Some(engine) = self.gap_engine() {
+                engine.register_secret(tok);
+            }
+        }
+        if let Ok(mut guard) = self.federation_peer_token.write() {
+            *guard = cleaned.clone();
+        }
+        if let Ok(guard) = self.federation_token_hook.read() {
+            if let Some(ref hook) = *guard {
+                hook(cleaned.as_deref());
             }
         }
     }
@@ -747,10 +832,73 @@ pub(crate) fn ok_scalar_list_stream(values: Vec<Value>) -> NgcResult<BoxStream<Q
     ok_object_stream(rows)
 }
 
+#[allow(dead_code)]
 pub(crate) fn ok_json_scalar_stream(op_name: &str, val: Value) -> NgcResult<BoxStream<QueryResponse>> {
     let mut m = JsonMap::new();
     m.insert(op_name.to_owned(), val);
     ok_object_stream(vec![Value::Object(m)])
+}
+
+pub(crate) fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Maps `OmniRuntimeHandles::events_tx` broadcasts into a cancellation-safe NGC `Event` stream.
+pub(crate) fn broadcast_events_stream<F>(
+    rx: broadcast::Receiver<(String, Value)>,
+    cancel: tokio_util::sync::CancellationToken,
+    mapper: F,
+) -> BoxStream<gap_proto::ngc::v1::Event>
+where
+    F: FnMut(&str, Value) -> Option<Value> + Send + 'static,
+{
+    let s = stream::unfold(
+        (rx, cancel, mapper, 0u64),
+        |(mut rx, cancel, mut mapper, mut seq)| async move {
+            loop {
+                let recv_res = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return None,
+                    res = rx.recv() => res,
+                };
+                match recv_res {
+                    Ok((ev_name, payload)) => {
+                        if let Some(obj_val) = mapper(&ev_name, payload) {
+                            seq = seq.saturating_add(1);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default();
+                            let st = match obj_val {
+                                Value::Object(map) => map_to_prost_struct(&map),
+                                other => {
+                                    let mut map = JsonMap::new();
+                                    map.insert("value".to_owned(), other);
+                                    map_to_prost_struct(&map)
+                                }
+                            };
+                            let ev_id = format!("{ev_name}:{seq}");
+                            let event = gap_proto::ngc::v1::Event {
+                                id: ev_id.clone(),
+                                at: Some(prost_types::Timestamp {
+                                    seconds: now.as_secs() as i64,
+                                    nanos: now.subsec_nanos() as i32,
+                                }),
+                                payload: Some(st),
+                                resume_token: ev_id,
+                            };
+                            return Some((Ok(event), (rx, cancel, mapper, seq)));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+    Box::pin(s)
 }
 
 pub(crate) fn ok_foreach_stream(chunks: Vec<(u32, Vec<Value>)>) -> NgcResult<BoxStream<QueryResponse>> {
@@ -880,10 +1028,39 @@ pub(crate) fn describe_ok(
     foreach_batch: bool,
     tasks: bool,
 ) -> NgcResult<DescribeResponse> {
+    describe_ok_with_subs(
+        connector_id,
+        protocol,
+        spec_hash,
+        schema_sdl,
+        operations,
+        node_categories,
+        synopsis_hint,
+        foreach_batch,
+        tasks,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn describe_ok_with_subs(
+    connector_id: &str,
+    protocol: Protocol,
+    spec_hash: &str,
+    schema_sdl: &str,
+    operations: Vec<OperationDescriptor>,
+    node_categories: Vec<&str>,
+    synopsis_hint: &str,
+    foreach_batch: bool,
+    tasks: bool,
+    subscriptions: bool,
+) -> NgcResult<DescribeResponse> {
     let caps = Capabilities {
         foreach_batch,
         tasks,
         dry_run: true,
+        idempotency: true,
+        subscribe: subscriptions,
         ..Capabilities::default()
     };
     Ok(DescribeResponse {
@@ -1057,6 +1234,7 @@ impl OmniGapEngine {
     ) -> GapResult<Self> {
         let engine = Self::new(stores, clock)?;
         register_omni_music_branches(&engine, handles).await?;
+        engine.attach_configured_embeddings().await;
         Ok(engine)
     }
 

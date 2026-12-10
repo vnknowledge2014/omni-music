@@ -24,7 +24,17 @@ export async function setupTauriMock(page) {
         enabled: false,
         installed: true,
         reachable: false,
-        url: 'http://127.0.0.1:8788/v1/systemone',
+        url: 'http://127.0.0.1:11434',
+        provider: 'auto',
+        effective_provider: 'ollama',
+        model: '',
+        effective_model: 'laya:322m-multilingual-bf16',
+        has_api_key: false,
+        ollama_reachable: false,
+        ollama_decision_models: [],
+        laya_daemon_installed: true,
+        latency_ms: null,
+        error_detail: null,
       },
       serverInfo: {
         port: 37711,
@@ -40,6 +50,15 @@ export async function setupTauriMock(page) {
         lanUrl: null,
       },
       hasApiKey: false,
+      federationStatus: {
+        inbound_enabled: false,
+        node_id: 'omni-music',
+        max_hops: 4,
+        http_path: '/gap/ngc/v1',
+        grpc_path: '/gap.ngc.v1.Connector',
+        peer_token_configured: false,
+        peer_token: null,
+      },
       pairedDevices: [],
       eqPresets: [],
       cachedTrackEq: {},
@@ -169,7 +188,9 @@ export async function setupTauriMock(page) {
 
         case 'get_cached_track_eq': {
           const tid = args?.trackId ?? args?.track_id;
-          return tid ? (window.__mockState.cachedTrackEq[tid] ?? null) : null;
+          const entry = tid ? (window.__mockState.cachedTrackEq[tid] ?? null) : null;
+          if (!entry) return null;
+          return Array.isArray(entry) ? { track_id: tid, bands: entry } : { track_id: tid, ...entry };
         }
 
         case 'cache_track_eq': {
@@ -214,12 +235,33 @@ export async function setupTauriMock(page) {
           window.__mockState.systemOneStatus = {
             ...window.__mockState.systemOneStatus,
             enabled: Boolean(args?.enabled),
+            ...(args?.provider ? { provider: String(args.provider), effective_provider: String(args.provider) } : {}),
+            ...(typeof args?.model === 'string' ? { model: args.model, effective_model: args.model || window.__mockState.systemOneStatus.effective_model } : {}),
+            ...(typeof args?.systemOneUrl === 'string' && args.systemOneUrl ? { url: args.systemOneUrl } : {}),
           };
           return window.__mockState.systemOneStatus;
 
         // ── HTTP server, LAN, Guest mode & PAKE pairing settings ──
         case 'get_server_info':
           return window.__mockState.serverInfo;
+        case 'get_federation_status':
+          return window.__mockState.federationStatus;
+        case 'set_federation_inbound_enabled': {
+          const enabled = Boolean(args?.enabled ?? args?.allow);
+          if (enabled && !window.__mockState.federationStatus.peer_token) {
+            window.__mockState.federationStatus.peer_token =
+              'mock-peer-token-' + Math.floor(Math.random() * 100000);
+            window.__mockState.federationStatus.peer_token_configured = true;
+          }
+          window.__mockState.federationStatus.inbound_enabled = enabled;
+          return { ...window.__mockState.federationStatus };
+        }
+        case 'rotate_federation_peer_token': {
+          window.__mockState.federationStatus.peer_token =
+            'mock-peer-token-' + Math.floor(Math.random() * 100000);
+          window.__mockState.federationStatus.peer_token_configured = true;
+          return { ...window.__mockState.federationStatus };
+        }
         case 'get_room_share_info':
           return {
             baseUrl: window.__mockState.serverInfo.url,
@@ -257,7 +299,7 @@ export async function setupTauriMock(page) {
             expires_in_seconds: 300,
           };
         case 'list_paired_devices_cmd':
-          return window.__mockState.pairedDevices;
+          return { devices: window.__mockState.pairedDevices };
         case 'revoke_paired_device_cmd':
           window.__mockState.pairedDevices = window.__mockState.pairedDevices.filter(
             d => d.id !== args?.id
@@ -636,8 +678,25 @@ export async function setupTauriMock(page) {
         case 'search_youtube':
         case 'stream_youtube_search':
         case 'youtube_mix':
-        case 'resolve_stream_matches':
           return [];
+        case 'resolve_stream_matches':
+          return { matches: [] };
+        case 'web_search':
+          return { query: args?.query ?? '', results: [] };
+        case 'image_search':
+          return { query: args?.query ?? '', urls: [] };
+        case 'search_headphone_eq':
+          return { found: false, headphone: null, gains: [] };
+        case 'client_playback_action':
+          return { ok: true, event: 'omni-client-playback', targetDeviceId: args?.targetDeviceId ?? null, action: args?.action ?? null, target: args?.target ?? null, payload: null };
+        case 'client_queue_action':
+          return { ok: true, event: 'omni-client-queue', scope: null, targetDeviceId: args?.targetDeviceId ?? null, queue: [], payload: null };
+        case 'client_navigate_ui':
+          return { ok: true, event: 'omni-client-navigate', targetDeviceId: args?.targetDeviceId ?? null, tab: args?.tab ?? 'home' };
+        case 'client_sleep_timer':
+          return { ok: true, event: 'omni-client-sleep-timer', targetDeviceId: args?.targetDeviceId ?? null, minutes: args?.minutes ?? 0 };
+        case 'learn_reasoning':
+          return { ok: true, id: 'mock-reasoning-1', contextNodeId: null, text: '' };
         case 'insert_stream_track': {
           const st = args?.track;
           if (st?.video_id) {

@@ -1,7 +1,7 @@
 /**
- * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 131
- * Omni Music domain commands (93 HTTP-exposed + 38 desktop-only) across the 7 native
- * graph connectors (`library`, `audio`, `sync`, `rooms`, `media`, `librarian`, `system`).
+ * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 142
+ * Omni Music query/mutation operations across the 7 native graph connectors
+ * (`library`, `audio`, `sync`, `rooms`, `media`, `librarian`, `system`).
  */
 
 export type GapOperationKind = 'query' | 'mutation'
@@ -15,6 +15,8 @@ export interface GapArgSpec {
   aliases: readonly string[]
   /** Fallback default when the SDL marks the argument NonNull (`!`). */
   requiredDefault?: unknown
+  /** Optional input sanitizer/coercer matching strict typed GraphQL input objects. */
+  coerce?: (val: unknown) => unknown
 }
 
 export interface GapOperationDef {
@@ -33,30 +35,98 @@ const ARTIST_SELECTION = '{ id name cover_url }'
 const PLAYLIST_SELECTION = '{ id name description cover_url created_at }'
 const LIBRARY_FOLDER_SELECTION = '{ id path }'
 const GLOBAL_SEARCH_SELECTION = `{ local_tracks ${TRACK_SELECTION} youtube_tracks ${TRACK_SELECTION} }`
+const STREAM_MATCH_SELECTION = '{ matches { video_id track_id } }'
 const EQ_PRESET_SELECTION = '{ id name gains is_custom }'
+const CACHED_TRACK_EQ_SELECTION = '{ track_id bands }'
+const AUDIO_PLAY_SELECTION = '{ file_path local_track_id }'
+const SHAZAM_MATCH_SELECTION = '{ title artist album cover_url shazam_url isrc }'
 const YOUTUBE_SEARCH_SELECTION =
   '{ id title url channel duration_string thumbnail_url view_count }'
 const STREAM_TRACK_SELECTION = '{ video_id title artist duration thumbnail_url }'
+const YOUTUBE_MIX_SELECTION = TRACK_SELECTION
+const LYRICS_RESULT_SELECTION =
+  '{ id name trackName artistName albumName duration instrumental syncedLyrics plainLyrics source }'
+const WEB_SEARCH_SELECTION = '{ query results }'
+const IMAGE_SEARCH_SELECTION = '{ query urls }'
+const HEADPHONE_EQ_SELECTION = '{ found headphone gains }'
+const INSERT_STREAM_TRACK_SELECTION = '{ id video_id }'
+const MEDIA_DOWNLOAD_SELECTION = '{ taskId message }'
+const ALIGN_LYRICS_SELECTION = '{ lrc }'
+const PREFETCH_STREAM_SELECTION = '{ ok videoId }'
 const CHAT_MESSAGE_SELECTION = '{ id session_id role content created_at metadata_json }'
 const CHAT_SESSION_SELECTION = '{ id title updated_at }'
 const TRAJECTORY_EVENT_SELECTION =
   '{ id session_id turn_id seq event_type payload_json created_at }'
 const AGENT_MEMORY_SELECTION = '{ id type content created_at trackId scope contextNodeId }'
+const TRACK_ANALYSIS_SELECTION =
+  '{ analysis { suggestion vibe sentiment bpm system_one { mood mood_confidence focus_fit workout_energy relax_calmness is_instrumental_prob backend } } }'
+const EQ_ANALYSIS_SELECTION = '{ bands reason system_one_confidence backend }'
+const AGENT_CHAT_SELECTION = '{ reply sessionId ownerDeviceId }'
+const DELETE_CHAT_SESSION_SELECTION = '{ ok sessionId }'
+const UNDO_ACTION_SELECTION = '{ message }'
+const SAVE_AGENT_MESSAGE_SELECTION = '{ ok sessionId }'
+const PROCESS_DOWNLOAD_FOLLOWUP_SELECTION = '{ ok message }'
+const ADD_AGENT_MEMORY_SELECTION = '{ ok id contextNodeId }'
+const DELETE_AGENT_MEMORY_SELECTION = '{ ok id }'
+const LIBRARIAN_ACK_SELECTION = '{ ok }'
+const LEARN_REASONING_SELECTION = '{ ok id contextNodeId text }'
+const PLAYBACK_TRACK_SUMMARY_SELECTION =
+  '{ id title artist album duration duration_seconds cover cover_url rawCoverUrl file_path source source_type video_id youtube_id bpm genre year track_number play_count is_favorite lyrics eq_gains }'
+const PLAYBACK_STATE_SELECTION = `{ device_id device_name track ${PLAYBACK_TRACK_SUMMARY_SELECTION} position_seconds duration_seconds is_playing volume shuffle repeat_mode updated_at updated_at_ms queue ${PLAYBACK_TRACK_SUMMARY_SELECTION} }`
+const SYNC_ACK_SELECTION = '{ ok }'
+const SYNC_COMMAND_PAYLOAD_SELECTION = `{ action target query value band gain gains minutes tab track ${PLAYBACK_TRACK_SUMMARY_SELECTION} tracks ${PLAYBACK_TRACK_SUMMARY_SELECTION} target_device_id }`
+const CLIENT_PLAYBACK_SELECTION = `{ ok event targetDeviceId action target payload ${SYNC_COMMAND_PAYLOAD_SELECTION} }`
+const CLIENT_QUEUE_SELECTION = `{ ok event scope targetDeviceId queue ${PLAYBACK_TRACK_SUMMARY_SELECTION} payload ${SYNC_COMMAND_PAYLOAD_SELECTION} }`
+const CLIENT_NAVIGATE_SELECTION = '{ ok event targetDeviceId tab }'
+const CLIENT_SLEEP_TIMER_SELECTION = '{ ok event targetDeviceId minutes }'
 const ROOM_META_FIELDS =
   'id name description visibility has_password owner_device_id owner_name cover_url max_members playback_mode created_at is_pinned repeat_mode sync_volume request_policy creator_device_id linked_playlist_id'
 const ROOM_META_SELECTION = `{ ${ROOM_META_FIELDS} }`
-const ROOM_LIST_ENTRY_SELECTION = `{ ${ROOM_META_FIELDS} member_count report_count reports }`
+const ROOM_MEMBER_SELECTION = '{ device_id device_name role joined_at last_seen_at }'
+const ROOM_QUEUE_ENTRY_SELECTION =
+  '{ id track_id position added_by added_at title artist duration cover_url file_path source_type video_id }'
+const ROOM_REPORT_ENTRY_SELECTION =
+  '{ id room_id reporter_device_id reporter_name reason created_at }'
+const ROOM_LIST_ENTRY_SELECTION = `{ ${ROOM_META_FIELDS} member_count report_count reports ${ROOM_REPORT_ENTRY_SELECTION} }`
 const ROOM_REQUEST_SELECTION =
   '{ id room_id track_id requested_by requester_name note upvotes created_at title artist duration cover_url }'
-const ROOM_DATA_SELECTION = `{ meta ${ROOM_META_SELECTION} members playback { trackId track ${TRACK_SELECTION} position_seconds is_playing volume queue history } requests ${ROOM_REQUEST_SELECTION} reports }`
+const ROOM_PLAYBACK_SELECTION = `{ trackId track ${TRACK_SELECTION} position_seconds is_playing volume queue ${ROOM_QUEUE_ENTRY_SELECTION} history ${ROOM_QUEUE_ENTRY_SELECTION} }`
+const ROOM_DATA_SELECTION = `{ meta ${ROOM_META_SELECTION} members ${ROOM_MEMBER_SELECTION} playback ${ROOM_PLAYBACK_SELECTION} requests ${ROOM_REQUEST_SELECTION} reports ${ROOM_REPORT_ENTRY_SELECTION} }`
+const ROOM_SHARE_INFO_SELECTION = '{ baseUrl port lan lanIp guestEnabled guestToken }'
+const ROOM_CREATE_SELECTION = `{ room ${ROOM_DATA_SELECTION} role member_token memberToken creator_token creatorToken room_id roomId meta ${ROOM_META_SELECTION} members ${ROOM_MEMBER_SELECTION} playback ${ROOM_PLAYBACK_SELECTION} requests ${ROOM_REQUEST_SELECTION} reports ${ROOM_REPORT_ENTRY_SELECTION} }`
+const ROOM_DELETE_SELECTION = '{ ok dissolved_by_admin reason noop }'
+const ROOM_JOIN_SELECTION = `{ role room ${ROOM_DATA_SELECTION} member_token memberToken }`
+const ROOM_ACK_SELECTION = '{ ok noop }'
+const ROOM_PLAYBACK_READY_SELECTION = '{ ok promoted }'
+const ROOM_SET_REPEAT_SELECTION = '{ ok repeat_mode }'
+const ROOM_QUEUE_ADD_BATCH_SELECTION = '{ ok added_count }'
+const ROOM_HEARTBEAT_SELECTION = '{ ok member_token memberToken creator_token creatorToken }'
+const ROOM_SAVE_PLAYLIST_SELECTION = '{ ok playlist_id track_count }'
+const ROOM_REQUEST_ADD_SELECTION = '{ status track_id request_id }'
+const ROOM_REQUEST_VOTE_SELECTION = '{ ok upvotes }'
+const ROOM_REPORT_SELECTION = '{ ok report_id report_count }'
+const AUTH_INFO_SELECTION = '{ permission is_guest }'
+const AGENT_SETTINGS_SELECTION =
+  '{ agent_model api_base_url lan_access system_one_url system_one_provider system_one_model use_system_one guest_access_enabled federation_inbound_enabled }'
+const SERVER_INFO_SELECTION =
+  '{ port token url lan lanEnabled lanPending lanIp guestEnabled guestToken guestLanUrl lanUrl federation_inbound_enabled ngc_http_path ngc_grpc_path }'
+const PAIRED_DEVICES_SELECTION =
+  '{ devices { id name token_hash permission_level created_at last_seen_at } }'
+const SYSTEM_ONE_STATUS_SELECTION =
+  '{ enabled reachable installed url provider effective_provider model effective_model has_api_key ollama_reachable ollama_decision_models { name family size_bytes capabilities } laya_daemon_installed latency_ms error_detail }'
+const PAIRING_SESSION_SELECTION = '{ session_id code expires_in_seconds }'
+const SYSTEM_ACK_SELECTION = '{ ok id mini playing }'
+const FEDERATION_STATUS_SELECTION =
+  '{ inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token }'
 
 function a(
   name: string,
   gqlType: string,
   aliases: readonly string[] = [name],
   requiredDefault?: unknown,
+  coerce?: (val: unknown) => unknown,
 ): GapArgSpec {
-  return { name, gqlType, aliases, requiredDefault }
+  return coerce ? { name, gqlType, aliases, requiredDefault, coerce } : { name, gqlType, aliases, requiredDefault }
 }
 
 function camelAliases(camel: string, ...extra: string[]): readonly string[] {
@@ -99,23 +169,214 @@ function normalizeGlobalSearch(raw: unknown): unknown {
   return obj
 }
 
+function normalizeStreamMatches(raw: unknown): unknown {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'matches' in raw) {
+    const list = (raw as { matches?: unknown }).matches
+    if (!Array.isArray(list)) return {}
+    const out: Record<string, string> = {}
+    for (const item of list) {
+      if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>
+        if (typeof entry.video_id === 'string' && typeof entry.track_id === 'string') {
+          out[entry.video_id] = entry.track_id
+        }
+      }
+    }
+    return out
+  }
+  return raw
+}
+
+const PLAYBACK_TRACK_INPUT_KEYS = new Set([
+  'id',
+  'title',
+  'artist',
+  'album',
+  'duration',
+  'duration_seconds',
+  'cover',
+  'cover_url',
+  'coverUrl',
+  'rawCoverUrl',
+  'file_path',
+  'filePath',
+  'source',
+  'source_type',
+  'sourceType',
+  'video_id',
+  'videoId',
+  'youtube_id',
+  'bpm',
+  'genre',
+  'year',
+  'track_number',
+  'play_count',
+  'playCount',
+  'is_favorite',
+  'isFavorite',
+  'lyrics',
+  'eq_gains',
+])
+
+const PLAYBACK_SNAPSHOT_INPUT_KEYS = new Set([
+  'device_id',
+  'deviceId',
+  'device_name',
+  'deviceName',
+  'track',
+  'position_seconds',
+  'positionSeconds',
+  'position',
+  'duration_seconds',
+  'durationSeconds',
+  'is_playing',
+  'isPlaying',
+  'volume',
+  'shuffle',
+  'repeat_mode',
+  'repeatMode',
+  'updated_at',
+  'updatedAt',
+  'updated_at_ms',
+  'updatedAtMs',
+  'queue',
+])
+
+const REMOTE_COMMAND_PAYLOAD_KEYS = new Set([
+  'track',
+  'ids',
+  'index',
+  'mode',
+  'preset',
+  'name',
+  'band',
+  'gain',
+  'gains',
+  'enabled',
+  'duration',
+  'seconds',
+  'crossfade',
+  'value',
+  'target_device_id',
+  'targetDeviceId',
+])
+
+const STREAM_TRACK_INPUT_KEYS = new Set([
+  'video_id',
+  'videoId',
+  'title',
+  'artist',
+  'duration',
+  'thumbnail_url',
+  'thumbnailUrl',
+])
+
+function pickKeys(obj: Record<string, unknown>, allowed: Set<string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (allowed.has(k) && v !== undefined) {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function coercePlaybackTrackInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const picked = pickKeys(raw as Record<string, unknown>, PLAYBACK_TRACK_INPUT_KEYS)
+  if (typeof picked.duration === 'number' && Number.isFinite(picked.duration)) {
+    if (picked.duration_seconds === undefined) {
+      picked.duration_seconds = picked.duration
+    }
+    picked.duration = String(picked.duration)
+  }
+  return picked
+}
+
+function coercePlaybackSnapshotInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const picked = pickKeys(raw as Record<string, unknown>, PLAYBACK_SNAPSHOT_INPUT_KEYS)
+  if (picked.track && typeof picked.track === 'object') {
+    picked.track = coercePlaybackTrackInput(picked.track)
+  }
+  if (Array.isArray(picked.queue)) {
+    picked.queue = picked.queue.map(coercePlaybackTrackInput)
+  }
+  return picked
+}
+
+function coerceRemoteCommandPayloadInput(raw: unknown): unknown {
+  if (typeof raw === 'string') {
+    return { preset: raw, name: raw }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const picked = pickKeys(raw as Record<string, unknown>, REMOTE_COMMAND_PAYLOAD_KEYS)
+  if (picked.track && typeof picked.track === 'object') {
+    picked.track = coercePlaybackTrackInput(picked.track)
+  }
+  return picked
+}
+
+function coerceStreamTrackInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const picked = pickKeys(raw as Record<string, unknown>, STREAM_TRACK_INPUT_KEYS)
+  if (typeof picked.duration === 'number' && Number.isFinite(picked.duration)) {
+    picked.duration = Math.round(picked.duration)
+  }
+  return picked
+}
+
+function indexRoomMembers(rawMembers: unknown): unknown {
+  if (!Array.isArray(rawMembers)) return rawMembers
+  const map: Record<string, unknown> = {}
+  for (const item of rawMembers) {
+    if (item && typeof item === 'object') {
+      const m = item as Record<string, unknown>
+      const id = typeof m.device_id === 'string' ? m.device_id : ''
+      if (id) map[id] = item
+    }
+  }
+  return map
+}
+
 function normalizeRoomGet(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object') return raw
   const room = raw as Record<string, unknown>
-  const playback = room.playback
-  if (playback && typeof playback === 'object') {
-    const pb = playback as Record<string, unknown>
+  let changed = false
+  let nextMembers = room.members
+  if (Array.isArray(room.members)) {
+    nextMembers = indexRoomMembers(room.members)
+    changed = true
+  }
+  let nextPlayback = room.playback
+  if (nextPlayback && typeof nextPlayback === 'object') {
+    const pb = nextPlayback as Record<string, unknown>
     if ('trackId' in pb && !('track_id' in pb)) {
-      return {
-        ...room,
-        playback: {
-          ...pb,
-          track_id: pb.trackId,
-        },
+      nextPlayback = {
+        ...pb,
+        track_id: pb.trackId,
       }
+      changed = true
     }
   }
-  return raw
+  if (!changed) return raw
+  return {
+    ...room,
+    members: nextMembers,
+    playback: nextPlayback,
+  }
+}
+
+function normalizeRoomResult(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw
+  const next = normalizeRoomGet(raw) as Record<string, unknown>
+  if ('room' in next && next.room && typeof next.room === 'object') {
+    const normalizedInner = normalizeRoomGet(next.room)
+    if (normalizedInner !== next.room) {
+      return { ...next, room: normalizedInner }
+    }
+  }
+  return next
 }
 
 function unwrapKey(key: string): (raw: unknown) => unknown {
@@ -272,6 +533,8 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'resolveStreamMatches',
     args: [a('videoIds', '[ID!]', camelAliases('videoIds'))],
+    selection: STREAM_MATCH_SELECTION,
+    normalizeResult: normalizeStreamMatches,
   },
   {
     cmd: 'create_playlist',
@@ -410,6 +673,8 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'getCachedTrackEq',
     args: [a('trackId', 'ID', camelAliases('trackId'))],
+    selection: CACHED_TRACK_EQ_SELECTION,
+    normalizeResult: unwrapKey('bands'),
   },
   {
     cmd: 'save_eq_preset',
@@ -451,6 +716,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('channel', 'String'),
       a('playGen', 'Int', camelAliases('playGen')),
     ],
+    selection: AUDIO_PLAY_SELECTION,
   },
   {
     cmd: 'audio_pause',
@@ -504,6 +770,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'mutation',
     gqlField: 'shazamRecognize',
     args: [],
+    selection: SHAZAM_MATCH_SELECTION,
   },
   {
     cmd: 'shazam_stop',
@@ -532,6 +799,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'youtubeMix',
     args: [a('videoId', 'ID', camelAliases('videoId')), a('limit', 'Int')],
+    selection: YOUTUBE_MIX_SELECTION,
   },
   {
     cmd: 'fetch_lyrics',
@@ -544,19 +812,42 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('trackId', 'ID', camelAliases('trackId')),
       a('filePath', 'String', camelAliases('filePath')),
     ],
+    selection: LYRICS_RESULT_SELECTION,
+  },
+  {
+    cmd: 'web_search',
+    kind: 'query',
+    gqlField: 'webSearch',
+    args: [a('query', 'String!', ['query', 'q'], '')],
+    selection: WEB_SEARCH_SELECTION,
+  },
+  {
+    cmd: 'image_search',
+    kind: 'query',
+    gqlField: 'imageSearch',
+    args: [a('query', 'String!', ['query', 'q'], '')],
+    selection: IMAGE_SEARCH_SELECTION,
+  },
+  {
+    cmd: 'search_headphone_eq',
+    kind: 'query',
+    gqlField: 'searchHeadphoneEq',
+    args: [a('query', 'String!', ['query', 'q'], '')],
+    selection: HEADPHONE_EQ_SELECTION,
   },
   {
     cmd: 'insert_stream_track',
     kind: 'mutation',
     gqlField: 'insertStreamTrack',
     args: [
-      a('track', 'JSON'),
+      a('track', 'media_StreamTrackInput', ['track'], undefined, coerceStreamTrackInput),
       a('videoId', 'ID', camelAliases('videoId')),
       a('title', 'String'),
       a('artist', 'String'),
       a('duration', 'Int'),
       a('thumbnailUrl', 'String', camelAliases('thumbnailUrl')),
     ],
+    selection: INSERT_STREAM_TRACK_SELECTION,
     normalizeResult: unwrapKey('id'),
   },
   {
@@ -574,6 +865,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('audioQuality', 'String', camelAliases('audioQuality')),
       a('autoFixMetadata', 'Boolean', camelAliases('autoFixMetadata')),
     ],
+    selection: MEDIA_DOWNLOAD_SELECTION,
     normalizeResult: unwrapKey('message'),
   },
   {
@@ -586,6 +878,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('apiKey', 'String', camelAliases('apiKey')),
       a('apiBaseUrl', 'String', camelAliases('apiBaseUrl')),
     ],
+    selection: MEDIA_DOWNLOAD_SELECTION,
     normalizeResult: unwrapKey('message'),
   },
   {
@@ -596,6 +889,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('audioPath', 'String', camelAliases('audioPath')),
       a('plainLyrics', 'String', camelAliases('plainLyrics')),
     ],
+    selection: ALIGN_LYRICS_SELECTION,
     normalizeResult: unwrapKey('lrc'),
   },
   {
@@ -603,6 +897,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'mutation',
     gqlField: 'prefetchStream',
     args: [a('videoId', 'ID', camelAliases('videoId'))],
+    selection: PREFETCH_STREAM_SELECTION,
   },
 
   // ── Librarian queries & mutations ───────────────────────────────────
@@ -659,6 +954,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('filePath', 'String', camelAliases('filePath')),
       a('videoId', 'ID', camelAliases('videoId')),
     ],
+    selection: TRACK_ANALYSIS_SELECTION,
     normalizeResult: unwrapKey('analysis'),
   },
   {
@@ -676,6 +972,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('trackId', 'ID', camelAliases('trackId')),
       a('autoApply', 'Boolean', camelAliases('autoApply')),
     ],
+    selection: EQ_ANALYSIS_SELECTION,
   },
   {
     cmd: 'agent_chat',
@@ -690,6 +987,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('apiKey', 'String', camelAliases('apiKey')),
       a('deviceId', 'ID', camelAliases('deviceId')),
     ],
+    selection: AGENT_CHAT_SELECTION,
     normalizeResult: unwrapKey('reply'),
   },
   {
@@ -700,12 +998,14 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('sessionId', 'ID', camelAliases('sessionId')),
       a('deviceId', 'ID', camelAliases('deviceId')),
     ],
+    selection: DELETE_CHAT_SESSION_SELECTION,
   },
   {
     cmd: 'undo_last_agent_action',
     kind: 'mutation',
     gqlField: 'undoLastAgentAction',
     args: [a('entryId', 'Int', camelAliases('entryId'))],
+    selection: UNDO_ACTION_SELECTION,
     normalizeResult: unwrapKey('message'),
   },
   {
@@ -717,6 +1017,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('content', 'String!', ['content'], ''),
       a('deviceId', 'ID', camelAliases('deviceId')),
     ],
+    selection: SAVE_AGENT_MESSAGE_SELECTION,
   },
   {
     cmd: 'process_download_followup',
@@ -729,6 +1030,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('url', 'String!', ['url'], ''),
       a('deviceId', 'ID', camelAliases('deviceId')),
     ],
+    selection: PROCESS_DOWNLOAD_FOLLOWUP_SELECTION,
     normalizeResult: (raw: unknown) => {
       if (raw && typeof raw === 'object' && 'message' in raw) {
         return (raw as Record<string, unknown>).message ?? null
@@ -747,18 +1049,33 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('trackId', 'ID', camelAliases('trackId')),
       a('supersedesId', 'ID', camelAliases('supersedesId')),
     ],
+    selection: ADD_AGENT_MEMORY_SELECTION,
   },
   {
     cmd: 'delete_agent_memory',
     kind: 'mutation',
     gqlField: 'deleteAgentMemory',
     args: [a('id', 'ID')],
+    selection: DELETE_AGENT_MEMORY_SELECTION,
   },
   {
     cmd: 'clear_agent_memories',
     kind: 'mutation',
     gqlField: 'clearAgentMemories',
     args: [],
+    selection: LIBRARIAN_ACK_SELECTION,
+  },
+  {
+    cmd: 'learn_reasoning',
+    kind: 'mutation',
+    gqlField: 'learnReasoning',
+    args: [
+      a('problem', 'String!', ['problem'], ''),
+      a('solution', 'String!', ['solution'], ''),
+      a('scope', 'String'),
+      a('supersedesId', 'ID', camelAliases('supersedesId')),
+    ],
+    selection: LEARN_REASONING_SELECTION,
   },
 
   // ── Sync queries & mutations ────────────────────────────────────────
@@ -767,23 +1084,27 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'getPlaybackState',
     args: [],
+    selection: PLAYBACK_STATE_SELECTION,
   },
   {
     cmd: 'publish_playback_state',
     kind: 'mutation',
     gqlField: 'publishPlaybackState',
     args: [
-      a('snapshot', 'JSON', ['snapshot', 'state']),
+      a('snapshot', 'sync_PlaybackSnapshotInput', ['snapshot', 'state'], undefined, coercePlaybackSnapshotInput),
       a('deviceId', 'ID', camelAliases('deviceId')),
       a('deviceName', 'String', camelAliases('deviceName')),
       a('isPlaying', 'Boolean', camelAliases('isPlaying')),
       a('positionSeconds', 'Float', camelAliases('positionSeconds')),
       a('volume', 'Float'),
-      a('track', 'JSON'),
-      a('queue', '[JSON!]'),
+      a('track', 'sync_PlaybackTrackInput', ['track'], undefined, coercePlaybackTrackInput),
+      a('queue', '[sync_PlaybackTrackInput!]', ['queue'], undefined, (q) =>
+        Array.isArray(q) ? q.map(coercePlaybackTrackInput) : q,
+      ),
       a('shuffle', 'Boolean'),
       a('repeatMode', 'String', camelAliases('repeatMode')),
     ],
+    selection: SYNC_ACK_SELECTION,
   },
   {
     cmd: 'send_remote_command',
@@ -794,8 +1115,68 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('fromDeviceId', 'ID', camelAliases('fromDeviceId')),
       a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
       a('value', 'Float'),
-      a('payload', 'JSON'),
+      a('payload', 'sync_RemoteCommandPayloadInput', ['payload'], undefined, coerceRemoteCommandPayloadInput),
     ],
+    selection: SYNC_ACK_SELECTION,
+  },
+  {
+    cmd: 'client_playback_action',
+    kind: 'mutation',
+    gqlField: 'clientPlaybackAction',
+    args: [
+      a('action', 'String!', ['action'], ''),
+      a('value', 'Float'),
+      a('query', 'String'),
+      a('preset', 'String'),
+      a('target', 'String'),
+      a('band', 'Int'),
+      a('gain', 'Float'),
+      a('gains', '[Float!]'),
+      a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
+      a('deviceId', 'ID', camelAliases('deviceId')),
+      a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
+    ],
+    selection: CLIENT_PLAYBACK_SELECTION,
+  },
+  {
+    cmd: 'client_queue_action',
+    kind: 'mutation',
+    gqlField: 'clientQueueAction',
+    args: [
+      a('action', 'String!', ['action'], ''),
+      a('trackId', 'ID', camelAliases('trackId')),
+      a('trackQuery', 'String', camelAliases('trackQuery')),
+      a('tracks', '[String!]'),
+      a('trackIds', '[ID!]', camelAliases('trackIds')),
+      a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
+      a('deviceId', 'ID', camelAliases('deviceId')),
+      a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
+    ],
+    selection: CLIENT_QUEUE_SELECTION,
+  },
+  {
+    cmd: 'client_navigate_ui',
+    kind: 'mutation',
+    gqlField: 'clientNavigateUi',
+    args: [
+      a('tab', 'String!', ['tab'], ''),
+      a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
+      a('deviceId', 'ID', camelAliases('deviceId')),
+      a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
+    ],
+    selection: CLIENT_NAVIGATE_SELECTION,
+  },
+  {
+    cmd: 'client_sleep_timer',
+    kind: 'mutation',
+    gqlField: 'clientSleepTimer',
+    args: [
+      a('minutes', 'Float!', ['minutes'], 0),
+      a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
+      a('deviceId', 'ID', camelAliases('deviceId')),
+      a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
+    ],
+    selection: CLIENT_SLEEP_TIMER_SELECTION,
   },
 
   // ── Rooms v2 queries & mutations ────────────────────────────────────
@@ -826,6 +1207,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'getRoomShareInfo',
     args: [],
+    selection: ROOM_SHARE_INFO_SELECTION,
   },
   {
     cmd: 'room_create',
@@ -847,6 +1229,8 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('requestPolicy', 'String', camelAliases('requestPolicy')),
       a('linkedPlaylistId', 'ID', camelAliases('linkedPlaylistId')),
     ],
+    selection: ROOM_CREATE_SELECTION,
+    normalizeResult: normalizeRoomResult,
   },
   {
     cmd: 'room_update',
@@ -880,6 +1264,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('reason', 'String'),
       a('adminBypass', 'Boolean', camelAliases('adminBypass')),
     ],
+    selection: ROOM_DELETE_SELECTION,
   },
   {
     cmd: 'room_join',
@@ -893,12 +1278,15 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('creatorToken', 'String', camelAliases('creatorToken')),
       a('adminBypass', 'Boolean', camelAliases('adminBypass')),
     ],
+    selection: ROOM_JOIN_SELECTION,
+    normalizeResult: normalizeRoomResult,
   },
   {
     cmd: 'room_leave',
     kind: 'mutation',
     gqlField: 'roomLeave',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_kick',
@@ -908,6 +1296,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_set_role',
@@ -918,12 +1307,14 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
       a('role', 'String!', ['role'], ''),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_play',
     kind: 'mutation',
     gqlField: 'roomPlay',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_playback_ready',
@@ -933,24 +1324,28 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('trackId', 'ID', camelAliases('trackId')),
     ],
+    selection: ROOM_PLAYBACK_READY_SELECTION,
   },
   {
     cmd: 'room_pause',
     kind: 'mutation',
     gqlField: 'roomPause',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_skip',
     kind: 'mutation',
     gqlField: 'roomSkip',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_previous',
     kind: 'mutation',
     gqlField: 'roomPrevious',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_seek',
@@ -960,6 +1355,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('seconds', 'Float!', ['seconds'], 0),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_set_volume',
@@ -969,6 +1365,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('value', 'Float!', ['value'], 80),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_set_repeat',
@@ -978,6 +1375,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('repeatMode', 'String', camelAliases('repeatMode')),
     ],
+    selection: ROOM_SET_REPEAT_SELECTION,
   },
   {
     cmd: 'room_queue_add',
@@ -987,6 +1385,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('trackId', 'ID', camelAliases('trackId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_queue_add_batch',
@@ -996,6 +1395,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('trackIds', '[ID!]', camelAliases('trackIds')),
     ],
+    selection: ROOM_QUEUE_ADD_BATCH_SELECTION,
   },
   {
     cmd: 'room_queue_remove',
@@ -1005,6 +1405,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('position', 'Int!', ['position'], 0),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_queue_reorder',
@@ -1015,12 +1416,14 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('from', 'Int!', ['from'], 0),
       a('to', 'Int!', ['to'], 0),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_queue_clear',
     kind: 'mutation',
     gqlField: 'roomQueueClear',
     args: ARGS_ROOM_COMMON,
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_queue_add_playlist',
@@ -1030,6 +1433,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('playlistId', 'ID', camelAliases('playlistId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_heartbeat',
@@ -1039,6 +1443,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('agentSessionId', 'ID', camelAliases('agentSessionId')),
     ],
+    selection: ROOM_HEARTBEAT_SELECTION,
   },
   {
     cmd: 'room_transfer_ownership',
@@ -1048,6 +1453,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_save_as_playlist',
@@ -1057,6 +1463,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('playlistName', 'String', camelAliases('playlistName')),
     ],
+    selection: ROOM_SAVE_PLAYLIST_SELECTION,
   },
   {
     cmd: 'room_request_add',
@@ -1067,6 +1474,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('trackId', 'ID', camelAliases('trackId')),
       a('note', 'String'),
     ],
+    selection: ROOM_REQUEST_ADD_SELECTION,
   },
   {
     cmd: 'room_request_vote',
@@ -1076,6 +1484,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('requestId', 'ID', camelAliases('requestId')),
     ],
+    selection: ROOM_REQUEST_VOTE_SELECTION,
   },
   {
     cmd: 'room_request_approve',
@@ -1087,6 +1496,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('mode', 'String'),
       a('saveToPlaylistId', 'ID', camelAliases('saveToPlaylistId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_request_reject',
@@ -1096,6 +1506,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('requestId', 'ID', camelAliases('requestId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_request_remove',
@@ -1105,6 +1516,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       ...ARGS_ROOM_COMMON,
       a('requestId', 'ID', camelAliases('requestId')),
     ],
+    selection: ROOM_ACK_SELECTION,
   },
   {
     cmd: 'room_report',
@@ -1115,6 +1527,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('reason', 'String!', ['reason'], ''),
       a('reporterName', 'String', camelAliases('reporterName', 'deviceName', 'device_name')),
     ],
+    selection: ROOM_REPORT_SELECTION,
   },
 
   // ── System queries & mutations ──────────────────────────────────────
@@ -1123,24 +1536,28 @@ const OPS_LIST: readonly GapOperationDef[] = [
     kind: 'query',
     gqlField: 'getAuthInfo',
     args: [],
+    selection: AUTH_INFO_SELECTION,
   },
   {
     cmd: 'get_agent_settings',
     kind: 'query',
     gqlField: 'getAgentSettings',
     args: [],
+    selection: AGENT_SETTINGS_SELECTION,
   },
   {
     cmd: 'get_server_info',
     kind: 'query',
     gqlField: 'getServerInfo',
     args: [],
+    selection: SERVER_INFO_SELECTION,
   },
   {
     cmd: 'list_paired_devices_cmd',
     kind: 'query',
     gqlField: 'listPairedDevicesCmd',
     args: [],
+    selection: PAIRED_DEVICES_SELECTION,
   },
   {
     cmd: 'has_api_key',
@@ -1152,13 +1569,21 @@ const OPS_LIST: readonly GapOperationDef[] = [
     cmd: 'get_system_one_status',
     kind: 'query',
     gqlField: 'getSystemOneStatus',
-    args: [],
+    args: [a('probe', 'Boolean', ['probe'])],
+    selection: SYSTEM_ONE_STATUS_SELECTION,
   },
   {
     cmd: 'get_pending_deep_link',
     kind: 'query',
     gqlField: 'getPendingDeepLink',
     args: [],
+  },
+  {
+    cmd: 'get_federation_status',
+    kind: 'query',
+    gqlField: 'getFederationStatus',
+    args: [],
+    selection: FEDERATION_STATUS_SELECTION,
   },
   {
     cmd: 'set_agent_settings',
@@ -1168,18 +1593,20 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('agentModel', 'String', camelAliases('agentModel')),
       a('apiBaseUrl', 'String', camelAliases('apiBaseUrl')),
     ],
+    selection: AGENT_SETTINGS_SELECTION,
   },
   {
     cmd: 'revoke_paired_device_cmd',
     kind: 'mutation',
     gqlField: 'revokePairedDeviceCmd',
     args: [a('id', 'ID!', ['id', 'deviceId', 'device_id'], '')],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'open_web_ui',
     kind: 'mutation',
     gqlField: 'openWebUi',
-    args: [],
+    args: [a('target', 'String', ['target'])],
   },
   {
     cmd: 'set_lan_access',
@@ -1207,24 +1634,34 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('permissionLevel', 'String', camelAliases('permissionLevel')),
       a('deviceName', 'String', camelAliases('deviceName')),
     ],
+    selection: PAIRING_SESSION_SELECTION,
   },
   {
     cmd: 'set_api_key',
     kind: 'mutation',
     gqlField: 'setApiKey',
     args: [a('key', 'String', ['key', 'apiKey', 'api_key'])],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'clear_api_key',
     kind: 'mutation',
     gqlField: 'clearApiKey',
     args: [],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'set_system_one_enabled',
     kind: 'mutation',
     gqlField: 'setSystemOneEnabled',
-    args: [a('enabled', 'Boolean!', ['enabled'], false)],
+    args: [
+      a('enabled', 'Boolean!', ['enabled'], false),
+      a('provider', 'String', ['provider']),
+      a('model', 'String', ['model']),
+      a('systemOneUrl', 'String', camelAliases('systemOneUrl')),
+      a('apiKey', 'String', camelAliases('apiKey')),
+      a('clearApiKey', 'Boolean', camelAliases('clearApiKey')),
+    ],
   },
   {
     cmd: 'set_mini_player',
@@ -1234,6 +1671,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('mini', 'Boolean', ['mini', 'enabled']),
       a('enabled', 'Boolean', ['enabled', 'mini']),
     ],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'update_os_metadata',
@@ -1245,18 +1683,34 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('album', 'String'),
       a('coverUrl', 'String', camelAliases('coverUrl')),
     ],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'update_os_playback_state',
     kind: 'mutation',
     gqlField: 'updateOsPlaybackState',
     args: [a('playing', 'Boolean', ['playing', 'isPlaying', 'is_playing'])],
+    selection: SYSTEM_ACK_SELECTION,
   },
   {
     cmd: 'install_siri_shortcut',
     kind: 'mutation',
     gqlField: 'installSiriShortcut',
     args: [],
+  },
+  {
+    cmd: 'set_federation_inbound_enabled',
+    kind: 'mutation',
+    gqlField: 'setFederationInboundEnabled',
+    args: [a('enabled', 'Boolean!', ['enabled', 'allow'], false)],
+    selection: FEDERATION_STATUS_SELECTION,
+  },
+  {
+    cmd: 'rotate_federation_peer_token',
+    kind: 'mutation',
+    gqlField: 'rotateFederationPeerToken',
+    args: [],
+    selection: FEDERATION_STATUS_SELECTION,
   },
 ]
 

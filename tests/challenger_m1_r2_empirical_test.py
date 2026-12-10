@@ -84,9 +84,9 @@ def test_suite_1_spa_fallback_and_api_routing():
         return path.startswith("/api/") or path == "/api"
 
     # Mirroring static_handler in src-tauri/src/server.rs
-    def static_handler(path: str) -> tuple[int, str]:
+    def static_handler(path: str) -> tuple[int, str | dict]:
         if is_api_path(path):
-            return 404, "Not Found"
+            return 404, {"error": "Not Found"}
         if path in ("/", ""):
             path = "/index.html"
         # SPA fallback: unknown non-asset routes render app shell
@@ -100,16 +100,25 @@ def test_suite_1_spa_fallback_and_api_routing():
     # Removed pairing session route
     status, body = static_handler("/api/pairing/session")
     assert status == 404, f"GET /api/pairing/session must return 404, got {status}"
-    assert body == "Not Found"
+    assert body == {"error": "Not Found"}
 
     # With query parameter (URL path part)
     status, body = static_handler("/api/pairing/session")
     assert status == 404
 
-    # Other API paths
-    for p in ["/api", "/api/", "/api/command/anything", "/api/pairing/ws", "/api/v2/test"]:
-        st, _ = static_handler(p)
+    # Other API paths including purged legacy endpoints
+    for p in [
+        "/api",
+        "/api/",
+        "/api/command/get_tracks",
+        "/api/events",
+        "/api/ag-ui/chat",
+        "/api/pairing/ws",
+        "/api/v2/test",
+    ]:
+        st, b = static_handler(p)
         assert st == 404, f"API path {p} must return 404 from static handler, got {st}"
+        assert b == {"error": "Not Found"}
 
     # SPA non-API routes must serve index.html (200 OK)
     for p in ["/", "/index.html", "/search", "/album/42", "/settings", "/library"]:

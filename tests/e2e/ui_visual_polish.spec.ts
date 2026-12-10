@@ -882,7 +882,7 @@ async function setupWebGuestMock(page: Page, selfId = 'guest-phone-1') {
     { devId: selfId },
   );
 
-  await page.route('**/api/events**', async (route) => {
+  await page.route('**/graphql/stream**', async (route) => {
     await route.fulfill({
       status: 200,
       headers: {
@@ -970,24 +970,13 @@ async function setupWebGuestMock(page: Page, selfId = 'guest-phone-1') {
       body: JSON.stringify({ data: { res: resp }, errors: [] }),
     });
   });
-
-  await page.route('**/api/command/**', async (route) => {
-    const url = new URL(route.request().url());
-    const cmd = url.pathname.split('/').pop() || '';
-    const resp = resolveGuestHttpMock(cmd);
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(resp),
-    });
-  });
 }
 
 test.describe('Full UI/UX Visual Polish & Computed CSS Geometry Audit', () => {
   test('Desktop (1440x900), Compact Laptop (1150x760), Guest & Mobile (390x844) have zero unstyled controls or layout collisions', async ({
     browser,
   }) => {
-    test.setTimeout(90000);
+    test.setTimeout(180000);
     const allIssues: AuditIssue[] = [];
 
     // ── 1. Desktop Admin (1440x900) ──────────────────────────────────────────

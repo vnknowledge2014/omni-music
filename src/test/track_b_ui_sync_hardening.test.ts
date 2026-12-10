@@ -489,10 +489,13 @@ describe('Track B: UI Zero-Emoji, Desktop/Room Audio Sync, A2A Isolation & IME H
       }
     })
 
-    it('preserves exact 39 DESKTOP_ONLY_COMMANDS in hostCapabilities.ts (38 domain + gap_execute)', async () => {
+    it('preserves exact 42 DESKTOP_ONLY_COMMANDS in hostCapabilities.ts (41 domain + gap_execute)', async () => {
       const { DESKTOP_ONLY_COMMANDS, isDesktopOnly } = await import('../lib/hostCapabilities')
-      expect(DESKTOP_ONLY_COMMANDS.length).toBe(39)
+      expect(DESKTOP_ONLY_COMMANDS.length).toBe(42)
       expect(isDesktopOnly('gap_execute')).toBe(true)
+      expect(isDesktopOnly('get_federation_status')).toBe(true)
+      expect(isDesktopOnly('set_federation_inbound_enabled')).toBe(true)
+      expect(isDesktopOnly('rotate_federation_peer_token')).toBe(true)
     })
 
     it('enforces IME composition guards in chat, download, settings, room, playlist, and search inputs', () => {

@@ -11,25 +11,206 @@ use std::sync::Arc;
 use tauri::Manager;
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_proto::ngc::v1::{
-    DescribeRequest, DescribeResponse, MutateRequest, MutateResponse, OpKind as ProtoOpKind,
-    Protocol, QueryRequest, QueryResponse, SideEffectHint,
+    DescribeRequest, DescribeResponse, Event, MutateRequest, MutateResponse,
+    OpKind as ProtoOpKind, Protocol, QueryRequest, QueryResponse, SideEffectHint,
+    SubscribeRequest,
 };
 use serde_json::{Value, json};
 
 use crate::connectors::{
     CallerMeta, OmniRuntimeHandles, arg_f64, arg_str, arg_string_vec, arg_val,
-    caller_meta_and_sanitize, describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_from_domain_err,
-    ngc_invalid, ok_json_scalar_stream, op_desc, prost_struct_to_map, req_str, strip_branch,
+    broadcast_events_stream, caller_meta_and_sanitize, describe_ok_with_subs, ex,
+    mutate_dry_run_ok, mutate_ok, ngc_from_domain_err, ngc_invalid, now_unix_ms,
+    ok_single_object_stream, op_desc, prost_struct_to_map, req_str, strip_branch,
 };
 
 const SDL: &str = r#"
+type PlaybackTrackSummary {
+    id: ID
+    title: String
+    artist: String
+    album: String
+    duration: String
+    duration_seconds: Float
+    cover: String
+    cover_url: String
+    rawCoverUrl: String
+    file_path: String
+    source: String
+    source_type: String
+    video_id: String
+    youtube_id: String
+    bpm: Float
+    genre: String
+    year: Int
+    track_number: Int
+    play_count: Int
+    is_favorite: Boolean
+    lyrics: String
+    eq_gains: [Float!]
+}
+
+type PlaybackState {
+    device_id: ID!
+    device_name: String!
+    track: PlaybackTrackSummary
+    position_seconds: Float!
+    duration_seconds: Float!
+    is_playing: Boolean!
+    volume: Float!
+    shuffle: Boolean!
+    repeat_mode: String!
+    updated_at: Int!
+    updated_at_ms: Float!
+    queue: [PlaybackTrackSummary!]
+}
+
+type SyncCommandPayload {
+    action: String
+    target: String
+    query: String
+    value: Float
+    band: Int
+    gain: Float
+    gains: [Float!]
+    minutes: Float
+    tab: String
+    track: PlaybackTrackSummary
+    tracks: [PlaybackTrackSummary!]
+    target_device_id: ID
+}
+
+type SyncAck {
+    ok: Boolean!
+}
+
+type ClientPlaybackResult {
+    ok: Boolean!
+    event: String!
+    targetDeviceId: ID
+    action: String
+    target: String
+    payload: SyncCommandPayload
+}
+
+type ClientQueueResult {
+    ok: Boolean!
+    event: String
+    scope: String
+    targetDeviceId: ID
+    queue: [PlaybackTrackSummary!]
+    payload: SyncCommandPayload
+}
+
+type ClientNavigateResult {
+    ok: Boolean!
+    event: String!
+    targetDeviceId: ID
+    tab: String!
+}
+
+type ClientSleepTimerResult {
+    ok: Boolean!
+    event: String!
+    targetDeviceId: ID
+    minutes: Float!
+}
+
+type SyncEvent {
+    event: String!
+    device_id: ID
+    target_device_id: ID
+    command: String
+    action: String
+    tab: String
+    minutes: Float
+    value: Float
+    snapshot: PlaybackState
+    payload_json: String
+    timestamp_ms: Float!
+}
+
+input PlaybackTrackInput {
+    id: ID
+    title: String
+    artist: String
+    album: String
+    duration: String
+    duration_seconds: Float
+    cover: String
+    cover_url: String
+    coverUrl: String
+    rawCoverUrl: String
+    file_path: String
+    filePath: String
+    source: String
+    source_type: String
+    sourceType: String
+    video_id: String
+    videoId: String
+    youtube_id: String
+    bpm: Float
+    genre: String
+    year: Int
+    track_number: Int
+    play_count: Int
+    playCount: Int
+    is_favorite: Boolean
+    isFavorite: Boolean
+    lyrics: String
+    eq_gains: [Float!]
+}
+
+input PlaybackSnapshotInput {
+    device_id: ID
+    deviceId: ID
+    device_name: String
+    deviceName: String
+    track: PlaybackTrackInput
+    position_seconds: Float
+    positionSeconds: Float
+    position: Float
+    duration_seconds: Float
+    durationSeconds: Float
+    is_playing: Boolean
+    isPlaying: Boolean
+    volume: Float
+    shuffle: Boolean
+    repeat_mode: String
+    repeatMode: String
+    updated_at: Int
+    updatedAt: Int
+    updated_at_ms: Float
+    updatedAtMs: Float
+    queue: [PlaybackTrackInput!]
+}
+
+input RemoteCommandPayloadInput {
+    track: PlaybackTrackInput
+    ids: [ID!]
+    index: Int
+    mode: String
+    preset: String
+    name: String
+    band: Int
+    gain: Float
+    gains: [Float!]
+    enabled: Boolean
+    duration: Float
+    seconds: Float
+    crossfade: Float
+    value: Float
+    target_device_id: ID
+    targetDeviceId: ID
+}
+
 type Query {
-    getPlaybackState: JSON
+    getPlaybackState: PlaybackState
 }
 
 type Mutation {
     publishPlaybackState(
-        snapshot: JSON,
+        snapshot: PlaybackSnapshotInput,
         deviceId: ID,
         device_id: ID,
         deviceName: String,
@@ -39,12 +220,12 @@ type Mutation {
         positionSeconds: Float,
         position_seconds: Float,
         volume: Float,
-        track: JSON,
-        queue: [JSON!],
+        track: PlaybackTrackInput,
+        queue: [PlaybackTrackInput!],
         shuffle: Boolean,
         repeatMode: String,
         repeat_mode: String
-    ): JSON!
+    ): SyncAck!
 
     sendRemoteCommand(
         command: String!,
@@ -53,8 +234,8 @@ type Mutation {
         targetDeviceId: ID,
         target_device_id: ID,
         value: Float,
-        payload: JSON
-    ): JSON!
+        payload: RemoteCommandPayloadInput
+    ): SyncAck!
 
     clientPlaybackAction(
         action: String!,
@@ -71,7 +252,7 @@ type Mutation {
         device_id: ID,
         requesterDeviceId: ID,
         requester_device_id: ID
-    ): JSON!
+    ): ClientPlaybackResult!
 
     clientQueueAction(
         action: String!,
@@ -87,7 +268,7 @@ type Mutation {
         device_id: ID,
         requesterDeviceId: ID,
         requester_device_id: ID
-    ): JSON!
+    ): ClientQueueResult!
 
     clientNavigateUi(
         tab: String!,
@@ -97,7 +278,7 @@ type Mutation {
         device_id: ID,
         requesterDeviceId: ID,
         requester_device_id: ID
-    ): JSON!
+    ): ClientNavigateResult!
 
     clientSleepTimer(
         minutes: Float!,
@@ -107,9 +288,65 @@ type Mutation {
         device_id: ID,
         requesterDeviceId: ID,
         requester_device_id: ID
-    ): JSON!
+    ): ClientSleepTimerResult!
+}
+
+type Subscription {
+    playbackStateChanged: SyncEvent!
 }
 "#;
+
+fn normalize_track_summary(val: Value) -> Value {
+    match val {
+        Value::Null => Value::Null,
+        Value::Object(mut map) => {
+            for (camel, snake) in [
+                ("coverUrl", "cover_url"),
+                ("filePath", "file_path"),
+                ("sourceType", "source_type"),
+                ("videoId", "video_id"),
+                ("playCount", "play_count"),
+                ("isFavorite", "is_favorite"),
+            ] {
+                if !map.contains_key(snake) {
+                    if let Some(v) = map.get(camel).cloned() {
+                        map.insert(snake.to_owned(), v);
+                    }
+                }
+            }
+            if let Some(Value::Number(num)) = map.get("duration").cloned() {
+                if !map.contains_key("duration_seconds") {
+                    map.insert("duration_seconds".to_owned(), Value::Number(num.clone()));
+                }
+                map.insert("duration".to_owned(), Value::String(num.to_string()));
+            }
+            if let Some(Value::Object(lobj)) = map.get("lyrics").cloned() {
+                let text = lobj
+                    .get("lrc_content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Value::Object(lobj).to_string());
+                map.insert("lyrics".to_owned(), Value::String(text));
+            }
+            Value::Object(map)
+        }
+        other => json!({ "id": other.to_string() }),
+    }
+}
+
+fn normalize_snapshot_json(val: Value) -> Value {
+    let Value::Object(mut map) = val else {
+        return val;
+    };
+    if let Some(t) = map.remove("track") {
+        map.insert("track".to_owned(), normalize_track_summary(t));
+    }
+    if let Some(Value::Array(q)) = map.remove("queue") {
+        let normalized: Vec<Value> = q.into_iter().map(normalize_track_summary).collect();
+        map.insert("queue".to_owned(), Value::Array(normalized));
+    }
+    Value::Object(map)
+}
 
 pub struct SyncConnector {
     handles: Arc<OmniRuntimeHandles>,
@@ -241,9 +478,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Get current cross-device playback state snapshot.",
                 vec![
-                    ex("Get current cross-device playback state", "query { getPlaybackState }"),
-                    ex("Xem trạng thái phát nhạc hiện tại trên các thiết bị", "query { getPlaybackState }"),
-                    ex("获取跨设备播放状态", "query { getPlaybackState }"),
+                    ex("Get current cross-device playback state", "query { getPlaybackState { device_id device_name is_playing position_seconds duration_seconds volume shuffle repeat_mode updated_at updated_at_ms track { id title artist album duration cover_url } } }"),
+                    ex("Xem trạng thái phát nhạc hiện tại trên các thiết bị", "query { getPlaybackState { device_id device_name is_playing position_seconds track { id title artist } } }"),
+                    ex("获取跨设备播放状态", "query { getPlaybackState { device_id device_name is_playing position_seconds track { id title artist } } }"),
                 ],
                 "",
                 false,
@@ -255,9 +492,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Publish local or remote device playback snapshot for cross-device sync.",
                 vec![
-                    ex("Publish current playback state for sync", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) }"),
-                    ex("Đồng bộ trạng thái phát nhạc của thiết bị", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) }"),
-                    ex("发布设备播放状态同步", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) }"),
+                    ex("Publish current playback state for sync", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) { ok } }"),
+                    ex("Đồng bộ trạng thái phát nhạc của thiết bị", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) { ok } }"),
+                    ex("发布设备播放状态同步", "mutation { publishPlaybackState(deviceId: \"web-1\", isPlaying: true) { ok } }"),
                 ],
                 "",
                 true,
@@ -269,9 +506,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Send Spotify-Connect style playback command (play, pause, next, prev, seek, volume, transfer) to another device.",
                 vec![
-                    ex("Pause playback on remote active device", "mutation { sendRemoteCommand(command: \"pause\") }"),
-                    ex("Điều khiển phát nhạc từ xa sang thiết bị khác", "mutation { sendRemoteCommand(command: \"next\") }"),
-                    ex("向其他设备发送远程播放控制命令", "mutation { sendRemoteCommand(command: \"pause\") }"),
+                    ex("Pause playback on remote active device", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
+                    ex("Điều khiển phát nhạc từ xa sang thiết bị khác", "mutation { sendRemoteCommand(command: \"next\") { ok } }"),
+                    ex("向其他设备发送远程播放控制命令", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
                 ],
                 "",
                 true,
@@ -283,9 +520,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Agent SSE tool: send targeted playback control event to the requesting browser or paired client without touching host Mac speakers.",
                 vec![
-                    ex("Control browser client playback via SSE", "mutation { clientPlaybackAction(action: \"pause\", targetDeviceId: \"web-1\") }"),
-                    ex("Điều khiển trình phát trên thiết bị khách qua SSE", "mutation { clientPlaybackAction(action: \"next\", targetDeviceId: \"web-1\") }"),
-                    ex("通过SSE控制客户端浏览器播放", "mutation { clientPlaybackAction(action: \"play\", targetDeviceId: \"web-1\") }"),
+                    ex("Control browser client playback via SSE", "mutation { clientPlaybackAction(action: \"pause\", targetDeviceId: \"web-1\") { ok event targetDeviceId action payload { action targetDeviceId: target_device_id } } }"),
+                    ex("Điều khiển trình phát trên thiết bị khách qua SSE", "mutation { clientPlaybackAction(action: \"next\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
+                    ex("通过SSE控制客户端浏览器播放", "mutation { clientPlaybackAction(action: \"play\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
                 ],
                 "",
                 true,
@@ -297,9 +534,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Agent SSE tool: inspect or update personal client playback queue via targeted SSE.",
                 vec![
-                    ex("Show or clear client playback queue via SSE", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") }"),
-                    ex("Xem hoặc quản lý hàng đợi phát nhạc cá nhân", "mutation { clientQueueAction(action: \"clear\", targetDeviceId: \"web-1\") }"),
-                    ex("查看或操作客户端个人播放队列", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") }"),
+                    ex("Show or clear client playback queue via SSE", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title artist duration } } }"),
+                    ex("Xem hoặc quản lý hàng đợi phát nhạc cá nhân", "mutation { clientQueueAction(action: \"clear\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
+                    ex("查看或操作客户端个人播放队列", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title } } }"),
                 ],
                 "",
                 true,
@@ -311,9 +548,9 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Agent SSE tool: navigate requesting client UI to a specific tab (home, search, rooms, library, settings, etc.).",
                 vec![
-                    ex("Navigate client UI to listening rooms tab", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") }"),
-                    ex("Chuyển tab giao diện trên trình duyệt khách", "mutation { clientNavigateUi(tab: \"library\", targetDeviceId: \"web-1\") }"),
-                    ex("在客户端界面跳转到指定标签页", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") }"),
+                    ex("Navigate client UI to listening rooms tab", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
+                    ex("Chuyển tab giao diện trên trình duyệt khách", "mutation { clientNavigateUi(tab: \"library\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
+                    ex("在客户端界面跳转到指定标签页", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
                 ],
                 "",
                 true,
@@ -325,26 +562,41 @@ impl Connector for SyncConnector {
                 SideEffectHint::SeNone,
                 "Agent SSE tool: set or cancel sleep timer on the requesting client device via targeted SSE.",
                 vec![
-                    ex("Set 30-minute sleep timer on client", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") }"),
-                    ex("Hẹn giờ tắt nhạc cho thiết bị khách", "mutation { clientSleepTimer(minutes: 15, targetDeviceId: \"web-1\") }"),
-                    ex("为客户端设置睡眠定时关闭", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") }"),
+                    ex("Set 30-minute sleep timer on client", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
+                    ex("Hẹn giờ tắt nhạc cho thiết bị khách", "mutation { clientSleepTimer(minutes: 15, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
+                    ex("为客户端设置睡眠定时关闭", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
                 ],
                 "",
                 true,
                 vec!["targetDeviceId"],
             ),
+            op_desc(
+                "playbackStateChanged",
+                ProtoOpKind::Subscription,
+                SideEffectHint::SeNone,
+                "Stream real-time cross-device playback snapshots, remote commands, and targeted client control events.",
+                vec![
+                    ex("Subscribe to cross-device playback state updates", "subscription { playbackStateChanged { event device_id target_device_id command action tab minutes value timestamp_ms } }"),
+                    ex("Theo dõi thay đổi trạng thái phát nhạc giữa các thiết bị", "subscription { playbackStateChanged { event device_id target_device_id command action timestamp_ms } }"),
+                    ex("订阅跨设备播放状态和控制事件", "subscription { playbackStateChanged { event device_id target_device_id command action timestamp_ms } }"),
+                ],
+                "",
+                false,
+                vec![],
+            ),
         ];
 
-        describe_ok(
+        describe_ok_with_subs(
             "omni-music-sync",
             Protocol::Custom,
             "sync-v1",
             SDL,
             operations,
-            vec!["PlaybackSnapshot", "SyncCommand"],
+            vec!["PlaybackState", "PlaybackTrackSummary", "SyncEvent"],
             "Cross-device playback sync & targeted SSE client controls",
             false,
             false,
+            true,
         )
     }
 
@@ -363,9 +615,15 @@ impl Connector for SyncConnector {
                     .handles
                     .with_playback_sync(crate::playback_sync::get_playback_state_from_state)
                     .map_err(ngc_from_domain_err)?;
-                let val = serde_json::to_value(snap)
-                    .map_err(|e| ngc_invalid(format!("serialize error: {e}")))?;
-                ok_json_scalar_stream("getPlaybackState", val)
+                let row = match snap {
+                    Some(s) => {
+                        let val = serde_json::to_value(s)
+                            .map_err(|e| ngc_invalid(format!("serialize error: {e}")))?;
+                        Some(normalize_snapshot_json(val))
+                    }
+                    None => None,
+                };
+                ok_single_object_stream(row)
             }
             other => Err(ngc_invalid(format!("unknown sync query `{other}`"))),
         }
@@ -509,53 +767,77 @@ impl Connector for SyncConnector {
                         "gains": gains,
                         "target_device_id": target,
                     });
-                    self.handles.emit_event("agent-audio-eq", payload);
+                    self.handles.emit_event("agent-audio-eq", payload.clone());
                     return mutate_ok(
                         json!({
                             "ok": true,
                             "event": "agent-audio-eq",
                             "targetDeviceId": target,
                             "action": eq_action,
-                            "target": eq_target
+                            "target": eq_target,
+                            "payload": payload
                         }),
                         "",
                     );
                 }
 
+                let normalized_action = match action.as_str() {
+                    "volume" => "set_volume",
+                    "prev" => "previous",
+                    "resume" => "play",
+                    other => other,
+                };
                 let allowed = [
                     "play",
-                    "resume",
+                    "play_track",
                     "pause",
+                    "stop",
                     "next",
-                    "prev",
                     "previous",
                     "seek",
-                    "volume",
+                    "set_volume",
+                    "mute",
+                    "unmute",
+                    "set_crossfade",
                     "toggle_shuffle",
+                    "shuffle_on",
+                    "shuffle_off",
                     "cycle_repeat",
+                    "repeat_none",
+                    "repeat_all",
+                    "repeat_one",
                 ];
-                if !allowed.contains(&action.as_str()) {
+                if !allowed.contains(&normalized_action) {
                     return Err(ngc_invalid(format!(
                         "unsupported clientPlaybackAction `{action}`"
                     )));
                 }
                 let value = arg_f64(&args, &["value"]);
-                let query = arg_str(&args, &["query"]);
+                let lookup = arg_str(&args, &["query", "target"]);
 
                 if request.dry_run {
                     return mutate_dry_run_ok(json!({
                         "wouldEmit": "agent-playback-control",
-                        "action": action,
+                        "action": normalized_action,
                         "targetDeviceId": target
                     }));
                 }
 
-                let payload = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+                let payload = if let Some(q) = lookup.filter(|s| !s.trim().is_empty()) {
                     let found = self
                         .handles
-                        .with_db_reader(|conn| crate::db::search_tracks(conn, &q).map_err(|e| e.to_string()))
+                        .with_db_reader(|conn| {
+                            if let Some(by_id) = crate::db::get_track_by_id(conn, &q)
+                                .map_err(|e| e.to_string())?
+                            {
+                                return Ok(Some(by_id));
+                            }
+                            crate::db::search_tracks(conn, &q)
+                                .map(|v| v.into_iter().next())
+                                .map_err(|e| e.to_string())
+                        })
                         .ok()
-                        .and_then(|v| v.into_iter().next());
+                        .flatten();
                     if let Some(track) = found {
                         json!({
                             "action": "play_track",
@@ -564,7 +846,7 @@ impl Connector for SyncConnector {
                         })
                     } else {
                         json!({
-                            "action": action,
+                            "action": normalized_action,
                             "query": q,
                             "value": value,
                             "target_device_id": target
@@ -572,19 +854,27 @@ impl Connector for SyncConnector {
                     }
                 } else {
                     json!({
-                        "action": action,
+                        "action": normalized_action,
                         "value": value,
                         "target_device_id": target
                     })
                 };
 
                 self.handles.emit_event("agent-playback-control", payload.clone());
+                let mut res_payload = payload;
+                if let Some(obj) = res_payload.as_object_mut() {
+                    if let Some(t) = obj.remove("track") {
+                        obj.insert("track".to_owned(), normalize_track_summary(t));
+                    }
+                }
                 mutate_ok(
                     json!({
                         "ok": true,
                         "event": "agent-playback-control",
                         "targetDeviceId": target,
-                        "payload": payload
+                        "action": normalized_action,
+                        "target": res_payload.get("query").and_then(Value::as_str),
+                        "payload": res_payload
                     }),
                     "",
                 )
@@ -601,12 +891,14 @@ impl Connector for SyncConnector {
                             .as_deref()
                             .and_then(crate::agent::get_cached_personal_client_queue);
                         if let Some(queue) = personal {
+                            let normalized_q: Vec<Value> =
+                                queue.into_iter().map(normalize_track_summary).collect();
                             return mutate_ok(
                                 json!({
                                     "ok": true,
                                     "scope": "personal",
                                     "targetDeviceId": target,
-                                    "queue": queue
+                                    "queue": normalized_q
                                 }),
                                 "",
                             );
@@ -621,12 +913,17 @@ impl Connector for SyncConnector {
                                         crate::playback_sync::current_or_last_queue_from_state(st)
                                     })
                             });
+                            let normalized_q: Vec<Value> = host_q
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(normalize_track_summary)
+                                .collect();
                             return mutate_ok(
                                 json!({
                                     "ok": true,
                                     "scope": "host",
                                     "targetDeviceId": target,
-                                    "queue": host_q.unwrap_or_default()
+                                    "queue": normalized_q
                                 }),
                                 "",
                             );
@@ -695,12 +992,20 @@ impl Connector for SyncConnector {
                             "target_device_id": target
                         });
                         self.handles.emit_event("agent-queue-control", payload.clone());
+                        let mut res_payload = payload;
+                        if let Some(obj) = res_payload.as_object_mut() {
+                            if let Some(Value::Array(ts)) = obj.remove("tracks") {
+                                let normalized: Vec<Value> =
+                                    ts.into_iter().map(normalize_track_summary).collect();
+                                obj.insert("tracks".to_owned(), Value::Array(normalized));
+                            }
+                        }
                         mutate_ok(
                             json!({
                                 "ok": true,
                                 "event": "agent-queue-control",
                                 "targetDeviceId": target,
-                                "payload": payload
+                                "payload": res_payload
                             }),
                             "",
                         )
@@ -766,5 +1071,162 @@ impl Connector for SyncConnector {
             }
             other => Err(ngc_invalid(format!("unknown sync mutation `{other}`"))),
         }
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> NgcResult<BoxStream<Event>> {
+        let mut args = prost_struct_to_map(request.arguments.as_ref());
+        let _meta = caller_meta_and_sanitize(&mut args)?;
+        let op = strip_branch(&request.operation, "sync");
+        if op != "playbackStateChanged" {
+            return Err(ngc_invalid(format!("unknown sync subscription `{op}`")));
+        }
+        let rx = self.handles.subscribe_events();
+        Ok(broadcast_events_stream(rx, scope.cancel, |ev_name, payload| {
+            if crate::is_host_local_event(ev_name)
+                || !matches!(
+                    ev_name,
+                    "playback-state"
+                        | "playback-remote-command"
+                        | "agent-audio-eq"
+                        | "agent-playback-control"
+                        | "agent-queue-control"
+                        | "agent-device-control"
+                        | "agent-navigate"
+                        | "agent-sleep-timer"
+                        | "agent-settings"
+                        | "agent-mini-player"
+                        | "agent-tool-status"
+                        | "omni-agent-turn-meta"
+                        | "agent-external-chat-turn"
+                        | "omni-agent-system-response"
+                        | "omni-client-playback"
+                        | "omni-client-queue"
+                        | "omni-client-navigate"
+                        | "omni-client-sleep-timer"
+                )
+            {
+                return None;
+            }
+            let snapshot = if ev_name == "playback-state" {
+                Some(normalize_snapshot_json(payload.clone()))
+            } else {
+                None
+            };
+            let device_id = payload
+                .get("device_id")
+                .or_else(|| payload.get("from_device_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let target_device_id = payload
+                .get("target_device_id")
+                .or_else(|| payload.get("targetDeviceId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tab = payload
+                .get("tab")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let minutes = payload.get("minutes").and_then(Value::as_f64);
+            let value = payload.get("value").and_then(Value::as_f64);
+            let payload_json = if payload.is_null() {
+                None
+            } else {
+                Some(payload.to_string())
+            };
+            Some(json!({
+                "event": ev_name,
+                "device_id": device_id,
+                "target_device_id": target_device_id,
+                "command": command,
+                "action": action,
+                "tab": tab,
+                "minutes": minutes,
+                "value": value,
+                "snapshot": snapshot,
+                "payload_json": payload_json,
+                "timestamp_ms": now_unix_ms() as f64,
+            }))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn sync_subscribe_forwards_agent_chat_settings_and_device_events() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let handles = OmniRuntimeHandles::for_test(dir.path()).unwrap();
+        let conn = SyncConnector::new(Arc::clone(&handles));
+        let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+        let cancel = scope.cancel.clone();
+        let mut stream = conn
+            .subscribe(
+                SubscribeRequest {
+                    operation: "sync.playbackStateChanged".to_owned(),
+                    ..Default::default()
+                },
+                scope,
+            )
+            .await
+            .unwrap();
+
+        handles.emit_event("audio-ended", Value::Null);
+        handles.emit_event(
+            "agent-tool-status",
+            json!({ "session_id": "s1", "tool": "gap_query", "phase": "start" }),
+        );
+        handles.emit_event(
+            "omni-agent-turn-meta",
+            json!({ "session_id": "s1", "source": "system_one" }),
+        );
+        handles.emit_event(
+            "agent-external-chat-turn",
+            json!({ "phase": "complete", "session_id": "s1", "response": "Done" }),
+        );
+        handles.emit_event(
+            "omni-agent-system-response",
+            json!({ "role": "agent", "content": "Added to playlist", "session_id": "s1" }),
+        );
+        handles.emit_event(
+            "agent-settings",
+            json!({ "setting": "language", "value": "vi", "target_device_id": "web-1" }),
+        );
+
+        for expected in [
+            "agent-tool-status",
+            "omni-agent-turn-meta",
+            "agent-external-chat-turn",
+            "omni-agent-system-response",
+            "agent-settings",
+        ] {
+            let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let map = prost_struct_to_map(ev.payload.as_ref());
+            assert_eq!(map.get("event").and_then(Value::as_str), Some(expected));
+            assert!(
+                map.get("payload_json").and_then(Value::as_str).is_some(),
+                "expected payload_json on {expected}"
+            );
+        }
+        cancel.cancel();
     }
 }

@@ -4,15 +4,15 @@
 //! core modules, manages Tauri state, and registers all commands.
 //! Business logic lives in the `commands`, `db`, `scanner`, etc. modules.
 
-mod agent;
+pub mod agent;
 pub mod app_settings;
 mod audio_engine;
 mod autoeq;
 pub mod bpm;
-mod commands;
+pub mod commands;
 pub mod connectors;
 pub mod db;
-mod downloader;
+pub mod downloader;
 mod eq;
 pub mod error;
 pub mod gap_gateway;
@@ -23,15 +23,15 @@ pub mod pairing;
 pub mod playback_sync;
 pub mod room;
 pub mod scanner;
+pub mod secret_io;
 pub mod secrets;
 pub mod server;
-pub mod server_dispatch;
-mod shazam;
+pub mod shazam;
 mod stream_buffer;
-mod streamer;
+pub mod streamer;
 pub mod system_one;
 mod system_one_daemon;
-mod worker;
+pub mod worker;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -61,6 +61,7 @@ pub struct PendingDeepLink {
 }
 
 /// Tauri command: frontend calls this on mount to check if a deep link launched the app.
+#[allow(dead_code)]
 #[tauri::command]
 fn get_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<String> {
     state.url.lock().ok()?.take()
@@ -212,12 +213,23 @@ pub fn is_host_local_event(event: &str) -> bool {
     ) || event.starts_with("os-media-")
 }
 
-/// Emit to this process's WebView and, unless the event is host-local, to every
-/// browser attached over SSE.
+/// Emit to this process's WebView, GAP subscription bus (`OmniRuntimeHandles::events_tx`,
+/// which drives `POST /graphql/stream` subscriptions via `gap_gateway::http`),
+/// and fall back to `server::broadcast_event` only before handles are managed.
 pub fn emit_all<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: S) {
     use tauri::Emitter;
     let _ = app.emit(event, payload.clone());
-    if !is_host_local_event(event) {
+    let mut forwarded_to_handles = false;
+    if let Some(handles) = app.try_state::<std::sync::Arc<connectors::OmniRuntimeHandles>>() {
+        if let Ok(val) = serde_json::to_value(&payload) {
+            let _ = handles.events_tx.send((event.to_owned(), val));
+            forwarded_to_handles = true;
+        }
+    }
+    // `POST /graphql/stream` subscriptions consume `handles.events_tx` directly
+    // (filtering host-local events), so only fall back to `server::broadcast_event`
+    // if handles aren't managed yet or serialization failed.
+    if !forwarded_to_handles && !is_host_local_event(event) {
         server::broadcast_event(app, event, &payload);
     }
 }
@@ -617,20 +629,35 @@ pub fn run() {
             .map_err(|e| format!("Failed to initialize OmniGapEngine: {e}"))?;
 
             let app_settings_loaded = app_settings::load(app.handle());
-            if app_settings_loaded.use_system_one {
-                let s1_endpoint = app_settings::resolve_system_one_url(app.handle(), None);
-                match gap_gateway::s1_transport::omni_laya_backend(&s1_endpoint) {
-                    Ok(backend) => {
-                        gap_engine.set_s1_backend(Some(std::sync::Arc::new(backend)));
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Skipping S1 discovery backend attach ({}): {}",
-                            s1_endpoint,
-                            e
-                        );
-                    }
+            let initial_federation_enabled =
+                app_settings::resolve_federation_inbound_enabled(&app_settings_loaded);
+            runtime_handles.set_federation_inbound_enabled(initial_federation_enabled);
+
+            match app_settings::load_or_create_federation_peer_token_in_dir(&app_data_dir) {
+                Ok(peer_token) => {
+                    gap_engine.register_secret(&peer_token);
+                    runtime_handles.set_federation_peer_token(Some(peer_token));
                 }
+                Err(err) => {
+                    log::warn!("Failed to initialize federation_peer_token: {}", err);
+                }
+            }
+
+            if app_settings_loaded.use_system_one {
+                let s1_dir = app_data_dir.clone();
+                let s1_engine = std::sync::Arc::clone(&gap_engine);
+                std::thread::Builder::new()
+                    .name("s1-startup-attach".into())
+                    .spawn(move || {
+                        let attached = app_settings::refresh_active_s1_backend_in_dir(
+                            &s1_dir,
+                            Some(&s1_engine),
+                        );
+                        if attached.is_none() {
+                            log::info!("System-1 enabled but no reachable backend ready at startup");
+                        }
+                    })
+                    .ok();
             }
 
             app.manage(std::sync::Arc::clone(&runtime_handles));
@@ -691,156 +718,6 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            // Library management
-            db::global_search,
-            commands::library::scan_folder,
-            commands::library::import_files,
-            commands::library::get_tracks,
-            commands::library::search_tracks,
-            commands::library::get_tracks_by_genre,
-            commands::library::get_genres,
-            commands::library::delete_track,
-            commands::library::get_library_folders,
-            commands::library::remove_library_folder,
-            commands::library::batch_edit_metadata,
-            // Albums & Artists
-            commands::album_artist::get_albums,
-            commands::album_artist::get_album_tracks,
-            commands::album_artist::get_artists,
-            commands::album_artist::get_artist_tracks,
-            // Playlists & Favorites
-            commands::playlist::get_playlists,
-            commands::playlist::get_playlist_tracks,
-            commands::playlist::create_playlist,
-            commands::playlist::update_playlist,
-            commands::playlist::delete_playlist,
-            commands::playlist::add_track_to_playlist,
-            commands::playlist::remove_track_from_playlist,
-            commands::playlist::toggle_favorite,
-            commands::playlist::increment_play_count,
-            commands::playlist::get_favorite_tracks,
-            // Playback history & Spaces
-            commands::playback::get_daily_mix,
-            commands::playback::get_focus_space,
-            commands::playback::get_workout_space,
-            commands::playback::get_relax_space,
-            commands::playback::get_playback_history,
-            commands::playback::get_similar_track,
-            commands::playback::resolve_stream_matches,
-            // Audio engine
-            commands::audio::audio_play,
-            commands::audio::prefetch_stream,
-            commands::audio::audio_switch_source,
-            commands::audio::audio_pause,
-            commands::audio::audio_resume,
-            commands::audio::audio_stop,
-            commands::audio::audio_seek,
-            commands::audio::audio_set_volume,
-            commands::audio::audio_set_eq_band,
-            commands::audio::get_eq_presets,
-            commands::audio::delete_eq_preset,
-            commands::audio::save_eq_preset,
-            commands::audio::get_cached_track_eq,
-            commands::audio::cache_track_eq,
-            // AI analysis
-            commands::ai::analyze_track,
-            commands::ai::analyze_eq,
-            // Window & OS controls
-            commands::window::set_mini_player,
-            commands::window::update_os_metadata,
-            commands::window::update_os_playback_state,
-            // Download & Lyrics
-            downloader::download_youtube,
-            downloader::fix_metadata,
-            downloader::search_youtube,
-            lyrics::fetch_lyrics,
-            lyrics::align_lyrics_with_ai,
-            lyrics::save_track_lyrics,
-            // Streaming
-            streamer::stream_youtube_search,
-            streamer::youtube_mix,
-            streamer::insert_stream_track,
-            streamer::convert_stream_to_download,
-            // Agent
-            agent::agent_chat,
-            agent::get_chat_session,
-            agent::list_chat_sessions,
-            agent::delete_chat_session,
-            agent::get_session_trajectory,
-            agent::undo_last_agent_action,
-            agent::save_agent_message,
-            agent::process_download_followup,
-            // Memory
-            commands::memory::get_agent_memories,
-            commands::memory::add_agent_memory,
-            commands::memory::delete_agent_memory,
-            commands::memory::clear_agent_memories,
-            // Shazam
-            shazam::shazam_recognize,
-            shazam::shazam_stop,
-            // Secrets (OS keychain)
-            secrets::set_api_key,
-            secrets::has_api_key,
-            secrets::clear_api_key,
-            // HTTP API handshake
-            // Cross-device playback (Spotify-Connect style)
-            playback_sync::publish_playback_state,
-            playback_sync::get_playback_state,
-            playback_sync::send_remote_command,
-            app_settings::get_agent_settings,
-            app_settings::set_agent_settings,
-            app_settings::get_system_one_status,
-            app_settings::set_system_one_enabled,
-            app_settings::set_lan_access,
-            app_settings::set_guest_access,
-            server::get_auth_info,
-            server::get_room_share_info,
-            server::rotate_guest_token,
-            server::get_server_info,
-            server::open_web_ui,
-            pairing::start_pairing_cmd,
-            pairing::list_paired_devices_cmd,
-            pairing::revoke_paired_device_cmd,
-            // Deep link
-            get_pending_deep_link,
-            // Siri
-            commands::siri::install_siri_shortcut,
-            // worker
-            worker::fingerprint_stream,
-            // Room feature (Wave R)
-            room::room_create,
-            room::room_update,
-            room::room_delete,
-            room::room_list,
-            room::room_get,
-            room::room_join,
-            room::room_leave,
-            room::room_kick,
-            room::room_set_role,
-            room::room_play,
-            room::room_playback_ready,
-            room::room_pause,
-            room::room_skip,
-            room::room_previous,
-            room::room_seek,
-            room::room_set_volume,
-            room::room_queue_add,
-            room::room_queue_remove,
-            room::room_queue_reorder,
-            room::room_queue_clear,
-            room::room_queue_add_playlist,
-            room::room_set_repeat,
-            room::room_queue_add_batch,
-            room::room_save_as_playlist,
-            room::room_heartbeat,
-            room::room_transfer_ownership,
-            room::room_request_add,
-            room::room_request_list,
-            room::room_request_vote,
-            room::room_request_approve,
-            room::room_request_reject,
-            room::room_request_remove,
-            room::room_report,
             // Graph Agent Protocol (GAP) unified desktop gateway
             gap_gateway::ipc::gap_execute,
         ])

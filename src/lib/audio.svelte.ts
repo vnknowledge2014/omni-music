@@ -1410,9 +1410,9 @@ function createAudioState() {
     // claimed playback and — never having had a user gesture — sat silent.
     if (!agentActionIsForUs(target_device_id)) return
     if (action === 'next') playNext();
-    else if (action === 'previous') playPrevious();
-    else if (action === 'set_volume' && value !== undefined) setVolume(value);
-    else if (action === 'play') {
+    else if (action === 'previous' || action === 'prev') playPrevious();
+    else if ((action === 'set_volume' || action === 'volume') && value !== undefined) setVolume(value);
+    else if (action === 'play' || action === 'resume') {
       if (!isPlaying) togglePlay();
     }
     else if (action === 'pause') {
@@ -1427,11 +1427,17 @@ function createAudioState() {
     else if (action === 'seek' && value !== undefined) {
       seek(value);
     }
+    else if (action === 'toggle_shuffle') {
+      toggleShuffle();
+    }
     else if (action === 'shuffle_on') {
       if (!isShuffle) toggleShuffle();
     }
     else if (action === 'shuffle_off') {
       if (isShuffle) toggleShuffle();
+    }
+    else if (action === 'cycle_repeat') {
+      toggleRepeat();
     }
     else if (action === 'repeat_none') {
       while (repeatMode !== 'none') toggleRepeat();
@@ -1663,40 +1669,49 @@ function createAudioState() {
     async (event) => {
       if (!isTauri()) return // G4: Destructive confirmations only execute on Desktop WebView
       const p = event.payload
+      if (!p || typeof p !== 'object') return
       let approved = false
       let outcome = ''
 
       if (p.kind === 'delete_track') {
+        if (!p.file_path && !p.track_id) return
+        const title = p.title ?? ''
+        const artist = p.artist ?? ''
         approved = await askHuman(
-          i18n.t('dialogs.delete_track_prompt', { title: p.title, artist: p.artist }),
+          i18n.t('dialogs.delete_track_prompt', { title, artist }),
           { title: i18n.t('dialogs.delete_track_title'), okLabel: i18n.t('dialogs.delete_btn'), danger: true },
         )
         if (approved) {
           try {
-            await call('delete_track', { filePath: p.file_path })
+            await call('delete_track', {
+              ...(p.file_path ? { filePath: p.file_path } : {}),
+              ...(p.track_id ? { id: p.track_id } : {}),
+            })
             window.dispatchEvent(new CustomEvent('reloadTracks'))
-            outcome = `Người dùng đã đồng ý. Đã xoá "${p.title}" — ${p.artist}.`
+            outcome = `Người dùng đã đồng ý. Đã xoá "${title}" — ${artist}.`
           } catch (err) {
             outcome = `Xoá thất bại: ${err}`
           }
         } else {
-          outcome = `Người dùng đã TỪ CHỐI xoá "${p.title}". Không được thử lại.`
+          outcome = `Người dùng đã TỪ CHỐI xoá "${title}". Không được thử lại.`
         }
       } else if (p.kind === 'delete_playlist') {
+        if (!p.playlist_id) return
+        const name = p.name ?? ''
         approved = await askHuman(
-          i18n.t('dialogs.delete_playlist_prompt', { name: p.name }),
+          i18n.t('dialogs.delete_playlist_prompt', { name }),
           { title: i18n.t('dialogs.delete_track_title'), okLabel: i18n.t('dialogs.delete_btn'), danger: true },
         )
         if (approved) {
           try {
             await call('delete_playlist', { playlistId: p.playlist_id })
             window.dispatchEvent(new CustomEvent('reloadTracks'))
-            outcome = `Người dùng đã đồng ý. Đã xoá playlist "${p.name}".`
+            outcome = `Người dùng đã đồng ý. Đã xoá playlist "${name}".`
           } catch (err) {
             outcome = `Xoá playlist thất bại: ${err}`
           }
         } else {
-          outcome = `Người dùng đã TỪ CHỐI xoá playlist "${p.name}". Không được thử lại.`
+          outcome = `Người dùng đã TỪ CHỐI xoá playlist "${name}". Không được thử lại.`
         }
       } else if (p.kind === 'clear_memories') {
         approved = await askHuman(
@@ -1714,20 +1729,22 @@ function createAudioState() {
           outcome = 'Người dùng đã TỪ CHỐI xoá bộ nhớ. Không được thử lại.'
         }
       } else if (p.kind === 'remove_folder') {
+        if (!p.folder_id) return
+        const name = p.name ?? ''
         approved = await askHuman(
-          i18n.t('dialogs.remove_folder_prompt', { name: p.name }),
+          i18n.t('dialogs.remove_folder_prompt', { name }),
           { title: i18n.t('dialogs.remove_folder_title'), okLabel: i18n.t('dialogs.remove_btn'), danger: true },
         )
         if (approved) {
           try {
             await call('remove_library_folder', { folderId: p.folder_id })
             window.dispatchEvent(new CustomEvent('reloadTracks'))
-            outcome = `Người dùng đã đồng ý. Đã gỡ thư mục "${p.name}".`
+            outcome = `Người dùng đã đồng ý. Đã gỡ thư mục "${name}".`
           } catch (err) {
             outcome = `Gỡ thư mục thất bại: ${err}`
           }
         } else {
-          outcome = `Người dùng đã TỪ CHỐI gỡ thư mục "${p.name}".`
+          outcome = `Người dùng đã TỪ CHỐI gỡ thư mục "${name}".`
         }
       } else {
         return
@@ -3250,8 +3267,10 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
       // Pick up where the other device was, rather than restarting the track.
       pendingResumePos = currentTime > 0 ? currentTime : null
       startedByAutoAdvance = false
-      applyTrackAndPlayState()
+      // Publish ownership before <audio> opens /api/stream range requests so the
+      // mutation does not queue behind media fetches under HTTP/1.1 socket limits.
       publishState(true)
+      applyTrackAndPlayState()
     },
     get previousVolume() { return previousVolume },
     get crossfadeDuration() { return crossfadeDuration },

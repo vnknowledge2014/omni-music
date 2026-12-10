@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { WebAudioPlayer } from '../lib/webAudio'
-import { subscribe, setAuthToken, clearAuthToken } from '../lib/backend'
+import { subscribe, setAuthToken, clearAuthToken, __resetTransport } from '../lib/backend'
 
 const g = globalThis as any
 
@@ -10,7 +10,7 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
   const origAudio = g.Audio
   const origAudioContext = g.AudioContext
   const origNavigator = g.navigator
-  const origEventSource = g.EventSource
+  const origFetch = g.fetch
   const hadWindow = 'window' in g
   const origWindow = g.window
   const hadDocument = 'document' in g
@@ -19,15 +19,17 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
   const origTauri = g.__TAURI_INTERNALS__
 
   beforeEach(() => {
+    __resetTransport()
     vi.clearAllMocks()
     localStorage.clear()
   })
 
   afterEach(async () => {
+    __resetTransport()
     g.Audio = origAudio
     g.AudioContext = origAudioContext
     Object.defineProperty(g, 'navigator', { value: origNavigator, writable: true, configurable: true })
-    g.EventSource = origEventSource
+    g.fetch = origFetch
     if (hadWindow) g.window = origWindow
     else delete g.window
     if (hadDocument) g.document = origDocument
@@ -420,84 +422,119 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
     audioState.stop()
   })
 
-  it('backend visibilitychange immediately re-opens CLOSED EventSource via reconnectSseNow', async () => {
+  it('backend visibilitychange immediately re-opens dropped /graphql/stream via reconnectSseNow', async () => {
     delete g.__TAURI_INTERNALS__
-    const instances: any[] = []
-    class MockEventSource {
-      static CONNECTING = 0
-      static OPEN = 1
-      static CLOSED = 2
+    const encoder = new TextEncoder()
+    const streamConns: Array<{
       url: string
-      readyState = 1
-      onopen: (() => void) | null = null
-      onmessage: ((ev: any) => void) | null = null
-      onerror: (() => void) | null = null
-      close = vi.fn(() => {
-        this.readyState = 2
-      })
-      constructor(url: string) {
-        this.url = url
-        instances.push(this)
-      }
-    }
+      emit: (res: Record<string, unknown>) => void
+      drop: (err?: unknown) => void
+    }> = []
 
     const docTarget = new EventTarget() as any
     docTarget.visibilityState = 'visible'
     const winTarget = new EventTarget() as any
-    g.EventSource = MockEventSource
     g.document = docTarget
     g.window = winTarget
-    g.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
+    g.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/graphql/stream')) {
+        let ctrlRef: ReadableStreamDefaultController<Uint8Array> | null = null
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            ctrlRef = controller
+          },
+        })
+        const conn = {
+          url: String(url),
+          emit(res: Record<string, unknown>) {
+            ctrlRef?.enqueue(encoder.encode(`event: next\ndata: ${JSON.stringify({ data: { res } })}\n\n`))
+          },
+          drop(err?: unknown) {
+            try {
+              if (err) ctrlRef?.error(err)
+              else ctrlRef?.close()
+            } catch {}
+          },
+        }
+        init?.signal?.addEventListener('abort', () => conn.drop())
+        streamConns.push(conn)
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+      return { ok: true, status: 200, json: async () => ({ data: { res: {} } }) }
+    })
 
     setAuthToken('sse-recover-token')
     const unlisten = await subscribe('room-state', () => {})
-    expect(instances).toHaveLength(1)
+    expect(streamConns).toHaveLength(1)
+    await new Promise((r) => setTimeout(r, 10))
 
-    // Simulate OS sleep / network drop closing the EventSource
-    instances[0].readyState = MockEventSource.CLOSED
+    // Simulate OS sleep / network drop closing the /graphql/stream connection
+    streamConns[0].drop(new Error('network drop'))
+    await new Promise((r) => setTimeout(r, 15))
     docTarget.dispatchEvent(new Event('visibilitychange'))
 
-    expect(instances[0].close).toHaveBeenCalled()
-    expect(instances).toHaveLength(2)
+    expect(streamConns).toHaveLength(2)
 
     unlisten()
   })
 
-  it('drops stale delayed get_playback_state HTTP snapshot and older updated_at_ms SSE events', async () => {
+  it('drops stale delayed get_playback_state HTTP snapshot and older updated_at_ms GAP subscription events', async () => {
     delete g.__TAURI_INTERNALS__
     const nowSecs = Math.floor(Date.now() / 1000)
     const nowMs = Date.now()
     let resolveDelayedSnapshot: ((val: unknown) => void) | null = null
+    const encoder = new TextEncoder()
 
-    class MockEventSource {
-      static CONNECTING = 0
-      static OPEN = 1
-      static CLOSED = 2
+    const streamConns: Array<{
       url: string
-      readyState = 1
-      onopen: (() => void) | null = null
-      onmessage: ((ev: { data: string }) => void) | null = null
-      onerror: (() => void) | null = null
-      close = vi.fn(() => {
-        this.readyState = 2
-      })
-      emitSse(type: string, data: unknown) {
-        this.onmessage?.({ data: JSON.stringify({ event: type, payload: data }) })
-      }
-      constructor(url: string) {
-        this.url = url
-        instances.push(this)
-      }
-    }
-    const instances: MockEventSource[] = []
+      emitSse: (type: string, data: unknown) => void
+    }> = []
 
     const winTarget = new EventTarget() as any
     const docTarget = new EventTarget() as any
     docTarget.visibilityState = 'visible'
-    g.EventSource = MockEventSource
     g.window = winTarget
     g.document = docTarget
-    g.fetch = vi.fn(async (url: string) => {
+    g.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/graphql/stream')) {
+        let ctrlRef: ReadableStreamDefaultController<Uint8Array> | null = null
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            ctrlRef = controller
+          },
+        })
+        const conn = {
+          url: String(url),
+          emitSse(type: string, data: unknown) {
+            ctrlRef?.enqueue(
+              encoder.encode(
+                `event: next\ndata: ${JSON.stringify({
+                  data: {
+                    res: {
+                      event: type,
+                      payload_json: JSON.stringify(data),
+                      timestamp_ms: Date.now(),
+                    },
+                  },
+                })}\n\n`,
+              ),
+            )
+          },
+        }
+        init?.signal?.addEventListener('abort', () => {
+          try {
+            ctrlRef?.close()
+          } catch {}
+        })
+        streamConns.push(conn)
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
       if (String(url).includes('op=get_auth_info')) {
         return {
           ok: true,
@@ -523,11 +560,14 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
 
     await vi.waitFor(() => {
       expect(typeof resolveDelayedSnapshot).toBe('function')
-      expect(instances.length).toBeGreaterThanOrEqual(1)
+      expect(streamConns.length).toBeGreaterThanOrEqual(1)
     })
 
-    // Newer SSE pause event arrives BEFORE the earlier get_playback_state HTTP response resolves
-    instances[0].emitSse('playback-state', {
+    const syncStream =
+      streamConns.find((c) => c.url.includes('SyncEvents')) ?? streamConns[0]
+
+    // Newer subscription pause event arrives BEFORE the earlier get_playback_state HTTP response resolves
+    syncStream.emitSse('playback-state', {
       device_id: 'desktop-e2e',
       device_name: 'Desktop',
       track: { id: 'e2e-2', title: 'Paused Track', artist: 'Artist' },
@@ -540,6 +580,7 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
       updated_at: nowSecs,
       updated_at_ms: nowMs,
     })
+    await new Promise((r) => setTimeout(r, 15))
     expect(audioState.isMirroring).toBe(false)
 
     // Delayed HTTP get_playback_state from earlier test (is_playing: true) resolves late -> MUST be dropped
@@ -559,8 +600,8 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
     await new Promise((r) => setTimeout(r, 20))
     expect(audioState.isMirroring).toBe(false)
 
-    // Even a direct late SSE packet with an older updated_at_ms must be ignored
-    instances[0].emitSse('playback-state', {
+    // Even a direct late subscription packet with an older updated_at_ms must be ignored
+    syncStream.emitSse('playback-state', {
       device_id: 'desktop-e2e',
       device_name: 'Desktop',
       track: { id: 'e2e-old', title: 'Outdated SSE', artist: 'Artist' },
@@ -573,6 +614,7 @@ describe('Batch D Regression: WebAudio Wake, Slow audio_play Barrier, playGen Fi
       updated_at: nowSecs,
       updated_at_ms: nowMs - 250,
     })
+    await new Promise((r) => setTimeout(r, 15))
     expect(audioState.isMirroring).toBe(false)
 
     audioState.destroy()

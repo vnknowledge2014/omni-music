@@ -5,10 +5,14 @@
 //! (`s1_transport`), schema-aware mutation result projection (`schema_projector`), Cedar-backed
 //! visibility & MCP spotlighting (`visibility`), and [`OmniGapEngine`] (`engine`).
 
+pub mod a2a_backend;
 pub mod caller_ctx;
+pub mod embeddings;
 pub mod engine;
+pub mod engine_extensions;
 pub mod http;
 pub mod ipc;
+pub mod peer_inbound;
 pub mod s1_transport;
 pub mod schema_projector;
 pub mod stores;

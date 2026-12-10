@@ -2,13 +2,13 @@
 
 This document details the core runtime workflows, concurrency invariants, and security boundaries in **Omni Music**.
 
-In addition to conversational AI turns, Omni Music features a **native GAP CLI control plane** (`OmniMusicCLI v0.4.0` / `omnimusic ... --json` with **22 subcommands** including `omnimusic gap` and a dual-mode stdio MCP server via `omnimusic mcp [--gap]`): direct operational commands (`playback`, `queue`, `library`, `search`, `download`, `spaces`, `playlists`, `undo`, `analyze`, `lyrics`, `eq`, `rooms` [27 actions], `trajectory`, `sessions`, `memories`, `events`, `doctor`, `pair`, `unpair`, `chat`, `gap`) communicate directly over `POST /graphql?op=...` + `Idempotency-Key` and `POST /mcp` (`< 5ms` deterministic execution), bypassing LLM turn generation and token consumption entirely.
+In addition to conversational AI turns, Omni Music features a **native GAP CLI control plane** (`OmniMusicCLI v0.4.1` / `omnimusic ... --json` with **22 subcommands** including `omnimusic gap` [7 actions incl. `decide`] and a dual-mode stdio MCP server via `omnimusic mcp [--gap]`): direct operational commands (`playback`, `queue`, `library`, `search`, `download`, `spaces`, `playlists`, `undo`, `analyze`, `lyrics`, `eq`, `rooms` [27 actions], `trajectory`, `sessions`, `memories`, `events`, `doctor`, `pair`, `unpair`, `chat`, `gap`) communicate directly over `POST /graphql?op=...` + `Idempotency-Key`, `POST /graphql/stream`, and `POST /mcp` (`< 5ms` deterministic execution), bypassing LLM turn generation and token consumption entirely.
 
 ---
 
 ## 1. 5-Meta-Tool GAP AI Librarian, Pre-Routed Schema Discovery, Cedar + ApprovalGate & Lock-Free Dream OCC
 
-Omni Music pairs a sub-millisecond calibrated **System-1** router (`system_one.rs`, `s1_transport.rs`) — plus an optional local `@receptron/laya` ONNX fast-brain daemon (`system_one_daemon.rs` -> `try_system_one_fast_path`, emitting `omni-agent-turn-meta` metadata for untainted high-confidence playback/search intents) — with a **5-Meta-Tool GAP `0.1.0-rc.1` System-2 Agent** (`agent.rs`, `agent_gap.rs`) operating over **7 Native Graph Connectors (`139` GAP-QL operations)** guarded by `policies/omni_music.cedar`. Instead of injecting a 39-tool flat JSON schema into every prompt, Turn 1 pre-injects Top-5 Cedar-visible operations via `[GAP_RELEVANT_SCHEMA]` and exposes only **`gap_search`**, **`gap_describe`**, **`gap_query`**, **`gap_mutate`**, and **`gap_task`** (`gap_task` hidden from `read`-tier guests).
+Omni Music pairs a sub-millisecond calibrated **System-1** router (`system_one.rs`, `s1_transport.rs`) — plus an optional local `@receptron/laya` ONNX fast-brain daemon (`system_one_daemon.rs` -> `try_system_one_fast_path`, emitting `omni-agent-turn-meta` metadata for untainted high-confidence playback/search intents) — with a **5-Meta-Tool GAP `0.1.0-rc.1` (`v1.2.6`, `8081f24206`) System-2 Agent** (`agent.rs`, `agent_gap.rs`) operating over **7 Native Graph Connectors (`146` typed GAP-QL operations, `0` `JSON` scalars anywhere, `7/7` idempotency)** guarded by `policies/omni_music.cedar` and live `SessionRiskTracker` Rule-of-Two. Instead of injecting a 39-tool flat JSON schema into every prompt, Turn 1 pre-injects Top-5 Cedar-visible operations via `[GAP_RELEVANT_SCHEMA]` and exposes only **`gap_search`**, **`gap_describe`**, **`gap_query`**, **`gap_mutate`**, and **`gap_task`** (`gap_task` hidden from `read`-tier guests).
 
 ### Runtime Context & Execution Protections
 - **Requester Device Binding, Client Action Targeting & `member_token` Privacy (`agent_gap.rs`, `librarian.rs`, `sync.rs`)**: Binds `caller.paired_device_id` to the requesting chat client's `device_id`, routes playback/EQ actions (`sync.clientPlaybackAction` -> `"agent-audio-eq"`) to the requester first without disturbing the desktop host when a guest/browser chats, tracks single-use `record_agent_room_token_grant`, redacts raw `member_token` values from LLM text, and emits `"agent-room-action"` and `"agent-navigate"` live UI events.
@@ -27,9 +27,9 @@ sequenceDiagram
     participant Agent as GAP Agent (agent.rs + agent_gap.rs)
     participant Engine as OmniGapEngine + Cedar + ApprovalGate
     participant LLM as LLM Provider (Ollama / OpenAI / Anthropic)
-    participant Conn as 7 Native Connectors (139 ops) & DBs
+    participant Conn as 7 Native Connectors (146 typed ops) & DBs
 
-    User->>Agent: Prompt (Tauri gap_execute / POST /graphql / POST /api/command/agent_chat)
+    User->>Agent: Prompt (Tauri gap_execute / POST /graphql / POST /ag-ui)
     Agent->>Agent: Reconcile live player context, attach recency anchor & bind paired_device_id
     Agent->>S1: Classify intent, evaluate inj_prob (>= 0.50) & build Top-5 [GAP_RELEVANT_SCHEMA]
     Agent->>Conn: Recall FTS5 memories & context.db nodes via ReadOnlyPool (non-blocking)

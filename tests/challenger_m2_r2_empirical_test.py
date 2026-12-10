@@ -99,10 +99,17 @@ def http_get(url: str) -> tuple[int, dict | str]:
         return 0, str(e)
 
 
-def http_post(url: str, payload: dict, token: str = None) -> tuple[int, dict | str]:
+def http_post(
+    url: str,
+    payload: dict,
+    token: str = None,
+    extra_headers: dict | None = None,
+) -> tuple[int, dict | str]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
@@ -181,6 +188,114 @@ async def pair_ephemeral_token(server_url: str, master_token: str, permission: s
     raise RuntimeError("Exhausted retries pairing ephemeral token")
 
 
+def gql_probe(
+    server_url: str,
+    cmd: str,
+    variables: dict | None = None,
+    token: str | None = None,
+) -> tuple[int, dict | str]:
+    ops = {
+        "fetch_lyrics": (
+            False,
+            "query fetch_lyrics($title: String!, $artist: String!, $trackId: ID) { res: fetchLyrics(title: $title, artist: $artist, trackId: $trackId) { id syncedLyrics plainLyrics source } }",
+        ),
+        "save_track_lyrics": (
+            True,
+            "mutation save_track_lyrics($trackId: ID, $title: String, $artist: String, $lrcContent: String, $source: String) { res: saveTrackLyrics(trackId: $trackId, title: $title, artist: $artist, lrcContent: $lrcContent, source: $source) }",
+        ),
+        "get_cached_track_eq": (
+            False,
+            "query get_cached_track_eq($trackId: ID) { res: getCachedTrackEq(trackId: $trackId) { bands } }",
+        ),
+        "youtube_mix": (
+            False,
+            "query youtube_mix($videoId: ID) { res: youtubeMix(videoId: $videoId) { id video_id title artist } }",
+        ),
+        "get_auth_info": (
+            False,
+            "query get_auth_info { res: getAuthInfo { permission is_guest } }",
+        ),
+        "room_list": (
+            False,
+            "query room_list { res: roomList { id name visibility } }",
+        ),
+        "room_request_list": (
+            False,
+            "query room_request_list($roomId: ID) { res: roomRequestList(roomId: $roomId) { id title track_id } }",
+        ),
+        "get_playback_state": (
+            False,
+            "query get_playback_state { res: getPlaybackState { device_id device_name is_playing } }",
+        ),
+        "room_set_repeat": (
+            True,
+            "mutation room_set_repeat($roomId: ID, $repeatMode: String) { res: roomSetRepeat(roomId: $roomId, repeatMode: $repeatMode) { ok repeat_mode } }",
+        ),
+        "room_transfer_ownership": (
+            True,
+            "mutation room_transfer_ownership($roomId: ID, $targetDeviceId: ID) { res: roomTransferOwnership(roomId: $roomId, targetDeviceId: $targetDeviceId) { ok noop } }",
+        ),
+        "room_request_approve": (
+            True,
+            "mutation room_request_approve($roomId: ID, $requestId: ID) { res: roomRequestApprove(roomId: $roomId, requestId: $requestId) { ok noop } }",
+        ),
+        "room_save_as_playlist": (
+            True,
+            "mutation room_save_as_playlist($roomId: ID, $playlistName: String) { res: roomSaveAsPlaylist(roomId: $roomId, playlistName: $playlistName) { ok playlist_id track_count } }",
+        ),
+        "save_agent_message": (
+            True,
+            "mutation save_agent_message($sessionId: ID, $content: String!) { res: saveAgentMessage(sessionId: $sessionId, content: $content) { ok sessionId } }",
+        ),
+        "toggle_favorite": (
+            True,
+            "mutation toggle_favorite($trackId: ID) { res: toggleFavorite(trackId: $trackId) }",
+        ),
+        "align_lyrics_with_ai": (
+            True,
+            "mutation align_lyrics_with_ai { res: alignLyricsWithAi { lrc } }",
+        ),
+        "scan_folder": (
+            True,
+            "mutation scan_folder { res: scanFolder }",
+        ),
+        "revoke_paired_device_cmd": (
+            True,
+            "mutation revoke_paired_device_cmd($id: ID!) { res: revokePairedDeviceCmd(id: $id) { ok id } }",
+        ),
+    }
+    is_mut, query = ops[cmd]
+    headers = {"Accept": "application/graphql-response+json, application/json"}
+    if is_mut:
+        headers["Idempotency-Key"] = str(uuid.uuid4())
+    return http_post(
+        f"{server_url}/graphql?op={cmd}",
+        {"operationName": cmd, "query": query, "variables": variables or {}},
+        token=token,
+        extra_headers=headers,
+    )
+
+
+def gql_err_codes(body: dict | str) -> set[str]:
+    if isinstance(body, dict) and isinstance(body.get("errors"), list):
+        return {
+            ((e or {}).get("extensions") or {}).get("code", "")
+            for e in body["errors"]
+            if isinstance(e, dict)
+        } - {""}
+    return set()
+
+
+def gql_err_code(body: dict | str) -> str:
+    codes = gql_err_codes(body)
+    for preferred in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"):
+        if preferred in codes:
+            return preferred
+    if isinstance(body, dict) and isinstance(body.get("errors"), list) and body["errors"]:
+        return ((body["errors"][0] or {}).get("extensions") or {}).get("code", "")
+    return ""
+
+
 def run_challenge_suite() -> bool:
     print("=====================================================================")
     print(f"   CHALLENGER M2-2: EMPIRICAL WAVE 2 VERIFICATION ({SERVER_URL})   ")
@@ -206,28 +321,40 @@ def run_challenge_suite() -> bool:
     print("\n--- [Suite 1] Web LAN Endpoint & Lyrics Persistence Verification ---")
 
     total += 1
-    status, body = http_post(f"{SERVER_URL}/api/command/fetch_lyrics", {"title": "Test"})
+    st_cmd, b_cmd = http_post(f"{SERVER_URL}/api/command/fetch_lyrics", {"title": "Test"}, token=master_token)
+    st_ev, _b_ev = http_get(f"{SERVER_URL}/api/events")
+    st_ag, _b_ag = http_post(f"{SERVER_URL}/api/ag-ui/chat", {}, token=master_token)
+    if st_cmd == 404 and st_ev == 404 and st_ag == 404:
+        print("  [PASS] 1.0 Purged legacy /api/command, /api/events, /api/ag-ui/chat all return 404 JSON")
+        passed += 1
+    else:
+        print(f"  [FAIL] 1.0 Expected 404 on purged routes, got cmd={st_cmd}, ev={st_ev}, ag={st_ag}: {b_cmd}")
+
+    total += 1
+    status, body = gql_probe(SERVER_URL, "fetch_lyrics", {"title": "Test", "artist": "Test"})
     if status == 401:
-        print("  [PASS] 1.1 Unauthenticated fetch_lyrics rejected with 401 Unauthorized")
+        print("  [PASS] 1.1 Unauthenticated fetchLyrics rejected with 401 Unauthorized")
         passed += 1
     else:
         print(f"  [FAIL] 1.1 Expected 401, got {status}: {body}")
 
     total += 1
-    status, body = http_post(
-        f"{SERVER_URL}/api/command/save_track_lyrics",
+    status, body = gql_probe(
+        SERVER_URL,
+        "save_track_lyrics",
         {"trackId": "t_dummy", "lrcContent": "[00:01.00] test"},
     )
     if status == 401:
-        print("  [PASS] 1.2 Unauthenticated save_track_lyrics rejected with 401 Unauthorized")
+        print("  [PASS] 1.2 Unauthenticated saveTrackLyrics rejected with 401 Unauthorized")
         passed += 1
     else:
         print(f"  [FAIL] 1.2 Expected 401, got {status}: {body}")
 
     total += 1
-    status, body = http_post(
-        f"{SERVER_URL}/api/command/fetch_lyrics",
-        {"title": "Test"},
+    status, body = gql_probe(
+        SERVER_URL,
+        "fetch_lyrics",
+        {"title": "Test", "artist": "Test"},
         token="invalid-dummy-uuid-token-0000",
     )
     if status == 401:
@@ -241,10 +368,11 @@ def run_challenge_suite() -> bool:
     created_devices: list[str] = []
 
     try:
-        # 1.4 Master token (write permission) can call save_track_lyrics
+        # 1.4 Master token (write permission) can call saveTrackLyrics via POST /graphql
         total += 1
-        status, body = http_post(
-            f"{SERVER_URL}/api/command/save_track_lyrics",
+        status, body = gql_probe(
+            SERVER_URL,
+            "save_track_lyrics",
             {
                 "trackId": test_track_id,
                 "title": "Challenger Title",
@@ -254,16 +382,17 @@ def run_challenge_suite() -> bool:
             },
             token=master_token,
         )
-        if status == 200:
-            print("  [PASS] 1.4 Master token successfully invoked save_track_lyrics over HTTP")
+        if status == 200 and isinstance(body, dict) and not body.get("errors"):
+            print("  [PASS] 1.4 Master token successfully invoked saveTrackLyrics over GAP GraphQL")
             passed += 1
         else:
-            print(f"  [FAIL] 1.4 save_track_lyrics failed with status {status}: {body}")
+            print(f"  [FAIL] 1.4 saveTrackLyrics failed with status {status}: {body}")
 
-        # 1.5 Master token (write >= read) can immediately retrieve saved lyrics via fetch_lyrics
+        # 1.5 Master token (write >= read) can immediately retrieve saved lyrics via fetchLyrics
         total += 1
-        status, body = http_post(
-            f"{SERVER_URL}/api/command/fetch_lyrics",
+        status, body = gql_probe(
+            SERVER_URL,
+            "fetch_lyrics",
             {
                 "trackId": test_track_id,
                 "title": "Challenger Title",
@@ -271,17 +400,18 @@ def run_challenge_suite() -> bool:
             },
             token=master_token,
         )
-        if status == 200 and isinstance(body, dict) and body.get("syncedLyrics") == test_lrc:
-            print("  [PASS] 1.5 fetch_lyrics retrieved saved lyrics from SQLite via HTTP dispatch")
+        lyrics_res = body.get("data", {}).get("res") if isinstance(body, dict) else None
+        if status == 200 and isinstance(lyrics_res, dict) and lyrics_res.get("syncedLyrics") == test_lrc:
+            print("  [PASS] 1.5 fetchLyrics retrieved saved lyrics from SQLite via GAP GraphQL")
             passed += 1
         else:
-            print(f"  [FAIL] 1.5 fetch_lyrics failed or did not match: status={status}, body={body}")
+            print(f"  [FAIL] 1.5 fetchLyrics failed or did not match: status={status}, body={body}")
 
         # ─────────────────────────────────────────────────────────────────
         # Challenge 3 (run while test_track_id is seeded for zero-network fetch_lyrics probe!):
-        # Live HTTP RBAC Verification across read / playback / write / unexposed
+        # Live HTTP RBAC Verification across read / playback / write / desktop-only
         # ─────────────────────────────────────────────────────────────────
-        print("\n--- [Suite 3] Live HTTP RBAC Permission Hierarchy Verification ---")
+        print("\n--- [Suite 3] Live GAP HTTP RBAC Permission Hierarchy Verification ---")
 
         read_token, read_dev = asyncio.run(
             pair_ephemeral_token(SERVER_URL, master_token, "read", "m2-r2-read")
@@ -292,85 +422,89 @@ def run_challenge_suite() -> bool:
         )
         created_devices.append(play_dev)
 
-        # 3.1 Live 'read'-tier commands: read_token MUST NOT get 403 (gets 200 or 400 validation error)
+        # 3.1 Live 'read'-tier commands: read_token MUST NOT get 403/GAP_FORBIDDEN (gets 200 or 400 domain error)
         read_tier_probes = [
             ("fetch_lyrics", {"trackId": test_track_id, "title": "Challenger Title", "artist": "Challenger Artist"}, {200}),
             ("get_cached_track_eq", {"trackId": "__nonexistent_probe__"}, {200}),
-            ("youtube_mix", {"videoId": "invalid!"}, {400}),
+            ("youtube_mix", {"videoId": "invalid!"}, {400, 200}),
             ("get_auth_info", {}, {200}),
             ("room_list", {}, {200}),
             ("room_request_list", {"roomId": "__nonexistent__"}, {200, 400}),
         ]
         for cmd_name, payload, allowed_statuses in read_tier_probes:
             total += 1
-            st, b = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=read_token)
-            if st in allowed_statuses:
+            st, b = gql_probe(SERVER_URL, cmd_name, payload, token=read_token)
+            if st in allowed_statuses and gql_err_code(b) != "GAP_FORBIDDEN":
                 print(f"  [PASS] 3.1 Live RBAC 'read' permitted '{cmd_name}' (HTTP {st})")
                 passed += 1
             else:
                 print(f"  [FAIL] 3.1 Live RBAC 'read' rejected '{cmd_name}': expected {allowed_statuses}, got {st}: {b}")
 
-        # 3.2 Live 'playback'-tier commands: read_token -> 403, playback_token -> 200/400 (non-403)
+        # 3.2 Live 'playback'-tier commands: read_token -> 403/GAP_FORBIDDEN/GAP_UNKNOWN_FIELD, playback_token -> non-403
         playback_tier_probes = [
             ("get_playback_state", {}, {200}),
-            ("room_set_repeat", {"roomId": "__nonexistent__", "repeatMode": "off"}, {400}),
-            ("room_transfer_ownership", {"roomId": "__nonexistent__", "targetDeviceId": "x"}, {400}),
-            ("room_request_approve", {"roomId": "__nonexistent__", "requestId": "x"}, {400}),
+            ("room_set_repeat", {"roomId": "__nonexistent__", "repeatMode": "off"}, {400, 200}),
+            ("room_transfer_ownership", {"roomId": "__nonexistent__", "targetDeviceId": "x"}, {400, 200}),
+            ("room_request_approve", {"roomId": "__nonexistent__", "requestId": "x"}, {400, 200}),
         ]
         for cmd_name, payload, allowed_play_statuses in playback_tier_probes:
             total += 1
-            st_r, b_r = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=read_token)
-            st_p, b_p = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=play_token)
-            if st_r == 403 and st_p in allowed_play_statuses:
-                print(f"  [PASS] 3.2 Live RBAC 'playback' tier enforced on '{cmd_name}' (read=403, playback={st_p})")
+            st_r, b_r = gql_probe(SERVER_URL, cmd_name, payload, token=read_token)
+            st_p, b_p = gql_probe(SERVER_URL, cmd_name, payload, token=play_token)
+            read_denied = (st_r in (400, 403)) and gql_err_code(b_r) in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD")
+            play_allowed = st_p in allowed_play_statuses and gql_err_code(b_p) != "GAP_FORBIDDEN"
+            if read_denied and play_allowed:
+                print(f"  [PASS] 3.2 Live RBAC 'playback' tier enforced on '{cmd_name}' (read={st_r} {gql_err_code(b_r)}, playback={st_p})")
                 passed += 1
             else:
                 print(
                     f"  [FAIL] 3.2 Live RBAC mismatch on '{cmd_name}': read={st_r} ({b_r}), playback={st_p} ({b_p})"
                 )
 
-        # 3.3 Live 'write'-tier commands: BOTH read_token & playback_token -> 403; master_token (write) -> non-403
+        # 3.3 Live 'write'-tier commands: BOTH read_token & playback_token denied; master_token (write) -> non-forbidden
         write_tier_probes = [
             ("save_track_lyrics", {"trackId": test_track_id, "lrcContent": test_lrc, "source": "empirical_test"}, {200}),
-            ("room_save_as_playlist", {"roomId": "__nonexistent__", "playlistName": "probe"}, {400}),
-            ("save_agent_message", {"sessionId": "__nonexistent__", "role": "user", "content": "x"}, None),
+            ("room_save_as_playlist", {"roomId": "__nonexistent__", "playlistName": "probe"}, {400, 200}),
+            ("save_agent_message", {"sessionId": "__nonexistent__", "content": "x"}, None),
             ("toggle_favorite", {"trackId": "__nonexistent__"}, None),
         ]
         for cmd_name, payload, write_statuses in write_tier_probes:
             total += 1
-            st_r, b_r = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=read_token)
-            st_p, b_p = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=play_token)
+            st_r, b_r = gql_probe(SERVER_URL, cmd_name, payload, token=read_token)
+            st_p, b_p = gql_probe(SERVER_URL, cmd_name, payload, token=play_token)
+            read_denied = (st_r in (400, 403)) and gql_err_code(b_r) in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD")
+            play_denied = (st_p in (400, 403)) and gql_err_code(b_p) in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD")
             write_ok = True
             st_w = None
             if write_statuses is not None:
-                st_w, b_w = http_post(f"{SERVER_URL}/api/command/{cmd_name}", payload, token=master_token)
-                write_ok = st_w in write_statuses
-            if st_r == 403 and st_p == 403 and write_ok:
+                st_w, b_w = gql_probe(SERVER_URL, cmd_name, payload, token=master_token)
+                write_ok = st_w in write_statuses and gql_err_code(b_w) != "GAP_FORBIDDEN"
+            if read_denied and play_denied and write_ok:
                 suffix = f", write={st_w}" if st_w is not None else ""
-                print(f"  [PASS] 3.3 Live RBAC 'write' tier enforced on '{cmd_name}' (read=403, playback=403{suffix})")
+                print(f"  [PASS] 3.3 Live RBAC 'write' tier enforced on '{cmd_name}' (read={st_r}, playback={st_p}{suffix})")
                 passed += 1
             else:
                 print(
-                    f"  [FAIL] 3.3 Live RBAC mismatch on '{cmd_name}': read={st_r}, playback={st_p}, write={st_w}"
+                    f"  [FAIL] 3.3 Live RBAC mismatch on '{cmd_name}': read={st_r} ({b_r}), playback={st_p} ({b_p}), write={st_w}"
                 )
 
-        # 3.4 Unexposed desktop-only commands: even master_token (write) MUST receive 403 "is not exposed over HTTP"
+        # 3.4 Desktop-only commands (`host:desktop`): even master_token (write) MUST receive GAP_FORBIDDEN / GAP_UNKNOWN_FIELD
         for desktop_only_cmd in ["align_lyrics_with_ai", "scan_folder"]:
             total += 1
-            st_u, b_u = http_post(f"{SERVER_URL}/api/command/{desktop_only_cmd}", {}, token=master_token)
-            err_msg = b_u.get("error", "") if isinstance(b_u, dict) else str(b_u)
-            if st_u == 403 and "is not exposed over HTTP" in err_msg:
-                print(f"  [PASS] 3.4 Desktop-only '{desktop_only_cmd}' blocked over HTTP (403)")
+            st_u, b_u = gql_probe(SERVER_URL, desktop_only_cmd, {}, token=master_token)
+            if st_u in (400, 403) and gql_err_code(b_u) in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"):
+                print(f"  [PASS] 3.4 Desktop-only '{desktop_only_cmd}' blocked over HTTP ({st_u} {gql_err_code(b_u)})")
                 passed += 1
             else:
-                print(f"  [FAIL] 3.4 Expected 403 unexposed for '{desktop_only_cmd}', got {st_u}: {b_u}")
+                print(f"  [FAIL] 3.4 Expected 403/400 unexposed for '{desktop_only_cmd}', got {st_u}: {b_u}")
 
     finally:
         # Revoke paired RBAC probe tokens
         for dev_id in created_devices:
             try:
-                http_post(
-                    f"{SERVER_URL}/api/command/revoke_paired_device_cmd",
+                gql_probe(
+                    SERVER_URL,
+                    "revoke_paired_device_cmd",
                     {"id": dev_id},
                     token=master_token,
                 )

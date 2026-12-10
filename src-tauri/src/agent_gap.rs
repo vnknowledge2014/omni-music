@@ -598,8 +598,13 @@ pub async fn execute_gap_meta_tool(
         json!({})
     };
 
+    let mut eff_caller = caller.clone();
+    if is_quarantined {
+        eff_caller.taint_risk_score = eff_caller.taint_risk_score.max(100);
+    }
+
     let clean_args = match crate::gap_gateway::caller_ctx::sanitize_json_args_c1_c2(
-        caller,
+        &eff_caller,
         true,
         raw_args,
     ) {
@@ -648,9 +653,9 @@ pub async fn execute_gap_meta_tool(
         body: rpc_body,
     };
 
-    let agent_ctx = engine.build_request_context(caller, true);
+    let agent_ctx = engine.build_request_context(&eff_caller, true);
     let resp = match crate::gap_gateway::caller_ctx::scope_caller_ctx(
-        caller.clone(),
+        eff_caller,
         facade.handle(&agent_ctx, exchange),
     )
     .await
@@ -1064,26 +1069,20 @@ async fn try_system_one_fast_path_with_gap(
     if !settings.use_system_one {
         return None;
     }
-    let endpoint = if let Some(ref app) = handles.app_handle {
-        crate::app_settings::resolve_system_one_url(app, None)
-    } else {
-        crate::app_settings::resolve_system_one_url_in_dir(&handles.app_data_dir(), None)
-    };
-    let endpoint_probe = endpoint.clone();
-    let healthy = tokio::task::spawn_blocking(move || {
-        crate::system_one::check_remote_health(&endpoint_probe, 600)
+    let dir = handles.app_data_dir();
+    let backend = tokio::task::spawn_blocking(move || {
+        crate::app_settings::get_or_init_active_s1_backend(&dir)
     })
     .await
-    .unwrap_or(false);
-    if !healthy {
-        return None;
-    }
+    .ok()
+    .flatten()?;
+    engine.set_typed_s1_backend(Some(std::sync::Arc::clone(&backend)));
 
     let context_value: Option<serde_json::Value> =
         context_json.and_then(|s| serde_json::from_str(s).ok());
     let prompt_owned = prompt.to_owned();
     let decision = tokio::task::spawn_blocking(move || {
-        crate::system_one::query_laya_for_intent(&prompt_owned, context_value.as_ref(), &endpoint)
+        crate::system_one::query_gap_s1_for_intent(&prompt_owned, context_value.as_ref(), &backend)
     })
     .await
     .ok()
@@ -1127,9 +1126,9 @@ async fn try_system_one_fast_path_with_gap(
                 vars.insert("value".to_owned(), val);
             }
             if let Some(ref d) = target_dev {
-                vars.insert("deviceId".to_owned(), json!(d));
+                vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($action: String!, $query: String, $value: Float, $deviceId: ID) { out: clientPlaybackAction(action: $action, query: $query, value: $value, targetDeviceId: $deviceId) }"
+            "mutation($action: String!, $query: String, $value: Float, $targetDeviceId: ID) { out: clientPlaybackAction(action: $action, query: $query, value: $value, targetDeviceId: $targetDeviceId) { ok event targetDeviceId action target payload { action target query value band gain gains minutes tab target_device_id track { id title artist album } } } }"
         }
         "queue_manage" => {
             vars.insert(
@@ -1149,9 +1148,9 @@ async fn try_system_one_fast_path_with_gap(
                 vars.insert("trackQuery".to_owned(), q);
             }
             if let Some(ref d) = target_dev {
-                vars.insert("deviceId".to_owned(), json!(d));
+                vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($action: String!, $trackQuery: String, $deviceId: ID) { out: clientQueueAction(action: $action, trackQuery: $trackQuery, targetDeviceId: $deviceId) }"
+            "mutation($action: String!, $trackQuery: String, $targetDeviceId: ID) { out: clientQueueAction(action: $action, trackQuery: $trackQuery, targetDeviceId: $targetDeviceId) { ok event scope targetDeviceId } }"
         }
         "navigate_ui" => {
             let tab = decision
@@ -1162,9 +1161,9 @@ async fn try_system_one_fast_path_with_gap(
                 .unwrap_or_else(|| json!("library"));
             vars.insert("tab".to_owned(), tab);
             if let Some(ref d) = target_dev {
-                vars.insert("deviceId".to_owned(), json!(d));
+                vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($tab: String!, $deviceId: ID) { out: clientNavigateUi(tab: $tab, targetDeviceId: $deviceId) }"
+            "mutation($tab: String!, $targetDeviceId: ID) { out: clientNavigateUi(tab: $tab, targetDeviceId: $targetDeviceId) { ok event targetDeviceId tab } }"
         }
         "sleep_timer" => {
             let mins = decision
@@ -1174,9 +1173,9 @@ async fn try_system_one_fast_path_with_gap(
                 .unwrap_or_else(|| json!(0));
             vars.insert("minutes".to_owned(), mins);
             if let Some(ref d) = target_dev {
-                vars.insert("deviceId".to_owned(), json!(d));
+                vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($minutes: Float!, $deviceId: ID) { out: clientSleepTimer(minutes: $minutes, targetDeviceId: $deviceId) }"
+            "mutation($minutes: Float!, $targetDeviceId: ID) { out: clientSleepTimer(minutes: $minutes, targetDeviceId: $targetDeviceId) { ok event targetDeviceId minutes } }"
         }
         "library_search" => {
             let q = decision
@@ -1227,7 +1226,39 @@ async fn try_system_one_fast_path_with_gap(
         })
         .unwrap_or_default();
 
-    let ai_response = if decision.reply.trim().is_empty() || raw_out.len() > 80 {
+    let ai_response = if decision.tool == "playback_control" {
+        let resolved_track = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("out"))
+            .and_then(|o| o.get("payload"))
+            .and_then(|p| p.get("track"));
+        if let Some(track) = resolved_track {
+            let title = track
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let artist = track
+                .get("artist")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !title.is_empty() && !artist.is_empty() {
+                format!("Đang phát \"{}\" — {}.", title, artist)
+            } else if !title.is_empty() {
+                format!("Đang phát \"{}\".", title)
+            } else if !decision.reply.trim().is_empty() {
+                decision.reply.clone()
+            } else {
+                raw_out
+            }
+        } else if !decision.reply.trim().is_empty() {
+            decision.reply.clone()
+        } else {
+            raw_out
+        }
+    } else if decision.reply.trim().is_empty() || raw_out.len() > 80 {
         raw_out
     } else {
         decision.reply.clone()
@@ -1296,6 +1327,14 @@ async fn try_system_one_fast_path_with_gap(
     Some(ai_response)
 }
 
+fn build_llm_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if crate::llm_client::is_local_endpoint(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent_loop_with_gap(
     mut messages: Vec<ChatMessage>,
@@ -1310,6 +1349,13 @@ pub async fn run_agent_loop_with_gap(
     live_player_context: Option<&str>,
     agui_tx: Option<tokio::sync::mpsc::Sender<gap_agui::AgUiEvent>>,
 ) -> Result<(String, Value), String> {
+    engine.register_secret(api_key);
+    let redactor = engine.redactor();
+    let redact_msg = |msg: String| -> String {
+        let first = redactor.redact_error_message(&msg);
+        crate::secrets::redact_secret_text(&first)
+    };
+
     let now_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1403,15 +1449,11 @@ pub async fn run_agent_loop_with_gap(
         .await;
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
-
     let mut base = api_base_url.trim().trim_end_matches('/').to_string();
     if base.contains("localhost") {
         base = base.replace("localhost", "127.0.0.1");
     }
+    let client = build_llm_http_client(&base, 180)?;
     let is_ollama_cloud = crate::llm_client::is_ollama_cloud_url(&base);
     let is_openai_compat = model.starts_with("openai/") || is_ollama_cloud;
     let url = if is_openai_compat {
@@ -1462,35 +1504,35 @@ pub async fn run_agent_loop_with_gap(
             req_builder = req_builder.bearer_auth(api_key.trim());
         }
 
-        let res = req_builder.send().await.map_err(|e| e.to_string())?;
+        let res = req_builder.send().await.map_err(|e| redact_msg(e.to_string()))?;
         if !res.status().is_success() {
             let status = res.status();
             let body = res.text().await.unwrap_or_default();
             if status.as_u16() == 401 && api_key.trim().is_empty() {
-                return Err(format!(
+                return Err(redact_msg(format!(
                     "Máy chủ AI từ chối (401) và ứng dụng không có API key để gửi. ({})",
                     body.trim()
-                ));
+                )));
             }
             if status.as_u16() == 404 && body.contains("not found") {
-                return Err(format!(
+                return Err(redact_msg(format!(
                     "Model '{}' không tồn tại trên máy chủ AI. ({})",
                     actual_model,
                     body.trim()
-                ));
+                )));
             }
-            return Err(format!("AI API error: {} - {}", status, body));
+            return Err(redact_msg(format!("AI API error: {} - {}", status, body)));
         }
 
-        let json_res: Value = res.json().await.map_err(|e| e.to_string())?;
+        let json_res: Value = res.json().await.map_err(|e| redact_msg(e.to_string()))?;
         let assistant_msg: ChatMessage = if let Some(choices) = json_res.get("choices") {
             let msg_val = choices
                 .get(0)
                 .and_then(|c| c.get("message"))
                 .ok_or_else(|| "No message in OpenAI response".to_string())?;
-            serde_json::from_value(msg_val.clone()).map_err(|e| e.to_string())?
+            serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
         } else if let Some(msg_val) = json_res.get("message") {
-            serde_json::from_value(msg_val.clone()).map_err(|e| e.to_string())?
+            serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
         } else {
             return Err("Unexpected AI response format".to_string());
         };
@@ -1568,12 +1610,16 @@ pub async fn run_agent_loop_with_gap(
                 .await;
 
                 let started = std::time::Instant::now();
+                let mut turn_caller = caller.clone();
+                if is_quarantined {
+                    turn_caller.taint_risk_score = turn_caller.taint_risk_score.max(100);
+                }
                 let (tool_result, maybe_pending) = execute_gap_meta_tool(
                     tool_name,
                     &parsed_args,
                     &engine,
                     &handles,
-                    caller,
+                    &turn_caller,
                     is_quarantined,
                     effective_sid,
                 )
@@ -1773,6 +1819,7 @@ pub async fn agent_chat_with_gap(
     )?
     .to_string();
     let api_key = crate::secrets::resolve_api_key(&input.api_key);
+    engine.register_secret(&api_key);
     let agent_model = if let Some(ref app) = handles.app_handle {
         crate::app_settings::resolve_model(app, &input.agent_model)
     } else {
@@ -1791,6 +1838,13 @@ pub async fn agent_chat_with_gap(
     );
     let session_id = normalize_a2a_session_id(&input.session_id, &caller_perm, &caller_dev);
     let run_id = format!("run_{}", uuid::Uuid::new_v4());
+    engine.register_secret(&api_key);
+    let redactor = engine.redactor();
+    let redact_msg = |msg: String| -> String {
+        let first = redactor.redact_error_message(&msg);
+        crate::secrets::redact_secret_text(&first)
+    };
+
     let now_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1907,7 +1961,7 @@ pub async fn agent_chat_with_gap(
     });
     if let Err(e) = db_res {
         if !e.contains("not initialized") && !e.contains("DbState") {
-            return Err(e);
+            return Err(redact_msg(e));
         }
         context_str.push_str(&build_gap_harness_guidance(&intent_route, &[]));
     }
@@ -1992,6 +2046,11 @@ pub async fn agent_chat_with_gap(
         });
     }
 
+    let mut loop_caller = input.caller.clone();
+    if session_tainted {
+        loop_caller.taint_risk_score = loop_caller.taint_risk_score.max(100);
+    }
+
     let (ai_response, trajectory_meta) = match run_agent_loop_with_gap(
         messages.clone(),
         &agent_model,
@@ -1999,7 +2058,7 @@ pub async fn agent_chat_with_gap(
         &api_key,
         std::sync::Arc::clone(&handles),
         std::sync::Arc::clone(&engine),
-        &input.caller,
+        &loop_caller,
         &caller_dev,
         Some(&session_id),
         resolved_ctx.as_deref(),
@@ -2009,6 +2068,7 @@ pub async fn agent_chat_with_gap(
     {
         Ok(pair) => pair,
         Err(err) => {
+            let scrubbed = redact_msg(err);
             if is_external && caller_perm == "write" {
                 handles.emit_event(
                     "agent-external-chat-turn",
@@ -2016,11 +2076,11 @@ pub async fn agent_chat_with_gap(
                         "phase": "error",
                         "session_id": &session_id,
                         "prompt": &prompt,
-                        "error": &err,
+                        "error": &scrubbed,
                     }),
                 );
             }
-            return Err(err);
+            return Err(scrubbed);
         }
     };
 
@@ -2126,14 +2186,11 @@ pub async fn agent_chat_with_gap(
                 },
             ];
 
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .unwrap_or_default();
             let mut base_sum = api_base_clone.trim().trim_end_matches('/').to_string();
             if base_sum.contains("localhost") {
                 base_sum = base_sum.replace("localhost", "127.0.0.1");
             }
+            let client = build_llm_http_client(&base_sum, 60).unwrap_or_default();
             let is_ollama_cloud_sum = crate::llm_client::is_ollama_cloud_url(&base_sum);
             let is_openai_sum = model_clone.starts_with("openai/") || is_ollama_cloud_sum;
             let url = if is_openai_sum {

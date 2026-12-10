@@ -1,32 +1,47 @@
 /**
  * End-to-end GAP-QL protocol tests for the frontend transport layer:
- * - Persisted operation coverage across all 131 domain commands
+ * - Persisted operation coverage across all 142 domain/GAP query & mutation commands
+ * - Typed GraphQL selection set verification (zero selectionless Object/List-of-Objects)
  * - Alias binding, NonNull defaults, and falsy zero/false preservation
  * - Idempotency-Key attachment on mutations only (safeRandomUuid LAN HTTP compatible)
  * - Multi-query aliased batch execution (`callBatch`) on both Browser and Tauri IPC
- * - Result normalization parity (`global_search`, `get_library_folders`, `agent_chat`, etc.)
+ * - Result normalization parity (`global_search`, `get_library_folders`, `resolve_stream_matches`, `get_cached_track_eq`, `agent_chat`, etc.)
+ * - Child-Node Federation desktop-only wrappers (`getFederationStatus`, `setFederationInboundEnabled`, `rotateFederationPeerToken`)
  * - Standard GAP error code -> `BackendError` status + `AUTH_FAILED_EVENT` mapping
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { GAP_OPERATIONS } from '../lib/gapOperations'
-import { buildGapBatchRequest, buildGapRequest, statusFromGapErrorCode } from '../lib/gapClient'
+import {
+  GapClient,
+  buildGapBatchRequest,
+  buildGapRequest,
+  computePersistedSha256,
+  computePersistedSha256Async,
+  parseSseBlock,
+  statusFromGapErrorCode,
+} from '../lib/gapClient'
 import {
   AUTH_FAILED_EVENT,
   BackendError,
   __resetTransport,
   call,
   callBatch,
+  getFederationStatus,
+  rotateFederationPeerToken,
   setAuthToken,
+  setFederationInboundEnabled,
 } from '../lib/backend'
 
 const g = globalThis as any
 
-function withTauri<T>(fn: () => T): T {
+async function withTauri<T>(fn: () => Promise<T> | T): Promise<T> {
   const had = '__TAURI_INTERNALS__' in g
   g.__TAURI_INTERNALS__ = g.__TAURI_INTERNALS__ ?? {}
   try {
-    return fn()
+    return await fn()
   } finally {
     if (!had) delete g.__TAURI_INTERNALS__
   }
@@ -49,15 +64,63 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
     else delete g.window
   })
 
-  it('covers all 131 domain commands with valid GraphQL queries/mutations and balanced braces', () => {
+  it('covers all 142 GAP query/mutation commands with valid GraphQL selection sets and balanced braces', () => {
     const cmds = Object.keys(GAP_OPERATIONS)
-    expect(cmds.length).toBe(131)
+    expect(cmds.length).toBe(142)
+
+    const SCALAR_RETURN_OPS = new Set([
+      'get_genres',
+      'update_playlist',
+      'delete_playlist',
+      'add_track_to_playlist',
+      'remove_track_from_playlist',
+      'toggle_favorite',
+      'increment_play_count',
+      'batch_edit_metadata',
+      'save_track_lyrics',
+      'scan_folder',
+      'import_files',
+      'delete_track',
+      'fix_metadata',
+      'remove_library_folder',
+      'save_eq_preset',
+      'delete_eq_preset',
+      'cache_track_eq',
+      'audio_stop',
+      'audio_pause',
+      'audio_resume',
+      'audio_seek',
+      'audio_set_volume',
+      'audio_set_eq_band',
+      'audio_switch_source',
+      'fingerprint_stream',
+      'shazam_stop',
+      'has_api_key',
+      'get_pending_deep_link',
+      'open_web_ui',
+      'set_lan_access',
+      'set_guest_access',
+      'rotate_guest_token',
+      'set_system_one_enabled',
+      'install_siri_shortcut',
+    ])
 
     for (const cmd of cmds) {
+      const def = GAP_OPERATIONS[cmd]
       const built = buildGapRequest(cmd, {})
       expect(built.operationName).toBe(cmd)
       expect(built.query.startsWith('query ') || built.query.startsWith('mutation ')).toBe(true)
-      expect(built.query).toContain(`res: ${GAP_OPERATIONS[cmd].gqlField}`)
+      expect(built.query).toContain(`res: ${def.gqlField}`)
+
+      if (SCALAR_RETURN_OPS.has(cmd)) {
+        expect(def.selection, `${cmd} returns scalar/list-of-scalar`).toBeUndefined()
+      } else {
+        expect(
+          def.selection?.trim().startsWith('{'),
+          `${cmd} returns Object/List-of-Objects and must declare a GraphQL selection set`,
+        ).toBe(true)
+        expect(built.query).toContain(def.selection!)
+      }
 
       const opens = (built.query.match(/\{/g) ?? []).length
       const closes = (built.query.match(/\}/g) ?? []).length
@@ -125,6 +188,23 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
       youtube_tracks: [{ id: 'yt1' }],
     })
 
+    expect(
+      buildGapRequest('resolve_stream_matches').normalizeResult({
+        matches: [
+          { video_id: 'yt-a', track_id: 'trk-1' },
+          { video_id: 'yt-b', track_id: 'trk-2' },
+        ],
+      }),
+    ).toEqual({ 'yt-a': 'trk-1', 'yt-b': 'trk-2' })
+
+    expect(
+      buildGapRequest('get_cached_track_eq').normalizeResult({
+        track_id: 'trk-1',
+        bands: [1, 0, -1, 0, 2, 0, 0, 1, 2, 3],
+      }),
+    ).toEqual([1, 0, -1, 0, 2, 0, 0, 1, 2, 3])
+    expect(buildGapRequest('get_cached_track_eq').normalizeResult(null)).toBeNull()
+
     expect(buildGapRequest('agent_chat').normalizeResult({ reply: 'Xin chào' })).toBe('Xin chào')
     expect(
       buildGapRequest('analyze_track').normalizeResult({
@@ -153,6 +233,95 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
         volume: 80,
         queue: [],
       },
+    })
+    expect(
+      buildGapRequest('room_join').normalizeResult({
+        role: 'owner',
+        member_token: 'tok-1',
+        room: {
+          meta: { id: 'r1' },
+          playback: { trackId: 't2', position_seconds: 1, is_playing: false, volume: 80, queue: [] },
+        },
+      }),
+    ).toEqual({
+      role: 'owner',
+      member_token: 'tok-1',
+      room: {
+        meta: { id: 'r1' },
+        playback: {
+          trackId: 't2',
+          track_id: 't2',
+          position_seconds: 1,
+          is_playing: false,
+          volume: 80,
+          queue: [],
+        },
+      },
+    })
+  })
+
+  it('executes desktop-only Child-Node Federation GAP ops via Tauri IPC and blocks browser HTTP callers', async () => {
+    await expect(getFederationStatus()).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+    await expect(setFederationInboundEnabled(true)).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+    await expect(rotateFederationPeerToken()).rejects.toMatchObject({
+      name: 'BackendError',
+      status: 403,
+    })
+
+    await withTauri(async () => {
+      const mockStatus = {
+        inbound_enabled: true,
+        node_id: 'omni-music',
+        max_hops: 4,
+        http_path: '/gap/ngc/v1',
+        grpc_path: '/gap.ngc.v1.Connector',
+        peer_token_configured: true,
+        peer_token: 'deadbeef1234',
+      }
+      vi.mocked(tauriInvoke)
+        .mockResolvedValueOnce({ data: { res: mockStatus }, errors: [] })
+        .mockResolvedValueOnce({ data: { res: mockStatus }, errors: [] })
+        .mockResolvedValueOnce({
+          data: { res: { ...mockStatus, peer_token: 'rotated5678' } },
+          errors: [],
+        })
+
+      expect(await getFederationStatus()).toEqual(mockStatus)
+      expect(await setFederationInboundEnabled(true)).toEqual(mockStatus)
+      expect(await rotateFederationPeerToken()).toEqual({
+        ...mockStatus,
+        peer_token: 'rotated5678',
+      })
+
+      expect(tauriInvoke).toHaveBeenNthCalledWith(
+        1,
+        'gap_execute',
+        expect.objectContaining({
+          operationName: 'get_federation_status',
+          query: expect.stringContaining('getFederationStatus { inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token }'),
+        }),
+      )
+      expect(tauriInvoke).toHaveBeenNthCalledWith(
+        2,
+        'gap_execute',
+        expect.objectContaining({
+          operationName: 'set_federation_inbound_enabled',
+          variables: { enabled: true },
+        }),
+      )
+      expect(tauriInvoke).toHaveBeenNthCalledWith(
+        3,
+        'gap_execute',
+        expect.objectContaining({
+          operationName: 'rotate_federation_peer_token',
+        }),
+      )
     })
   })
 
@@ -218,9 +387,12 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
     expect(statusFromGapErrorCode('GAP_UNAUTHENTICATED')).toBe(401)
     expect(statusFromGapErrorCode('GAP_FORBIDDEN')).toBe(403)
     expect(statusFromGapErrorCode('GAP_RATE_LIMITED')).toBe(429)
+    expect(statusFromGapErrorCode('GAP_HOP_LIMIT')).toBe(508)
+    expect(statusFromGapErrorCode('GAP_LOOP_DETECTED')).toBe(508)
     expect(statusFromGapErrorCode('GAP_TIMEOUT')).toBe(504)
     expect(statusFromGapErrorCode('GAP_OVERLOADED')).toBe(503)
     expect(statusFromGapErrorCode('GAP_VALIDATION_ERROR')).toBe(400)
+    expect(() => buildGapRequest('bad_cmd { __schema { types { name } } }')).toThrow()
 
     const winTarget = new EventTarget() as any
     g.window = winTarget
@@ -284,5 +456,297 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
       })
       await expect(call('get_tracks')).rejects.toBeInstanceOf(BackendError)
     })
+  })
+
+  it('keeps src/lib/gapClient.ts isomorphic (no node:* imports, pure-JS FIPS 180-4 SHA-256 matches WebCrypto) and purges legacy routes from src/', async () => {
+    const repoRoot = path.resolve(process.cwd())
+    const gapClientSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/gapClient.ts'), 'utf8')
+    expect(gapClientSrc).not.toMatch(/['"]node:/)
+    expect(gapClientSrc).not.toMatch(/\bprocess\.(env|argv|cwd|version|versions|platform|exit|nextTick|stdout|stderr)\b/)
+
+    const backendSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/backend.ts'), 'utf8')
+    expect(backendSrc).not.toContain('/api/command')
+    expect(backendSrc).not.toContain('/api/events')
+    expect(backendSrc).not.toContain('/api/ag-ui/chat')
+    expect(backendSrc).not.toContain('EventSource')
+
+    // NIST FIPS 180-4 test vectors + multi-block >64B GraphQL document parity against subtle.digest
+    expect(computePersistedSha256('')).toBe(
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    )
+    expect(computePersistedSha256('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    )
+    const longDoc = `subscription SyncEvents { res: playbackStateChanged { event device_id target_device_id payload_json timestamp_ms } } # padding ${'x'.repeat(80)}`
+    const syncHash = computePersistedSha256(longDoc)
+    const asyncHash = await computePersistedSha256Async(longDoc)
+    expect(asyncHash).toBe(syncHash)
+
+    // Verify pure-JS fallback when WebCrypto subtle is absent (e.g. non-secure LAN HTTP origin)
+    const origCrypto = globalThis.crypto
+    vi.stubGlobal('crypto', { getRandomValues: origCrypto?.getRandomValues?.bind(origCrypto) })
+    try {
+      expect(await computePersistedSha256Async(longDoc)).toBe(syncHash)
+    } finally {
+      vi.stubGlobal('crypto', origCrypto)
+    }
+  })
+
+  it('supports APQ executePersisted, /graphql/stream SSE parsing, GQL-025 decide(), and A2A v1.0 in GapClient', async () => {
+    const encoder = new TextEncoder()
+    const calls: Array<{ url: string; method?: string; headers?: Record<string, string>; body?: any }> = []
+    let apqCalls = 0
+
+    const mockFetch = vi.fn(async function (this: unknown, url: string | URL | Request, init?: RequestInit) {
+      if (this && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      const u = String(url)
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({
+        url: u,
+        method: init?.method,
+        headers: init?.headers as Record<string, string>,
+        body: parsedBody,
+      })
+
+      if (u.endsWith('/graphql') && parsedBody?.extensions?.persistedQuery) {
+        apqCalls += 1
+        if (apqCalls === 1 && !parsedBody.query) {
+          return new Response(
+            JSON.stringify({ errors: [{ message: 'PersistedQueryNotFound', extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ data: { ping: 'pong' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      if (u.endsWith('/graphql') && String(parsedBody?.query).includes('decide(input:')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              gap: {
+                decide: {
+                  status: 'ok',
+                  model: 'system-one-v1',
+                  router: 'laya',
+                  inputTokens: 12,
+                  outputTokens: 4,
+                  answers: [
+                    {
+                      key: 'mood',
+                      kind: 'CHOICE',
+                      choice: 'focus',
+                      confidence: 0.91,
+                      probabilities: [{ key: 'focus', probability: 0.91 }],
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      if (u.endsWith('/ag-ui')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"type":"RUN_STARTED","threadId":"s-1","runId":"r-1"}\n\n' +
+                  'data: {"type":"TOOL_CALL_START","toolCallId":"c-1","toolCallName":"gap_query"}\n\n' +
+                  'data: {"type":"TOOL_CALL_END","toolCallId":"c-1"}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"m-1","delta":"Xin chao"}\n\n' +
+                  'data: {"type":"RUN_FINISHED","threadId":"s-1","runId":"r-1","outcome":{"type":"success"}}\n\n',
+              ),
+            )
+            controller.close()
+          },
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+
+      if (u.includes('/graphql/stream')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                ': heartbeat\n\nevent: next\r\ndata: {"data":{"res":{"event":"room-state"}}}\r\n\r\nevent: complete\ndata: {}\n\n',
+              ),
+            )
+            controller.close()
+          },
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+
+      if (u.endsWith('/.well-known/agent-card.json')) {
+        return new Response(
+          JSON.stringify({
+            name: 'Omni Music',
+            url: 'http://127.0.0.1:37711/a2a',
+            version: '1.0.0',
+            protocolVersion: '1.0',
+            skills: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      if (u.endsWith('/a2a')) {
+        const method = parsedBody?.method
+        if (method === 'ListTasks') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: parsedBody.id, result: { tasks: [] } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsedBody?.id,
+            result: {
+              task: {
+                id: 'task-1',
+                contextId: 'ctx-1',
+                status: { state: method === 'CancelTask' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_COMPLETED' },
+                artifacts: [],
+                history: [],
+                metadata: {},
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      return new Response('{}', { status: 404 })
+    })
+
+    const client = new GapClient({
+      baseUrl: 'http://127.0.0.1:37711',
+      token: 'sdk-tok',
+      fetchImpl: mockFetch as typeof fetch,
+    })
+
+    // APQ registration + miss recovery + retry with full document
+    const entry = client.registerPersistedOperation('query Ping { ping }', 'Ping')
+    const apqRes = await client.executePersisted('Ping')
+    expect(apqRes.data).toEqual({ ping: 'pong' })
+    expect(calls[0].body.query).toBeUndefined()
+    expect(calls[0].body.extensions.persistedQuery.sha256Hash).toBe(entry.sha256Hash)
+    expect(calls[1].body.query).toBe('query Ping { ping }')
+
+    // /graphql/stream SSE frame parser + onOpen callback
+    expect([...parseSseBlock('event: next\ndata: {"data":{"ok":true}}\n')]).toHaveLength(1)
+    let opened = false
+    const frames: any[] = []
+    for await (const frame of client.streamOperation(
+      'subscription RoomEvents { res: roomEvents { event } }',
+      undefined,
+      { operationName: 'RoomEvents', onOpen: () => { opened = true } },
+    )) {
+      frames.push(frame)
+    }
+    expect(opened).toBe(true)
+    expect(frames.map((f) => f.event)).toEqual(['next', 'complete'])
+    expect(frames[0].data).toEqual({ data: { res: { event: 'room-state' } } })
+
+    // /ag-ui SSE chat stream parsing
+    const agUiEvents: string[] = []
+    for await (const ev of client.streamAgUi({ sessionId: 's-1', prompt: 'hi' })) {
+      agUiEvents.push(ev.type === 'TEXT_MESSAGE_CONTENT' ? `${ev.type}:${ev.delta}` : ev.type)
+    }
+    expect(agUiEvents).toEqual([
+      'RUN_STARTED',
+      'TOOL_CALL_START',
+      'TOOL_CALL_END',
+      'TEXT_MESSAGE_CONTENT:Xin chao',
+      'RUN_FINISHED',
+    ])
+
+    // GQL-025 decide()
+    const decision = await client.decide({
+      state: 'track: Ambient Study',
+      questions: [
+        {
+          key: 'mood',
+          instructions: 'Classify mood',
+          kind: 'CHOICE',
+          criteria: [
+            { key: 'focus', description: 'Calm instrumental' },
+            { key: 'workout', description: 'High tempo' },
+          ],
+        },
+      ],
+    })
+    expect(decision.answers[0]?.choice).toBe('focus')
+
+    // A2A v1.0 helpers
+    const card = await client.agentCard()
+    expect(card.protocolVersion).toBe('1.0')
+    const sent = await client.sendA2aMessage({
+      message: { text: 'hello' },
+    })
+    expect((sent as any).task?.id).toBe('task-1')
+    await expect(client.getA2aTask('task-1')).resolves.toMatchObject({
+      task: { id: 'task-1' },
+    })
+    await expect(client.listA2aTasks()).resolves.toMatchObject({ tasks: [] })
+    await expect(client.cancelA2aTask('task-1')).resolves.toMatchObject({
+      task: { status: { state: 'TASK_STATE_CANCELED' } },
+    })
+  })
+
+  it('normalizes [RoomMember] lists -> Record and coerces PlaybackTrackInput / StreamTrackInput', () => {
+    const roomReq = buildGapRequest('room_get', { roomId: 'r-1' })
+    expect(roomReq.query).toContain('members {')
+    expect(roomReq.query).toContain('queue {')
+    expect(roomReq.query).toContain('reports {')
+    const normalized = roomReq.normalizeResult({
+      meta: { id: 'r-1', name: 'Chill' },
+      members: [
+        { device_id: 'dev-a', device_name: 'Host', role: 'host' },
+        { device_id: 'dev-b', device_name: 'Guest', role: 'listener' },
+      ],
+      queue: [],
+      reports: [],
+    }) as any
+    expect(normalized.members['dev-a'].device_name).toBe('Host')
+    expect(normalized.members['dev-b'].role).toBe('listener')
+
+    const pubReq = buildGapRequest('publish_playback_state', {
+      state: {
+        device_id: 'web-1',
+        device_name: 'Web',
+        track: { id: 't-1', title: 'Song', duration: 245 },
+        queue: [{ id: 't-2', title: 'Next', duration: 180 }],
+      },
+    })
+    expect(pubReq.query).toContain('sync_PlaybackSnapshotInput')
+    const st = pubReq.variables.snapshot as any
+    expect(st.track.duration).toBe('245')
+    expect(st.queue[0].duration).toBe('180')
+
+    const streamReq = buildGapRequest('insert_stream_track', {
+      track: {
+        video_id: 'yt-123',
+        title: 'YT',
+        artist: 'Artist',
+        duration: 200,
+      },
+    })
+    expect(streamReq.query).toContain('media_StreamTrackInput')
+    expect((streamReq.variables.track as any).video_id).toBe('yt-123')
   })
 })

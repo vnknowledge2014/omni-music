@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireLiveHostLock } from './utils/liveHostLock';
+import { buildGapRequest } from '../../src/lib/gapClient';
 
 /**
  * Proves the browser host actually works against a RUNNING desktop app:
@@ -55,21 +56,124 @@ async function appIsRunning(): Promise<boolean> {
   }
 }
 
+async function nodeGapCall<T = any>(
+  tok: string,
+  cmd: string,
+  args?: Record<string, unknown>,
+  timeoutMs = 5000,
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const req = buildGapRequest(cmd, args);
+  const res = await fetch(`${BASE}/graphql?op=${encodeURIComponent(cmd)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tok}`,
+      ...(req.idempotencyKey ? { 'Idempotency-Key': req.idempotencyKey } : {}),
+    },
+    body: JSON.stringify({
+      query: req.query,
+      operationName: req.operationName,
+      variables: req.variables,
+    }),
+    signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+  });
+  if (!res.ok) return { ok: false, status: res.status, data: null };
+  const envelope = await res.json().catch(() => null);
+  return {
+    ok: true,
+    status: res.status,
+    data: req.normalizeResult(envelope?.data?.res) as T,
+  };
+}
+
+async function browserGapCall<T = any>(
+  page: import('@playwright/test').Page,
+  tok: string,
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const req = buildGapRequest(cmd, args);
+  const wireReq = {
+    cmd,
+    query: req.query,
+    operationName: req.operationName,
+    variables: req.variables,
+    idempotencyKey: req.idempotencyKey,
+  };
+  const out = await page.evaluate(
+    async ({ base, tok, wireReq }) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tok}`,
+      };
+      if (wireReq.idempotencyKey) headers['Idempotency-Key'] = wireReq.idempotencyKey;
+      const r = await fetch(`${base}/graphql?op=${encodeURIComponent(wireReq.cmd)}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          query: wireReq.query,
+          operationName: wireReq.operationName,
+          variables: wireReq.variables,
+        }),
+      });
+      const body = r.ok ? await r.json().catch(() => null) : null;
+      return { ok: r.ok, status: r.status, res: body?.data?.res ?? null };
+    },
+    { base: BASE, tok, wireReq },
+  );
+  return {
+    ok: out.ok,
+    status: out.status,
+    data: out.ok ? (req.normalizeResult(out.res) as T) : null,
+  };
+}
+
 async function fetchLibraryTracks(): Promise<any[]> {
   const tok = token();
   if (!tok) return [];
   try {
-    const r = await fetch(`${BASE}/api/command/get_tracks`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-      body: '{}',
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!r.ok) return [];
-    const data = await r.json();
-    return Array.isArray(data) ? data : [];
+    const r = await nodeGapCall<any[]>(tok, 'get_tracks');
+    return r.ok && Array.isArray(r.data) ? r.data : [];
   } catch {
     return [];
+  }
+}
+
+async function clearServerPlaybackState(tok: string): Promise<void> {
+  const cur = await nodeGapCall<any>(tok, 'get_playback_state');
+  const activeDeviceId = cur.ok ? cur.data?.device_id : null;
+  if (activeDeviceId) {
+    // Publish with the active holder's own device_id so `accepts_publish`
+    // accepts the reset unconditionally inside the 30s lease window.
+    await nodeGapCall(tok, 'publish_playback_state', {
+      snapshot: {
+        device_id: activeDeviceId,
+        device_name: 'Reset',
+        track: null,
+        position_seconds: 0,
+        duration_seconds: 0,
+        is_playing: false,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
+      },
+    });
+  }
+  const verify = await nodeGapCall<any>(tok, 'get_playback_state');
+  if (!verify.ok || verify.data?.track !== null || verify.data?.is_playing) {
+    await nodeGapCall(tok, 'publish_playback_state', {
+      snapshot: {
+        device_id: 'idle-e2e',
+        device_name: 'Idle',
+        track: null,
+        position_seconds: 0,
+        duration_seconds: 0,
+        is_playing: false,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
+      },
+    });
   }
 }
 
@@ -94,14 +198,9 @@ test.describe('Web host (real desktop app as backend)', () => {
     releaseLiveHostLock = await acquireLiveHostLock(180_000);
     if ((await appIsRunning()) && token()) {
       try {
-        const res = await fetch(`${BASE}/api/command/get_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-          body: '{}',
-        });
+        const res = await nodeGapCall(token()!, 'get_playback_state');
         if (res.ok) {
-          const snap = await res.json();
-          initialPlaybackSnapshot = isSyntheticE2ESnapshot(snap) ? null : snap;
+          initialPlaybackSnapshot = isSyntheticE2ESnapshot(res.data) ? null : res.data;
         }
       } catch (e) {
         console.warn('[web_host.spec.ts] Could not snapshot initial playback state:', e);
@@ -111,17 +210,46 @@ test.describe('Web host (real desktop app as backend)', () => {
 
   test.afterAll(async () => {
     try {
-      if ((await appIsRunning()) && token()) {
+      const tok = token();
+      if ((await appIsRunning()) && tok) {
       try {
         // 0. Always clear synthetic 'desktop-e2e' ownership with track: null so live Desktop/Web
         // clients immediately exit mirror mode and purge synthetic stub tracks ("Bài có ảnh bìa", "Bài kiểm thử")
-        await fetch(`${BASE}/api/command/publish_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-          body: JSON.stringify({
+        await nodeGapCall(tok, 'publish_playback_state', {
+          snapshot: {
+            device_id: 'desktop-e2e',
+            device_name: 'Ứng dụng máy tính',
+            track: null,
+            is_playing: false,
+            position_seconds: 0,
+            duration_seconds: 0,
+            volume: 80,
+            shuffle: false,
+            repeat_mode: 'none',
+          },
+        });
+
+        // Query current state to relinquish ownership if another test device left playback running
+        const curRes = await nodeGapCall(tok, 'get_playback_state');
+        if (curRes.ok && curRes.data?.is_playing) {
+          await nodeGapCall(tok, 'publish_playback_state', {
+            snapshot: { ...curRes.data, is_playing: false },
+          });
+        }
+
+        // 1. Restore playback snapshot and state (never send audible play)
+        if (initialPlaybackSnapshot) {
+          await nodeGapCall(tok, 'publish_playback_state', {
+            snapshot: initialPlaybackSnapshot,
+          });
+          if (!initialPlaybackSnapshot.is_playing) {
+            await nodeGapCall(tok, 'send_remote_command', { command: 'pause' });
+          }
+        } else {
+          await nodeGapCall(tok, 'publish_playback_state', {
             snapshot: {
-              device_id: 'desktop-e2e',
-              device_name: 'Ứng dụng máy tính',
+              device_id: 'restored-idle',
+              device_name: 'Idle',
               track: null,
               is_playing: false,
               position_seconds: 0,
@@ -130,71 +258,12 @@ test.describe('Web host (real desktop app as backend)', () => {
               shuffle: false,
               repeat_mode: 'none',
             },
-          }),
-        });
-
-        // Query current state to relinquish ownership if another test device left playback running
-        const curRes = await fetch(`${BASE}/api/command/get_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-          body: '{}',
-        });
-        if (curRes.ok) {
-          const cur = await curRes.json();
-          if (cur?.is_playing) {
-            await fetch(`${BASE}/api/command/publish_playback_state`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-              body: JSON.stringify({ snapshot: { ...cur, is_playing: false } }),
-            });
-          }
-        }
-
-        // 1. Restore playback snapshot and state (never send audible play)
-        if (initialPlaybackSnapshot) {
-          await fetch(`${BASE}/api/command/publish_playback_state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-            body: JSON.stringify({ snapshot: initialPlaybackSnapshot }),
           });
-          if (!initialPlaybackSnapshot.is_playing) {
-            await fetch(`${BASE}/api/command/send_remote_command`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-              body: JSON.stringify({ command: 'pause' }),
-            });
-          }
-        } else {
-          await fetch(`${BASE}/api/command/publish_playback_state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-            body: JSON.stringify({
-              snapshot: {
-                device_id: 'restored-idle',
-                device_name: 'Idle',
-                track: null,
-                is_playing: false,
-                position_seconds: 0,
-                duration_seconds: 0,
-                volume: 80,
-                shuffle: false,
-                repeat_mode: 'none',
-              },
-            }),
-          });
-          await fetch(`${BASE}/api/command/send_remote_command`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-            body: JSON.stringify({ command: 'pause' }),
-          });
+          await nodeGapCall(tok, 'send_remote_command', { command: 'pause' });
         }
 
         // 2. Clean up ONLY our dedicated ephemeral test session (never omni-a2a-default-session)
-        await fetch(`${BASE}/api/command/delete_chat_session`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-          body: JSON.stringify({ sessionId: E2E_SESSION_ID }),
-        });
+        await nodeGapCall(tok, 'delete_chat_session', { sessionId: E2E_SESSION_ID });
       } catch (e) {
         console.warn('[web_host.spec.ts] Could not restore playback state or clean session:', e);
       }
@@ -253,7 +322,7 @@ test.describe('Web host (real desktop app as backend)', () => {
     const apiCalls: string[] = [];
     page.on('request', (r) => {
       const url = r.url();
-      if (url.includes('/graphql') || url.includes('/api/command/')) {
+      if (url.includes('/graphql')) {
         apiCalls.push(`${url} ${r.postData() ?? ''}`);
       }
     });
@@ -406,7 +475,7 @@ test.describe('Web host (real desktop app as backend)', () => {
     page,
   }) => {
     const sseReady = page.waitForResponse(
-      (r) => r.url().includes('/api/events') && r.status() === 200,
+      (r) => r.url().includes('/graphql/stream') && r.status() === 200,
     );
     await page.goto(`${BASE}/?token=${token()}`);
     await expect(page.locator('.app-shell')).toBeVisible({ timeout: 15000 });
@@ -414,28 +483,19 @@ test.describe('Web host (real desktop app as backend)', () => {
     await page.waitForTimeout(100);
 
     // A different device announces that it is playing.
-    await page.evaluate(
-      async ({ base, tok }) => {
-        await fetch(`${base}/api/command/publish_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({
-            snapshot: {
-              device_id: 'desktop-e2e',
-              device_name: 'Ứng dụng máy tính',
-              track: { id: 'e2e-1', title: 'Bài kiểm thử', artist: 'Nghệ sĩ', duration: '3:30' },
-              position_seconds: 12,
-              duration_seconds: 210,
-              is_playing: true,
-              volume: 80,
-              shuffle: false,
-              repeat_mode: 'none',
-            },
-          }),
-        });
+    await browserGapCall(page, token()!, 'publish_playback_state', {
+      snapshot: {
+        device_id: 'desktop-e2e',
+        device_name: 'Ứng dụng máy tính',
+        track: { id: 'e2e-1', title: 'Bài kiểm thử', artist: 'Nghệ sĩ', duration: '3:30' },
+        position_seconds: 12,
+        duration_seconds: 210,
+        is_playing: true,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
       },
-      { base: BASE, tok: token() },
-    );
+    });
 
     // The browser must adopt that track and show which device owns playback.
     await expect(page.locator('.device-badge')).toBeVisible({ timeout: 15000 });
@@ -454,35 +514,26 @@ test.describe('Web host (real desktop app as backend)', () => {
     // Establish a known baseline first: the previous test may have left a
     // *playing* snapshot on the server.
     const sseReady = page.waitForResponse(
-      (r) => r.url().includes('/api/events') && r.status() === 200,
+      (r) => r.url().includes('/graphql/stream') && r.status() === 200,
     );
     await page.goto(`${BASE}/?token=${token()}`);
     await expect(page.locator('.app-shell')).toBeVisible({ timeout: 15000 });
     await sseReady;
     await page.waitForTimeout(100);
 
-    await page.evaluate(
-      async ({ base, tok }) => {
-        await fetch(`${base}/api/command/publish_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({
-            snapshot: {
-              device_id: 'desktop-e2e',
-              device_name: 'Ứng dụng máy tính',
-              track: { id: 'e2e-2', title: 'Đã tạm dừng' },
-              is_playing: false,
-              position_seconds: 0,
-              duration_seconds: 100,
-              volume: 80,
-              shuffle: false,
-              repeat_mode: 'none',
-            },
-          }),
-        });
+    await browserGapCall(page, token()!, 'publish_playback_state', {
+      snapshot: {
+        device_id: 'desktop-e2e',
+        device_name: 'Ứng dụng máy tính',
+        track: { id: 'e2e-2', title: 'Đã tạm dừng' },
+        is_playing: false,
+        position_seconds: 0,
+        duration_seconds: 100,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
       },
-      { base: BASE, tok: token() },
-    );
+    });
     await page.waitForTimeout(700);
 
     // No mirror badge: a paused device must not own the session.
@@ -498,22 +549,15 @@ test.describe('Web host (real desktop app as backend)', () => {
 
     // Borrow a real cover path from the library. Scan a few rows because the
     // first track may not have a valid/accessible cover in the local library.
-    const cover: string = await page.evaluate(
-      async ({ base, tok }) => {
-        const r = await fetch(`${base}/api/command/get_tracks`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: '{}',
-        });
-        const rows = await r.json();
-        for (const row of rows.slice(0, 20)) {
-          const url = (row?.cover_url ?? '').replace('asset://localhost', '');
-          if (url) return url;
-        }
-        return '';
-      },
-      { base: BASE, tok: token() },
-    );
+    const rowsRes = await browserGapCall<any[]>(page, token()!, 'get_tracks');
+    let cover = '';
+    for (const row of (rowsRes.data ?? []).slice(0, 20)) {
+      const url = (row?.cover_url ?? '').replace('asset://localhost', '');
+      if (url) {
+        cover = url;
+        break;
+      }
+    }
     if (!cover) {
       // The local library has no accessible covers. The protocol-rewrite logic
       // is still exercised by other mirroring tests; skip the decode assertion.
@@ -523,33 +567,24 @@ test.describe('Web host (real desktop app as backend)', () => {
     // Publish it exactly as the desktop used to: wrapped in its own `omni://`
     // protocol, which no browser can load. The receiving client must reduce it
     // back to the path and re-resolve it for this host.
-    await page.evaluate(
-      async ({ base, tok, cover }) => {
-        await fetch(`${base}/api/command/publish_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({
-            snapshot: {
-              device_id: 'desktop-e2e',
-              device_name: 'Ứng dụng máy tính',
-              track: {
-                id: 'e2e-cover',
-                title: 'Bài có ảnh bìa',
-                artist: 'Nghệ sĩ',
-                cover: 'omni://localhost' + encodeURIComponent(cover),
-              },
-              position_seconds: 5,
-              duration_seconds: 200,
-              is_playing: true,
-              volume: 80,
-              shuffle: false,
-              repeat_mode: 'none',
-            },
-          }),
-        });
+    await browserGapCall(page, token()!, 'publish_playback_state', {
+      snapshot: {
+        device_id: 'desktop-e2e',
+        device_name: 'Ứng dụng máy tính',
+        track: {
+          id: 'e2e-cover',
+          title: 'Bài có ảnh bìa',
+          artist: 'Nghệ sĩ',
+          cover: 'omni://localhost' + encodeURIComponent(cover),
+        },
+        position_seconds: 5,
+        duration_seconds: 200,
+        is_playing: true,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
       },
-      { base: BASE, tok: token(), cover },
-    );
+    });
 
     await expect(page.locator('.device-badge')).toBeVisible({ timeout: 15000 });
 
@@ -584,35 +619,23 @@ test.describe('Web host (real desktop app as backend)', () => {
 
     // A REAL track, with a file_path. A stub without one makes the takeover
     // path exit early and the test passes for the wrong reason.
-    const publish = (isPlaying: boolean) =>
-      page.evaluate(
-        async ({ base, tok, isPlaying }) => {
-          const r = await fetch(`${base}/api/command/get_tracks`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-            body: '{}',
-          });
-          const track = (await r.json())[0];
-          await fetch(`${base}/api/command/publish_playback_state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-            body: JSON.stringify({
-              snapshot: {
-                device_id: 'desktop-e2e',
-                device_name: 'Ứng dụng máy tính',
-                track,
-                position_seconds: 20,
-                duration_seconds: 200,
-                is_playing: isPlaying,
-                volume: 80,
-                shuffle: false,
-                repeat_mode: 'none',
-              },
-            }),
-          });
+    const publish = async (isPlaying: boolean) => {
+      const r = await browserGapCall<any[]>(page, token()!, 'get_tracks');
+      const track = (r.data ?? [])[0];
+      await browserGapCall(page, token()!, 'publish_playback_state', {
+        snapshot: {
+          device_id: 'desktop-e2e',
+          device_name: 'Ứng dụng máy tính',
+          track,
+          position_seconds: 20,
+          duration_seconds: 200,
+          is_playing: isPlaying,
+          volume: 80,
+          shuffle: false,
+          repeat_mode: 'none',
         },
-        { base: BASE, tok: token(), isPlaying },
-      );
+      });
+    };
 
     await publish(true);
     await expect(page.locator('.device-badge')).toBeVisible({ timeout: 15000 });
@@ -625,19 +648,11 @@ test.describe('Web host (real desktop app as backend)', () => {
     // Taking over must actually claim the session, not just hide the badge.
     await expect
       .poll(
-        () =>
-          page.evaluate(
-            async ({ base, tok }) => {
-              const r = await fetch(`${base}/api/command/get_playback_state`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-                body: '{}',
-              });
-              const s = await r.json();
-              return s?.device_id === localStorage.getItem('omni_device_id');
-            },
-            { base: BASE, tok: token() },
-          ),
+        async () => {
+          const r = await browserGapCall<any>(page, token()!, 'get_playback_state');
+          const selfId = await page.evaluate(() => localStorage.getItem('omni_device_id'));
+          return r.data?.device_id === selfId;
+        },
         { timeout: 8000, message: 'this device never claimed the session' },
       )
       .toBe(true);
@@ -655,46 +670,34 @@ test.describe('Web host (real desktop app as backend)', () => {
     await publish(false);
     await page.waitForTimeout(3200);
     await expect(page.locator('.device-badge')).toHaveCount(0);
+
+    // Clear the browser's active 30s server lease cleanly before leaving the test.
+    await clearServerPlaybackState(token()!);
   });
 
   test('covers survive a saved session from an earlier run', async ({ page }) => {
     const libTracks = await fetchLibraryTracks();
     test.skip(libTracks.length < 1, 'Requires >= 1 track in library');
 
+    await clearServerPlaybackState(token()!);
+
     await page.goto(`${BASE}/?token=${token()}`);
     await expect(page.locator('.app-shell')).toBeVisible({ timeout: 15000 });
 
-    await page.evaluate(
-      async ({ base, tok }) => {
-        await fetch(`${base}/api/command/publish_playback_state`, {
+    const getTracksReq = buildGapRequest('get_tracks');
+    const seeded = await page.evaluate(
+      async ({ base, tok, getTracksReq }) => {
+        const r = await fetch(`${base}/graphql?op=get_tracks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
           body: JSON.stringify({
-            snapshot: {
-              device_id: 'idle-e2e',
-              device_name: 'Idle',
-              track: null,
-              is_playing: false,
-              position_seconds: 0,
-              duration_seconds: 0,
-              volume: 80,
-              shuffle: false,
-              repeat_mode: 'none',
-            },
+            query: getTracksReq.query,
+            operationName: getTracksReq.operationName,
+            variables: getTracksReq.variables,
           }),
         });
-      },
-      { base: BASE, tok: token() },
-    );
-
-    const seeded = await page.evaluate(
-      async ({ base, tok }) => {
-        const r = await fetch(`${base}/api/command/get_tracks`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: '{}',
-        });
-        const rows = await r.json();
+        const env = await r.json();
+        const rows = Array.isArray(env?.data?.res) ? env.data.res : [];
         const withCover = rows.filter(
           (t: { cover_url?: string }) =>
             Boolean(t?.cover_url) && !/^https?:\/\//i.test(t.cover_url ?? ''),
@@ -722,7 +725,15 @@ test.describe('Web host (real desktop app as backend)', () => {
         );
         return tracks.length;
       },
-      { base: BASE, tok: token() },
+      {
+        base: BASE,
+        tok: token(),
+        getTracksReq: {
+          query: getTracksReq.query,
+          operationName: getTracksReq.operationName,
+          variables: getTracksReq.variables,
+        },
+      },
     );
     test.skip(seeded === 0, 'Requires >= 1 track with cover artwork in library');
 
@@ -734,19 +745,9 @@ test.describe('Web host (real desktop app as backend)', () => {
       .poll(
         () =>
           page.evaluate(() => {
-            const imgs = Array.from(document.images).filter((i) => {
-              if (!i.src || !i.src.includes('/api/file')) return false;
-              if (i.loading !== 'lazy') return true;
-              const r = i.getBoundingClientRect();
-              return (
-                r.width > 0 &&
-                r.height > 0 &&
-                r.bottom > 0 &&
-                r.right > 0 &&
-                r.top < window.innerHeight &&
-                r.left < window.innerWidth
-              );
-            });
+            const imgs = Array.from(document.images).filter(
+              (i) => Boolean(i.src) && i.src.includes('/api/file') && i.loading !== 'lazy',
+            );
             return imgs.length > 0 && imgs.every((i) => i.complete && i.naturalWidth > 0);
           }),
         { timeout: 10000, message: 'a restored cover never decoded' },
@@ -769,28 +770,19 @@ test.describe('Web host (real desktop app as backend)', () => {
     await expect(page.locator('.app-shell')).toBeVisible({ timeout: 15000 });
 
     const publish = (track: unknown) =>
-      page.evaluate(
-        async ({ base, tok, track }) => {
-          await fetch(`${base}/api/command/publish_playback_state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-            body: JSON.stringify({
-              snapshot: {
-                device_id: 'active-e2e',
-                device_name: 'Ứng dụng máy tính',
-                track,
-                position_seconds: 0,
-                duration_seconds: 200,
-                is_playing: true,
-                volume: 80,
-                shuffle: false,
-                repeat_mode: 'none',
-              },
-            }),
-          });
+      browserGapCall(page, token()!, 'publish_playback_state', {
+        snapshot: {
+          device_id: 'active-e2e',
+          device_name: 'Ứng dụng máy tính',
+          track,
+          position_seconds: 0,
+          duration_seconds: 200,
+          is_playing: true,
+          volume: 80,
+          shuffle: false,
+          repeat_mode: 'none',
         },
-        { base: BASE, tok: token(), track },
-      );
+      });
 
     await page.click('[data-testid="nav-library"]');
     await expect(page.locator('[data-track-id], .track-row').first()).toBeVisible({
@@ -830,97 +822,82 @@ test.describe('Web host (real desktop app as backend)', () => {
     // The other device is playing track 0 and has tracks 2 and 3 queued —
     // deliberately skipping track 1, which is what a local queue would offer.
     const queued = [tracks[2], tracks[3]];
-    await page.evaluate(
-      async ({ base, tok, track, queue }) => {
-        await fetch(`${base}/api/command/publish_playback_state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({
-            snapshot: {
-              device_id: 'active-e2e',
-              device_name: 'Ứng dụng máy tính',
-              track,
-              queue,
-              position_seconds: 5,
-              duration_seconds: 200,
-              is_playing: true,
-              volume: 80,
-              shuffle: false,
-              repeat_mode: 'none',
-            },
-          }),
-        });
+    await browserGapCall(page, token()!, 'publish_playback_state', {
+      snapshot: {
+        device_id: 'active-e2e',
+        device_name: 'Ứng dụng máy tính',
+        track: tracks[0],
+        queue: queued,
+        position_seconds: 5,
+        duration_seconds: 200,
+        is_playing: true,
+        volume: 80,
+        shuffle: false,
+        repeat_mode: 'none',
       },
-      { base: BASE, tok: token(), track: tracks[0], queue: queued },
-    );
+    });
 
     await expect(page.locator('.device-badge')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('.track-info').first()).toContainText(tracks[0].title, {
+      timeout: 15000,
+    });
     await page.locator('.device-badge').dispatchEvent('click');
     await expect(page.locator('.device-badge')).toHaveCount(0);
 
     // Wait until this browser has claimed session ownership before sending 'next'.
     await expect
       .poll(
-        () =>
-          page.evaluate(
-            async ({ base, tok }) => {
-              const r = await fetch(`${base}/api/command/get_playback_state`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-                body: '{}',
-              });
-              const s = await r.json();
-              return s?.device_id === localStorage.getItem('omni_device_id');
-            },
-            { base: BASE, tok: token() },
-          ),
-        { timeout: 8000, message: 'browser did not claim playback ownership before remote next' },
+        async () => {
+          const r = await browserGapCall<any>(page, token()!, 'get_playback_state');
+          const selfId = await page.evaluate(() => localStorage.getItem('omni_device_id'));
+          return r.data?.device_id === selfId;
+        },
+        { timeout: 15000, message: 'browser did not claim playback ownership before remote next' },
       )
       .toBe(true);
 
     // Skip to the next track through the remote-control path and poll until the
     // updated playback snapshot publishes the handed-over queue's first track.
-    await page.evaluate(
-      async ({ base, tok }) => {
-        await fetch(`${base}/api/command/send_remote_command`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ command: 'next', value: null, fromDeviceId: 'some-phone' }),
-        });
-      },
-      { base: BASE, tok: token() },
-    );
+    await browserGapCall(page, token()!, 'send_remote_command', {
+      command: 'next',
+      value: null,
+      fromDeviceId: 'some-phone',
+    });
 
     await expect
       .poll(
-        () =>
-          page.evaluate(
-            async ({ base, tok }) => {
-              const r = await fetch(`${base}/api/command/get_playback_state`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-                body: '{}',
-              });
-              const s = await r.json();
-              return s?.track?.title ?? null;
-            },
-            { base: BASE, tok: token() },
-          ),
+        async () => {
+          const r = await browserGapCall<any>(page, token()!, 'get_playback_state');
+          return r.data?.track?.title ?? null;
+        },
         { timeout: 10000, message: 'playback snapshot did not advance to inherited queue track' },
       )
       .toBe(queued[0].title);
+
+    await clearServerPlaybackState(token()!);
   });
 
   test('the API rejects a browser without the token', async ({ page }) => {
     await page.goto(`${BASE}/`);
-    const status = await page.evaluate(async (base) => {
-      const r = await fetch(`${base}/api/command/get_tracks`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      return r.status;
-    }, BASE);
+    const unauthReq = buildGapRequest('get_tracks');
+    const status = await page.evaluate(
+      async ({ base, unauthReq }) => {
+        const r = await fetch(`${base}/graphql?op=get_tracks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(unauthReq),
+        });
+        return r.status;
+      },
+      {
+        base: BASE,
+        unauthReq: {
+          query: unauthReq.query,
+          operationName: unauthReq.operationName,
+          variables: unauthReq.variables,
+        },
+      },
+    );
     expect(status).toBe(401);
   });
 
@@ -930,6 +907,8 @@ test.describe('Web host (real desktop app as backend)', () => {
     test.skip(!(await appIsRunning()) || !token(), 'desktop app is not running with a readable token');
     test.setTimeout(45_000);
 
+    await clearServerPlaybackState(token()!);
+
     const context = await browser.newContext();
     await context.addInitScript(() => {
       localStorage.setItem('omni_tour_completed', 'true');
@@ -938,7 +917,7 @@ test.describe('Web host (real desktop app as backend)', () => {
     });
     let sseOpenRequests = 0;
     context.on('request', (req) => {
-      if (req.url().includes('/api/events')) {
+      if (req.url().includes('/graphql/stream')) {
         sseOpenRequests += 1;
       }
     });

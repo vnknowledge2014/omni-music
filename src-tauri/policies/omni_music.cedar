@@ -26,8 +26,11 @@ forbid (
 ) when {
     resource.classification == "host:desktop"
         && !(principal.scopes.contains("host:desktop"))
-        && !(principal.id == "agent:desktop"
-            && (resource.id == "library.deleteTrack" || resource.id == "deleteTrack"))
+        && !(
+            principal.id == "agent:desktop"
+                && (principal.kind == "agent" || principal.kind == "AGENT")
+                && (resource.id == "library.deleteTrack" || resource.id == "deleteTrack")
+        )
 };
 
 // 3. Untrusted external T2 gate: ONLY branch `media` is discoverable/executable; all other T2 branches are denied.
@@ -41,9 +44,9 @@ forbid (
         && resource.branch != "media"
 };
 
-// 4a. Read scope (Queries): permit Discover, Execute, Traverse for non-mutating read queries
-//     across T0/T1 and the read-only T2 queries (`searchYoutube`, `youtubeMix`, `fetchLyrics`,
-//     `webSearch`, `imageSearch`, `searchHeadphoneEq`).
+// 4a. Read scope (Queries & Read Subscriptions): permit Discover, Execute, Traverse for non-mutating
+//     read ops across T0/T1 and read-only T2 media ops (`searchYoutube`, `youtubeMix`, `fetchLyrics`,
+//     `webSearch`, `imageSearch`, `searchHeadphoneEq`, `downloadProgress`).
 //     Explicitly excludes playback-tier queries (`sync.getPlaybackState`, `audio.audioStop`)
 //     and non-read T2 ops (`media.insertStreamTrack`, `media.downloadYoutube`).
 @id("permit-omni-read")
@@ -52,7 +55,9 @@ permit (
     action in [Action::"Discover", Action::"Execute", Action::"Traverse"],
     resource
 ) when {
-    principal.scopes.contains("read")
+    principal.kind != "service"
+        && principal.kind != "SERVICE"
+        && principal.scopes.contains("read")
         && principal.tenant == "omni-music"
         && resource.tenant == "omni-music"
         && resource.status == "ACTIVE"
@@ -64,7 +69,7 @@ permit (
                 && resource.id != "getPlaybackState"
                 && resource.id != "audio.audioStop"
                 && resource.id != "audioStop")
-                || resource.id in [
+                || [
                     "media.searchYoutube",
                     "searchYoutube",
                     "media.youtubeMix",
@@ -76,8 +81,10 @@ permit (
                     "media.imageSearch",
                     "imageSearch",
                     "media.searchHeadphoneEq",
-                    "searchHeadphoneEq"
-                ]
+                    "searchHeadphoneEq",
+                    "media.downloadProgress",
+                    "downloadProgress"
+                ].contains(resource.id)
         )
         && context.riskScore < 80
 };
@@ -91,12 +98,14 @@ permit (
     action in [Action::"Discover", Action::"Execute", Action::"Mutate"],
     resource
 ) when {
-    principal.scopes.contains("read")
+    principal.kind != "service"
+        && principal.kind != "SERVICE"
+        && principal.scopes.contains("read")
         && principal.tenant == "omni-music"
         && resource.tenant == "omni-music"
         && resource.status == "ACTIVE"
         && resource.classification != "host:desktop"
-        && resource.id in [
+        && [
             "rooms.roomJoin",
             "roomJoin",
             "rooms.roomLeave",
@@ -115,7 +124,7 @@ permit (
             "roomReport",
             "librarian.agentChat",
             "agentChat"
-        ]
+        ].contains(resource.id)
         && context.riskScore < 80
 };
 
@@ -128,18 +137,20 @@ permit (
     action in [Action::"Discover", Action::"Execute", Action::"Mutate", Action::"SubmitTask", Action::"CancelTask"],
     resource
 ) when {
-    principal.scopes.contains("playback")
+    principal.kind != "service"
+        && principal.kind != "SERVICE"
+        && principal.scopes.contains("playback")
         && principal.tenant == "omni-music"
         && resource.tenant == "omni-music"
         && resource.status == "ACTIVE"
         && resource.classification != "host:desktop"
         && (
             resource.branch == "sync"
-                || resource.id in ["audio.audioStop", "audioStop"]
-                || resource.id in ["media.insertStreamTrack", "insertStreamTrack"]
+                || ["audio.audioStop", "audioStop"].contains(resource.id)
+                || ["media.insertStreamTrack", "insertStreamTrack"].contains(resource.id)
                 || (
                     resource.branch == "rooms"
-                        && !(resource.id in [
+                        && !([
                             "rooms.roomCreate",
                             "roomCreate",
                             "rooms.roomUpdate",
@@ -152,7 +163,7 @@ permit (
                             "roomSetRole",
                             "rooms.roomSaveAsPlaylist",
                             "roomSaveAsPlaylist"
-                        ])
+                        ].contains(resource.id))
                 )
         )
 };
@@ -165,7 +176,9 @@ permit (
     action in [Action::"Discover", Action::"Execute", Action::"Traverse", Action::"Mutate", Action::"SubmitTask", Action::"CancelTask"],
     resource
 ) when {
-    principal.scopes.contains("write")
+    principal.kind != "service"
+        && principal.kind != "SERVICE"
+        && principal.scopes.contains("write")
         && principal.tenant == "omni-music"
         && resource.tenant == "omni-music"
         && resource.status == "ACTIVE"
@@ -230,7 +243,7 @@ permit (
                     && resource.id != "rooms.roomSaveAsPlaylist"
                     && resource.id != "roomSaveAsPlaylist"
             )
-                || resource.id in [
+                || [
                     "media.insertStreamTrack",
                     "insertStreamTrack",
                     "librarian.deleteChatSession",
@@ -243,7 +256,7 @@ permit (
                     "clientNavigateUi",
                     "sync.clientSleepTimer",
                     "clientSleepTimer"
-                ]
+                ].contains(resource.id)
         )
 };
 
@@ -268,7 +281,12 @@ forbid (
     action == Action::"Mutate",
     resource
 ) when {
-    (principal.kind == "agent" || principal.kind == "AGENT")
+    (
+        principal.kind == "agent"
+            || principal.kind == "AGENT"
+            || principal.kind == "service"
+            || principal.kind == "SERVICE"
+    )
         && (
             resource.sideEffect == "IRREVERSIBLE"
                 || resource.sideEffect == "UNKNOWN"
@@ -293,7 +311,24 @@ forbid (
         && !(context.approved)
 };
 
-// 13. Room guests cannot inspect, submit, cancel, or decide durable system tasks.
+// 12b. Rule-of-Two tainted-dataflow barrier for autonomous agents & federated services (`A -> C`).
+@id("forbid-mutate-tainted-dataflow")
+forbid (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    (
+        principal.kind == "agent"
+            || principal.kind == "AGENT"
+            || principal.kind == "service"
+            || principal.kind == "SERVICE"
+    )
+        && context.taintedDataflow
+        && !(context.approved)
+};
+
+// 13. Room guests cannot inspect, submit, cancel, decide durable system tasks, or query `gap.decide`.
 @id("forbid-guest-system-tasks")
 forbid (
     principal,
@@ -315,5 +350,238 @@ forbid (
                 || resource.id == "gap.submitTask"
                 || resource.id == "gap.cancelTask"
                 || resource.id == "gap.decideApproval"
+                || resource.id == "gap.decide"
         )
+};
+
+// 14. Federated peer service admission (`principal.kind == "service"`):
+//     Enforce tenant isolation, active non-host:desktop boundaries, media-only T2, scope gating
+//     (`read` / `playback` / `write`), and riskScore < 100 (or pre-approved non-host:desktop Mutate).
+@id("permit-omni-service-peer-read")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse"
+    ],
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && principal.tenant == "omni-music"
+        && resource.tenant == "omni-music"
+        && resource.classification != "host:desktop"
+        && resource.status == "ACTIVE"
+        && (resource.trust != "T2" || resource.branch == "media")
+        && principal.scopes.contains("read")
+        && !(principal.scopes.contains("write"))
+        && (
+            (resource.sideEffect == "NONE"
+                && resource.id != "sync.getPlaybackState"
+                && resource.id != "getPlaybackState"
+                && resource.id != "audio.audioStop"
+                && resource.id != "audioStop")
+                || [
+                    "media.searchYoutube",
+                    "searchYoutube",
+                    "media.youtubeMix",
+                    "youtubeMix",
+                    "media.fetchLyrics",
+                    "fetchLyrics",
+                    "media.webSearch",
+                    "webSearch",
+                    "media.imageSearch",
+                    "imageSearch",
+                    "media.searchHeadphoneEq",
+                    "searchHeadphoneEq",
+                    "media.downloadProgress",
+                    "downloadProgress"
+                ].contains(resource.id)
+        )
+        && context.riskScore < 100
+};
+
+@id("permit-omni-service-peer-read-mutations")
+permit (
+    principal,
+    action in [Action::"Discover", Action::"Execute", Action::"Mutate"],
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && principal.tenant == "omni-music"
+        && resource.tenant == "omni-music"
+        && resource.classification != "host:desktop"
+        && resource.status == "ACTIVE"
+        && (resource.trust != "T2" || resource.branch == "media")
+        && principal.scopes.contains("read")
+        && !(principal.scopes.contains("write"))
+        && [
+            "rooms.roomJoin",
+            "roomJoin",
+            "rooms.roomLeave",
+            "roomLeave",
+            "rooms.roomHeartbeat",
+            "roomHeartbeat",
+            "rooms.roomPlaybackReady",
+            "roomPlaybackReady",
+            "rooms.roomRequestAdd",
+            "roomRequestAdd",
+            "rooms.roomRequestVote",
+            "roomRequestVote",
+            "rooms.roomRequestRemove",
+            "roomRequestRemove",
+            "rooms.roomReport",
+            "roomReport",
+            "librarian.agentChat",
+            "agentChat"
+        ].contains(resource.id)
+        && context.riskScore < 100
+};
+
+@id("permit-omni-service-peer-playback")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && principal.tenant == "omni-music"
+        && resource.tenant == "omni-music"
+        && resource.classification != "host:desktop"
+        && resource.status == "ACTIVE"
+        && (resource.trust != "T2" || resource.branch == "media")
+        && principal.scopes.contains("playback")
+        && !(principal.scopes.contains("write"))
+        && (
+            resource.branch == "sync"
+                || ["audio.audioStop", "audioStop"].contains(resource.id)
+                || ["media.insertStreamTrack", "insertStreamTrack"].contains(resource.id)
+                || (
+                    resource.branch == "rooms"
+                        && !([
+                            "rooms.roomCreate",
+                            "roomCreate",
+                            "rooms.roomUpdate",
+                            "roomUpdate",
+                            "rooms.roomDelete",
+                            "roomDelete",
+                            "rooms.roomKick",
+                            "roomKick",
+                            "rooms.roomSetRole",
+                            "roomSetRole",
+                            "rooms.roomSaveAsPlaylist",
+                            "roomSaveAsPlaylist"
+                        ].contains(resource.id))
+                )
+        )
+        && context.riskScore < 100
+};
+
+@id("permit-omni-service-peer-write")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && principal.tenant == "omni-music"
+        && resource.tenant == "omni-music"
+        && resource.classification != "host:desktop"
+        && resource.status == "ACTIVE"
+        && (resource.trust != "T2" || resource.branch == "media")
+        && principal.scopes.contains("write")
+        && context.riskScore < 100
+};
+
+@id("permit-omni-service-peer-approved-mutate")
+permit (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && principal.tenant == "omni-music"
+        && resource.tenant == "omni-music"
+        && resource.classification != "host:desktop"
+        && resource.status == "ACTIVE"
+        && (resource.trust != "T2" || resource.branch == "media")
+        && context.approved
+        && (
+            principal.scopes.contains("write")
+                || (
+                    principal.scopes.contains("playback")
+                        && (
+                            resource.branch == "sync"
+                                || ["audio.audioStop", "audioStop"].contains(resource.id)
+                                || ["media.insertStreamTrack", "insertStreamTrack"].contains(resource.id)
+                                || (
+                                    resource.branch == "rooms"
+                                        && !([
+                                            "rooms.roomCreate",
+                                            "roomCreate",
+                                            "rooms.roomUpdate",
+                                            "roomUpdate",
+                                            "rooms.roomDelete",
+                                            "roomDelete",
+                                            "rooms.roomKick",
+                                            "roomKick",
+                                            "rooms.roomSetRole",
+                                            "roomSetRole",
+                                            "rooms.roomSaveAsPlaylist",
+                                            "roomSaveAsPlaylist"
+                                        ].contains(resource.id))
+                                )
+                        )
+                )
+        )
+};
+
+// 15. Federated peer service hard boundaries:
+//     Forbid DecideApproval, host/schema/policy admin actions, host:desktop resources,
+//     and unapproved IRREVERSIBLE/UNKNOWN mutations.
+@id("forbid-service-host-admin")
+forbid (
+    principal,
+    action in [
+        Action::"DecideApproval",
+        Action::"AdminPolicy",
+        Action::"AdminImpersonate",
+        Action::"AdminSchema",
+        Action::"AdminIngest",
+        Action::"ProposeSource",
+        Action::"DecideProposal"
+    ],
+    resource
+) when {
+    principal.kind == "service" || principal.kind == "SERVICE"
+};
+
+@id("forbid-service-host-desktop")
+forbid (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    (principal.kind == "service" || principal.kind == "SERVICE")
+        && resource.classification == "host:desktop"
 };

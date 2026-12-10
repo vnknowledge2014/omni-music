@@ -29,7 +29,7 @@ use axum::{
     extract::{ConnectInfo, Query, State, WebSocketUpgrade},
     http::{header, HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -118,50 +118,38 @@ fn lan_ip() -> Option<String> {
     }
 }
 
-/// Read (or create) the bearer token in the app data directory, 0600.
-fn load_or_create_token(app: &AppHandle) -> Result<String, String> {
-    let dir = crate::effective_app_data_dir(app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("server_token");
+fn load_or_create_secret_token(dir: &std::path::Path, filename: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(filename);
 
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let t = existing.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let t = crate::secret_io::read_secret_file_string_strict(&path)?;
+            if !t.is_empty() {
+                crate::secrets::register_redactor_secret(&t);
+                return Ok(t);
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
     }
 
     let token = uuid::Uuid::new_v4().to_string();
-    std::fs::write(&path, &token).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::secret_io::write_secret_file_atomic(&path, token.as_bytes())?;
+    crate::secrets::register_redactor_secret(&token);
     Ok(token)
+}
+
+/// Read (or create) the bearer token in the app data directory, 0600.
+fn load_or_create_token(app: &AppHandle) -> Result<String, String> {
+    let dir = crate::effective_app_data_dir(app)?;
+    load_or_create_secret_token(&dir, "server_token")
 }
 
 /// Read (or create) the guest token in the app data directory, 0600.
 pub fn load_or_create_guest_token(app: &AppHandle) -> Result<String, String> {
     let dir = crate::effective_app_data_dir(app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("guest_token");
-
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let t = existing.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
-
-    let token = uuid::Uuid::new_v4().to_string();
-    std::fs::write(&path, &token).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(token)
+    load_or_create_secret_token(&dir, "guest_token")
 }
 
 pub(crate) fn rotate_guest_token_in_dir(
@@ -172,12 +160,8 @@ pub(crate) fn rotate_guest_token_in_dir(
     let path = dir.join("guest_token");
 
     let new_token = uuid::Uuid::new_v4().to_string();
-    std::fs::write(&path, &new_token).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::secret_io::write_secret_file_atomic(&path, new_token.as_bytes())?;
+    crate::secrets::register_redactor_secret(&new_token);
     if let Ok(mut g) = handle.guest_token.write() {
         *g = new_token.clone();
     }
@@ -275,8 +259,8 @@ fn authorize_detailed(
             }
         }
     }
-    // EventSource and <img>/<audio> cannot set headers, so those routes accept
-    // the token as a query parameter instead.
+    // <img>/<audio> cannot set headers, so those routes accept the token as a
+    // query parameter instead.
     query_token.and_then(check_token)
 }
 
@@ -481,11 +465,6 @@ pub fn required_permission_for_command(cmd: &str) -> &'static str {
     }
 }
 
-#[derive(Deserialize)]
-pub struct TokenQuery {
-    pub token: Option<String>,
-}
-
 /// Health/handshake endpoint — the only route that does not require a token.
 async fn health() -> impl IntoResponse {
     Json(json!({ "app": "omni-music", "api": 1 }))
@@ -600,363 +579,6 @@ pub const EXPOSED_COMMANDS: &[&str] = &[
 
 pub fn is_exposed(cmd: &str) -> bool {
     EXPOSED_COMMANDS.contains(&cmd)
-}
-
-/// Normalize command arguments (`null` -> `{}`, reject non-objects) and inject
-/// trusted server-side identity metadata, unconditionally overwriting any
-/// client-supplied underscore fields.
-fn normalize_and_inject_command_args(
-    args: Value,
-    permission: &str,
-    is_guest_token: bool,
-    client_ip: std::net::IpAddr,
-    paired_device_id: Option<&str>,
-) -> Result<Value, &'static str> {
-    let mut normalized = match args {
-        Value::Null => Value::Object(serde_json::Map::new()),
-        Value::Object(_) => args,
-        _ => return Err("request body must be a JSON object"),
-    };
-    let obj = normalized
-        .as_object_mut()
-        .expect("normalized is guaranteed to be a JSON object");
-
-    if permission != "write" {
-        // C1 SSRF / API key exfiltration defense: non-write HTTP callers may never
-        // override the LLM endpoint or API key resolved from settings/keychain.
-        for key in ["apiBaseUrl", "api_base_url"] {
-            if let Some(val) = obj.get(key) {
-                if !val.is_null() && !matches!(val, Value::String(s) if s.trim().is_empty()) {
-                    return Err("403: Custom apiBaseUrl requires write permission");
-                }
-            }
-            obj.remove(key);
-        }
-        for key in ["apiKey", "api_key"] {
-            if let Some(val) = obj.get(key) {
-                if !val.is_null() && !matches!(val, Value::String(s) if s.trim().is_empty()) {
-                    return Err("403: Custom apiKey requires write permission");
-                }
-            }
-            obj.remove(key);
-        }
-    }
-
-    if is_guest_token || permission != "write" {
-        // C2 identity spoofing defense: reserve "desktop" for authenticated local/write callers.
-        for key in ["deviceId", "device_id", "ownerDeviceId", "owner_device_id"] {
-            if let Some(val) = obj.get(key) {
-                if val
-                    .as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("desktop"))
-                {
-                    return Err("403: Reserved deviceId 'desktop' requires write permission");
-                }
-            }
-        }
-    }
-
-    obj.insert(
-        "_caller_permission".to_string(),
-        Value::String(permission.to_string()),
-    );
-    obj.insert("_is_guest_token".to_string(), Value::Bool(is_guest_token));
-    obj.insert(
-        "_client_ip".to_string(),
-        Value::String(client_ip.to_string()),
-    );
-    obj.insert(
-        "_paired_device_id".to_string(),
-        match paired_device_id {
-            Some(id) => Value::String(id.to_string()),
-            None => Value::Null,
-        },
-    );
-    Ok(normalized)
-}
-
-async fn command_handler(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    axum::extract::Path(cmd): axum::extract::Path<String>,
-    headers: HeaderMap,
-    Json(args): Json<Value>,
-) -> Response {
-    let (permission, is_guest_token, paired_device_id) =
-        match authorize_request(&state, addr, &headers, None) {
-            Ok(res) => res,
-            Err(resp) => return *resp,
-        };
-    if !is_exposed(&cmd) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": format!("command '{}' is not exposed over HTTP", cmd) })),
-        )
-            .into_response();
-    }
-    let required = required_permission_for_command(&cmd);
-    let guest_allowed = is_guest_token && is_guest_command_allowed(&cmd);
-    if !permission_sufficient(&permission, required) && !guest_allowed {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": format!("command '{}' requires '{}' permission, have '{}'", cmd, required, permission)
-            })),
-        )
-            .into_response();
-    }
-
-    let client_ip = extract_client_ip(addr, &headers);
-
-    if permission != "write" {
-        if cmd == "agent_chat" {
-            static LAST_CHAT_LIMITER_SWEEP: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
-                std::sync::OnceLock::new();
-            if let Err(retry_after) =
-                check_ip_limiter(&state.chat_limiter, &LAST_CHAT_LIMITER_SWEEP, client_ip)
-            {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({
-                        "error": format!("429: Chat rate limit exceeded (max 10 requests per minute). Try again after {}s", retry_after.as_secs())
-                    })),
-                )
-                    .into_response();
-            }
-        } else {
-            let is_heavy = matches!(
-                cmd.as_str(),
-                "search_youtube"
-                    | "youtube_mix"
-                    | "fetch_lyrics"
-                    | "analyze_track"
-                    | "analyze_eq"
-            ) || (cmd == "global_search"
-                && args.get("source").and_then(|v| v.as_str()) != Some("library"));
-            if is_heavy {
-                static LAST_HEAVY_SWEEP: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
-                    std::sync::OnceLock::new();
-                if let Err(retry_after) =
-                    check_ip_limiter(&state.heavy_limiter, &LAST_HEAVY_SWEEP, client_ip)
-                {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        Json(json!({
-                            "error": format!("429: Rate limit exceeded for heavy operation '{}'. Try again after {}s", cmd, retry_after.as_secs())
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-
-    let args = match normalize_and_inject_command_args(
-        args,
-        &permission,
-        is_guest_token,
-        client_ip,
-        paired_device_id.as_deref(),
-    ) {
-        Ok(validated) => validated,
-        Err(msg) => {
-            let status = if msg.starts_with("403:") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return (status, Json(json!({ "error": msg }))).into_response();
-        }
-    };
-
-    let caller = caller_ctx_from_auth(
-        &permission,
-        is_guest_token,
-        paired_device_id.as_deref(),
-        client_ip,
-    );
-
-    match crate::server_dispatch::dispatch_via_gap(&state.gap_http.engine, caller, &cmd, args)
-        .await
-    {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(e) => {
-            if e.starts_with("429") || e.contains("Rate limit") || e.contains("Too many") {
-                (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": e }))).into_response()
-            } else if e.starts_with("403")
-                || e.contains("Wrong password")
-                || e.contains("Password required")
-                || e.contains("requires owner")
-                || e.contains("Only room owner or DJ")
-                || e.contains("Only owner or DJ")
-                || e.contains("Authentication required")
-            {
-                (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response()
-            } else {
-                (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
-            }
-        }
-    }
-}
-
-// ── Server-sent events ───────────────────────────────────────────────
-
-/// Upper bound on simultaneous event streams. Each browser tab holds one open
-/// indefinitely; without a cap, reloads and crashed tabs accumulate.
-const MAX_EVENT_STREAMS: usize = 256;
-/// Upper bound on simultaneous SSE connections per client IP.
-const MAX_SSE_PER_IP: usize = 12;
-
-struct SseIpGuard {
-    counts: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
-}
-
-impl Drop for SseIpGuard {
-    fn drop(&mut self) {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.ip);
-            }
-        }
-    }
-}
-
-struct GuardedSseStream<S> {
-    inner: std::pin::Pin<Box<S>>,
-    _guard: SseIpGuard,
-}
-
-impl<S> tokio_stream::Stream for GuardedSseStream<S>
-where
-    S: tokio_stream::Stream<Item = Result<Vec<u8>, std::io::Error>>,
-{
-    type Item = Result<Vec<u8>, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
-    }
-}
-
-fn try_acquire_sse_ip_slot(
-    counts: &Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
-) -> Option<SseIpGuard> {
-    let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
-    let current = map.get(&ip).copied().unwrap_or(0);
-    if current >= MAX_SSE_PER_IP {
-        return None;
-    }
-    map.insert(ip, current + 1);
-    Some(SseIpGuard {
-        counts: Arc::clone(counts),
-        ip,
-    })
-}
-
-async fn events_handler(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    if let Err(resp) = authorize_request(&state, addr, &headers, q.token.as_deref()) {
-        return *resp;
-    }
-    if state.events.receiver_count() >= MAX_EVENT_STREAMS {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "too many event streams" })),
-        )
-            .into_response();
-    }
-    let client_ip = extract_client_ip(addr, &headers);
-    let Some(guard) = try_acquire_sse_ip_slot(&state.sse_ip_counts, client_ip) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "429: too many concurrent event streams from this IP" })),
-        )
-            .into_response();
-    };
-
-    use futures_util_shim::stream_from_dual_broadcast;
-    let rx = state.events.subscribe();
-    let rx_gap = state.handles.events_tx.subscribe();
-    let stream = GuardedSseStream {
-        inner: Box::pin(stream_from_dual_broadcast(rx, rx_gap)),
-        _guard: guard,
-    };
-    let body = axum::body::Body::from_stream(stream);
-
-    Response::builder()
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("X-Accel-Buffering", "no")
-        .body(body)
-        .unwrap()
-}
-
-/// Minimal adapter turning a broadcast receiver into an SSE byte stream
-/// without pulling in the whole `futures` crate.
-mod futures_util_shim {
-    use std::time::Duration;
-    use tokio::sync::broadcast;
-    use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-    use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
-    use tokio_stream::{Stream, StreamExt};
-
-    /// SSE comment sent periodically so a dead peer is detected.
-    ///
-    /// Without it a stream with no events never writes to the socket, so a
-    /// closed tab is never noticed and its connection lives forever. Those
-    /// leaked connections accumulated until the server stopped answering.
-    const KEEPALIVE_SECONDS: u64 = 15;
-
-    pub fn stream_from_dual_broadcast(
-        rx: broadcast::Receiver<String>,
-        rx_gap: broadcast::Receiver<(String, serde_json::Value)>,
-    ) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> {
-        let events = BroadcastStream::new(rx).map(|msg| match msg {
-            Ok(payload) => Ok(format!("data: {}\n\n", payload).into_bytes()),
-            // Emit an actionable SSE resync event when a slow client lags behind.
-            Err(BroadcastStreamRecvError::Lagged(missed)) => Ok(format!(
-                "data: {{\"event\":\"sse-lagged\",\"payload\":{{\"missed\":{}}}}}\n\n",
-                missed
-            )
-            .into_bytes()),
-        });
-
-        let gap_events = BroadcastStream::new(rx_gap).filter_map(|msg| match msg {
-            Ok((ev, payload)) => {
-                if crate::is_host_local_event(&ev) {
-                    return None;
-                }
-                let json_str = serde_json::json!({
-                    "event": ev,
-                    "payload": payload,
-                })
-                .to_string();
-                Some(Ok(format!("data: {}\n\n", json_str).into_bytes()))
-            }
-            Err(BroadcastStreamRecvError::Lagged(missed)) => Some(Ok(format!(
-                "data: {{\"event\":\"sse-lagged\",\"payload\":{{\"missed\":{}}}}}\n\n",
-                missed
-            )
-            .into_bytes())),
-        });
-
-        let keepalive = IntervalStream::new(tokio::time::interval(Duration::from_secs(
-            KEEPALIVE_SECONDS,
-        )))
-        .map(|_| Ok(b": ping\n\n".to_vec()));
-
-        events.merge(gap_events).merge(keepalive)
-    }
 }
 
 // ── File streaming ───────────────────────────────────────────────────
@@ -1683,7 +1305,7 @@ pub fn is_api_path(path: &str) -> bool {
 async fn static_handler(State(state): State<Arc<ServerState>>, uri: axum::http::Uri) -> Response {
     let raw_path = uri.path();
     if is_api_path(raw_path) {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))).into_response();
     }
 
     let mut path = raw_path.to_string();
@@ -1795,34 +1417,6 @@ async fn graphql_stream_handler(
     .await
 }
 
-async fn ag_ui_chat_handler(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let (permission, is_guest_token, paired_device_id) =
-        match authorize_request(&state, addr, &headers, None) {
-            Ok(res) => res,
-            Err(resp) => return *resp,
-        };
-    let client_ip = extract_client_ip(addr, &headers);
-    let caller = caller_ctx_from_auth(
-        &permission,
-        is_guest_token,
-        paired_device_id.as_deref(),
-        client_ip,
-    );
-    crate::gap_gateway::http::handle_ag_ui_chat_http(
-        Arc::clone(&state.gap_http),
-        caller,
-        headers,
-        body,
-        &state.chat_limiter,
-    )
-    .await
-}
-
 async fn healthz_handler(State(state): State<Arc<ServerState>>) -> Response {
     crate::gap_gateway::http::handle_healthz_http(Arc::clone(&state.gap_http)).await
 }
@@ -1835,11 +1429,15 @@ async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Response {
     crate::gap_gateway::http::handle_metrics_http(Arc::clone(&state.gap_http)).await
 }
 
+async fn peer_inbound_handler(State(state): State<Arc<ServerState>>, req: Request<Body>) -> Response {
+    state.gap_http.peer.handle_http_or_grpc(req).await
+}
+
 /// Single composite fallback:
 /// 1) Mounted GAP `HttpModule` facades (`/mcp`, `/ag-ui`, `/.well-known/agent-card.json`,
 ///    `/a2a`, `/message:send`, `/message:stream`, `/tasks`), enforcing `authorize_request` (`401`)
 ///    and executing inside `OMNI_CALLER_CTX`.
-/// 2) Explicit `404 Not Found` for unknown `/api/*`, `/graphql*`, `/healthz`, `/readyz`, `/metrics`.
+/// 2) Explicit `404 Not Found` for unknown `/api/*`, `/graphql*`, `/gap/*`, `/gap.*`, `/healthz`, `/readyz`, `/metrics`.
 /// 3) Fall through to SPA `static_handler` (`/` and UI routes).
 async fn composite_fallback_handler(
     State(state): State<Arc<ServerState>>,
@@ -1876,9 +1474,11 @@ async fn composite_fallback_handler(
     if is_api_path(&path)
         || path == "/graphql"
         || path.starts_with("/graphql/")
+        || path.starts_with("/gap/")
+        || path.starts_with("/gap.")
         || matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics")
     {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))).into_response();
     }
 
     static_handler(State(state), req.uri().clone()).await
@@ -1905,23 +1505,38 @@ fn cache_control_for(path: &str) -> &'static str {
 // ── Bootstrap ────────────────────────────────────────────────────────
 
 pub fn router(state: Arc<ServerState>) -> Router {
+    use axum::http::{HeaderName, HeaderValue};
     use tower_http::cors::{Any, CorsLayer};
+    use tower_http::set_header::SetResponseHeaderLayer;
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/command/{cmd}", post(command_handler))
-        .route("/api/events", get(events_handler))
         .route("/api/file", get(file_handler))
         .route("/api/stream", get(stream_handler))
         .route("/api/pairing/start", post(start_pairing_handler))
         .route("/api/pairing/ws", get(pairing_ws_handler))
         .route("/graphql", post(graphql_handler))
         .route("/graphql/stream", post(graphql_stream_handler))
-        .route("/api/ag-ui/chat", post(ag_ui_chat_handler))
+        .route("/gap/ngc/v1", any(peer_inbound_handler))
+        .route("/gap/ngc/v1/{*rest}", any(peer_inbound_handler))
+        .route("/gap.ngc.v1.Connector", any(peer_inbound_handler))
+        .route("/gap.ngc.v1.Connector/{*rest}", any(peer_inbound_handler))
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics_handler))
         // Single composite fallback: mounted GAP modules -> 404 API/GAP -> static SPA UI.
         .fallback(composite_fallback_handler)
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("SAMEORIGIN"),
+        ))
         // The token is the actual access control; CORS stays permissive so a
         // dev server on another port can talk to the app.
         .layer(
@@ -1942,6 +1557,11 @@ pub fn start(
 ) -> Result<(), String> {
     let token = load_or_create_token(&app)?;
     let guest_token_raw = load_or_create_guest_token(&app)?;
+    engine.register_secret(&token);
+    engine.register_secret(&guest_token_raw);
+    if let Some(api_key) = crate::secrets::get_api_key() {
+        engine.register_secret(&api_key);
+    }
     let guest_token = Arc::new(std::sync::RwLock::new(guest_token_raw));
     let chat_limiter = Arc::new(std::sync::Mutex::new(crate::pairing::IpRateLimiter::new(
         10,
@@ -1970,6 +1590,20 @@ pub fn start(
 
     let pairing_state = crate::pairing::PairingState::new();
     app.manage(pairing_state.clone());
+
+    if !handles.has_federation_inbound_state() {
+        let loaded = crate::app_settings::load_in_dir(&handles.app_data_dir());
+        handles.set_federation_inbound_enabled(
+            crate::app_settings::resolve_federation_inbound_enabled(&loaded),
+        );
+    }
+    if handles.federation_peer_token().is_none() {
+        if let Ok(tok) =
+            crate::app_settings::load_or_create_federation_peer_token_in_dir(&handles.app_data_dir())
+        {
+            handles.set_federation_peer_token(Some(tok));
+        }
+    }
 
     let detected_lan_ip = if lan { lan_ip() } else { None };
     let gap_http = Arc::new(GapHttpGateway::new(
@@ -2179,13 +1813,7 @@ pub fn get_room_share_info(app: AppHandle, handle: tauri::State<'_, ServerHandle
     get_room_share_info_svc(guest_enabled, &handle)
 }
 
-pub(crate) fn open_web_ui_for_handle(handle: &ServerHandle) -> Result<String, String> {
-    let url = format!(
-        "http://127.0.0.1:{}/?token={}",
-        handle.port,
-        urlencoding::encode(&handle.token)
-    );
-
+fn open_url_in_os_browser(url: &str) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     let opener = "open";
     #[cfg(target_os = "windows")]
@@ -2194,18 +1822,44 @@ pub(crate) fn open_web_ui_for_handle(handle: &ServerHandle) -> Result<String, St
     let opener = "xdg-open";
 
     std::process::Command::new(opener)
-        .arg(&url)
+        .arg(url)
         .spawn()
         .map_err(|e| format!("Không mở được trình duyệt: {}", e))?;
-    Ok(url)
+    Ok(url.to_string())
 }
 
-/// Open the web UI in the user's default browser, token included.
-///
-/// Saves the user from hunting for the token file — the reason a bare visit to
-/// the port previously showed an empty library and a bearer-token error.
+pub(crate) fn open_allowlisted_doc_url(target: &str) -> Result<String, String> {
+    let url = match target.trim() {
+        "laya_docs" => "https://github.com/receptron/laya",
+        "ollama_docs" => "https://ollama.com/library",
+        "gemini_docs" => "https://aistudio.google.com/apikey",
+        "jev_docs" => "https://typesafe.ai",
+        other => {
+            return Err(format!("Unsupported documentation target: {other}"));
+        }
+    };
+    open_url_in_os_browser(url)
+}
+
+pub(crate) fn open_web_ui_for_handle(handle: &ServerHandle) -> Result<String, String> {
+    let url = format!(
+        "http://127.0.0.1:{}/?token={}",
+        handle.port,
+        urlencoding::encode(&handle.token)
+    );
+    open_url_in_os_browser(&url)
+}
+
+/// Open the web UI (or an allowlisted official doc target) in the user's default browser.
 #[tauri::command]
-pub fn open_web_ui(handle: tauri::State<'_, ServerHandle>) -> Result<String, String> {
+pub fn open_web_ui(
+    handle: tauri::State<'_, ServerHandle>,
+    target: Option<String>,
+) -> Result<String, String> {
+    if let Some(raw) = target.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "web_ui")
+    {
+        return open_allowlisted_doc_url(raw);
+    }
     open_web_ui_for_handle(&handle)
 }
 
@@ -2531,133 +2185,103 @@ mod tests {
         assert!(!permission_sufficient("invalid_role", "read"));
     }
 
-    #[test]
-    fn test_normalize_and_inject_command_args_rejects_non_objects_and_overwrites_metadata() {
-        let ip: std::net::IpAddr = "192.168.1.42".parse().unwrap();
-
-        // 1. Non-object JSON bodies (Array, String, Number, Bool) MUST be rejected
-        for invalid in [
-            json!(["spoof"]),
-            json!("spoof"),
-            json!(123),
-            json!(true),
-        ] {
-            let res = normalize_and_inject_command_args(invalid, "read", true, ip, None);
-            assert_eq!(res, Err("request body must be a JSON object"));
-        }
-
-        // 2. Null body is coerced to `{}` and injected with server-side metadata
-        let from_null =
-            normalize_and_inject_command_args(Value::Null, "read", true, ip, None).unwrap();
-        assert_eq!(from_null["_caller_permission"], "read");
-        assert_eq!(from_null["_is_guest_token"], true);
-        assert_eq!(from_null["_client_ip"], "192.168.1.42");
-        assert!(from_null["_paired_device_id"].is_null());
-
-        // 3. Spoofed underscore fields in object body MUST be overwritten unconditionally
-        let spoofed = json!({
-            "roomId": "r1",
-            "_caller_permission": "write",
-            "_is_guest_token": false,
-            "_client_ip": "10.0.0.1",
-            "_paired_device_id": "desktop",
+    #[tokio::test]
+    async fn test_removed_legacy_routes_return_404_json_not_spa_html() {
+        std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let handles = OmniRuntimeHandles::for_test(dir.path()).unwrap();
+        let stores = crate::gap_gateway::stores::OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+        let engine = OmniGapEngine::build_omni_music_engine_arc(
+            stores,
+            Arc::new(gap_core::clock::SystemClock),
+            Arc::clone(&handles),
+        )
+        .await
+        .unwrap();
+        let gap_http = Arc::new(GapHttpGateway::new(engine, Arc::clone(&handles), 0, false, None, &[]).unwrap());
+        let (events, _) = broadcast::channel::<String>(16);
+        let test_assets: StaticAssetResolverFn = Arc::new(|path| match path {
+            "/index.html" | "/" => Some((
+                b"<!doctype html><html><body>Omni Music SPA</body></html>".to_vec(),
+                "text/html; charset=utf-8",
+            )),
+            _ => None,
         });
-        let sanitized = normalize_and_inject_command_args(
-            spoofed,
-            "playback",
-            false,
-            ip,
-            Some("paired-cli-7"),
-        )
-        .unwrap();
-        assert_eq!(sanitized["roomId"], "r1");
-        assert_eq!(sanitized["_caller_permission"], "playback");
-        assert_eq!(sanitized["_is_guest_token"], false);
-        assert_eq!(sanitized["_client_ip"], "192.168.1.42");
-        assert_eq!(sanitized["_paired_device_id"], "paired-cli-7");
-    }
+        let state = Arc::new(ServerState {
+            app: None,
+            token: "test-master-token".to_string(),
+            guest_token: Arc::new(std::sync::RwLock::new("test-guest-token".to_string())),
+            chat_limiter: Arc::new(std::sync::Mutex::new(crate::pairing::IpRateLimiter::new(
+                10,
+                std::time::Duration::from_secs(60),
+            ))),
+            heavy_limiter: Arc::new(std::sync::Mutex::new(crate::pairing::IpRateLimiter::new(
+                30,
+                std::time::Duration::from_secs(60),
+            ))),
+            auth_fail_limiter: Arc::new(std::sync::Mutex::new(crate::pairing::IpRateLimiter::new(
+                30,
+                std::time::Duration::from_secs(60),
+            ))),
+            sse_ip_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            events,
+            pairing_state: handles.headless_pairing.as_ref().clone(),
+            gap_http,
+            handles,
+            test_assets: Some(test_assets),
+        });
 
-    #[test]
-    fn test_normalize_and_inject_command_args_blocks_c1_ssrf_and_c2_desktop_spoof() {
-        let ip: std::net::IpAddr = "192.168.1.88".parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
 
-        // C1: Non-write callers may not override LLM apiBaseUrl or apiKey (snake or camelCase)
-        for perm in ["read", "playback"] {
-            for body in [
-                json!({ "apiBaseUrl": "https://attacker.invalid/v1" }),
-                json!({ "api_base_url": "https://attacker.invalid/v1" }),
-                json!({ "apiKey": "sk-spoof" }),
-                json!({ "api_key": "sk-spoof" }),
-            ] {
-                let err = normalize_and_inject_command_args(body, perm, false, ip, None)
-                    .expect_err("non-write custom LLM override must be rejected");
-                assert!(err.starts_with("403:"), "unexpected error: {}", err);
-            }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
 
-            // C2: Non-write or guest callers cannot claim reserved deviceId 'desktop'
-            for body in [
-                json!({ "deviceId": "desktop" }),
-                json!({ "device_id": "DESKTOP" }),
-                json!({ "ownerDeviceId": " desktop " }),
-                json!({ "owner_device_id": "Desktop" }),
-            ] {
-                let err = normalize_and_inject_command_args(body, perm, false, ip, None)
-                    .expect_err("non-write desktop spoof must be rejected");
-                assert_eq!(
-                    err,
-                    "403: Reserved deviceId 'desktop' requires write permission"
-                );
-            }
-        }
-
-        // Write + guest token still blocks 'desktop' deviceId
-        let guest_write_desktop = normalize_and_inject_command_args(
-            json!({ "deviceId": "desktop" }),
-            "write",
-            true,
-            ip,
-            None,
-        );
-        assert_eq!(
-            guest_write_desktop,
-            Err("403: Reserved deviceId 'desktop' requires write permission")
-        );
-
-        // Non-guest write caller IS permitted custom apiBaseUrl & 'desktop' deviceId
-        let ok = normalize_and_inject_command_args(
-            json!({ "deviceId": "desktop", "apiBaseUrl": "http://localhost:11434/v1" }),
-            "write",
-            false,
-            ip,
-            None,
-        )
-        .unwrap();
-        assert_eq!(ok["deviceId"], "desktop");
-    }
-
-    #[test]
-    fn test_try_acquire_sse_ip_slot_caps_and_releases_on_drop() {
-        let counts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let ip1: std::net::IpAddr = "192.168.1.10".parse().unwrap();
-        let ip2: std::net::IpAddr = "192.168.1.11".parse().unwrap();
-
-        let mut guards = Vec::new();
-        for _ in 0..MAX_SSE_PER_IP {
-            guards.push(
-                try_acquire_sse_ip_slot(&counts, ip1).expect("slot within cap should succeed"),
+        for (method, path) in [
+            (reqwest::Method::POST, "/api/command/get_tracks"),
+            (reqwest::Method::GET, "/api/events"),
+            (reqwest::Method::POST, "/api/ag-ui/chat"),
+        ] {
+            let resp = client
+                .request(method.clone(), format!("{base}{path}"))
+                .header(header::AUTHORIZATION, "Bearer test-master-token")
+                .header(header::ACCEPT, "text/html,application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{method} {path} must return 404");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            assert!(
+                ct.contains("application/json"),
+                "{method} {path} must return JSON content-type, got '{ct}'"
             );
+            let text = resp.text().await.unwrap();
+            assert!(!text.contains("<html"), "{method} {path} leaked SPA HTML: {text}");
+            let body: Value = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("{method} {path} invalid JSON '{text}': {e}"));
+            assert!(body.get("error").is_some(), "{method} {path} missing error key: {body}");
         }
-        assert!(
-            try_acquire_sse_ip_slot(&counts, ip1).is_none(),
-            "connection past MAX_SSE_PER_IP must be rejected"
-        );
-        // Unrelated IP remains unaffected
-        let _ip2_guard = try_acquire_sse_ip_slot(&counts, ip2).expect("other IP stays free");
 
-        // Dropping one guard releases capacity for ip1
-        guards.pop();
-        let _reclaimed =
-            try_acquire_sse_ip_slot(&counts, ip1).expect("dropped guard must release slot");
+        // Verify SPA fallback itself remains intact for non-API routes
+        let spa_resp = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(spa_resp.status(), reqwest::StatusCode::OK);
+        let spa_body = spa_resp.text().await.unwrap();
+        assert!(spa_body.contains("Omni Music SPA"));
+
+        server_task.abort();
     }
 
     #[test]
@@ -2955,5 +2579,39 @@ mod tests {
 
             server_handle.abort();
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_secret_tokens_enforce_0600_and_reject_symlinks_and_0644() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let tok = load_or_create_secret_token(dir.path(), "server_token").unwrap();
+        assert!(!tok.is_empty());
+        let tok_path = dir.path().join("server_token");
+        let mode = std::fs::symlink_metadata(&tok_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlinked token file must fail closed.
+        let sym_dir = tempfile::TempDir::new().unwrap();
+        let sym_tok = sym_dir.path().join("guest_token");
+        symlink(&tok_path, &sym_tok).unwrap();
+        let err_sym = load_or_create_secret_token(sym_dir.path(), "guest_token")
+            .expect_err("symlinked guest_token must be refused");
+        assert!(err_sym.contains("symlink"), "{err_sym}");
+
+        // 0644 token file must fail closed on read and refuse rotation over symlink.
+        let wide_dir = tempfile::TempDir::new().unwrap();
+        let wide_tok = wide_dir.path().join("server_token");
+        std::fs::write(&wide_tok, "exposed-token").unwrap();
+        std::fs::set_permissions(&wide_tok, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err_wide = load_or_create_secret_token(wide_dir.path(), "server_token")
+            .expect_err("0644 token must be refused");
+        assert!(err_wide.contains("0644") || err_wide.contains("SEC-040"), "{err_wide}");
     }
 }

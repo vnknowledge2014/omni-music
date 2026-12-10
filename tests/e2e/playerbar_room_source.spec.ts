@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setupTauriMock } from './utils/mockTauri';
+import { buildGapRequest } from '../../src/lib/gapClient';
 
 test.describe('PlayerBar Room <-> Personal Source Switcher & Transport Controls', () => {
   test.beforeEach(async ({ page }) => {
@@ -316,36 +317,49 @@ test.describe('Live Web Host Mode: Multi-Browser Room <-> Personal PlayerBar Ver
     const health = await fetch(`${base}/api/health`).catch(() => null);
     test.skip(!health?.ok, 'Isolated live daemon not reachable');
 
-    // Seed 2 stream tracks into the isolated SQLite DB via HTTP API so both tabs have real tracks
+    // Seed 2 stream tracks into the isolated SQLite DB via GAP GraphQL so both tabs have real tracks
     for (const [vid, title, artist] of [
       ['liveRoomJz1', 'Live Room Jazz', 'Miles Trio'],
       ['persLoFiTr2', 'Personal Headphone LoFi', 'Chill Hopper'],
     ]) {
-      const res = await fetch(`${base}/api/command/insert_stream_track`, {
+      const insertReq = buildGapRequest('insert_stream_track', {
+        track: {
+          video_id: vid,
+          title,
+          artist,
+          duration: 180,
+          thumbnail_url: '',
+        },
+      });
+      const res = await fetch(`${base}/graphql?op=insert_stream_track`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${TOKEN}`,
+          ...(insertReq.idempotencyKey ? { 'Idempotency-Key': insertReq.idempotencyKey } : {}),
         },
         body: JSON.stringify({
-          track: {
-            video_id: vid,
-            title,
-            artist,
-            duration: 180,
-            thumbnail_url: '',
-          },
+          query: insertReq.query,
+          operationName: insertReq.operationName,
+          variables: insertReq.variables,
         }),
       });
       expect(res.ok).toBe(true);
-      const trackId = await res.json();
-      await fetch(`${base}/api/command/increment_play_count`, {
+      const envelope = await res.json();
+      const trackId = insertReq.normalizeResult(envelope?.data?.res);
+      const incReq = buildGapRequest('increment_play_count', { trackId });
+      await fetch(`${base}/graphql?op=increment_play_count`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${TOKEN}`,
+          ...(incReq.idempotencyKey ? { 'Idempotency-Key': incReq.idempotencyKey } : {}),
         },
-        body: JSON.stringify({ trackId }),
+        body: JSON.stringify({
+          query: incReq.query,
+          operationName: incReq.operationName,
+          variables: incReq.variables,
+        }),
       });
     }
 

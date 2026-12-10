@@ -10,7 +10,9 @@ use gap_core::clock::ManualClock;
 
 use super::{
     EnvVault, ExternalKmsBackend, ExternalKmsVault, FileVault, KeychainBackend, OsKeychainVault,
-    REDACTED_TOKEN, Redactor, RotatingVault, SecretBytes, SecretString, Vault, VaultError,
+    REDACTED_TOKEN, RedactingVault, Redactor, RotatingVault, SecretBytes, SecretString, Vault,
+    VaultError, contains_builtin_secret_pattern, read_secret_file_strict,
+    segment_starts_or_embeds_jose_header,
 };
 
 struct MockKeychain(BTreeMap<(String, String), String>);
@@ -188,44 +190,531 @@ fn sec_040_env_keychain_and_external_kms_vault_providers_work_with_hot_rotation(
     assert_eq!(kms.calls.load(Ordering::Relaxed), 2);
 }
 
-// spec: SEC-041, SEC-042, INV-15
+// spec: SEC-040, SEC-041, INV-15
+// ADR-034
 #[test]
-fn sec_041_042_redactor_scrubs_bearer_jwt_pem_cloud_keys_userinfo_and_enricher_input() {
+fn sec_040_041_redacting_vault_registers_loaded_and_rotated_secrets_for_exact_scrubbing() {
+    let redactor = Arc::new(Redactor::new());
+
+    // 1. Default trait helper `Vault::get_secret_redacted` registers exact value automatically.
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "GAP_SECRET_ERP_CRED".to_owned(),
+        "opaque-erp-cred-without-prefix-9911".to_owned(),
+    );
+    let env = EnvVault::from_map("GAP_SECRET_", vars);
+    let loaded = env
+        .get_secret_redacted("erp.cred", &redactor)
+        .expect("load erp cred");
+    assert_eq!(
+        loaded.expose_secret(),
+        "opaque-erp-cred-without-prefix-9911"
+    );
+    assert_eq!(
+        redactor.redact_error_message("failed with opaque-erp-cred-without-prefix-9911"),
+        "failed with ***"
+    );
+
+    // 2. `RedactingVault` wrapping `RotatingVault` registers both initial and rotated secrets.
+    let kms = Arc::new(CountingKms {
+        calls: AtomicUsize::new(0),
+        current: std::sync::Mutex::new("opaque-kms-v1-alpha\n".to_owned()),
+    });
+    let clock = Arc::new(ManualClock::new(1_730_000_000_000));
+    let rotating = Arc::new(RotatingVault::new(
+        Arc::new(ExternalKmsVault::new(kms.clone())),
+        clock.clone(),
+        10_000,
+    ));
+    let rv = RedactingVault::new(rotating.clone(), redactor.clone());
+
+    let b1 = rv
+        .get_secret_bytes("kms/branch-billing")
+        .expect("get bytes v1");
+    assert_eq!(b1.expose_secret(), b"opaque-kms-v1-alpha\n");
+    assert_eq!(
+        rv.redactor().redact_log("leaked opaque-kms-v1-alpha here"),
+        "leaked *** here"
+    );
+
+    *kms.current.lock().expect("unpoisoned") = "opaque-kms-v2-beta".to_owned();
+    rotating.invalidate_key("kms/branch-billing");
+    let s2 = rv.get_secret("kms/branch-billing").expect("get rotated v2");
+    assert_eq!(s2.expose_secret(), "opaque-kms-v2-beta");
+
+    let combined = rv
+        .redactor()
+        .redact_log("old=opaque-kms-v1-alpha new=opaque-kms-v2-beta");
+    assert!(!combined.contains("opaque-kms-v1-alpha"));
+    assert!(!combined.contains("opaque-kms-v2-beta"));
+}
+
+// spec: SEC-041, SEC-042, INV-15, TM-18
+// ADR-034
+#[test]
+fn sec_041_042_redactor_scrubs_all_adr_034_patterns_and_enricher_input() {
     let redactor = Redactor::new();
     let registered = SecretString::from_slice("CANARY_CUSTOM_SECRET_XYZ_9988");
     redactor.register_secret(&registered);
+    // Substrings of `***` are ignored so exact scrubbing stays idempotent.
+    redactor.register_secret(&SecretString::from_slice("*"));
+    redactor.register_secret(&SecretString::from_slice("**"));
+    redactor.register_secret(&SecretString::from_slice("***"));
 
-    let sample = concat!(
-        "log line Authorization: Bearer topsecret_bearer_token_abc123 ",
-        "jwt=eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.sigpart987 ",
-        "aws=AKIAIOSFODNN7EXAMPLE ",
-        "gh=ghp_1234567890abcdef1234567890 ",
-        "oai=sk-proj_1234567890abcdef1234 ",
-        "url=https://alice:hunter2@db.internal:5432/prod ",
-        "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG\n-----END PRIVATE KEY----- ",
-        "client_secret=\"raw_client_sec_00\" ",
-        "custom=CANARY_CUSTOM_SECRET_XYZ_9988"
+    // 1. PEM private-key blocks (upper, lower, hyphenated, PGP, unclosed) vs public key/cert.
+    for (label, raw, canary) in [
+        (
+            "pem_pkcs8",
+            "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG\n-----END PRIVATE KEY-----",
+            "MIIBVQIBADANBgkqhkiG",
+        ),
+        (
+            "pem_rsa_lower",
+            "-----begin rsa private key-----\nMIIEowIBAAK\n-----end rsa private key-----",
+            "MIIEowIBAAK",
+        ),
+        (
+            "pem_pgp",
+            "pre -----BEGIN PGP PRIVATE KEY BLOCK-----\nmQENBFtest\n-----END PGP PRIVATE KEY BLOCK----- post",
+            "mQENBFtest",
+        ),
+        (
+            "pem_age",
+            "-----BEGIN AGE-SECRET-KEY-----\nAGE-SECRET-KEY-1TEST\n-----END AGE-SECRET-KEY-----",
+            "AGE-SECRET-KEY-1TEST",
+        ),
+        (
+            "pem_unclosed",
+            "agent:-----BEGIN PRIVATE KEY-----unclosed_body_99",
+            "unclosed_body_99",
+        ),
+    ] {
+        let out = redactor.redact_text(raw);
+        assert!(!out.contains(canary), "{label}: leaked in `{out}`");
+        assert!(contains_builtin_secret_pattern(raw), "{label}: missed");
+        assert_eq!(redactor.redact_text(&out), out, "{label}: not idempotent");
+    }
+    let pub_pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest\n-----END PUBLIC KEY-----";
+    assert_eq!(redactor.redact_text(pub_pem), pub_pem);
+    let cert_pem = "-----BEGIN CERTIFICATE-----\nMIIBcert\n-----END CERTIFICATE-----";
+    assert_eq!(redactor.redact_text(cert_pem), cert_pem);
+
+    // 2. Whole `Authorization` and `Proxy-Authorization` header values + JSON form.
+    for (raw, expected) in [
+        ("Authorization: Basic dXNlcjpwYXNz", "Authorization: ***"),
+        (
+            "Authorization: Bearer topsecret_bearer_token_abc123\nHost: api.example.com",
+            "Authorization: ***\nHost: api.example.com",
+        ),
+        (
+            "Authorization: Digest username=\"Mufasa\", realm=\"r\", response=\"deadbeef\"\r\nX-Id: 1",
+            "Authorization: ***\r\nX-Id: 1",
+        ),
+        (
+            "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AKIA123, Signature=abcdef",
+            "Proxy-Authorization: ***",
+        ),
+        (
+            "{\"Authorization\": \"Bearer tok123\", \"ok\": true}",
+            "{\"Authorization\": \"***\", \"ok\": true}",
+        ),
+        (
+            "\"authorization\" : \"super-secret-value-123\"",
+            "\"authorization\" : \"***\"",
+        ),
+    ] {
+        let out = redactor.redact_text(raw);
+        assert_eq!(out, expected, "raw=`{raw}`");
+        assert_eq!(redactor.redact_text(&out), out, "not idempotent: `{out}`");
+    }
+
+    // 3. Standalone `Bearer <token68>` (all whitespace/control separators, quoted, partial `***`).
+    for (raw, expected) in [
+        ("Bearer supersecret123", "Bearer ***"),
+        ("req-Bearer\tsecret_tab_token", "req-Bearer\t***"),
+        ("req-Bearer\x0Bsecret_vtab_token", "req-Bearer\x0B***"),
+        ("req-Bearer\x0Csecret_ff_token", "req-Bearer\x0C***"),
+        (
+            "req-Bearer\u{00A0}secret_nbsp_token",
+            "req-Bearer\u{00A0}***",
+        ),
+        ("Bearer\nmysecret", "Bearer\n***"),
+        ("Bearer \"tok1 tok2\"", "Bearer \"***\""),
+        ("Bearer 'tok1 tok2'", "Bearer '***'"),
+        ("Bearer ***mysecret123", "Bearer ***"),
+        (
+            "transport failed with Bearer secret!",
+            "transport failed with Bearer ***!",
+        ),
+        ("Bearer ***", "Bearer ***"),
+        ("Bearer \"***\"", "Bearer \"***\""),
+    ] {
+        let out = redactor.redact_text(raw);
+        assert_eq!(out, expected, "raw=`{raw}`");
+        assert_eq!(redactor.redact_text(&out), out, "not idempotent: `{out}`");
+    }
+
+    // 4. Compact JWS / JWE tokens (3-part JWS, `e30`, ws-prefixed, padded, 5-part & `dir` JWE).
+    for (label, raw, canary) in [
+        (
+            "jws_std",
+            "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.sigpart987",
+            "sigpart987",
+        ),
+        (
+            "jwt_e30",
+            "req-eyJhbGciOiJIUzI1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ),
+        (
+            "jwt_ws_ih",
+            "req-IHsiYWxnIjoiSFMyNTYifQ.IHsiaWQiOjF9.sig_ws_ih_canary",
+            "sig_ws_ih_canary",
+        ),
+        (
+            "jwt_prefixed_padded",
+            "v1_eyJ0eXAiOiJKV1QifQ==.eyJzdWIiOiIxIn0.c2ln",
+            "c2ln",
+        ),
+        (
+            "jwe_dir",
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0..iv1234.cipher1234.tag1234",
+            "cipher1234",
+        ),
+        (
+            "jwe_5part",
+            "eyJhbGciOiJSU0EtT0FFUCJ9.encKey123.iv1234.cipher1234.tag1234",
+            "encKey123",
+        ),
+    ] {
+        let out = redactor.redact_text(raw);
+        assert!(!out.contains(canary), "{label}: leaked in `{out}`");
+        assert!(contains_builtin_secret_pattern(raw), "{label}: missed");
+        assert_eq!(redactor.redact_text(&out), out, "{label}: not idempotent");
+    }
+
+    // 5. All 14 known cloud / API token prefixes (`ADR-034`).
+    for token in [
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "ghp_1234567890abcdef1234567890",
+        "github_pat_11AAAAAA00000000000000_BBBB",
+        "gho_1234567890abcdef",
+        "ghu_1234567890abcdef",
+        "sk-proj_1234567890abcdef1234",
+        "sk_live_1234567890abcdef",
+        "xoxb-123456789012-abcdef",
+        "xoxa-123456789012-abcdef",
+        "xoxp-123456789012-abcdef",
+        "xoxr-123456789012-abcdef",
+        "xoxs-123456789012-abcdef",
+        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGt",
+    ] {
+        let msg = format!("upstream rejected {token}.");
+        let out = redactor.redact_text(&msg);
+        assert_eq!(out, "upstream rejected ***.", "prefix token `{token}`");
+        assert!(contains_builtin_secret_pattern(&msg));
+    }
+
+    // 6. URL userinfo (`scheme://user:pass@host`).
+    assert_eq!(
+        redactor.redact_text("https://alice:hunter2@db.internal:5432/prod"),
+        "https://***@db.internal:5432/prod"
+    );
+    assert_eq!(
+        redactor.redact_text("https://***:hunter2@db.internal/x"),
+        "https://***@db.internal/x"
+    );
+    assert_eq!(
+        redactor.redact_text("https://***@db.internal/x"),
+        "https://***@db.internal/x"
     );
 
-    let scrubbed = redactor.redact_log(sample);
-    for leaked in [
-        "topsecret_bearer_token_abc123",
-        "eyJhbGciOiJFZERTQSJ9",
-        "AKIAIOSFODNN7EXAMPLE",
-        "ghp_1234567890abcdef1234567890",
-        "sk-proj_1234567890abcdef1234",
-        "alice:hunter2",
-        "MIIBVQIBADANBgkqhkiG",
-        "raw_client_sec_00",
-        "CANARY_CUSTOM_SECRET_XYZ_9988",
+    // 7. Sensitive keys in `k=v`, `k: v`, JSON `"k":"v"`, query strings, and `Cookie`/`Set-Cookie`.
+    for (raw, expected) in [
+        (
+            "client_secret=\"raw_client_sec_00\"",
+            "client_secret=\"***\"",
+        ),
+        ("password=hunter2 user=alice", "password=*** user=alice"),
+        ("x-api-key: raw_key_val, ok=1", "x-api-key: ***, ok=1"),
+        (
+            "https://api.example.com/v1?api_key=secret123&page=2#top",
+            "https://api.example.com/v1?api_key=***&page=2#top",
+        ),
+        ("token=Bearer raw_tok_99 next=ok", "token=*** next=ok"),
+        (
+            "Cookie: sid=abc123; csrf=xyz789\nHost: example.com",
+            "Cookie: ***\nHost: example.com",
+        ),
+        (
+            "Set-Cookie: sid=abc123; Path=/; HttpOnly\r\nContent-Type: text/plain",
+            "Set-Cookie: ***\r\nContent-Type: text/plain",
+        ),
+        (
+            "{\"secret_key\": \"abc\", \"other\": \"keep\"}",
+            "{\"secret_key\": \"***\", \"other\": \"keep\"}",
+        ),
+    ] {
+        let out = redactor.redact_text(raw);
+        assert_eq!(out, expected, "raw=`{raw}`");
+        assert_eq!(redactor.redact_text(&out), out, "not idempotent: `{out}`");
+    }
+
+    // 8. Exact registered secret, trace/metric maps, and UTF-8-safe Enricher cap (`SEC-042`).
+    let custom_out = redactor.redact_log("custom=CANARY_CUSTOM_SECRET_XYZ_9988");
+    assert_eq!(custom_out, "custom=***");
+
+    let map = BTreeMap::from([
+        (
+            "http.request.header.authorization".to_owned(),
+            "raw".to_owned(),
+        ),
+        ("branch".to_owned(), "shop".to_owned()),
+        ("detail".to_owned(), "AKIAIOSFODNN7EXAMPLE".to_owned()),
+    ]);
+    let attrs = redactor.redact_trace_attributes(&map);
+    assert_eq!(attrs["http.request.header.authorization"], REDACTED_TOKEN);
+    assert_eq!(attrs["branch"], "shop");
+    assert_eq!(attrs["detail"], REDACTED_TOKEN);
+    assert_eq!(redactor.redact_metric_labels(&map), attrs);
+
+    let utf8_input = format!("café_prefix_{}_tail", "AKIAIOSFODNN7EXAMPLE");
+    let capped = redactor.sanitize_enricher_input(&utf8_input, 10);
+    assert!(capped.len() <= 10);
+    assert!(!capped.contains("AKIA"));
+}
+
+// spec: INV-02, SEC-041, REC-005, FED-008
+// ADR-034
+#[test]
+fn sec_041_inv_02_redactor_jose_and_pattern_scans_are_linear_time() {
+    let redactor = Redactor::new();
+
+    for seg in [
+        "ICAgICAgIHsKICAiYWxnIjogIkhTMjU2Igp9",
+        "CwkgIHsiYWxnIjoiSFMyNTYifQ==",
+        "DQwgeyJhbGciOiJIUzI1NiJ9",
     ] {
         assert!(
-            !scrubbed.contains(leaked),
-            "leaked `{leaked}` in `{scrubbed}`"
+            segment_starts_or_embeds_jose_header(seg),
+            "expected JOSE header detection for `{seg}`"
         );
     }
 
-    let capped = redactor.sanitize_enricher_input(sample, 48);
-    assert!(capped.len() <= 48);
-    assert!(!capped.contains("topsecret"));
+    let padded_jwt = "CwkgIHsiYWxnIjoiSFMyNTYifQ==.eyJzdWIiOiIxIn0.sig_padded_ws";
+    assert!(!redactor.redact_log(padded_jwt).contains("sig_padded_ws"));
+    assert!(redactor.contains_secret_pattern(padded_jwt));
+
+    // Pathological repeated whitespace / prefix inputs stay O(n).
+    let spaces_only = format!("{}.bb.cc", "ICAg".repeat(4_000));
+    assert!(!segment_starts_or_embeds_jose_header(&spaces_only));
+    assert_eq!(redactor.redact_log(&spaces_only), spaces_only);
+
+    let ws_plus_bad = format!("{}e31B.bb.cc", "ICAg".repeat(4_000));
+    assert!(!segment_starts_or_embeds_jose_header(&ws_plus_bad));
+    assert_eq!(redactor.redact_log(&ws_plus_bad), ws_plus_bad);
+    assert!(!segment_starts_or_embeds_jose_header("wqAAAA.bb.cc"));
+
+    let jwt = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSIsInNjb3BlIjoiYWRtaW4ifQ.c2lnbmF0dXJlMTIz";
+    let hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    for raw in [
+        format!("{}{jwt}", "A".repeat(70)),
+        format!("{}{jwt}", "A".repeat(20_000)),
+        format!("{hex64}req01{jwt}"),
+    ] {
+        let scrubbed = redactor.redact_log(&raw);
+        assert!(!scrubbed.contains("c2lnbmF0dXJlMTIz"));
+        assert!(!redactor.contains_secret_pattern(&scrubbed));
+    }
+
+    let repeated_eyj = "eyJ".repeat(4_000);
+    assert_eq!(redactor.redact_log(&repeated_eyj), repeated_eyj);
+    assert!(!redactor.contains_secret_pattern(&repeated_eyj));
+}
+
+// spec: SEC-041, REC-005, REC-007, INV-15
+// ADR-034
+#[test]
+fn inv_15_redactor_is_idempotent_across_adr_034_patterns_and_seeded_fuzz() {
+    let redactor = Redactor::new();
+    redactor.register_secret(&SecretString::from_slice("VAULT_CANARY_ALPHA_77"));
+    redactor.register_secret(&SecretString::from_slice("VAULT_CANARY"));
+
+    let explicit_edge_cases = [
+        "Bearer password=\"mysecret\"",
+        "Bearer token=secret_val",
+        "token=Bearer secret_val",
+        "token=Bearer\nsecret_val",
+        "https://password:secret@host/path?api_key=abc&x=1",
+        "https://authorization:secret@host/path",
+        "\"password\":\"foo\\\\\" \"token\":\"bar\\\"baz\"",
+        "\"password\":\"escaped_utf8_\\é_secret\"",
+        "password=\"unclosed_quote\ntoken=second_secret",
+        "Authorization: \"quoted\" trailing_secret",
+        "Bearer \"unclosed_bearer\nBearer second_bearer",
+        "token=***secret",
+        "\"token\": \"***secret\"",
+        "Bearer ***secret",
+        "https://***:secret@host",
+        "-----BEGIN PRIVATE KEY-----\nAuthorization: x\n-----END PRIVATE KEY-----",
+        "secret://alice:pass@db.internal/app",
+        "VAULT_CANARY_ALPHA_77 and VAULT_CANARY",
+    ];
+    for input in explicit_edge_cases {
+        let once = redactor.redact_text(input);
+        let twice = redactor.redact_text(&once);
+        assert_eq!(once, twice, "non-idempotent on explicit input `{input}`");
+        assert!(!redactor.contains_secret_pattern(&once));
+    }
+
+    // Deterministic xorshift64 seeded property test over 2,000 adversarial fragment combinations.
+    let fragments = [
+        "Authorization: ",
+        "Proxy-Authorization: ",
+        "Cookie: ",
+        "Set-Cookie: ",
+        "Bearer ",
+        "bearer\t",
+        "Bearer\u{00A0}",
+        "token=",
+        "password:",
+        "\"api_key\" : ",
+        "\"authorization\": ",
+        "secret=",
+        "***",
+        "***secret",
+        "\"secret_val\"",
+        "'single_val'",
+        "\"unclosed",
+        "\\\"escaped\\\"",
+        "\\é",
+        "https://u:p@h.local/x?token=s&k=1",
+        "https://***@h.local/",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123",
+        "eyJhbGciOiJkaXIifQ..iv12.ct12.tag12",
+        "AKIAIOSFODNN7EXAMPLE",
+        "sk-live-1234567890abcdef",
+        "ghp_1234567890abcdef1234",
+        "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----tail",
+        "VAULT_CANARY_ALPHA_77",
+        " ",
+        "\n",
+        "\r\n",
+        "; ",
+        ", ",
+        "&",
+        "=",
+        ":",
+        "\"",
+        "'",
+        "\\",
+        "café",
+        "ok_word",
+    ];
+
+    let mut state: u64 = 0x5EED_0340_A1B2_C3D4;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for case in 0..2_000 {
+        let len = (next_u64() as usize % 8) + 1;
+        let mut s = String::new();
+        for _ in 0..len {
+            let idx = next_u64() as usize % fragments.len();
+            s.push_str(fragments[idx]);
+        }
+        let once = redactor.redact_text(&s);
+        let twice = redactor.redact_text(&once);
+        assert_eq!(
+            once, twice,
+            "seeded case {case} was not idempotent:\n  in:    {s:?}\n  once:  {once:?}\n  twice: {twice:?}"
+        );
+    }
+}
+
+// spec: SEC-041, INV-15
+#[test]
+fn inv_15_redactor_runs_builtin_patterns_before_exact_secrets_preventing_partial_survival() {
+    let redactor = Redactor::new();
+    redactor.register_secret(&SecretString::from_slice("123456"));
+
+    let input = "sk-123456abcdef9876543210";
+    let redacted = redactor.redact_text(input);
+    assert_eq!(
+        redacted, REDACTED_TOKEN,
+        "built-in `sk-` pattern must consume the entire token before exact replacement of `123456`"
+    );
+    assert!(!redacted.contains("abcdef9876543210"));
+    assert_eq!(redactor.redact_text(&redacted), redacted);
+
+    // `TextRedactor` trait delegation matches `redact_log`.
+    let via_trait = (&redactor as &dyn gap_core::telemetry::TextRedactor).redact_text(input);
+    assert_eq!(via_trait, REDACTED_TOKEN);
+}
+
+// spec: SEC-040, TM-18
+#[cfg(unix)]
+#[test]
+fn sec_040_read_secret_file_strict_enforces_0600_and_rejects_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir =
+        std::env::temp_dir().join(format!("gap-sec-strict-secret-file-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let good_path = dir.join("good.secret");
+    fs::write(&good_path, "opaque-secret-value\n").expect("write good");
+    fs::set_permissions(&good_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let loaded = read_secret_file_strict(&good_path).expect("0600 file must load");
+    assert_eq!(loaded.expose_secret(), "opaque-secret-value");
+
+    let wide_path = dir.join("wide.secret");
+    fs::write(&wide_path, "too-permissive-secret\n").expect("write wide");
+    fs::set_permissions(&wide_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let wide_err = read_secret_file_strict(&wide_path).expect_err("0644 file must be rejected");
+    assert!(matches!(
+        wide_err,
+        VaultError::InsecurePermissions { mode: 0o644, .. }
+    ));
+
+    let link_path = dir.join("link.secret");
+    symlink(&good_path, &link_path).expect("create symlink");
+    let link_err = read_secret_file_strict(&link_path).expect_err("symlink must be rejected");
+    assert!(matches!(link_err, VaultError::InvalidKey { .. }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// spec: SEC-041, INV-15
+#[test]
+fn sec_041_redact_json_registered_secrets_scrubs_secrets_without_distorting_benign_data() {
+    let redactor = Redactor::new();
+    redactor.register_secret(&SecretString::from_slice("vault_secret_alpha"));
+    redactor.register_secret(&SecretString::from_slice("vault_secret_alpha_extended"));
+
+    let mut payload = serde_json::json!({
+        "rows": [
+            {
+                "note": "upstream leaked vault_secret_alpha_extended and vault_secret_alpha",
+                "benign": "Bearer not-a-secret display token=friendly",
+                "count": 42,
+                "active": true
+            }
+        ]
+    });
+    redactor.redact_json_registered_secrets(&mut payload);
+    let note = payload["rows"][0]["note"].as_str().expect("string");
+    assert!(!note.contains("vault_secret_alpha"));
+    assert_eq!(note, "upstream leaked *** and ***");
+    assert_eq!(
+        payload["rows"][0]["benign"].as_str(),
+        Some("Bearer not-a-secret display token=friendly")
+    );
 }

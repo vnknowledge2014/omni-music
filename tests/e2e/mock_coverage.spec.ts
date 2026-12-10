@@ -101,16 +101,54 @@ test.describe('Harness: Tauri mock coverage', () => {
     }, requiredCommands);
 
     expect(results.unhandled).toEqual([]);
-    expect(results.sysOne).toEqual({
+    expect(results.sysOne).toMatchObject({
       enabled: false,
       installed: true,
       reachable: false,
-      url: 'http://127.0.0.1:8788/v1/systemone',
+      url: 'http://127.0.0.1:11434',
+      provider: 'auto',
+      effective_provider: 'ollama',
+      effective_model: 'laya:322m-multilingual-bf16',
     });
     expect(results.authInfo).toEqual({
       permission: 'write',
       is_guest: false,
     });
+  });
+
+  test('System-1 Setup Guide dialog opens, switches all 4 provider tabs, and closes cleanly', async ({
+    page,
+  }) => {
+    await page.click('[data-testid="nav-settings"]');
+    await expect(page.getByTestId('system-one-config-panel')).toBeVisible({ timeout: 10000 });
+
+    const guideBtn = page.getByTestId('system-one-guide-btn');
+    await expect(guideBtn).toBeVisible();
+    await guideBtn.click();
+
+    const dialog = page.getByTestId('system-one-guide-dialog');
+    await expect(dialog).toBeVisible();
+
+    // 1. Ollama tab default
+    await expect(dialog.locator('code').first()).toContainText('laya:322m-multilingual-bf16');
+
+    // 2. Gemini Decision 1 tab
+    await page.getByTestId('s1-tab-gemini').click();
+    await expect(dialog).toContainText('/v1beta/decisions');
+    await expect(dialog).toContainText('gemini-decision-1');
+
+    // 3. Jev / NVIDIA / Open-Source tab
+    await page.getByTestId('s1-tab-jev').click();
+    await expect(dialog).toContainText('/v1/systemone');
+
+    // 4. Manual @receptron/laya tab
+    await page.getByTestId('s1-tab-laya').click();
+    await expect(dialog).toContainText('@receptron/laya');
+
+    // Back to Ollama and close via close button
+    await page.getByTestId('s1-tab-ollama').click();
+    await page.getByTestId('system-one-guide-close').click();
+    await expect(dialog).not.toBeVisible();
   });
 
   test('delete_track removes the track the app actually asked for', async ({ page }) => {

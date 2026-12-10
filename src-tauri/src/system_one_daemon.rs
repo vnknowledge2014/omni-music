@@ -256,20 +256,10 @@ pub fn is_laya_installed_for_app(app: &AppHandle) -> bool {
 }
 
 fn is_port_healthy_blocking(port: u16, timeout_ms: u64) -> bool {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    if let Ok(res) = client
-        .get(format!("http://127.0.0.1:{}/health", port))
-        .send()
-    {
-        return res.status().is_success();
-    }
-    false
+    crate::gap_gateway::s1_transport::probe_http_health(
+        &format!("http://127.0.0.1:{port}"),
+        Duration::from_millis(timeout_ms),
+    )
 }
 
 fn is_port_healthy(port: u16, timeout_ms: u64) -> bool {
@@ -421,17 +411,40 @@ pub fn ensure_daemon_running(app: &AppHandle, port: u16) -> bool {
     }
 }
 
-/// Convenience: spawn if enabled and configured for the local daemon, otherwise no-op.
+/// Convenience: spawn only if enabled AND resolved provider is local `laya_daemon`, otherwise no-op.
 pub fn maybe_start_for_app(app: &AppHandle) {
     let settings = crate::app_settings::load(app);
     if !settings.use_system_one {
         return;
     }
-    let resolved_url = crate::app_settings::resolve_system_one_url(
-        app,
-        settings.system_one_url.as_deref(),
+    let Ok(dir) = crate::effective_app_data_dir(app) else {
+        return;
+    };
+    let kind = crate::gap_gateway::s1_transport::SystemOneProviderKind::from_str_lossy(
+        &settings.system_one_provider,
     );
-    if let Some(port) = managed_local_port_for_url(&resolved_url) {
+    let ollama_models = if kind == crate::gap_gateway::s1_transport::SystemOneProviderKind::Auto {
+        crate::gap_gateway::s1_transport::discover_ollama_decision_models(
+            crate::app_settings::DEFAULT_OLLAMA_SYSTEM_ONE_URL,
+            Duration::from_millis(500),
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let laya_installed = is_laya_installed_for_app(app);
+    let resolved = crate::app_settings::resolve_system_one_config_in_dir(
+        &dir,
+        &settings,
+        &ollama_models,
+        laya_installed,
+    );
+    if resolved.effective_provider
+        != crate::gap_gateway::s1_transport::SystemOneProviderKind::LayaDaemon
+    {
+        return;
+    }
+    if let Some(port) = managed_local_port_for_url(&resolved.endpoint) {
         let _ = ensure_daemon_running(app, port);
     }
 }

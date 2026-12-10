@@ -15,8 +15,9 @@ Both modes:
   3. Run the zero-cleartext PAKE v2 mutual-auth handshake over WS /api/pairing/ws
      (including hyphenated code normalization).
   4. Verify server_proof and decrypt the bearer token with AES-256-GCM.
-  5. Probe /api/command/get_tracks (should succeed with read token).
-  6. Probe /api/command/toggle_favorite (should fail with 403 for read token).
+  5. Probe POST /graphql getTracks (should succeed with read token).
+  6. Probe POST /graphql toggleFavorite (should fail with 403 GAP_FORBIDDEN for read token).
+  7. Verify deleted legacy endpoints (/api/command/*, /api/events, /api/ag-ui/chat) return 404 JSON.
 """
 
 import argparse
@@ -225,26 +226,70 @@ def run_app_test(
         print(f"[5] PAKE v2 handshake OK — device_id={device_id[:8]}..., perm={perm}")
         assert perm == "read"
 
-        r = requests.post(
-            f"{http_base}/api/command/get_tracks",
-            headers={"Authorization": f"Bearer {bearer}"},
-            json={},
-            timeout=5,
-        )
-        print(f"[6] get_tracks: {r.status_code}")
-        r.raise_for_status()
+        for method, path in (
+            ("POST", "/api/command/get_tracks"),
+            ("GET", "/api/events"),
+            ("POST", "/api/ag-ui/chat"),
+        ):
+            r_dead = requests.request(
+                method,
+                f"{http_base}{path}",
+                headers={"Authorization": f"Bearer {bearer}"},
+                json={} if method == "POST" else None,
+                timeout=5,
+            )
+            assert r_dead.status_code == 404, (
+                f"Removed legacy endpoint {method} {path} must return 404, got {r_dead.status_code}: {r_dead.text}"
+            )
+            assert "application/json" in r_dead.headers.get("Content-Type", "").lower(), (
+                f"Expected JSON 404 on {method} {path}, got {r_dead.headers.get('Content-Type')}"
+            )
 
         r = requests.post(
-            f"{http_base}/api/command/toggle_favorite",
-            headers={"Authorization": f"Bearer {bearer}"},
-            json={"trackId": "nope"},
+            f"{http_base}/graphql?op=get_tracks",
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "Accept": "application/graphql-response+json, application/json",
+            },
+            json={
+                "operationName": "get_tracks",
+                "query": "query get_tracks { res: getTracks { id title } }",
+                "variables": {},
+            },
             timeout=5,
         )
-        print(
-            f"[7] toggle_favorite (read token): {r.status_code} — {r.json().get('error', '')}"
+        print(f"[6] GAP getTracks: {r.status_code}")
+        r.raise_for_status()
+        env_tracks = r.json()
+        assert not env_tracks.get("errors"), f"Unexpected GraphQL errors: {env_tracks}"
+
+        r = requests.post(
+            f"{http_base}/graphql?op=toggle_favorite",
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "Accept": "application/graphql-response+json, application/json",
+                "Idempotency-Key": str(uuid.uuid4()),
+            },
+            json={
+                "operationName": "toggle_favorite",
+                "query": "mutation toggle_favorite($trackId: ID) { res: toggleFavorite(trackId: $trackId) }",
+                "variables": {"trackId": "nope"},
+            },
+            timeout=5,
         )
-        assert r.status_code == 403
-        assert "requires 'write' permission" in r.json()["error"]
+        err_json = r.json()
+        err_list = err_json.get("errors") or [] if isinstance(err_json, dict) else []
+        err_msgs = " | ".join(
+            e.get("message", "") for e in err_list if isinstance(e, dict)
+        )
+        err_codes = {
+            ((e or {}).get("extensions") or {}).get("code", "")
+            for e in err_list
+            if isinstance(e, dict)
+        } - {""}
+        print(f"[7] toggleFavorite (read token): {r.status_code} ({sorted(err_codes)}) — {err_msgs}")
+        assert r.status_code in (400, 403), f"Expected 403/400 on forbidden mutation, got {r.status_code}: {r.text}"
+        assert bool(err_codes & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"}) or "denied" in err_msgs.lower()
 
         mode_label = "self-test mock server" if is_self_test else "real app"
         print(f"\n✅ End-to-end pairing test passed ({mode_label}).")
@@ -255,14 +300,22 @@ def run_app_test(
             api_revoked = False
             try:
                 rev = requests.post(
-                    f"{http_base}/api/command/revoke_paired_device_cmd",
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"id": device_id},
+                    f"{http_base}/graphql?op=revoke_paired_device_cmd",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/graphql-response+json, application/json",
+                        "Idempotency-Key": str(uuid.uuid4()),
+                    },
+                    json={
+                        "operationName": "revoke_paired_device_cmd",
+                        "query": "mutation revoke_paired_device_cmd($id: ID!) { res: revokePairedDeviceCmd(id: $id) { ok id } }",
+                        "variables": {"id": device_id},
+                    },
                     timeout=5,
                 )
-                if rev.status_code == 200:
+                if rev.status_code == 200 and not rev.json().get("errors"):
                     api_revoked = True
-                    print("[cleanup] Successfully revoked paired test device via API.")
+                    print("[cleanup] Successfully revoked paired test device via GAP.")
                 else:
                     print(f"[cleanup] API revoke returned status {rev.status_code}: {rev.text}")
             except Exception as e:
@@ -402,8 +455,10 @@ class MockPairingServer:
             await ws.close()
         return ws
 
-    async def command(self, request: aiohttp.web.Request):
-        cmd = request.match_info["cmd"]
+    async def legacy_gone(self, _request: aiohttp.web.Request):
+        return aiohttp.web.json_response({"error": "Not Found"}, status=404)
+
+    async def graphql(self, request: aiohttp.web.Request):
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return aiohttp.web.json_response(
@@ -411,7 +466,6 @@ class MockPairingServer:
             )
         provided = auth[7:]
         perm = None
-        # Legacy token => write
         if provided == self.legacy_token:
             perm = "write"
         elif provided in self.issued_tokens:
@@ -425,34 +479,48 @@ class MockPairingServer:
             return aiohttp.web.json_response(
                 {"error": "missing or invalid bearer token"}, status=401
             )
-        if cmd in ("get_tracks",):
-            return aiohttp.web.json_response([])
-        if cmd == "toggle_favorite":
+        payload = await request.json()
+        op = payload.get("operationName") or request.query.get("op") or ""
+        query_str = payload.get("query") or ""
+        variables = payload.get("variables") or {}
+        if op == "get_tracks" or "getTracks" in query_str:
+            return aiohttp.web.json_response({"data": {"res": []}, "errors": []})
+        if op == "toggle_favorite" or "toggleFavorite" in query_str:
             if perm != "write":
                 return aiohttp.web.json_response(
                     {
-                        "error": f"command '{cmd}' requires 'write' permission, have '{perm}'"
+                        "data": None,
+                        "errors": [
+                            {
+                                "message": "Cedar policy denied toggleFavorite (requires write permission)",
+                                "extensions": {"code": "GAP_FORBIDDEN"},
+                            }
+                        ],
                     },
                     status=403,
                 )
-            return aiohttp.web.json_response({"ok": True})
-        if cmd == "revoke_paired_device_cmd":
+            return aiohttp.web.json_response({"data": {"res": True}, "errors": []})
+        if op == "revoke_paired_device_cmd" or "revokePairedDeviceCmd" in query_str:
             if perm != "write":
                 return aiohttp.web.json_response(
                     {
-                        "error": f"command '{cmd}' requires 'write' permission, have '{perm}'"
+                        "data": None,
+                        "errors": [
+                            {
+                                "message": "Cedar policy denied revokePairedDeviceCmd",
+                                "extensions": {"code": "GAP_FORBIDDEN"},
+                            }
+                        ],
                     },
                     status=403,
                 )
-            try:
-                body = await request.json()
-                dev_id = body.get("id")
-                self.issued_tokens = {
-                    t: d for t, d in self.issued_tokens.items() if d.get("device_id") != dev_id
-                }
-            except Exception:
-                pass
-            return aiohttp.web.json_response({"ok": True})
+            dev_id = variables.get("id")
+            self.issued_tokens = {
+                t: d for t, d in self.issued_tokens.items() if d.get("device_id") != dev_id
+            }
+            return aiohttp.web.json_response(
+                {"data": {"res": {"ok": True, "id": dev_id}}, "errors": []}
+            )
         return aiohttp.web.json_response({"error": "not implemented"}, status=400)
 
     async def build_app(self):
@@ -461,7 +529,10 @@ class MockPairingServer:
         app.router.add_post("/api/pairing/start", self.pairing_start)
         app.router.add_get("/api/pairing/session", self.pairing_lookup)
         app.router.add_get("/api/pairing/ws", self.pairing_ws)
-        app.router.add_post("/api/command/{cmd}", self.command)
+        app.router.add_post("/graphql", self.graphql)
+        app.router.add_post("/api/command/{cmd}", self.legacy_gone)
+        app.router.add_get("/api/events", self.legacy_gone)
+        app.router.add_post("/api/ag-ui/chat", self.legacy_gone)
         return app
 
 

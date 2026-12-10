@@ -1,4 +1,4 @@
-//! `rooms` GAP Connector (`TrustTier::T0`, 34 operations).
+//! `rooms` GAP Connector (`TrustTier::T0`, 35 operations including `roomEvents` subscription).
 //!
 //! Exposes all 33 `room_*` Collaborative & Café Listening Room v2 commands plus
 //! `getRoomShareInfo`, delegating directly to `crate::room::*` with verified `OMNI_CALLER_CTX`
@@ -9,16 +9,16 @@ use std::sync::Arc;
 
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_proto::ngc::v1::{
-    DescribeRequest, DescribeResponse, MutateRequest, MutateResponse, OpKind as ProtoOpKind,
-    Protocol, QueryRequest, QueryResponse, SideEffectHint,
+    DescribeRequest, DescribeResponse, Event, MutateRequest, MutateResponse,
+    OpKind as ProtoOpKind, Protocol, QueryRequest, QueryResponse, SideEffectHint, SubscribeRequest,
 };
 use serde_json::{Value, json};
 
 use crate::connectors::{
     CallerMeta, OmniRuntimeHandles, arg_bool, arg_i32, arg_str, arg_string_vec,
-    caller_meta_and_sanitize, describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_from_domain_err,
-    ngc_invalid, ok_json_scalar_stream, ok_object_stream, ok_single_object_stream, op_desc,
-    prost_struct_to_map, req_f64, req_str, strip_branch,
+    broadcast_events_stream, caller_meta_and_sanitize, describe_ok_with_subs, ex, mutate_dry_run_ok,
+    mutate_ok, ngc_from_domain_err, ngc_invalid, now_unix_ms, ok_object_stream,
+    ok_single_object_stream, op_desc, prost_struct_to_map, req_f64, req_str, strip_branch,
 };
 
 const SDL: &str = r#"
@@ -42,6 +42,38 @@ type RoomMeta {
     linked_playlist_id: ID
 }
 
+type RoomMember {
+    device_id: ID!
+    device_name: String!
+    role: String!
+    joined_at: Int!
+    last_seen_at: Int!
+}
+
+type RoomQueueEntry {
+    id: ID!
+    track_id: ID!
+    position: Int!
+    added_by: String!
+    added_at: Int!
+    title: String!
+    artist: String!
+    duration: Int!
+    cover_url: String!
+    file_path: String
+    source_type: String
+    video_id: String
+}
+
+type RoomReportEntry {
+    id: ID!
+    room_id: ID!
+    reporter_device_id: ID!
+    reporter_name: String!
+    reason: String!
+    created_at: Int!
+}
+
 type RoomListEntry {
     id: ID!
     name: String!
@@ -62,7 +94,7 @@ type RoomListEntry {
     linked_playlist_id: ID
     member_count: Int!
     report_count: Int!
-    reports: [JSON!]!
+    reports: [RoomReportEntry!]!
 }
 
 type RoomPlayback {
@@ -70,8 +102,8 @@ type RoomPlayback {
     position_seconds: Float!
     is_playing: Boolean!
     volume: Float!
-    queue: [JSON!]!
-    history: [JSON!]!
+    queue: [RoomQueueEntry!]!
+    history: [RoomQueueEntry!]!
 }
 
 type RoomRequestEntry {
@@ -91,17 +123,158 @@ type RoomRequestEntry {
 
 type RoomData {
     meta: RoomMeta!
-    members: JSON!
+    members: [RoomMember!]!
     playback: RoomPlayback!
     requests: [RoomRequestEntry!]!
-    reports: [JSON!]!
+    reports: [RoomReportEntry!]!
+}
+
+type RoomShareInfo {
+    baseUrl: String!
+    port: Int!
+    lan: Boolean!
+    lanIp: String
+    guestEnabled: Boolean!
+    guestToken: String
+}
+
+type RoomCreateResult {
+    room: RoomData!
+    role: String!
+    member_token: String!
+    memberToken: String!
+    creator_token: String!
+    creatorToken: String!
+    room_id: ID!
+    roomId: ID!
+    meta: RoomMeta!
+    members: [RoomMember!]!
+    playback: RoomPlayback!
+    requests: [RoomRequestEntry!]!
+    reports: [RoomReportEntry!]!
+}
+
+type RoomDeleteResult {
+    ok: Boolean!
+    dissolved_by_admin: Boolean
+    reason: String
+    noop: Boolean
+}
+
+type RoomJoinResult {
+    role: String!
+    room: RoomData!
+    member_token: String!
+    memberToken: String!
+}
+
+type RoomAck {
+    ok: Boolean!
+    noop: Boolean
+}
+
+type RoomPlaybackReadyResult {
+    ok: Boolean!
+    promoted: Boolean!
+}
+
+type RoomSetRepeatResult {
+    ok: Boolean!
+    repeat_mode: String!
+}
+
+type RoomQueueAddBatchResult {
+    ok: Boolean!
+    added_count: Int!
+}
+
+type RoomHeartbeatResult {
+    ok: Boolean!
+    member_token: String
+    memberToken: String
+    creator_token: String
+    creatorToken: String
+}
+
+type RoomSavePlaylistResult {
+    ok: Boolean!
+    playlist_id: ID!
+    track_count: Int!
+}
+
+type RoomRequestAddResult {
+    status: String!
+    track_id: ID
+    request_id: ID
+}
+
+type RoomRequestVoteResult {
+    ok: Boolean!
+    upvotes: Int!
+}
+
+type RoomReportResult {
+    ok: Boolean!
+    report_id: ID!
+    report_count: Int!
+}
+
+type RoomEventTrack {
+    id: ID
+    title: String
+    artist: String
+    duration: Int
+    cover_url: String
+    file_path: String
+    source_type: String
+    video_id: String
+}
+
+type RoomEventPayload {
+    track: RoomEventTrack
+    trackId: ID
+    action: String
+    target_device_id: ID
+    position_seconds: Float
+    is_playing: Boolean
+    volume: Float
+    queue: [RoomQueueEntry!]
+    history: [RoomQueueEntry!]
+    requests: [RoomRequestEntry!]
+    meta: RoomMeta
+    reports: [RoomReportEntry!]
+    device_id: ID
+    device_name: String
+    role: String
+    new_owner_device_id: ID
+    new_owner_name: String
+    reason: String
+    room_name: String
+    report_id: ID
+    reporter_device_id: ID
+    report_count: Int
+}
+
+type RoomEvent {
+    event: String!
+    roomId: ID
+    room_id: ID
+    device_id: ID
+    role: String
+    is_playing: Boolean
+    position_seconds: Float
+    volume: Float
+    report_count: Int
+    payload: RoomEventPayload!
+    payload_json: String!
+    timestamp_ms: Float!
 }
 
 type Query {
     roomList(deviceId: ID, device_id: ID): [RoomListEntry!]!
     roomGet(roomId: ID, room_id: ID): RoomData
     roomRequestList(roomId: ID, room_id: ID): [RoomRequestEntry!]!
-    getRoomShareInfo: JSON!
+    getRoomShareInfo: RoomShareInfo!
 }
 
 type Mutation {
@@ -130,7 +303,7 @@ type Mutation {
         request_policy: String,
         linkedPlaylistId: ID,
         linked_playlist_id: ID
-    ): JSON!
+    ): RoomCreateResult!
 
     roomUpdate(
         roomId: ID,
@@ -171,7 +344,7 @@ type Mutation {
         reason: String,
         adminBypass: Boolean,
         admin_bypass: Boolean
-    ): JSON!
+    ): RoomDeleteResult!
 
     roomJoin(
         roomId: ID,
@@ -185,7 +358,7 @@ type Mutation {
         creator_token: String,
         adminBypass: Boolean,
         admin_bypass: Boolean
-    ): JSON!
+    ): RoomJoinResult!
 
     roomLeave(
         roomId: ID,
@@ -194,7 +367,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomKick(
         roomId: ID,
@@ -205,7 +378,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSetRole(
         roomId: ID,
@@ -217,7 +390,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomPlay(
         roomId: ID,
@@ -226,7 +399,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomPlaybackReady(
         roomId: ID,
@@ -237,7 +410,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomPlaybackReadyResult!
 
     roomPause(
         roomId: ID,
@@ -246,7 +419,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSkip(
         roomId: ID,
@@ -255,7 +428,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomPrevious(
         roomId: ID,
@@ -264,7 +437,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSeek(
         roomId: ID,
@@ -274,7 +447,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSetVolume(
         roomId: ID,
@@ -284,7 +457,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSetRepeat(
         roomId: ID,
@@ -295,7 +468,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomSetRepeatResult!
 
     roomQueueAdd(
         roomId: ID,
@@ -306,7 +479,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomQueueAddBatch(
         roomId: ID,
@@ -317,7 +490,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomQueueAddBatchResult!
 
     roomQueueRemove(
         roomId: ID,
@@ -327,7 +500,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomQueueReorder(
         roomId: ID,
@@ -338,7 +511,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomQueueClear(
         roomId: ID,
@@ -347,7 +520,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomQueueAddPlaylist(
         roomId: ID,
@@ -358,7 +531,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomHeartbeat(
         roomId: ID,
@@ -369,7 +542,7 @@ type Mutation {
         member_token: String,
         agentSessionId: ID,
         agent_session_id: ID
-    ): JSON!
+    ): RoomHeartbeatResult!
 
     roomTransferOwnership(
         roomId: ID,
@@ -380,7 +553,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomSaveAsPlaylist(
         roomId: ID,
@@ -391,7 +564,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomSavePlaylistResult!
 
     roomRequestAdd(
         roomId: ID,
@@ -403,7 +576,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomRequestAddResult!
 
     roomRequestVote(
         roomId: ID,
@@ -414,7 +587,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomRequestVoteResult!
 
     roomRequestApprove(
         roomId: ID,
@@ -428,7 +601,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomRequestReject(
         roomId: ID,
@@ -439,7 +612,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomRequestRemove(
         roomId: ID,
@@ -450,7 +623,7 @@ type Mutation {
         device_id: ID,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomAck!
 
     roomReport(
         roomId: ID,
@@ -462,7 +635,11 @@ type Mutation {
         reporter_name: String,
         memberToken: String,
         member_token: String
-    ): JSON!
+    ): RoomReportResult!
+}
+
+type Subscription {
+    roomEvents(roomId: ID, room_id: ID): RoomEvent!
 }
 "#;
 
@@ -540,36 +717,86 @@ impl RoomsConnector {
             })
     }
 
-    fn room_data_to_row(data: crate::room::RoomData) -> Result<Value, String> {
-        let track_id = data
-            .playback
+    fn room_members_to_vec(
+        members: &std::collections::HashMap<String, crate::room::RoomMember>,
+    ) -> Result<Value, String> {
+        let mut list: Vec<&crate::room::RoomMember> = members.values().collect();
+        list.sort_by(|a, b| {
+            a.joined_at
+                .cmp(&b.joined_at)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        serde_json::to_value(list).map_err(|e| e.to_string())
+    }
+
+    fn room_playback_to_row(playback: &crate::room::RoomPlayback) -> Result<Value, String> {
+        let track_id = playback
             .track
             .as_ref()
             .and_then(|t| t.get("id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let queue_val = serde_json::to_value(&data.playback.queue).map_err(|e| e.to_string())?;
-        let history_val =
-            serde_json::to_value(&data.playback.history).map_err(|e| e.to_string())?;
+        let queue_val = serde_json::to_value(&playback.queue).map_err(|e| e.to_string())?;
+        let history_val = serde_json::to_value(&playback.history).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "trackId": track_id,
+            "position_seconds": playback.position_seconds,
+            "is_playing": playback.is_playing,
+            "volume": playback.volume,
+            "queue": queue_val,
+            "history": history_val
+        }))
+    }
+
+    fn room_data_to_row(data: crate::room::RoomData) -> Result<Value, String> {
+        let playback_val = Self::room_playback_to_row(&data.playback)?;
         let meta_val = serde_json::to_value(&data.meta).map_err(|e| e.to_string())?;
-        let members_val = serde_json::to_value(&data.members).map_err(|e| e.to_string())?;
+        let members_val = Self::room_members_to_vec(&data.members)?;
         let requests_val = serde_json::to_value(&data.requests).map_err(|e| e.to_string())?;
         let reports_val = serde_json::to_value(&data.reports).map_err(|e| e.to_string())?;
 
         Ok(json!({
             "meta": meta_val,
             "members": members_val,
-            "playback": {
-                "trackId": track_id,
-                "position_seconds": data.playback.position_seconds,
-                "is_playing": data.playback.is_playing,
-                "volume": data.playback.volume,
-                "queue": queue_val,
-                "history": history_val
-            },
+            "playback": playback_val,
             "requests": requests_val,
             "reports": reports_val
         }))
+    }
+
+    fn normalize_room_json_members(room_val: Option<&mut Value>) {
+        let Some(room_obj) = room_val.and_then(Value::as_object_mut) else {
+            return;
+        };
+        let Some(Value::Object(members_map)) = room_obj.get("members").cloned() else {
+            return;
+        };
+        let mut entries: Vec<Value> = members_map.into_values().collect();
+        entries.sort_by(|a, b| {
+            let ja = a.get("joined_at").and_then(Value::as_i64).unwrap_or(0);
+            let jb = b.get("joined_at").and_then(Value::as_i64).unwrap_or(0);
+            let da = a.get("device_id").and_then(Value::as_str).unwrap_or("");
+            let db = b.get("device_id").and_then(Value::as_str).unwrap_or("");
+            ja.cmp(&jb).then_with(|| da.cmp(db))
+        });
+        room_obj.insert("members".to_owned(), Value::Array(entries));
+    }
+
+    fn normalize_room_json_playback(room_val: Option<&mut Value>) {
+        let Some(pb) = room_val
+            .and_then(Value::as_object_mut)
+            .and_then(|r| r.get_mut("playback"))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        let track_id = pb
+            .remove("track")
+            .and_then(|t| t.get("id").and_then(Value::as_str).map(str::to_owned));
+        pb.insert(
+            "trackId".to_owned(),
+            track_id.map(Value::String).unwrap_or(Value::Null),
+        );
     }
 }
 
@@ -596,14 +823,14 @@ impl Connector for RoomsConnector {
                 ex("查看房间点歌请求列表", "query { roomRequestList(roomId: \"r1\") { id title } }"),
             ], "", false, vec!["roomId"]),
             op_desc("getRoomShareInfo", ProtoOpKind::Query, SideEffectHint::SeNone, "Get Cafe QR URL, guest token, and LAN sharing endpoints.", vec![
-                ex("Get room share QR link and guest token", "query { getRoomShareInfo }"),
-                ex("Lấy link chia sẻ và mã khách mời quán cafe", "query { getRoomShareInfo }"),
-                ex("获取房间分享二维码链接与访客令牌", "query { getRoomShareInfo }"),
+                ex("Get room share QR link and guest token", "query { getRoomShareInfo { baseUrl port lan guestEnabled guestToken } }"),
+                ex("Lấy link chia sẻ và mã khách mời quán cafe", "query { getRoomShareInfo { baseUrl guestEnabled guestToken } }"),
+                ex("获取房间分享二维码链接与访客令牌", "query { getRoomShareInfo { baseUrl guestEnabled guestToken } }"),
             ], "", false, vec![]),
             op_desc("roomCreate", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Create a collaborative or Cafe listening room.", vec![
-                ex("Create a new listening room", "mutation { roomCreate(name: \"Chill Cafe\") }"),
-                ex("Tạo phòng nghe nhạc mới", "mutation { roomCreate(name: \"Phòng Chill\") }"),
-                ex("创建新的协作听歌房间", "mutation { roomCreate(name: \"Chill Room\") }"),
+                ex("Create a new listening room", "mutation { roomCreate(name: \"Chill Cafe\") { roomId member_token room { meta { id name } } } }"),
+                ex("Tạo phòng nghe nhạc mới", "mutation { roomCreate(name: \"Phòng Chill\") { roomId member_token room { meta { id name } } } }"),
+                ex("创建新的协作听歌房间", "mutation { roomCreate(name: \"Chill Room\") { roomId member_token room { meta { id name } } } }"),
             ], "rooms.roomDelete", true, vec!["name"]),
             op_desc("roomUpdate", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Update room settings (admin only; is_pinned locked to write callers).", vec![
                 ex("Update room name or playback mode", "mutation { roomUpdate(roomId: \"r1\", playbackMode: \"jukebox\") { id name } }"),
@@ -611,157 +838,173 @@ impl Connector for RoomsConnector {
                 ex("更新房间设置", "mutation { roomUpdate(roomId: \"r1\", name: \"New Name\") { id } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomDelete", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a listening room (owner or write admin bypass).", vec![
-                ex("Delete a listening room", "mutation { roomDelete(roomId: \"r1\") }"),
-                ex("Xoá phòng nghe nhạc", "mutation { roomDelete(roomId: \"r1\") }"),
-                ex("删除音乐房间", "mutation { roomDelete(roomId: \"r1\") }"),
+                ex("Delete a listening room", "mutation { roomDelete(roomId: \"r1\") { ok dissolved_by_admin reason } }"),
+                ex("Xoá phòng nghe nhạc", "mutation { roomDelete(roomId: \"r1\") { ok } }"),
+                ex("删除音乐房间", "mutation { roomDelete(roomId: \"r1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomJoin", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Join a listening room and receive member_token.", vec![
-                ex("Join a listening room", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") }"),
-                ex("Tham gia phòng nghe nhạc", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") }"),
-                ex("加入音乐房间", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") }"),
+                ex("Join a listening room", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") { role member_token room { meta { id name } } } }"),
+                ex("Tham gia phòng nghe nhạc", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") { role member_token } }"),
+                ex("加入音乐房间", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") { role member_token } }"),
             ], "rooms.roomLeave", true, vec!["roomId"]),
             op_desc("roomLeave", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Leave a listening room with automatic host succession.", vec![
-                ex("Leave a listening room", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("Rời khỏi phòng nghe nhạc", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("离开音乐房间", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
+                ex("Leave a listening room", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                ex("Rời khỏi phòng nghe nhạc", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                ex("离开音乐房间", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomKick", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Kick a participant from a listening room (owner only).", vec![
-                ex("Kick a member from the room", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") }"),
-                ex("Mời thành viên ra khỏi phòng", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") }"),
-                ex("将成员踢出房间", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") }"),
+                ex("Kick a member from the room", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
+                ex("Mời thành viên ra khỏi phòng", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
+                ex("将成员踢出房间", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomSetRole", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Promote or demote a member role (dj or listener).", vec![
-                ex("Promote a member to DJ role", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") }"),
-                ex("Cấp quyền DJ cho thành viên phòng", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") }"),
-                ex("设置房间成员角色为DJ", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") }"),
+                ex("Promote a member to DJ role", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
+                ex("Cấp quyền DJ cho thành viên phòng", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
+                ex("设置房间成员角色为DJ", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomPlay", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Start or resume synchronized room playback.", vec![
-                ex("Start room playback", "mutation { roomPlay(roomId: \"r1\") }"),
-                ex("Phát nhạc trong phòng", "mutation { roomPlay(roomId: \"r1\") }"),
-                ex("开始播放房间音乐", "mutation { roomPlay(roomId: \"r1\") }"),
+                ex("Start room playback", "mutation { roomPlay(roomId: \"r1\") { ok } }"),
+                ex("Phát nhạc trong phòng", "mutation { roomPlay(roomId: \"r1\") { ok } }"),
+                ex("开始播放房间音乐", "mutation { roomPlay(roomId: \"r1\") { ok } }"),
             ], "rooms.roomPause", true, vec!["roomId"]),
             op_desc("roomPlaybackReady", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Signal synchronized room playback buffer ready.", vec![
-                ex("Report room track buffer ready", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("Báo thiết bị sẵn sàng đồng bộ nhạc phòng", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("通知房间播放缓冲已就绪", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
+                ex("Report room track buffer ready", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok promoted } }"),
+                ex("Báo thiết bị sẵn sàng đồng bộ nhạc phòng", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok promoted } }"),
+                ex("通知房间播放缓冲已就绪", "mutation { roomPlaybackReady(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok promoted } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomPause", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Pause synchronized room playback.", vec![
-                ex("Pause room playback", "mutation { roomPause(roomId: \"r1\") }"),
-                ex("Tạm dừng nhạc trong phòng", "mutation { roomPause(roomId: \"r1\") }"),
-                ex("暂停房间播放", "mutation { roomPause(roomId: \"r1\") }"),
+                ex("Pause room playback", "mutation { roomPause(roomId: \"r1\") { ok } }"),
+                ex("Tạm dừng nhạc trong phòng", "mutation { roomPause(roomId: \"r1\") { ok } }"),
+                ex("暂停房间播放", "mutation { roomPause(roomId: \"r1\") { ok } }"),
             ], "rooms.roomPlay", true, vec!["roomId"]),
             op_desc("roomSkip", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Skip to next track in room queue.", vec![
-                ex("Skip to next song in room", "mutation { roomSkip(roomId: \"r1\") }"),
-                ex("Chuyển bài tiếp theo trong phòng", "mutation { roomSkip(roomId: \"r1\") }"),
-                ex("切到房间下一首歌", "mutation { roomSkip(roomId: \"r1\") }"),
+                ex("Skip to next song in room", "mutation { roomSkip(roomId: \"r1\") { ok } }"),
+                ex("Chuyển bài tiếp theo trong phòng", "mutation { roomSkip(roomId: \"r1\") { ok } }"),
+                ex("切到房间下一首歌", "mutation { roomSkip(roomId: \"r1\") { ok } }"),
             ], "rooms.roomPrevious", true, vec!["roomId"]),
             op_desc("roomPrevious", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Go back to previous song in room history.", vec![
-                ex("Play previous song in room", "mutation { roomPrevious(roomId: \"r1\") }"),
-                ex("Quay lại bài trước trong phòng", "mutation { roomPrevious(roomId: \"r1\") }"),
-                ex("播放房间上一首歌曲", "mutation { roomPrevious(roomId: \"r1\") }"),
+                ex("Play previous song in room", "mutation { roomPrevious(roomId: \"r1\") { ok } }"),
+                ex("Quay lại bài trước trong phòng", "mutation { roomPrevious(roomId: \"r1\") { ok } }"),
+                ex("播放房间上一首歌曲", "mutation { roomPrevious(roomId: \"r1\") { ok } }"),
             ], "rooms.roomSkip", true, vec!["roomId"]),
             op_desc("roomSeek", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Seek synchronized room playback position in seconds.", vec![
-                ex("Seek room playback position", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) }"),
-                ex("Tua vị trí phát nhạc phòng", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) }"),
-                ex("跳转房间播放进度", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) }"),
+                ex("Seek room playback position", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) { ok } }"),
+                ex("Tua vị trí phát nhạc phòng", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) { ok } }"),
+                ex("跳转房间播放进度", "mutation { roomSeek(roomId: \"r1\", seconds: 42.0) { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomSetVolume", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Set synchronized room volume.", vec![
-                ex("Set room volume", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) }"),
-                ex("Chỉnh âm lượng phòng", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) }"),
-                ex("调节房间音量", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) }"),
+                ex("Set room volume", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) { ok } }"),
+                ex("Chỉnh âm lượng phòng", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) { ok } }"),
+                ex("调节房间音量", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomSetRepeat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Set room repeat mode (off, all, one).", vec![
-                ex("Set room repeat mode", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") }"),
-                ex("Chỉnh chế độ lặp lại của phòng", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") }"),
-                ex("设置房间循环播放模式", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") }"),
+                ex("Set room repeat mode", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
+                ex("Chỉnh chế độ lặp lại của phòng", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
+                ex("设置房间循环播放模式", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueAdd", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Append a track to the room queue.", vec![
-                ex("Add a track to room queue", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") }"),
-                ex("Thêm bài hát vào hàng đợi phòng", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") }"),
-                ex("添加歌曲到房间队列", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") }"),
+                ex("Add a track to room queue", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
+                ex("Thêm bài hát vào hàng đợi phòng", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
+                ex("添加歌曲到房间队列", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
             ], "rooms.roomQueueRemove", true, vec!["roomId"]),
             op_desc("roomQueueAddBatch", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Batch append multiple tracks to room queue.", vec![
-                ex("Add multiple tracks to room queue", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) }"),
-                ex("Thêm nhiều bài hát vào hàng đợi phòng", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) }"),
-                ex("批量添加歌曲到房间队列", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) }"),
+                ex("Add multiple tracks to room queue", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
+                ex("Thêm nhiều bài hát vào hàng đợi phòng", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
+                ex("批量添加歌曲到房间队列", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueRemove", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Remove a track at queue index from room queue.", vec![
-                ex("Remove item from room queue", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) }"),
-                ex("Xoá bài khỏi hàng đợi phòng", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) }"),
-                ex("从房间队列移除歌曲", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) }"),
+                ex("Remove item from room queue", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) { ok } }"),
+                ex("Xoá bài khỏi hàng đợi phòng", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) { ok } }"),
+                ex("从房间队列移除歌曲", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueReorder", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Reorder a track in the room queue.", vec![
-                ex("Reorder room queue items", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) }"),
-                ex("Sắp xếp lại hàng đợi phòng", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) }"),
-                ex("调整房间队列顺序", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) }"),
+                ex("Reorder room queue items", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) { ok } }"),
+                ex("Sắp xếp lại hàng đợi phòng", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) { ok } }"),
+                ex("调整房间队列顺序", "mutation { roomQueueReorder(roomId: \"r1\", from: 0, to: 1) { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueClear", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Clear all queued tracks in room.", vec![
-                ex("Clear room queue", "mutation { roomQueueClear(roomId: \"r1\") }"),
-                ex("Xoá sạch hàng đợi phòng", "mutation { roomQueueClear(roomId: \"r1\") }"),
-                ex("清空房间队列", "mutation { roomQueueClear(roomId: \"r1\") }"),
+                ex("Clear room queue", "mutation { roomQueueClear(roomId: \"r1\") { ok } }"),
+                ex("Xoá sạch hàng đợi phòng", "mutation { roomQueueClear(roomId: \"r1\") { ok } }"),
+                ex("清空房间队列", "mutation { roomQueueClear(roomId: \"r1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueAddPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Append all tracks from a local playlist into room queue.", vec![
-                ex("Load playlist tracks into room queue", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") }"),
-                ex("Thêm toàn bộ playlist vào hàng đợi phòng", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") }"),
-                ex("将播放列表加入房间队列", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") }"),
+                ex("Load playlist tracks into room queue", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
+                ex("Thêm toàn bộ playlist vào hàng đợi phòng", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
+                ex("将播放列表加入房间队列", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomHeartbeat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Keep member presence alive inside a room (25s interval, 90s timeout).", vec![
-                ex("Send room presence heartbeat", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("Gửi tín hiệu giữ kết nối phòng", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
-                ex("发送房间心跳保持在线", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") }"),
+                ex("Send room presence heartbeat", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                ex("Gửi tín hiệu giữ kết nối phòng", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                ex("发送房间心跳保持在线", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomTransferOwnership", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Transfer room owner role to another member.", vec![
-                ex("Transfer room host role", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") }"),
-                ex("Chuyển quyền chủ phòng cho người khác", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") }"),
-                ex("转让房间房主权限", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") }"),
+                ex("Transfer room host role", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") { ok } }"),
+                ex("Chuyển quyền chủ phòng cho người khác", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") { ok } }"),
+                ex("转让房间房主权限", "mutation { roomTransferOwnership(roomId: \"r1\", targetDeviceId: \"web-2\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomSaveAsPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Save room queue and history as a permanent local playlist (write-only).", vec![
-                ex("Save room songs as playlist", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") }"),
-                ex("Lưu danh sách nhạc phòng thành playlist", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") }"),
-                ex("将房间歌单保存为本地播放列表", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") }"),
+                ex("Save room songs as playlist", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") { ok playlist_id track_count } }"),
+                ex("Lưu danh sách nhạc phòng thành playlist", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") { ok playlist_id } }"),
+                ex("将房间歌单保存为本地播放列表", "mutation { roomSaveAsPlaylist(roomId: \"r1\", playlistName: \"Room Mix\") { ok playlist_id } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomRequestAdd", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Submit a listener song request in a Cafe listening room.", vec![
-                ex("Request a song in a room", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("Yêu cầu bài hát trong phòng cafe", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("在房间内点歌", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
+                ex("Request a song in a room", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") { status request_id track_id } }"),
+                ex("Yêu cầu bài hát trong phòng cafe", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") { status request_id } }"),
+                ex("在房间内点歌", "mutation { roomRequestAdd(roomId: \"r1\", trackId: \"t1\", deviceId: \"guest-1\", memberToken: \"tok\") { status request_id } }"),
             ], "rooms.roomRequestRemove", true, vec!["roomId"]),
             op_desc("roomRequestVote", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Toggle upvote on a pending room song request.", vec![
-                ex("Vote for a song request", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("Bình chọn cho bài hát yêu cầu", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("为房间点歌请求投票", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
+                ex("Vote for a song request", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok upvotes } }"),
+                ex("Bình chọn cho bài hát yêu cầu", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok upvotes } }"),
+                ex("为房间点歌请求投票", "mutation { roomRequestVote(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok upvotes } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomRequestApprove", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Approve a song request and play next or append to room queue (DJ/owner).", vec![
-                ex("Approve a song request", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") }"),
-                ex("Duyệt yêu cầu bài hát trong phòng", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") }"),
-                ex("批准房间点歌请求", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") }"),
+                ex("Approve a song request", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") { ok } }"),
+                ex("Duyệt yêu cầu bài hát trong phòng", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") { ok } }"),
+                ex("批准房间点歌请求", "mutation { roomRequestApprove(roomId: \"r1\", requestId: \"req1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomRequestReject", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Reject and dismiss a pending song request (DJ/owner).", vec![
-                ex("Reject a song request", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") }"),
-                ex("Từ chối yêu cầu bài hát", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") }"),
-                ex("拒绝房间点歌请求", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") }"),
+                ex("Reject a song request", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") { ok } }"),
+                ex("Từ chối yêu cầu bài hát", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") { ok } }"),
+                ex("拒绝房间点歌请求", "mutation { roomRequestReject(roomId: \"r1\", requestId: \"req1\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomRequestRemove", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Withdraw your own pending song request.", vec![
-                ex("Remove own song request", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("Huỷ yêu cầu bài hát của bản thân", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("撤回自己的点歌请求", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
+                ex("Remove own song request", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok } }"),
+                ex("Huỷ yêu cầu bài hát của bản thân", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok } }"),
+                ex("撤回自己的点歌请求", "mutation { roomRequestRemove(roomId: \"r1\", requestId: \"req1\", deviceId: \"guest-1\", memberToken: \"tok\") { ok } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomReport", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Report inappropriate room behavior or content to host admin.", vec![
-                ex("Report a room issue", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("Báo cáo vi phạm trong phòng nghe nhạc", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
-                ex("举报房间违规内容", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") }"),
+                ex("Report a room issue", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") { ok report_id report_count } }"),
+                ex("Báo cáo vi phạm trong phòng nghe nhạc", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") { ok report_id } }"),
+                ex("举报房间违规内容", "mutation { roomReport(roomId: \"r1\", reason: \"spam\", deviceId: \"guest-1\", memberToken: \"tok\") { ok report_id } }"),
             ], "", true, vec!["roomId"]),
+            op_desc("roomEvents", ProtoOpKind::Subscription, SideEffectHint::SeNone, "Stream real-time room state, queue, member, request, and moderation events.", vec![
+                ex("Subscribe to live room events", "subscription { roomEvents(roomId: \"r1\") { event roomId payload { is_playing device_id role } payload_json timestamp_ms } }"),
+                ex("Theo dõi sự kiện phòng nghe nhạc theo thời gian thực", "subscription { roomEvents { event roomId payload_json timestamp_ms } }"),
+                ex("实时订阅房间播放与成员变更事件", "subscription { roomEvents { event roomId payload_json timestamp_ms } }"),
+            ], "", false, vec!["roomId"]),
         ];
 
-        describe_ok(
+        describe_ok_with_subs(
             "omni-music-rooms",
             Protocol::Custom,
             "rooms-v2",
             SDL,
             operations,
-            vec!["RoomData", "RoomMeta", "RoomPlayback", "RoomRequestEntry"],
+            vec![
+                "RoomData",
+                "RoomMeta",
+                "RoomMember",
+                "RoomPlayback",
+                "RoomQueueEntry",
+                "RoomRequestEntry",
+                "RoomReportEntry",
+                "RoomShareInfo",
+                "RoomEvent",
+            ],
             "Collaborative & Cafe Listening Rooms v2",
             false,
             false,
+            true,
         )
     }
 
@@ -821,7 +1064,7 @@ impl Connector for RoomsConnector {
                 let guest_enabled =
                     crate::app_settings::guest_access_enabled_in_dir(&self.handles.app_data_dir());
                 let info = crate::server::get_room_share_info_svc(guest_enabled, &handle);
-                ok_json_scalar_stream("getRoomShareInfo", info)
+                ok_single_object_stream(Some(info))
             }
             other => Err(ngc_invalid(format!("unknown rooms query `{other}`"))),
         }
@@ -887,8 +1130,32 @@ impl Connector for RoomsConnector {
                         "deviceId": out.meta.owner_device_id,
                     })
                 );
+                let room_val = Self::room_data_to_row(out.room).map_err(ngc_invalid)?;
+                let playback_val =
+                    Self::room_playback_to_row(&out.playback).map_err(ngc_invalid)?;
+                let meta_val =
+                    serde_json::to_value(&out.meta).map_err(|e| ngc_invalid(e.to_string()))?;
+                let members_val = Self::room_members_to_vec(&out.members).map_err(ngc_invalid)?;
+                let requests_val =
+                    serde_json::to_value(&out.requests).map_err(|e| ngc_invalid(e.to_string()))?;
+                let reports_val =
+                    serde_json::to_value(&out.reports).map_err(|e| ngc_invalid(e.to_string()))?;
                 mutate_ok(
-                    serde_json::to_value(out).map_err(|e| ngc_invalid(e.to_string()))?,
+                    json!({
+                        "room": room_val,
+                        "role": out.role,
+                        "member_token": out.member_token,
+                        "memberToken": out.memberToken,
+                        "creator_token": out.creator_token,
+                        "creatorToken": out.creatorToken,
+                        "room_id": out.room_id,
+                        "roomId": out.roomId,
+                        "meta": meta_val,
+                        "members": members_val,
+                        "playback": playback_val,
+                        "requests": requests_val,
+                        "reports": reports_val,
+                    }),
                     comp_tok,
                 )
             }
@@ -956,7 +1223,7 @@ impl Connector for RoomsConnector {
                     Some(meta.client_ip.clone())
                 };
                 let joined_dev = dev_id.clone();
-                let out = self
+                let mut out = self
                     .handles
                     .with_room_ctx(|ctx| {
                         crate::room::room_join_ctx(
@@ -974,6 +1241,8 @@ impl Connector for RoomsConnector {
                     })
                     .await
                     .map_err(ngc_from_domain_err)?;
+                Self::normalize_room_json_playback(out.get_mut("room"));
+                Self::normalize_room_json_members(out.get_mut("room"));
                 let joined_tok = out
                     .get("member_token")
                     .and_then(Value::as_str)
@@ -1590,5 +1859,159 @@ impl Connector for RoomsConnector {
             }
             other => Err(ngc_invalid(format!("unknown rooms mutation `{other}`"))),
         }
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> NgcResult<BoxStream<Event>> {
+        let op = strip_branch(&request.operation, "rooms");
+        if op != "roomEvents" && op != "room_events" {
+            return Err(ngc_invalid(format!("unknown rooms subscription `{op}`")));
+        }
+
+        let mut args = prost_struct_to_map(request.arguments.as_ref());
+        let _meta = caller_meta_and_sanitize(&mut args)?;
+        let filter_room_id = arg_str(&args, &["roomId", "room_id"])
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let rx = self.handles.subscribe_events();
+        Ok(broadcast_events_stream(rx, scope.cancel, move |ev_name, ev_payload| {
+            let is_room_ev = ev_name.starts_with("room-") || ev_name == "agent-room-action";
+            if !is_room_ev || crate::is_host_local_event(ev_name) {
+                return None;
+            }
+            let ev_room_id = ev_payload
+                .get("room_id")
+                .or_else(|| ev_payload.get("roomId"))
+                .and_then(Value::as_str);
+            if let Some(ref want_id) = filter_room_id {
+                if ev_room_id != Some(want_id.as_str()) {
+                    return None;
+                }
+            }
+            let payload_json = ev_payload.to_string();
+            let obj = ev_payload.as_object();
+            let track_val = obj.and_then(|m| m.get("track")).cloned();
+            let track_id = track_val
+                .as_ref()
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let action = obj
+                .and_then(|m| m.get("action"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let target_device_id = obj
+                .and_then(|m| m.get("target_device_id").or_else(|| m.get("targetDeviceId")))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let device_id = obj
+                .and_then(|m| m.get("device_id").or_else(|| m.get("deviceId")))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let role = obj
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let is_playing = obj.and_then(|m| m.get("is_playing")).and_then(Value::as_bool);
+            let position_seconds = obj
+                .and_then(|m| m.get("position_seconds"))
+                .and_then(Value::as_f64);
+            let volume = obj.and_then(|m| m.get("volume")).and_then(Value::as_f64);
+            let report_count = obj.and_then(|m| m.get("report_count")).and_then(Value::as_i64);
+            let typed_payload = json!({
+                "track": track_val,
+                "trackId": track_id,
+                "action": action,
+                "target_device_id": target_device_id,
+                "position_seconds": position_seconds,
+                "is_playing": is_playing,
+                "volume": volume,
+                "queue": obj.and_then(|m| m.get("queue")).cloned(),
+                "history": obj.and_then(|m| m.get("history")).cloned(),
+                "requests": obj.and_then(|m| m.get("requests")).cloned(),
+                "meta": obj.and_then(|m| m.get("meta")).cloned(),
+                "reports": obj.and_then(|m| m.get("reports")).cloned(),
+                "device_id": device_id,
+                "device_name": obj.and_then(|m| m.get("device_name")).and_then(Value::as_str),
+                "role": role,
+                "new_owner_device_id": obj.and_then(|m| m.get("new_owner_device_id")).and_then(Value::as_str),
+                "new_owner_name": obj.and_then(|m| m.get("new_owner_name")).and_then(Value::as_str),
+                "reason": obj.and_then(|m| m.get("reason")).and_then(Value::as_str),
+                "room_name": obj.and_then(|m| m.get("room_name")).and_then(Value::as_str),
+                "report_id": obj.and_then(|m| m.get("report_id")).and_then(Value::as_str),
+                "reporter_device_id": obj.and_then(|m| m.get("reporter_device_id")).and_then(Value::as_str),
+                "report_count": report_count,
+            });
+            Some(json!({
+                "event": ev_name,
+                "roomId": ev_room_id,
+                "room_id": ev_room_id,
+                "device_id": device_id,
+                "role": role,
+                "is_playing": is_playing,
+                "position_seconds": position_seconds,
+                "volume": volume,
+                "report_count": report_count,
+                "payload": typed_payload,
+                "payload_json": payload_json,
+                "timestamp_ms": now_unix_ms(),
+            }))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn rooms_subscribe_forwards_agent_room_action_and_drops_host_local() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let handles = OmniRuntimeHandles::for_test(dir.path()).unwrap();
+        let conn = RoomsConnector::new(Arc::clone(&handles));
+        let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+        let cancel = scope.cancel.clone();
+        let mut stream = conn
+            .subscribe(
+                SubscribeRequest {
+                    operation: "rooms.roomEvents".to_owned(),
+                    ..Default::default()
+                },
+                scope,
+            )
+            .await
+            .unwrap();
+
+        handles.emit_event("room-audio-position", json!([12.0, true]));
+        handles.emit_event(
+            "agent-room-action",
+            json!({
+                "action": "sync_joined",
+                "room_id": "r-cafe-1",
+                "target_device_id": "guest-browser-1",
+            }),
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let map = prost_struct_to_map(ev.payload.as_ref());
+        assert_eq!(map.get("event").and_then(Value::as_str), Some("agent-room-action"));
+        assert_eq!(map.get("roomId").and_then(Value::as_str), Some("r-cafe-1"));
+        let p = map.get("payload").and_then(Value::as_object).unwrap();
+        assert_eq!(p.get("action").and_then(Value::as_str), Some("sync_joined"));
+        assert_eq!(
+            p.get("target_device_id").and_then(Value::as_str),
+            Some("guest-browser-1")
+        );
+        cancel.cancel();
     }
 }

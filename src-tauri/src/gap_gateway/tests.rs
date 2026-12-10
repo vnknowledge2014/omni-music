@@ -28,7 +28,7 @@ use gap_mcp::inbound::{
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_ngc_sdk::error::{json_map_to_prost_struct, prost_struct_to_json_map};
 use gap_proto::ngc::v1::{
-    Capabilities, ConnectorDescription, DescribeRequest, DescribeResponse, Example, Limits,
+    Capabilities, Complete, ConnectorDescription, DescribeRequest, DescribeResponse, Example, Limits,
     MutateRequest, MutateResponse, MutationOutcome, NgcError, OpKind as ProtoOpKind,
     OperationDescriptor, QueryRequest, QueryResponse, RowSetChunk, SideEffectHint, query_response,
 };
@@ -189,6 +189,7 @@ impl Connector for MockDomainConnector {
             _ => vec![],
         };
 
+        let row_count = rows.len() as u64;
         let resp = QueryResponse {
             chunk: Some(query_response::Chunk::Rows(RowSetChunk {
                 foreach_index: 0,
@@ -197,7 +198,16 @@ impl Connector for MockDomainConnector {
                 error: None,
             })),
         };
-        let s: BoxStream<QueryResponse> = Box::pin(stream::iter(vec![Ok(resp)]));
+        let complete = QueryResponse {
+            chunk: Some(query_response::Chunk::Complete(Complete {
+                next_cursor: String::new(),
+                truncated: false,
+                rows_total: row_count,
+                upstream_calls: 1,
+                latency_us: 1,
+            })),
+        };
+        let s: BoxStream<QueryResponse> = Box::pin(stream::iter(vec![Ok(resp), Ok(complete)]));
         Ok(s)
     }
 
@@ -1107,6 +1117,9 @@ async fn test_engine_mutation_idempotency_audit_agent_approval_and_saga_rollback
             arguments: json!({ "name": "Temp" }),
             compensate_operation: "library.compensatePlaylist".to_owned(),
             side_effect: SideEffectLevel::Reversible,
+            trust_tier: TrustTier::T0,
+            comp_trust_tier: None,
+            comp_side_effect: None,
             idempotency_key: Some("saga-step-1".to_owned()),
         },
         gap_exec::saga::SagaStep {
@@ -1116,6 +1129,9 @@ async fn test_engine_mutation_idempotency_audit_agent_approval_and_saga_rollback
             arguments: json!({ "id": "trk-1" }),
             compensate_operation: "library.compensateTrack".to_owned(),
             side_effect: SideEffectLevel::Reversible,
+            trust_tier: TrustTier::T0,
+            comp_trust_tier: None,
+            comp_side_effect: None,
             idempotency_key: Some("saga-step-2".to_owned()),
         },
         gap_exec::saga::SagaStep {
@@ -1125,6 +1141,9 @@ async fn test_engine_mutation_idempotency_audit_agent_approval_and_saga_rollback
             arguments: json!({ "id": "trk-2" }),
             compensate_operation: "library.compensateTrack".to_owned(),
             side_effect: SideEffectLevel::Reversible,
+            trust_tier: TrustTier::T0,
+            comp_trust_tier: None,
+            comp_side_effect: None,
             idempotency_key: Some("saga-step-3".to_owned()),
         },
     ];
@@ -1716,6 +1735,7 @@ impl Connector for AdvTestConnector {
     ) -> NgcResult<BoxStream<QueryResponse>> {
         self.query_calls.fetch_add(1, Ordering::SeqCst);
         let rows = (self.handler)(request.operation.as_str(), &request);
+        let row_count = rows.len() as u64;
         let resp = QueryResponse {
             chunk: Some(query_response::Chunk::Rows(RowSetChunk {
                 foreach_index: 0,
@@ -1724,7 +1744,16 @@ impl Connector for AdvTestConnector {
                 error: None,
             })),
         };
-        Ok(Box::pin(stream::iter(vec![Ok(resp)])))
+        let complete = QueryResponse {
+            chunk: Some(query_response::Chunk::Complete(Complete {
+                next_cursor: String::new(),
+                truncated: false,
+                rows_total: row_count,
+                upstream_calls: 1,
+                latency_us: 1,
+            })),
+        };
+        Ok(Box::pin(stream::iter(vec![Ok(resp), Ok(complete)])))
     }
 
     async fn mutate(
@@ -2661,6 +2690,9 @@ async fn test_mutation_operation_dry_run_sdl_compensate_approval_id_and_tasks_mi
             arguments: json!({ "name": "MixA" }),
             compensate_operation: String::new(),
             side_effect: SideEffectLevel::Reversible,
+            trust_tier: TrustTier::T0,
+            comp_trust_tier: None,
+            comp_side_effect: None,
             idempotency_key: Some("adv-saga-1".to_owned()),
         },
         gap_exec::saga::SagaStep {
@@ -2670,6 +2702,9 @@ async fn test_mutation_operation_dry_run_sdl_compensate_approval_id_and_tasks_mi
             arguments: json!({ "id": "x" }),
             compensate_operation: String::new(),
             side_effect: SideEffectLevel::Reversible,
+            trust_tier: TrustTier::T0,
+            comp_trust_tier: None,
+            comp_side_effect: None,
             idempotency_key: Some("adv-saga-2".to_owned()),
         },
     ];
@@ -2940,3 +2975,850 @@ export class Laya {
         assert_eq!(parsed["answers"]["q0"]["choice"], json!("opt_0"));
     }
 }
+
+fn loopback_ip() -> IpAddr {
+    "127.0.0.1".parse().unwrap()
+}
+
+#[tokio::test]
+async fn test_v124_live_rule_of_two_session_risk_and_saga_taint() {
+    use gap_exec::mutate::{canonical_args_hash, sign_approval_proof};
+    use gap_exec::saga::SagaStep;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let (engine, lib_conn, _rooms_conn, media_conn, _lib_ai) =
+        setup_engine_with_branches(&dir).await;
+
+    let desktop_human = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), false);
+    let desktop_agent = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), true);
+
+    // 1. Agent reads untrusted T2 `media.searchYoutube` -> updates live SessionRiskTracker (`A` ingested untrusted)
+    let search_resp = engine
+        .execute(
+            &desktop_agent,
+            GraphqlRequest {
+                query: Some(r#"query { searchYoutube(q: "jazz") { videoId title } }"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        search_resp.errors.is_empty(),
+        "agent T2 media read should succeed: {:?}",
+        search_resp.errors
+    );
+    assert_eq!(media_conn.query_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent agent mutation on T0 `library.createPlaylist` triggers A -> C (`riskScore >= 100`)
+    //    and Cedar Rule 12 denies with `ApprovalRequired` without calling connector.
+    let before_muts = lib_conn.mutate_calls.load(Ordering::SeqCst);
+    let blocked_resp = engine
+        .execute(
+            &desktop_agent,
+            GraphqlRequest {
+                query: Some(r#"mutation { createPlaylist(name: "AfterT2") { id } }"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        blocked_resp.errors.first().map(|e| e.code()),
+        Some(ErrorCode::ApprovalRequired),
+        "expected Rule-of-Two ApprovalRequired after T2 ingestion, got {:?}",
+        blocked_resp.errors
+    );
+    assert_eq!(
+        lib_conn.mutate_calls.load(Ordering::SeqCst),
+        before_muts,
+        "blocked Rule-of-Two mutation must NOT execute connector"
+    );
+
+    // 3. Untouched Human caller (`PrincipalKind::Human`, taint_risk_score == 0) is NOT blocked by agent session taint
+    let human_resp = engine
+        .execute(
+            &desktop_human,
+            GraphqlRequest {
+                query: Some(
+                    r#"mutation { createPlaylist(name: "UntaintedHuman") { id } }"#.to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        human_resp.errors.is_empty(),
+        "human UI action must not be blocked by agent SessionRiskTracker: {:?}",
+        human_resp.errors
+    );
+
+    // 4. Same tainted Agent mutation succeeds WITH valid Ed25519 ApprovalProof signed by Human ("desktop")
+    let idem_key = "rule-of-two-approve-1";
+    let args_hash = canonical_args_hash("library.createPlaylist", &json!({ "name": "AfterT2" }));
+    let proof = sign_approval_proof(
+        &engine.stores().approval_signing_key,
+        "apr-rule-of-two-1",
+        "desktop",
+        engine.clock().now_timestamp(),
+        "library.createPlaylist",
+        args_hash,
+        idem_key,
+    )
+    .expect("sign Ed25519 approval proof");
+    let mut approve_ext = JsonMap::new();
+    approve_ext.insert(
+        "gap".to_owned(),
+        json!({
+            "idempotencyKey": idem_key,
+            "approvalProof": crate::gap_gateway::engine::approval_proof_to_json(&proof),
+        }),
+    );
+    let approved_resp = engine
+        .execute(
+            &desktop_agent,
+            GraphqlRequest {
+                query: Some(r#"mutation { createPlaylist(name: "AfterT2") { id name } }"#.to_owned()),
+                extensions: approve_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        approved_resp.errors.is_empty(),
+        "Rule-of-Two mutation with valid Ed25519 ApprovalProof must succeed: {:?}",
+        approved_resp.errors
+    );
+    assert_eq!(approved_resp.data.unwrap()["createPlaylist"]["id"], "pl-1");
+
+    // 5. Explicit `taint_risk_score >= 100` on OmniCallerCtx also gates `execute_saga`
+    let mut tainted_caller = OmniCallerCtx::desktop(loopback_ip());
+    tainted_caller.taint_risk_score = 100;
+    let tainted_ctx = engine.build_request_context(&tainted_caller, false);
+    let calls_before_saga = lib_conn.mutate_calls.load(Ordering::SeqCst);
+    let saga_res = engine
+        .execute_saga(
+            &tainted_ctx,
+            "tainted-saga-1",
+            "library",
+            &[SagaStep {
+                step_id: "s1".to_owned(),
+                target_branch: "library".to_owned(),
+                operation: "library.createPlaylist".to_owned(),
+                arguments: json!({ "name": "TaintedSaga" }),
+                compensate_operation: String::new(),
+                side_effect: SideEffectLevel::Reversible,
+                trust_tier: TrustTier::T0,
+                comp_trust_tier: None,
+                comp_side_effect: None,
+                idempotency_key: Some("tainted-saga-key-1".to_owned()),
+            }],
+            true,
+        )
+        .await;
+    assert!(
+        !matches!(saga_res, Ok(SagaOutcome::Completed { .. })),
+        "tainted CallerCtx must gate execute_saga: {saga_res:?}"
+    );
+    assert_eq!(
+        lib_conn.mutate_calls.load(Ordering::SeqCst),
+        calls_before_saga,
+        "gated tainted saga step must NOT invoke connector"
+    );
+}
+
+#[tokio::test]
+async fn test_v124_apq_persisted_queries_and_signed_execution_receipt() {
+    use gap_ql::PersistedOperationId;
+    use gap_sec::audit::receipt::{ReceiptVerifyOptions, verify_execution_receipt_json};
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .unwrap();
+
+    let desktop_ctx = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), false);
+    let web_ctx = engine.build_request_context(&OmniCallerCtx::admin_web(loopback_ip()), false);
+    let guest_ctx = engine.build_request_context(&OmniCallerCtx::guest(loopback_ip()), false);
+
+    // 1. Pre-populated APQ document executes by SHA-256 hash alone
+    let pre_doc = "query { getAuthInfo { permission is_guest } }";
+    let pre_hash = PersistedOperationId::from_document(pre_doc).as_str().to_owned();
+    let mut apq_ext = JsonMap::new();
+    apq_ext.insert(
+        "persistedQuery".to_owned(),
+        json!({ "version": 1, "sha256Hash": pre_hash }),
+    );
+    let apq_ok = engine
+        .execute(
+            &web_ctx,
+            GraphqlRequest {
+                query: None,
+                extensions: apq_ext.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(apq_ok.errors.is_empty(), "pre-registered APQ failed: {:?}", apq_ok.errors);
+    assert_eq!(apq_ok.data.as_ref().unwrap()["getAuthInfo"]["permission"], "write");
+
+    // 2. Unknown hash returns PersistedQueryNotFound
+    let unknown_hash = "0".repeat(64);
+    let mut unknown_ext = JsonMap::new();
+    unknown_ext.insert(
+        "persistedQuery".to_owned(),
+        json!({ "version": 1, "sha256Hash": unknown_hash }),
+    );
+    let apq_miss = engine
+        .execute(
+            &web_ctx,
+            GraphqlRequest {
+                query: None,
+                extensions: unknown_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        apq_miss
+            .errors
+            .iter()
+            .any(|e| e.message().contains("PersistedQueryNotFound")),
+        "expected PersistedQueryNotFound, got: {:?}",
+        apq_miss.errors
+    );
+
+    // 3. Mismatched hash + inline query fails closed
+    let mut mismatch_ext = JsonMap::new();
+    mismatch_ext.insert(
+        "persistedQuery".to_owned(),
+        json!({ "version": 1, "sha256Hash": "f".repeat(64) }),
+    );
+    let apq_mismatch = engine
+        .execute(
+            &web_ctx,
+            GraphqlRequest {
+                query: Some(pre_doc.to_owned()),
+                extensions: mismatch_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        !apq_mismatch.errors.is_empty(),
+        "mismatched APQ hash + query must fail closed"
+    );
+
+    // 4. Guest CANNOT register new APQ documents; Desktop admin CAN
+    let custom_doc = "query { getTracks { id } }";
+    let custom_hash = PersistedOperationId::from_document(custom_doc)
+        .as_str()
+        .to_owned();
+    let guest_reg_err = engine.register_persisted_operation(&guest_ctx, custom_doc);
+    assert!(guest_reg_err.is_err(), "guest must not register persisted operations");
+
+    let mut guest_apq_ext = JsonMap::new();
+    guest_apq_ext.insert(
+        "persistedQuery".to_owned(),
+        json!({ "version": 1, "sha256Hash": custom_hash }),
+    );
+    let _ = engine
+        .execute(
+            &guest_ctx,
+            GraphqlRequest {
+                query: Some(custom_doc.to_owned()),
+                extensions: guest_apq_ext.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let guest_follow = engine
+        .execute(
+            &guest_ctx,
+            GraphqlRequest {
+                query: None,
+                extensions: guest_apq_ext.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        guest_follow
+            .errors
+            .iter()
+            .any(|e| e.message().contains("PersistedQueryNotFound")),
+        "guest query+hash must not auto-register APQ: {:?}",
+        guest_follow.errors
+    );
+
+    let reg_id = engine
+        .register_persisted_operation(&desktop_ctx, custom_doc)
+        .expect("desktop admin registers APQ");
+    assert_eq!(reg_id.as_str(), custom_hash);
+    let admin_apq_run = engine
+        .execute(
+            &guest_ctx,
+            GraphqlRequest {
+                query: None,
+                extensions: guest_apq_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        admin_apq_run.errors.is_empty(),
+        "admin-registered APQ must execute by hash: {:?}",
+        admin_apq_run.errors
+    );
+
+    // 5. Signed ExecutionReceipt (`extensions.gap.executionReceipt = true`) verifies with verifying key
+    let mut rec_ext = JsonMap::new();
+    rec_ext.insert("gap".to_owned(), json!({ "executionReceipt": true }));
+    let rec_resp = engine
+        .execute(
+            &web_ctx,
+            GraphqlRequest {
+                query: Some(pre_doc.to_owned()),
+                extensions: rec_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(rec_resp.errors.is_empty(), "receipt query failed: {:?}", rec_resp.errors);
+    let receipt_val = rec_resp
+        .extensions
+        .get("gap")
+        .and_then(|g| g.get("receipt"))
+        .expect("extensions.gap.receipt must be attached");
+    let receipt_str = serde_json::to_string(receipt_val).unwrap();
+    let verified = verify_execution_receipt_json(
+        &receipt_str,
+        &engine.stores().approval_verifying_key,
+        &ReceiptVerifyOptions::default(),
+    )
+    .expect("Ed25519 ExecutionReceipt must verify against stores.approval_verifying_key");
+    assert!(!verified.receipt.id.is_empty());
+
+    let mut tampered = receipt_val.clone();
+    tampered["credentialSubject"]["operation"] = json!("tampered.operation");
+    let tampered_str = serde_json::to_string(&tampered).unwrap();
+    assert!(
+        verify_execution_receipt_json(
+            &tampered_str,
+            &engine.stores().approval_verifying_key,
+            &ReceiptVerifyOptions::default(),
+        )
+        .is_err(),
+        "tampered ExecutionReceipt must fail signature verification"
+    );
+}
+
+#[tokio::test]
+async fn test_v124_gap_decide_modes_degraded_and_dataflow_pipeline() {
+    use crate::gap_gateway::s1_transport::{OmniS1Backend, OmniS1BackendSpec, SystemOneProviderKind};
+    use gap_core::secret::SecretString;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .unwrap();
+    let desktop_ctx = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), false);
+    let guest_ctx = engine.build_request_context(&OmniCallerCtx::guest(loopback_ip()), false);
+
+    // 0. Guest caller denied on Query.gap.decide (Cedar Rule 13 Action::"Discover")
+    let guest_resp = engine
+        .execute(
+            &guest_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"query {
+                        gap {
+                            decide(input: {
+                                state: { track: "Blue in Green" },
+                                questions: [{
+                                    key: "q1",
+                                    kind: CHOICE,
+                                    instructions: "pick action",
+                                    criteria: [
+                                        { key: "play", description: "play track" },
+                                        { key: "skip", description: "skip track" }
+                                    ]
+                                }]
+                            }) { status }
+                        }
+                    }"#
+                    .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        !guest_resp.errors.is_empty(),
+        "guest Query.gap.decide must be rejected by Cedar Rule 13 Action::Discover"
+    );
+
+    // 1. Degraded / UNAVAILABLE fallback when S1 backend is absent (GQL-025 / INV-17)
+    engine.set_typed_s1_backend(None);
+    engine.set_s1_backend(None);
+    let deg_resp = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"query {
+                        gap {
+                            decide(input: {
+                                state: { track: "So What" },
+                                questions: [{
+                                    key: "q1",
+                                    kind: CHOICE,
+                                    instructions: "play jazz",
+                                    criteria: [
+                                        { key: "play", description: "play track" },
+                                        { key: "search", description: "search catalog" }
+                                    ]
+                                }]
+                            }) {
+                                status
+                                model
+                                router
+                                outputTokens
+                                warning
+                                answers { key }
+                            }
+                        }
+                    }"#
+                    .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(deg_resp.errors.is_empty(), "unavailable decide errors: {:?}", deg_resp.errors);
+    let deg = &deg_resp.data.unwrap()["gap"]["decide"];
+    assert_eq!(deg["status"], "UNAVAILABLE");
+    assert_eq!(deg["model"], "none");
+    assert_eq!(deg["router"], "baseline");
+    assert_eq!(deg["outputTokens"], 0);
+    assert_eq!(deg["answers"], json!([]));
+
+    // 2. Live mock S1 backend for CHOICE + SCORE + NOUL batch (outputTokens == 0)
+    let app = Router::new().route(
+        "/v1/systemone",
+        post(|Json(body): Json<JsonValue>| async move {
+            let mut answers = serde_json::Map::new();
+            if let Some(questions) = body.get("questions").and_then(JsonValue::as_object) {
+                for (qkey, q) in questions {
+                    let qtype = q.get("type").and_then(JsonValue::as_str).unwrap_or("choice");
+                    let answer = match qtype {
+                        "score" => json!({
+                            "type": "score",
+                            "score": 4.5,
+                            "probabilities": { "4": 0.25, "5": 0.75 },
+                            "confidence": 0.90
+                        }),
+                        "noul" => json!({
+                            "type": "noul",
+                            "noul": 0.92,
+                            "confidence": 0.92
+                        }),
+                        _ => {
+                            let first_key = q
+                                .get("criteria")
+                                .and_then(JsonValue::as_object)
+                                .and_then(|c| c.keys().next().cloned())
+                                .unwrap_or_else(|| "play".to_owned());
+                            json!({
+                                "type": "choice",
+                                "choice": first_key,
+                                "probabilities": { "play": 0.91, "search": 0.09 },
+                                "confidence": 0.91
+                            })
+                        }
+                    };
+                    answers.insert(qkey.clone(), answer);
+                }
+            }
+            Json(json!({
+                "model": "laya-mock",
+                "answers": answers
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let backend = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+        provider: SystemOneProviderKind::JevCustom,
+        endpoint: format!("http://127.0.0.1:{s1_port}"),
+        model: "laya-mock".to_owned(),
+        api_key: Some(SecretString::new("s1-test-token".to_owned())),
+        timeout: Duration::from_secs(3),
+    })
+    .expect("build mock S1 backend");
+    engine.set_typed_s1_backend(Some(Arc::new(backend)));
+
+    let batch_resp = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"query {
+                        gap {
+                            decide(input: {
+                                state: { queueSize: 2, mood: "jazz" },
+                                questions: [
+                                    {
+                                        key: "q_choice",
+                                        kind: CHOICE,
+                                        instructions: "play jazz",
+                                        criteria: [
+                                            { key: "play", description: "play track" },
+                                            { key: "search", description: "search catalog" }
+                                        ]
+                                    },
+                                    {
+                                        key: "q_score",
+                                        kind: SCORE,
+                                        instructions: "rate mood fit",
+                                        criteria: [
+                                            { key: "1", description: "low fit" },
+                                            { key: "5", description: "high fit" }
+                                        ]
+                                    },
+                                    {
+                                        key: "q_noul",
+                                        kind: NOUL,
+                                        instructions: "is user asking for playback?"
+                                    }
+                                ]
+                            }) {
+                                status
+                                model
+                                router
+                                outputTokens
+                                answers {
+                                    key
+                                    kind
+                                    choice
+                                    score
+                                    noul
+                                    yes
+                                    confidence
+                                    probabilities { key probability }
+                                }
+                            }
+                        }
+                    }"#
+                    .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    srv.abort();
+    assert!(batch_resp.errors.is_empty(), "{:?}", batch_resp.errors);
+    let batch = &batch_resp.data.unwrap()["gap"]["decide"];
+    assert_eq!(batch["status"], "COMPLETED");
+    assert_eq!(batch["model"], "laya-mock");
+    assert_eq!(batch["router"], "s1:laya-mock");
+    assert_eq!(batch["outputTokens"], 0);
+    let answers = batch["answers"].as_array().expect("answers array");
+    assert_eq!(answers.len(), 3);
+    let c_val = answers.iter().find(|a| a["key"] == "q_choice").unwrap();
+    assert_eq!(c_val["kind"], "CHOICE");
+    assert_eq!(c_val["choice"], "play");
+    let s_val = answers.iter().find(|a| a["key"] == "q_score").unwrap();
+    assert_eq!(s_val["kind"], "SCORE");
+    assert!((s_val["score"].as_f64().unwrap() - 4.5).abs() < 1e-4);
+    let n_val = answers.iter().find(|a| a["key"] == "q_noul").unwrap();
+    assert_eq!(n_val["kind"], "NOUL");
+    assert!(n_val["noul"].as_f64().unwrap() > 0.9);
+    assert_eq!(n_val["yes"], true);
+
+    // 3. `Query.gap.pipeline` read-only DAG with JSON-Pointer bindings
+    let q_pipe = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"query {
+                        gap {
+                            pipeline(input: {
+                                steps: [
+                                    { id: "s1", gapql: "{ getAuthInfo { permission is_guest } }" },
+                                    {
+                                        id: "s2",
+                                        dependsOn: ["s1"],
+                                        gapql: "query($q: String!) { searchTracks(query: $q) { id } }",
+                                        bindings: [{ fromStep: "s1", path: "/getAuthInfo/permission", toVar: "q", mode: VALUE, onMissing: FAIL }]
+                                    }
+                                ]
+                            }) {
+                                state
+                                partial
+                                steps { id status data errors { code message } }
+                            }
+                        }
+                    }"#
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(q_pipe.errors.is_empty(), "gap.pipeline errors: {:?}", q_pipe.errors);
+    let p_res = &q_pipe.data.unwrap()["gap"]["pipeline"];
+    assert_eq!(p_res["state"], "COMPLETED");
+    let steps = p_res["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["status"], "COMPLETED");
+    assert_eq!(steps[1]["status"], "COMPLETED");
+
+    // 4. `Mutation.gap.runPipeline` mutating DAG with JSON-Pointer bindings
+    let m_pipe = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"mutation {
+                        gap {
+                            runPipeline(input: {
+                                steps: [
+                                    { id: "cfg", gapql: "mutation { setAgentSettings(agentModel: \"rooms\") { agent_model } }" },
+                                    {
+                                        id: "nav",
+                                        dependsOn: ["cfg"],
+                                        gapql: "mutation($tab: String!) { clientNavigateUi(tab: $tab, targetDeviceId: \"pipe-dev\") { ok tab targetDeviceId } }",
+                                        bindings: [{ fromStep: "cfg", path: "/setAgentSettings/agent_model", toVar: "tab", mode: VALUE, onMissing: FAIL }]
+                                    }
+                                ]
+                            }) {
+                                state
+                                steps { id status data errors { code message } }
+                            }
+                        }
+                    }"#
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(m_pipe.errors.is_empty(), "gap.runPipeline errors: {:?}", m_pipe.errors);
+    let mp_res = &m_pipe.data.unwrap()["gap"]["runPipeline"];
+    assert_eq!(mp_res["state"], "COMPLETED");
+    let msteps = mp_res["steps"].as_array().unwrap();
+    assert_eq!(msteps.len(), 2);
+    assert_eq!(msteps[0]["status"], "COMPLETED");
+    assert_eq!(msteps[1]["status"], "COMPLETED");
+    assert_eq!(msteps[1]["data"]["clientNavigateUi"]["tab"], "rooms");
+}
+
+#[tokio::test]
+async fn test_v124_submit_task_delegate_librarian_and_live_subscription_stream() {
+    use futures_util::StreamExt as _;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .unwrap();
+    let desktop_ctx = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), false);
+
+    // 1. `submitTask(delegate)` routes through OmniDelegatedStepClient (NOT NoopDelegatedStepClient)
+    let del_resp = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"mutation {
+                        gap {
+                            submitTask(input: {
+                                goal: "Delegate librarian greeting",
+                                steps: [{
+                                    id: "del-1",
+                                    delegate: {
+                                        branch: "librarian",
+                                        message: { prompt: "Summarize library mood" }
+                                    }
+                                }]
+                            }) {
+                                id
+                                state
+                                steps { id state error { code message } }
+                            }
+                        }
+                    }"#
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        del_resp.errors.is_empty(),
+        "submitTask(delegate) should route via OmniDelegatedStepClient, got errors: {:?}",
+        del_resp.errors
+    );
+    let task_id = del_resp.data.as_ref().unwrap()["gap"]["submitTask"]["id"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    assert!(!task_id.is_empty());
+
+    // 2. Live Subscription (`execute_stream`) emits real event frames when broadcast on `handles.events_tx`
+    let mut sub_stream = engine.execute_stream(
+        &desktop_ctx,
+        GraphqlRequest {
+            query: Some(r#"subscription { playbackStateChanged { event device_id } }"#.to_owned()),
+            ..Default::default()
+        },
+    );
+
+    let emit_handles = Arc::clone(&handles);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        emit_handles.emit_event(
+            "playback-state",
+            json!({
+                "device_id": "sub-live-dev-1",
+                "is_playing": true
+            }),
+        );
+    });
+
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), sub_stream.next())
+        .await
+        .expect("timed out waiting for live subscription event")
+        .expect("subscription stream ended before emitting frame");
+    assert!(
+        first_frame.errors.is_empty(),
+        "live subscription errors: {:?}",
+        first_frame.errors
+    );
+    let ev = &first_frame.data.unwrap()["playbackStateChanged"];
+    assert_eq!(ev["event"], "playback-state");
+    assert_eq!(ev["device_id"], "sub-live-dev-1");
+}
+
+#[tokio::test]
+async fn test_track2_embedded_gateway_v2_routes_explicit_inprocess_and_decide() {
+    use gap_core::decision::{
+        DecideBatchRequest, DecisionCriterionInput, DecisionQuestionInput, DecisionQuestionKind,
+        DecisionStatus,
+    };
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build arc engine");
+
+    // 1. EmbeddedGateway v2 Option A mounts >= 7 branches with 0 composition warnings
+    let gw = engine.embedded_gateway().await.expect("embedded_gateway");
+    assert!(
+        gw.warnings().is_empty(),
+        "expected zero composition warnings, got {:?}",
+        gw.warnings()
+    );
+    let snap = gw.assembled().snapshot_handle.pin();
+    assert!(snap.branches.len() >= 7, "expected >= 7 branches, got {}", snap.branches.len());
+
+    // 2. Explicit Track 2 router + ArcSwap<ConnectorRegistry> / InProcess branch lookup
+    let _explicit_router = engine
+        .embedded_routes_explicit()
+        .await
+        .expect("embedded_routes_explicit");
+    let gw_reg = gw.assembled().registry_handle.current();
+    let engine_reg = engine.registry();
+    let engine_snap = engine.pin_snapshot();
+    assert_eq!(gw_reg.len(), 7, "EmbeddedGateway ConnectorRegistry must hold all 7 InProcess clients");
+    assert_eq!(engine_reg.len(), 7, "OmniGapEngine ConnectorRegistry must hold all 7 InProcess clients");
+    for branch in ["library", "audio", "sync", "rooms", "media", "librarian", "system"] {
+        let gw_uid = snap
+            .branches
+            .values()
+            .find(|b| b.id.as_str() == branch)
+            .map(|b| &b.uid)
+            .unwrap_or_else(|| panic!("EmbeddedGateway snapshot missing branch `{branch}`"));
+        assert!(
+            gw_reg.get(gw_uid).is_some(),
+            "EmbeddedGateway ConnectorRegistry missing InProcess client for branch `{branch}` ({gw_uid})"
+        );
+        let eng_uid = engine_snap
+            .branches
+            .values()
+            .find(|b| b.id.as_str() == branch)
+            .map(|b| &b.uid)
+            .unwrap_or_else(|| panic!("engine snapshot missing branch `{branch}`"));
+        assert!(
+            engine_reg.get(eng_uid).is_some(),
+            "engine ConnectorRegistry missing InProcess client for branch `{branch}` ({eng_uid})"
+        );
+    }
+
+    // 3. `OmniGapEngine::decide` routes to `EmbeddedGateway::decide` (`output_tokens == 0`, guest denied)
+    let req = DecideBatchRequest {
+        state_jcs: json!({ "track": "Blue in Green" }).to_string(),
+        questions: vec![DecisionQuestionInput {
+            key: "q1".to_owned(),
+            kind: DecisionQuestionKind::Choice,
+            instructions: "choose action".to_owned(),
+            criteria: vec![
+                DecisionCriterionInput {
+                    key: "play".to_owned(),
+                    description: "play track".to_owned(),
+                },
+                DecisionCriterionInput {
+                    key: "skip".to_owned(),
+                    description: "skip track".to_owned(),
+                },
+            ],
+        }],
+    };
+    let desktop_ctx = engine.build_request_context(&OmniCallerCtx::desktop(loopback_ip()), false);
+    let desktop_view = engine
+        .decide(&desktop_ctx, req.clone())
+        .await
+        .expect("desktop decide");
+    assert_eq!(desktop_view.status, DecisionStatus::Unavailable);
+    assert_eq!(desktop_view.output_tokens, 0);
+
+    let guest_ctx = engine.build_request_context(&OmniCallerCtx::guest(loopback_ip()), false);
+    let guest_err = engine
+        .decide(&guest_ctx, req)
+        .await
+        .expect_err("guest engine.decide must be rejected by Cedar Action::Discover");
+    assert_eq!(guest_err.code(), ErrorCode::Forbidden);
+}
+

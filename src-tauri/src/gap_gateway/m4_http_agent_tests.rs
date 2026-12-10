@@ -44,6 +44,7 @@ struct TestGatewayHarness {
     _dir: TempDir,
     handles: Arc<OmniRuntimeHandles>,
     engine: Arc<OmniGapEngine>,
+    gap_http: Arc<GapHttpGateway>,
     base_url: String,
     master_token: String,
     guest_token: String,
@@ -116,7 +117,7 @@ impl TestGatewayHarness {
             sse_ip_counts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             events: events_tx,
             pairing_state: handles.headless_pairing.as_ref().clone(),
-            gap_http,
+            gap_http: Arc::clone(&gap_http),
             handles: Arc::clone(&handles),
             test_assets: Some(test_assets),
         });
@@ -131,6 +132,7 @@ impl TestGatewayHarness {
             _dir: dir,
             handles,
             engine,
+            gap_http,
             base_url: format!("http://127.0.0.1:{bound_port}"),
             master_token,
             guest_token,
@@ -224,7 +226,7 @@ async fn m4_http_graphql_batch_joins_idempotency_rbac_c1_c2_and_sse() {
     let room_resp: Value = client
         .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "query": r#"mutation { roomCreate(name: "HTTP Join Room") }"# }))
+        .json(&json!({ "query": r#"mutation { roomCreate(name: "HTTP Join Room") { room { meta { id } } } }"# }))
         .send()
         .await
         .unwrap()
@@ -239,7 +241,7 @@ async fn m4_http_graphql_batch_joins_idempotency_rbac_c1_c2_and_sse() {
         .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
         .json(&json!({
-            "query": r#"mutation($r: ID!, $t: ID!) { a: roomQueueAdd(roomId: $r, trackId: $t) b: roomPlay(roomId: $r) }"#,
+            "query": r#"mutation($r: ID!, $t: ID!) { a: roomQueueAdd(roomId: $r, trackId: $t) { ok } b: roomPlay(roomId: $r) { ok } }"#,
             "variables": { "r": room_id, "t": "trk-http-1" }
         }))
         .send()
@@ -362,7 +364,7 @@ async fn m4_http_graphql_batch_joins_idempotency_rbac_c1_c2_and_sse() {
     let host_desktop_over_http: Value = client
         .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "query": r#"query { getServerInfo }"# }))
+        .json(&json!({ "query": r#"query { getServerInfo { port url } }"# }))
         .send()
         .await
         .unwrap()
@@ -391,7 +393,7 @@ async fn m4_http_graphql_batch_joins_idempotency_rbac_c1_c2_and_sse() {
         .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.guest_token)
         .json(&json!({
-            "query": r#"mutation($d: String!) { roomJoin(roomId: "r1", deviceId: $d, deviceName: "Spoof") }"#,
+            "query": r#"mutation($d: String!) { roomJoin(roomId: "r1", deviceId: $d, deviceName: "Spoof") { role } }"#,
             "variables": { "d": "desktop" }
         }))
         .send()
@@ -700,14 +702,35 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
         .header("x-gap-hop", "9")
-        .json(&json!({ "query": "{ getAuthInfo }" }))
+        .json(&json!({ "query": "{ getAuthInfo { permission is_guest } }" }))
         .send()
         .await
         .unwrap();
     assert_eq!(gql_hop9.status(), StatusCode::LOOP_DETECTED);
     assert!(gql_hop9.text().await.unwrap().contains("GAP_HOP_LIMIT"));
 
-    // 4. `/ag-ui` module route & `/api/ag-ui/chat` live SSE streaming frames
+    // 4. `/ag-ui` module route: `GET /ag-ui/capabilities` discovery + unified `POST /ag-ui`
+    //    streaming AI Librarian SSE (`RUN_STARTED`..`RUN_FINISHED`) + C1/C2 guardrails
+    let agui_caps_unauth = client
+        .get(format!("{}/ag-ui/capabilities", gw.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agui_caps_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let agui_caps = client
+        .get(format!("{}/ag-ui/capabilities", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agui_caps.status(), StatusCode::OK);
+    let agui_caps_json: Value = agui_caps.json().await.unwrap();
+    assert!(
+        agui_caps_json.is_object(),
+        "GET /ag-ui/capabilities must return JSON capabilities object: {agui_caps_json}"
+    );
+
     let agui_mod_unauth = client
         .post(format!("{}/ag-ui", gw.base_url))
         .json(&json!({}))
@@ -732,7 +755,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     assert!(agui_mod_body.contains("RUN_STARTED"));
     assert!(agui_mod_body.contains("RUN_FINISHED"));
 
-    // `/api/ag-ui/chat` SSE live AI Librarian turn against mock local OpenAI HTTP server
+    // Unified `POST /ag-ui` live AI Librarian turn against mock local OpenAI HTTP server
     let (llm_url, llm_calls, _llm_task) = start_mock_llm_server(vec![
         json!({
             "choices": [{
@@ -761,9 +784,9 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     ])
     .await;
 
-    // Guest C1/C2 checks on `/api/ag-ui/chat`
+    // Guest C1/C2 checks on unified `/ag-ui`
     let agui_c1 = client
-        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.guest_token)
         .json(&json!({ "prompt": "hi", "apiBaseUrl": "https://evil.example" }))
         .send()
@@ -772,7 +795,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     assert_eq!(agui_c1.status(), StatusCode::FORBIDDEN);
 
     let agui_c2 = client
-        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.guest_token)
         .json(&json!({ "prompt": "hi", "deviceId": "desktop" }))
         .send()
@@ -780,9 +803,9 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(agui_c2.status(), StatusCode::FORBIDDEN);
 
-    // Master / admin_web HTTP caller also cannot override apiBaseUrl/deviceId="desktop" on `/api/ag-ui/chat` (Guardrail 4 C1/C2)
+    // Master / admin_web HTTP caller also cannot override apiBaseUrl/deviceId="desktop" on `/ag-ui` (Guardrail 4 C1/C2)
     let admin_c1 = client
-        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.master_token)
         .json(&json!({ "prompt": "hi", "apiBaseUrl": "https://evil.example" }))
         .send()
@@ -791,7 +814,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     assert_eq!(admin_c1.status(), StatusCode::FORBIDDEN);
 
     let admin_c2 = client
-        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.master_token)
         .json(&json!({ "prompt": "hi", "deviceId": "desktop" }))
         .send()
@@ -814,10 +837,11 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
     .unwrap();
 
     let agui_chat_resp = client
-        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.master_token)
         .json(&json!({
-            "sessionId": "agui-chat-s1",
+            "threadId": "agui-chat-s1",
+            "runId": "agui-chat-r1",
             "prompt": "Find jazz tracks in my library"
         }))
         .send()
@@ -895,70 +919,84 @@ async fn m4_http_legacy_commands_rate_limit_events_and_spa_fallback() {
     )
     .unwrap();
 
-    // 1. Read compat (`get_tracks`)
-    let tracks_resp = client
-        .post(format!("{}/api/command/get_tracks", gw.base_url))
+    // 1. Read via `POST /graphql` (`getTracks`)
+    let tracks_resp: Value = client
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.guest_token)
-        .json(&json!({}))
+        .json(&json!({ "query": "query { getTracks { id title } }" }))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(tracks_resp.status(), StatusCode::OK);
-    let tracks_json: Value = tracks_resp.json().await.unwrap();
-    assert_eq!(tracks_json[0]["title"], "Kind of Blue");
+    assert_eq!(tracks_resp["data"]["getTracks"][0]["title"], "Kind of Blue");
 
-    // 2. Playback compat (`publish_playback_state` + `audio_stop`)
+    // 2. Playback via `POST /graphql` (`publishPlaybackState` + `audioStop`)
     let pb_resp = client
-        .post(format!("{}/api/command/publish_playback_state", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&paired_playback_tok)
         .json(&json!({
-            "state": {
-                "isPlaying": true,
-                "position": 12.5,
-                "track": { "id": "trk-compat-1", "title": "Kind of Blue" }
+            "query": r#"mutation Pub($s: sync_PlaybackSnapshotInput!) { publishPlaybackState(snapshot: $s) { ok } }"#,
+            "variables": {
+                "s": {
+                    "isPlaying": true,
+                    "position": 12.5,
+                    "track": { "id": "trk-compat-1", "title": "Kind of Blue" }
+                }
             }
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(pb_resp.status(), StatusCode::OK);
+    let pb_json: Value = pb_resp.json().await.unwrap();
+    assert!(pb_json["errors"].is_null(), "publishPlaybackState errors: {pb_json}");
 
     let stop_resp = client
-        .post(format!("{}/api/command/audio_stop", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&paired_playback_tok)
-        .json(&json!({}))
+        .json(&json!({ "query": "mutation { audioStop }" }))
         .send()
         .await
         .unwrap();
     assert_eq!(stop_resp.status(), StatusCode::OK);
+    let stop_json: Value = stop_resp.json().await.unwrap();
+    assert!(stop_json["errors"].is_null(), "audioStop errors: {stop_json}");
 
-    // 3. Write compat (`create_playlist`)
+    // 3. Write via `POST /graphql` (`createPlaylist`)
     let pl_resp = client
-        .post(format!("{}/api/command/create_playlist", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "name": "Legacy Bridge Playlist" }))
+        .json(&json!({ "query": r#"mutation { createPlaylist(name: "GAP GraphQL Playlist") { id name } }"# }))
         .send()
         .await
         .unwrap();
     assert_eq!(pl_resp.status(), StatusCode::OK);
 
-    // 4. Guest write denied (`toggle_favorite` -> 403)
+    // 4. Guest write denied (`toggleFavorite` -> GraphQL Forbidden / 403)
     let guest_fav = client
-        .post(format!("{}/api/command/toggle_favorite", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.guest_token)
-        .json(&json!({ "id": "trk-compat-1" }))
+        .json(&json!({ "query": r#"mutation { toggleFavorite(id: "trk-compat-1") }"# }))
         .send()
         .await
         .unwrap();
-    assert_eq!(guest_fav.status(), StatusCode::FORBIDDEN);
+    let guest_fav_status = guest_fav.status();
+    let guest_fav_body: Value = guest_fav.json().await.unwrap();
+    assert!(
+        guest_fav_status == StatusCode::FORBIDDEN
+            || !guest_fav_body["errors"].as_array().unwrap_or(&vec![]).is_empty(),
+        "guest toggleFavorite must be denied: status={guest_fav_status}, body={guest_fav_body}"
+    );
 
-    // 5. Guest `agent_chat` >10 hits `429`
+    // 5. Guest `POST /ag-ui` chat >10 hits `429`
     for idx in 0..10 {
         let r = client
-            .post(format!("{}/api/command/agent_chat", gw.base_url))
+            .post(format!("{}/ag-ui", gw.base_url))
             .bearer_auth(&gw.guest_token)
             .json(&json!({
-                "sessionId": format!("guest-rl-{idx}"),
+                "threadId": format!("guest-rl-{idx}"),
                 "prompt": "hi",
                 "deviceId": "guest-dev-1"
             }))
@@ -966,19 +1004,22 @@ async fn m4_http_legacy_commands_rate_limit_events_and_spa_fallback() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "expected 200 on request #{idx}");
-        let body: Value = r.json().await.unwrap();
-        assert_eq!(body, json!("OK guest reply"));
+        let body_text = r.text().await.unwrap();
+        assert!(
+            body_text.contains("OK guest reply"),
+            "expected mock LLM reply in unified /ag-ui SSE stream #{idx}: {body_text}"
+        );
     }
     assert_eq!(
         calls.lock().unwrap().len(),
         10,
-        "headless agent_chat with settings.json must reach configured LLM 10 times"
+        "headless /ag-ui chat with settings.json must reach configured LLM 10 times"
     );
     let rl_hit = client
-        .post(format!("{}/api/command/agent_chat", gw.base_url))
+        .post(format!("{}/ag-ui", gw.base_url))
         .bearer_auth(&gw.guest_token)
         .json(&json!({
-            "sessionId": "guest-rl-11",
+            "threadId": "guest-rl-11",
             "prompt": "hi",
             "deviceId": "guest-dev-1"
         }))
@@ -987,7 +1028,7 @@ async fn m4_http_legacy_commands_rate_limit_events_and_spa_fallback() {
         .unwrap();
     assert_eq!(rl_hit.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // 6. SPA fallback (`/` & `/playlist/abc` -> 200 index.html) vs unknown `/api/*` & `/graphql/*` -> 404
+    // 6. SPA fallback (`/` & `/playlist/abc` -> 200 index.html) vs retired/unknown routes -> 404 JSON
     let spa_root = client.get(format!("{}/", gw.base_url)).send().await.unwrap();
     assert_eq!(spa_root.status(), StatusCode::OK);
     assert!(spa_root.text().await.unwrap().contains("Omni Music Test SPA"));
@@ -1000,48 +1041,57 @@ async fn m4_http_legacy_commands_rate_limit_events_and_spa_fallback() {
     assert_eq!(spa_route.status(), StatusCode::OK);
     assert!(spa_route.text().await.unwrap().contains("Omni Music Test SPA"));
 
-    assert_eq!(
-        client
-            .get(format!("{}/api/unknown-route", gw.base_url))
+    for (method, path) in [
+        (reqwest::Method::POST, "/api/command/get_tracks"),
+        (reqwest::Method::GET, "/api/events"),
+        (reqwest::Method::POST, "/api/ag-ui/chat"),
+        (reqwest::Method::GET, "/api/unknown-route"),
+        (reqwest::Method::GET, "/graphql/unknown"),
+    ] {
+        let resp = client
+            .request(method.clone(), format!("{}{path}", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .json(&json!({}))
             .send()
             .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        client
-            .get(format!("{}/graphql/unknown", gw.base_url))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 on {method} {path}");
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            ct.contains("application/json"),
+            "retired/unknown route {method} {path} must return JSON 404 (not SPA HTML), ct={ct}"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "Not Found");
+    }
 
-    // 7. `/api/events` forwards broadcast & `OmniRuntimeHandles::emit_event`
+    // 7. `POST /graphql/stream` GAP Subscription forwards broadcast & `OmniRuntimeHandles::emit_event`
     let ev_resp = client
-        .get(format!("{}/api/events?token={}", gw.base_url, gw.master_token))
+        .post(format!("{}/graphql/stream", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "query": "subscription { libraryUpdated { event detail timestamp_ms } }"
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(ev_resp.status(), StatusCode::OK);
     let mut ev_stream = ev_resp.bytes_stream();
-    // Wait for initial `: ping` keepalive so server-side broadcast subscription is active.
-    let ping_chunk = tokio::time::timeout(Duration::from_secs(3), ev_stream.next())
-        .await
-        .expect("timed out waiting for /api/events ping")
-        .expect("stream ended early")
-        .expect("read ping chunk error");
-    assert!(String::from_utf8_lossy(&ping_chunk).contains("ping"));
-
-    gw.handles
-        .emit_event("playlists_changed", json!({ "playlistId": "pl-1" }));
+    let emit_handles = Arc::clone(&gw.handles);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        emit_handles.emit_event("playlists_changed", json!({ "playlistId": "pl-1" }));
+    });
     let mut saw_playlists_changed = false;
     for _ in 0..8 {
         let chunk = tokio::time::timeout(Duration::from_secs(3), ev_stream.next())
             .await
-            .expect("timed out waiting for /api/events frame")
+            .expect("timed out waiting for /graphql/stream frame")
             .expect("stream ended early")
             .expect("read chunk error");
         let frame_str = String::from_utf8_lossy(&chunk);
@@ -1050,7 +1100,7 @@ async fn m4_http_legacy_commands_rate_limit_events_and_spa_fallback() {
             break;
         }
     }
-    assert!(saw_playlists_changed, "expected playlists_changed SSE event");
+    assert!(saw_playlists_changed, "expected playlists_changed over POST /graphql/stream");
 }
 
 #[tokio::test]
@@ -1519,7 +1569,7 @@ async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_ta
             &desktop_ctx,
             gap_core::traits::GraphqlRequest {
                 query: Some(
-                    r#"mutation { downloadYoutube(url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ") }"#
+                    r#"mutation { downloadYoutube(url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ") { taskId message } }"#
                         .to_owned(),
                 ),
                 operation_name: None,
@@ -1656,14 +1706,14 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         .unwrap();
     }
 
-    // 1. Paired `write` caller CANNOT bypass C1/C2 on `/api/ag-ui/chat`
+    // 1. Paired `write` caller CANNOT bypass C1/C2 on unified `/ag-ui` (and `/api/ag-ui/chat` is 404 JSON)
     for payload in [
         json!({ "prompt": "hi", "apiBaseUrl": "https://evil.example" }),
         json!({ "prompt": "hi", "apiKey": "sk-exfil" }),
         json!({ "prompt": "hi", "deviceId": "desktop" }),
     ] {
         let resp = client
-            .post(format!("{}/api/ag-ui/chat", gw.base_url))
+            .post(format!("{}/ag-ui", gw.base_url))
             .bearer_auth(tok_write_a)
             .json(&payload)
             .send()
@@ -1671,13 +1721,21 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "payload={payload}");
     }
+    let retired_agui_chat = client
+        .post(format!("{}/api/ag-ui/chat", gw.base_url))
+        .bearer_auth(tok_write_a)
+        .json(&json!({ "prompt": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_agui_chat.status(), StatusCode::NOT_FOUND);
 
     // 2. Paired device A cannot spoof `deviceId: "dev-b"` to steal or list dev-b's chat session
     let _sess_b = crate::gap_gateway::ipc::execute_gap_graphql(
         &gw.engine,
         OmniCallerCtx::paired("dev-b", "read", loop_ip()),
         false,
-        Some(r#"mutation { agentChat(sessionId: "priv-b", prompt: "secret b", deviceId: "dev-b") }"#.to_owned()),
+        Some(r#"mutation { agentChat(sessionId: "priv-b", prompt: "secret b", deviceId: "dev-b") { reply } }"#.to_owned()),
         None,
         None,
         None,
@@ -1724,38 +1782,52 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         "dev-a (write) must resolve listChatSessions to dev-a, not dev-b: {listed:?}"
     );
 
-    // 3. Legacy HTTP bridge regressions (`room_get` playback.track, `room_seek` optional seconds,
-    // `global_search.library_tracks`, and flat `analyze_track`)
+    // 3. GAP GraphQL regressions (`roomGet` playback.track @join, `roomSeek`,
+    // `globalSearch.local_tracks`, and `analyzeTrack` system_one)
     let created: Value = client
-        .post(format!("{}/api/command/room_create", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "name": "Bridge Reg Room" }))
+        .json(&json!({
+            "query": r#"mutation { roomCreate(name: "Bridge Reg Room") { room { meta { id } } } }"#
+        }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let room_id = created["room"]["meta"]["id"].as_str().unwrap().to_owned();
+    let room_id = created["data"]["roomCreate"]["room"]["meta"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let _ = client
-        .post(format!("{}/api/command/room_queue_add", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "roomId": &room_id, "trackId": "trk-reg-1" }))
+        .json(&json!({
+            "query": r#"mutation Q($r: ID!, $t: ID!) { roomQueueAdd(roomId: $r, trackId: $t) { ok } }"#,
+            "variables": { "r": &room_id, "t": "trk-reg-1" }
+        }))
         .send()
         .await
         .unwrap();
     let _ = client
-        .post(format!("{}/api/command/room_play", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "roomId": &room_id }))
+        .json(&json!({
+            "query": r#"mutation P($r: ID!) { roomPlay(roomId: $r) { ok } }"#,
+            "variables": { "r": &room_id }
+        }))
         .send()
         .await
         .unwrap();
 
     let room_get_res: Value = client
-        .post(format!("{}/api/command/room_get", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.guest_token)
-        .json(&json!({ "roomId": &room_id }))
+        .json(&json!({
+            "query": r#"query G($r: ID!) { roomGet(roomId: $r) { meta { id } playback { trackId track { id title } } } }"#,
+            "variables": { "r": &room_id }
+        }))
         .send()
         .await
         .unwrap()
@@ -1763,23 +1835,28 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         .await
         .unwrap();
     assert_eq!(
-        room_get_res["playback"]["track"]["title"], "So What",
-        "POST /api/command/room_get must preserve playback.track via @join: {room_get_res}"
+        room_get_res["data"]["roomGet"]["playback"]["track"]["title"], "So What",
+        "roomGet must preserve playback.track via @join: {room_get_res}"
     );
 
     let seek_res = client
-        .post(format!("{}/api/command/room_seek", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "roomId": &room_id }))
+        .json(&json!({
+            "query": r#"mutation S($r: ID!) { roomSeek(roomId: $r, positionSeconds: 0.0) { ok } }"#,
+            "variables": { "r": &room_id }
+        }))
         .send()
         .await
         .unwrap();
-    assert_eq!(seek_res.status(), StatusCode::OK, "room_seek without seconds should default to 0.0");
+    assert_eq!(seek_res.status(), StatusCode::OK);
 
     let gsearch_res: Value = client
-        .post(format!("{}/api/command/global_search", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.guest_token)
-        .json(&json!({ "query": "So What", "source": "library" }))
+        .json(&json!({
+            "query": r#"query { globalSearch(query: "So What", source: "library") { local_tracks { id title } } }"#
+        }))
         .send()
         .await
         .unwrap()
@@ -1787,14 +1864,16 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         .await
         .unwrap();
     assert_eq!(
-        gsearch_res["library_tracks"][0]["title"], "So What",
-        "POST /api/command/global_search must return library_tracks: {gsearch_res}"
+        gsearch_res["data"]["globalSearch"]["local_tracks"][0]["title"], "So What",
+        "globalSearch must return local_tracks: {gsearch_res}"
     );
 
     let analyze_res: Value = client
-        .post(format!("{}/api/command/analyze_track", gw.base_url))
+        .post(format!("{}/graphql", gw.base_url))
         .bearer_auth(&gw.master_token)
-        .json(&json!({ "title": "So What", "artist": "Miles Davis" }))
+        .json(&json!({
+            "query": r#"query { analyzeTrack(title: "So What", artist: "Miles Davis") { analysis { system_one { mood mood_confidence } } } }"#
+        }))
         .send()
         .await
         .unwrap()
@@ -1802,8 +1881,8 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         .await
         .unwrap();
     assert!(
-        analyze_res.get("system_one").is_some() && analyze_res.get("analysis").is_none(),
-        "POST /api/command/analyze_track must return flat analysis JSON: {analyze_res}"
+        analyze_res["data"]["analyzeTrack"]["analysis"]["system_one"].is_object(),
+        "analyzeTrack must return typed analysis.system_one: {analyze_res}"
     );
 
     // 4. `POST /mcp` rate-limits non-write `tools/call` -> `gap_mutate` `agentChat` after 10 requests (`429`)
@@ -1822,7 +1901,7 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
                 "params": {
                     "name": "gap_mutate",
                     "arguments": {
-                        "query": format!("mutation {{ agentChat(sessionId: \"mcp-rl-{idx}\", prompt: \"hi\", deviceId: \"dev-c\") }}")
+                        "query": format!("mutation {{ agentChat(sessionId: \"mcp-rl-{idx}\", prompt: \"hi\", deviceId: \"dev-c\") {{ reply }} }}")
                     },
                     "_meta": {
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -1849,7 +1928,7 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
             "params": {
                 "name": "gap_mutate",
                 "arguments": {
-                    "query": "mutation { agentChat(sessionId: \"mcp-rl-11\", prompt: \"hi\", deviceId: \"dev-c\") }"
+                    "query": "mutation { agentChat(sessionId: \"mcp-rl-11\", prompt: \"hi\", deviceId: \"dev-c\") { reply } }"
                 },
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -1867,7 +1946,7 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
         &gw.engine,
         OmniCallerCtx::desktop(loop_ip()),
         false,
-        Some("query { getAuthInfo }".to_owned()),
+        Some("query { getAuthInfo { permission is_guest } }".to_owned()),
         None,
         None,
         None,
@@ -1877,3 +1956,1158 @@ async fn m4_regressions_parity_c1_c2_device_isolation_mcp_ratelimit_and_desktop_
     assert!(desktop_info.errors.is_empty(), "{:?}", desktop_info.errors);
     assert_eq!(desktop_info.data.unwrap()["getAuthInfo"]["permission"], "write");
 }
+
+#[tokio::test]
+async fn v124_m12_anti_harvesting_mixed_introspection_batch422_redaction_and_headers() {
+    use gap_transport::operation::serialize_errors_envelope_with_redactor;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. Non-admin callers (`guest`, `admin_web`, `paired`) are blocked on pure, mixed, and fragment
+    //    `__schema`/`__type` introspection with `Forbidden`, while `__typename` (pure & mixed) passes.
+    for (label, caller) in [
+        ("guest", OmniCallerCtx::guest(loop_ip())),
+        ("admin_web", OmniCallerCtx::admin_web(loop_ip())),
+        ("paired_read", OmniCallerCtx::paired("dev-intro", "read", loop_ip())),
+    ] {
+        for q in [
+            "query { __schema { queryType { name } } }",
+            "query { __schema { queryType { name } } getTracks { id } }",
+            "query { __type(name: \"Query\") { name } getTracks { id } }",
+            "query Q { getTracks { id } ...IntroFrag } fragment IntroFrag on Query { __schema { queryType { name } } }",
+        ] {
+            let r = crate::gap_gateway::ipc::execute_gap_graphql(
+                &gw.engine,
+                caller.clone(),
+                false,
+                Some(q.to_owned()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                r.errors.iter().any(|e| e.extensions.code == ErrorCode::Forbidden),
+                "{label} must get Forbidden on `{q}`, got {:?}",
+                r.errors
+            );
+        }
+
+        for ok_q in [
+            "query { __typename }",
+            "query { __typename getTracks { id } }",
+        ] {
+            let r = crate::gap_gateway::ipc::execute_gap_graphql(
+                &gw.engine,
+                caller.clone(),
+                false,
+                Some(ok_q.to_owned()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert!(r.errors.is_empty(), "{label} `__typename` `{ok_q}` failed: {:?}", r.errors);
+            assert_eq!(r.data.as_ref().unwrap()["__typename"], "Query");
+        }
+
+        // Typo query for non-admin must strip "Did you mean" and `extensions.suggestion`.
+        let typo = crate::gap_gateway::ipc::execute_gap_graphql(
+            &gw.engine,
+            caller.clone(),
+            false,
+            Some("query { getTraks { id } }".to_owned()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(!typo.errors.is_empty());
+        let typo_json = serde_json::to_value(&typo.errors).unwrap();
+        let typo_str = typo_json.to_string();
+        assert!(!typo_str.contains("Did you mean"), "{label} must strip suggestion: {typo_str}");
+        assert!(
+            typo.errors.iter().all(|e| e.extensions.suggestion.is_none()),
+            "{label} extensions.suggestion must be None: {typo_str}"
+        );
+    }
+
+    // 2. Desktop (`has_admin_schema() == true`) succeeds on pure and mixed introspection AND keeps hints.
+    for desk_q in [
+        "query { __schema { queryType { name } } }",
+        "query { __type(name: \"Query\") { name } }",
+        "query { __schema { queryType { name } } getAuthInfo { permission is_guest } }",
+    ] {
+        let r = crate::gap_gateway::ipc::execute_gap_graphql(
+            &gw.engine,
+            OmniCallerCtx::desktop(loop_ip()),
+            false,
+            Some(desk_q.to_owned()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(r.errors.is_empty(), "desktop `{desk_q}` failed: {:?}", r.errors);
+    }
+    let desk_mixed = crate::gap_gateway::ipc::execute_gap_graphql(
+        &gw.engine,
+        OmniCallerCtx::desktop(loop_ip()),
+        false,
+        Some("query { __schema { queryType { name } } getAuthInfo { permission is_guest } }".to_owned()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(desk_mixed.data.as_ref().unwrap()["__schema"]["queryType"]["name"], "Query");
+    assert_eq!(desk_mixed.data.as_ref().unwrap()["getAuthInfo"]["permission"], "write");
+
+    let desk_typo = crate::gap_gateway::ipc::execute_gap_graphql(
+        &gw.engine,
+        OmniCallerCtx::desktop(loop_ip()),
+        false,
+        Some("query { getTraks { id } }".to_owned()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(!desk_typo.errors.is_empty());
+    let desk_typo_str = serde_json::to_string(&desk_typo.errors).unwrap();
+    assert!(
+        desk_typo_str.contains("getTracks") || desk_typo_str.contains("Did you mean"),
+        "desktop self-repair hints should be retained: {desk_typo_str}"
+    );
+
+    // 3. `POST /graphql` rejects JSON batch arrays (`[{"query":...}]`) with HTTP `422`.
+    let batch_resp = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("content-type", "application/json")
+        .body(r#"[{"query":"{ __typename }"}]"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. `SEC-041` shared multi-sink redaction across engine, gateway envelope, and AG-UI events.
+    let secret_tok = "omni-secret-token-sec041-xyz";
+    gw.engine.register_secret(secret_tok);
+
+    let err_with_secret = gap_core::error::GapError::new(
+        ErrorCode::ValidationError,
+        format!("auth failure near secret={secret_tok}"),
+    );
+    let redacted_env_bytes = serialize_errors_envelope_with_redactor(
+        vec![err_with_secret],
+        "req-sec041",
+        Some(gw.gap_http.redactor.as_ref()),
+    );
+    let redacted_env = String::from_utf8_lossy(&redacted_env_bytes);
+    assert!(!redacted_env.contains(secret_tok), "{redacted_env}");
+    let run_err = gap_agui::AgUiEvent::run_error(
+        gw.gap_http
+            .redactor
+            .redact_error_message(&format!("upstream leaked {secret_tok}")),
+        "EXECUTION_ERROR",
+        None,
+    );
+    let run_err_json = serde_json::to_string(&run_err).unwrap();
+    assert!(!run_err_json.contains(secret_tok), "{run_err_json}");
+
+    // 5. HTTP Security Headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) + CORS.
+    let sec_resp = client
+        .get(format!("{}/healthz", gw.base_url))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sec_resp.status(), StatusCode::OK);
+    let hdrs = sec_resp.headers();
+    assert_eq!(hdrs.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(hdrs.get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(hdrs.get("x-frame-options").unwrap(), "SAMEORIGIN");
+    assert!(
+        hdrs.get("access-control-allow-origin").is_some(),
+        "permissive CORS header must remain intact for :5173 dev/E2E"
+    );
+}
+
+#[tokio::test]
+async fn v124_m13_embeddings_degraded_and_m10_pqc_agent_card() {
+    use gap_a2a::{AgentCard, verify_agent_card_mldsa65_signatures, verify_agent_card_signatures};
+    use gap_core::traits::Embedder;
+    use gap_sec::crypto::MlDsa65SigningKey;
+    use gap_sec::json::JsonValue as GapJsonValue;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. M13: default has no embedder configured (`None`) -> deterministic BM25, `/readyz` intact.
+    let r1 = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let r1_json: Value = r1.json().await.unwrap();
+    assert!(
+        r1_json.get("status").is_some()
+            && r1_json.get("generation").is_some()
+            && r1_json.get("branches").is_some(),
+        "/readyz keys missing: {r1_json}"
+    );
+
+    #[derive(Debug)]
+    struct GatewayStubEmbedder {
+        fail: bool,
+    }
+    impl Embedder for GatewayStubEmbedder {
+        fn model_id(&self) -> &str {
+            "gw-stub@4"
+        }
+        fn dimension(&self) -> usize {
+            4
+        }
+        fn embed<'a>(
+            &'a self,
+            texts: &'a [&'a str],
+        ) -> gap_core::traits::BoxFuture<'a, gap_core::error::GapResult<Vec<Vec<f32>>>> {
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    return Err(gap_core::error::GapError::new(
+                        ErrorCode::DiscoveryDegraded,
+                        "down",
+                    ));
+                }
+                Ok(texts.iter().map(|_| vec![1.0_f32, 0.0, 0.0, 0.0]).collect())
+            })
+        }
+    }
+
+    let snap = gw.engine.pin_snapshot();
+    let branches: Vec<_> = snap.branches.values().cloned().collect();
+    let ok_emb = Arc::new(GatewayStubEmbedder { fail: false });
+    let pre_ok = crate::gap_gateway::embeddings::precompute_snapshot_embeddings(
+        &branches,
+        &*ok_emb,
+        64,
+        gw.engine.redactor().as_ref(),
+    )
+    .await;
+    assert!(pre_ok.degraded_warning.is_none());
+    let next_gen = gw
+        .engine
+        .set_embedder_with_vectors(Some(ok_emb), Some(pre_ok))
+        .unwrap();
+    assert!(next_gen > snap.generation);
+    assert_eq!(
+        gw.engine.pin_snapshot().index.embedding_model_id(),
+        Some("gw-stub@4")
+    );
+
+    // Broken embedder triggers GAP_DISCOVERY_DEGRADED warning and cleanly falls back to BM25.
+    let bad_emb = Arc::new(GatewayStubEmbedder { fail: true });
+    let pre_bad = crate::gap_gateway::embeddings::precompute_snapshot_embeddings(
+        &branches,
+        &*bad_emb,
+        64,
+        gw.engine.redactor().as_ref(),
+    )
+    .await;
+    assert!(
+        pre_bad
+            .degraded_warning
+            .as_deref()
+            .unwrap_or_default()
+            .contains("GAP_DISCOVERY_DEGRADED")
+    );
+    let fb_gen = gw
+        .engine
+        .set_embedder_with_vectors(Some(bad_emb), Some(pre_bad))
+        .unwrap();
+    assert!(fb_gen > next_gen);
+    assert_eq!(gw.engine.pin_snapshot().index.embedding_model_id(), None);
+
+    // 2. M10: `/.well-known/agent-card.json` preserves required fields + verifies Ed25519 JWS,
+    //    and `build_pqc_signed_agent_card` verifies ML-DSA-65 JWS & rejects tampering.
+    let card_resp = client
+        .get(format!("{}/.well-known/agent-card.json", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    let raw_card_str = card_resp.text().await.unwrap();
+    let card_v: Value = serde_json::from_str(&raw_card_str).unwrap();
+    assert_eq!(card_v["name"], "Omni Music AI Librarian");
+    assert!(card_v["version"].is_string());
+    assert!(card_v["capabilities"].is_object());
+    assert!(card_v["skills"].is_array() && !card_v["skills"].as_array().unwrap().is_empty());
+    assert!(
+        card_v["supportedInterfaces"][0]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("127.0.0.1"),
+        "supportedInterfaces[0].url missing: {card_v}"
+    );
+    let parsed_card =
+        AgentCard::from_json_value(&GapJsonValue::parse(&raw_card_str).unwrap()).unwrap();
+    assert!(!parsed_card.signatures.is_empty());
+    assert!(
+        verify_agent_card_signatures(&parsed_card, &gw.engine.stores().approval_verifying_key)
+            .unwrap()
+    );
+
+    let pqc_sk = MlDsa65SigningKey::from_seed(&[0x42_u8; 32]);
+    let pqc_vk = pqc_sk.verifying_key();
+    let mut pqc_card = gw
+        .gap_http
+        .build_pqc_signed_agent_card("omni-pq-1", &pqc_sk)
+        .unwrap();
+    assert!(verify_agent_card_mldsa65_signatures(&pqc_card, &pqc_vk).unwrap());
+    pqc_card.name = "Tampered Music Agent".to_owned();
+    assert!(verify_agent_card_mldsa65_signatures(&pqc_card, &pqc_vk).is_err());
+}
+
+#[tokio::test]
+async fn v124_a2a_security_v02_aliases_tasks_db_persistence_and_dual_mode() {
+    use gap_a2a::inbound::A2aTaskBackend;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/a2a` & `/message:send` enforce PrincipalKind::Agent -> destructive mutation hits ApprovalGate (INPUT_REQUIRED)
+    let send_destr_rest = client
+        .post(format!("{}/message:send", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "message": {
+                "messageId": "m-rest-destr-1",
+                "contextId": "ctx-a2a-sec",
+                "role": "ROLE_USER",
+                "parts": [{
+                    "data": { "gapql": "mutation { clearAgentMemories { ok } }" },
+                    "mediaType": "application/json"
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_destr_rest.status(), StatusCode::OK);
+    let rest_val: Value = send_destr_rest.json().await.unwrap();
+    let rest_state = rest_val["task"]["status"]["state"].as_str().unwrap_or_default();
+    assert_eq!(
+        rest_state, "TASK_STATE_INPUT_REQUIRED",
+        "A2A REST must execute as PrincipalKind::Agent and trigger ApprovalGate INPUT_REQUIRED: {rest_val}"
+    );
+
+    // 2. A2A v0.2 JSON-RPC aliases (`message/send`, `tasks/get`, `tasks/list`, `tasks/resubscribe`, `tasks/cancel`, `message/stream`)
+    let v02_send = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": "m-v02-destr",
+                    "contextId": "ctx-v02-sec",
+                    "role": "ROLE_USER",
+                    "parts": [{
+                        "data": { "gapql": "mutation { clearAgentMemories { ok } }" },
+                        "mediaType": "application/json"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v02_send.status(), StatusCode::OK);
+    let v02_val: Value = v02_send.json().await.unwrap();
+    assert_eq!(
+        v02_val["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED",
+        "A2A v0.2 message/send must enforce Agent ApprovalGate: {v02_val}"
+    );
+    let v02_task_id = v02_val["result"]["task"]["id"]
+        .as_str()
+        .expect("v0.2 task id")
+        .to_owned();
+
+    let v02_get: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tasks/get",
+            "params": { "id": v02_task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v02_get["result"]["id"], v02_task_id);
+
+    let v02_list: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tasks/list",
+            "params": { "contextId": "ctx-v02-sec" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        v02_list["result"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == v02_task_id),
+        "tasks/list must include created task: {v02_list}"
+    );
+
+    let v02_resub = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tasks/resubscribe",
+            "params": { "id": v02_task_id }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v02_resub.status(), StatusCode::OK);
+    let resub_ct = v02_resub
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(resub_ct.contains("text/event-stream"), "resub ct={resub_ct}");
+
+    let v02_cancel: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tasks/cancel",
+            "params": { "id": v02_task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v02_cancel["result"]["status"]["state"], "TASK_STATE_CANCELED");
+
+    let v02_stream = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "message/stream",
+            "params": {
+                "message": {
+                    "messageId": "m-v02-stream",
+                    "contextId": "ctx-v02-stream",
+                    "role": "ROLE_USER",
+                    "parts": [{
+                        "data": { "gapql": "query { getAuthInfo { permission is_guest } }" },
+                        "mediaType": "application/json"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v02_stream.status(), StatusCode::OK);
+    let stream_ct = v02_stream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(stream_ct.contains("text/event-stream"), "stream ct={stream_ct}");
+
+    // 3. v1.0 PascalCase `SendMessage` / `GetTask` / `ListTasks` + durable `tasks.db` persistence
+    let v1_send: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-v10-persist",
+                    "contextId": "ctx-v10-persist",
+                    "role": "ROLE_USER",
+                    "parts": [{
+                        "data": { "gapql": "query { getAuthInfo { permission is_guest } }" },
+                        "mediaType": "application/json"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v1_send["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    let persist_id = v1_send["result"]["task"]["id"]
+        .as_str()
+        .expect("v1.0 task id")
+        .to_owned();
+
+    let v1_get: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "GetTask",
+            "params": { "id": persist_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v1_get["result"]["id"], persist_id);
+
+    // Construct a fresh OmniA2aTaskBackend backed by the same SqliteTaskStore (`tasks.db`)
+    let fresh_backend = crate::gap_gateway::a2a_backend::OmniA2aTaskBackend::new(
+        Arc::clone(&gw.engine),
+        Arc::clone(&gw.handles),
+        Arc::new(SystemClock),
+    );
+    let admin_req_ctx = gw
+        .engine
+        .build_request_context(&OmniCallerCtx::admin_web(loop_ip()), true);
+    let persisted = fresh_backend
+        .get_task(&admin_req_ctx, &persist_id)
+        .await
+        .expect("load persisted task from fresh backend")
+        .expect("task must survive fresh OmniA2aTaskBackend construction over tasks.db");
+    assert_eq!(persisted.id, persist_id);
+
+    // Also reopen OmniGapStores over the same directory to verify SQLite WAL durability on disk
+    let reopened_stores =
+        OmniGapStores::open_default(gw._dir.path().join("gap")).expect("reopen gap stores");
+    let raw_store_tasks = reopened_stores
+        .tasks
+        .list_tasks(
+            &TenantScope::new(omni_tenant_id()),
+            &gap_store::tasks::TaskQueryFilter::default(),
+        )
+        .expect("list reopened tasks.db");
+    assert!(
+        !raw_store_tasks.is_empty(),
+        "reopened tasks.db must contain persisted A2A tasks"
+    );
+
+    // 4. Dual-Mode: natural-language text uses AI Librarian / System-1 (not DiscoveryService),
+    //    whereas `metadata: { gapMode: "resolve" }` invokes deterministic DiscoveryService::resolve
+    let resolve_mode: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-resolve-mode",
+                    "contextId": "ctx-dual-mode",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "search tracks" }],
+                    "metadata": { "gapMode": "resolve" }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resolve_str = resolve_mode.to_string();
+    assert!(
+        resolve_str.contains("candidates") && resolve_str.contains("outcome"),
+        "gapMode=resolve must invoke DiscoveryService::resolve: {resolve_mode}"
+    );
+    let resolve_task_id = resolve_mode["result"]["task"]["id"]
+        .as_str()
+        .expect("resolve mode task id")
+        .to_owned();
+    let resolve_get: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "GetTask",
+            "params": { "id": resolve_task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolve_get["result"]["id"], resolve_task_id);
+    assert_eq!(
+        resolve_get["result"]["status"]["state"],
+        resolve_mode["result"]["task"]["status"]["state"]
+    );
+
+    // Clarify the persisted `a2a-resolve-*` discovery task via `taskId` -> `TASK_STATE_COMPLETED`
+    // and verify it persists in both `GetTask` and `tasks.db` (`OmniA2aTaskBackend`)
+    let resolve_done: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-resolve-done",
+                    "contextId": "ctx-dual-mode",
+                    "taskId": resolve_task_id,
+                    "role": "ROLE_USER",
+                    "parts": [{
+                        "data": { "gapql": "query { getTracks { id title } }" },
+                        "mediaType": "application/json"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resolve_done_id = resolve_done["result"]["task"]["id"]
+        .as_str()
+        .expect("clarified resolve task id")
+        .to_owned();
+    assert_eq!(resolve_done_id, resolve_task_id);
+    let resolve_done_get: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "GetTask",
+            "params": { "id": resolve_done_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolve_done_get["result"]["id"], resolve_done_id);
+    assert_eq!(resolve_done_get["result"]["status"]["state"], "TASK_STATE_COMPLETED");
+
+    // Configure mock LLM for CMP-029 OmniA2aTextAgent natural-language completion
+    let (a2a_llm_url, _a2a_llm_calls, _a2a_llm_task) = start_mock_llm_server(vec![json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Created chill playlist summary for you."
+            }
+        }]
+    })])
+    .await;
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/mock-a2a",
+            "api_base_url": a2a_llm_url,
+            "lan_access": false,
+            "use_system_one": false,
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let llm_mode: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-llm-mode",
+                    "contextId": "ctx-dual-mode",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "Tạo playlist nhạc chill" }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let llm_str = llm_mode.to_string();
+    assert!(
+        !llm_str.contains("\"candidates\""),
+        "default natural-language A2A prompt must invoke AI Librarian / S1 instead of DiscoveryService::resolve: {llm_mode}"
+    );
+    let llm_task_id = llm_mode["result"]["task"]["id"]
+        .as_str()
+        .expect("CMP-029 handle_text_message task id")
+        .to_owned();
+    let llm_get: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 311,
+            "method": "GetTask",
+            "params": { "id": llm_task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(llm_get["result"]["id"], llm_task_id);
+    assert_eq!(llm_get["result"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert!(
+        fresh_backend
+            .get_task(&admin_req_ctx, &resolve_done_id)
+            .await
+            .expect("get completed resolve task")
+            .is_some()
+            && fresh_backend
+                .get_task(&admin_req_ctx, &llm_task_id)
+                .await
+                .expect("get handle_text_message task")
+                .is_some(),
+        "both CMP-029 handle_text_message and metadata.gapMode=resolve completed tasks must persist in tasks.db"
+    );
+
+    // 5. Guest A2A enforces rate limiting (`429 TOO_MANY_REQUESTS` after 10 requests/min)
+    let mut saw_429 = false;
+    for idx in 0..14 {
+        let g_resp = client
+            .post(format!("{}/a2a", gw.base_url))
+            .bearer_auth(&gw.guest_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "messageId": format!("m-guest-rl-{idx}"),
+                        "contextId": "ctx-guest-rl",
+                        "role": "ROLE_USER",
+                        "parts": [{
+                            "data": { "gapql": "query { getAuthInfo { permission is_guest } }" },
+                            "mediaType": "application/json"
+                        }]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        if g_resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(g_resp.status(), StatusCode::OK, "guest A2A #{idx}");
+    }
+    assert!(saw_429, "guest A2A calls must hit 429 rate limit");
+}
+
+#[tokio::test]
+async fn v124_7_branch_http_idempotency_replay_and_conflict() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // Verify replay (`wasReplayed: true` on 2nd identical Idempotency-Key call) across sync, audio, rooms, system
+    let cases = [
+        (
+            "sync",
+            "idem-http-sync-1",
+            r#"mutation { clientNavigateUi(tab: "rooms", targetDeviceId: "web-idem-1") { ok tab targetDeviceId } }"#,
+        ),
+        (
+            "audio",
+            "idem-http-audio-1",
+            r#"mutation { saveEqPreset(name: "IdemPreset", gains: [1,0,0,0,0,0,0,0,0,0]) }"#,
+        ),
+        (
+            "rooms",
+            "idem-http-rooms-1",
+            r#"mutation { roomCreate(name: "IdemRoom") { room { meta { id name } } } }"#,
+        ),
+        (
+            "system",
+            "idem-http-system-1",
+            r#"mutation { setAgentSettings(agentModel: "qwen3-coder") { agent_model } }"#,
+        ),
+    ];
+
+    for (branch, key, query) in cases {
+        let r1: Value = client
+            .post(format!("{}/graphql", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .header("Idempotency-Key", key)
+            .json(&json!({ "query": query }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            r1["errors"].as_array().is_none_or(|e| e.is_empty()),
+            "{branch} call #1 failed: {r1}"
+        );
+        assert_eq!(
+            r1["extensions"]["gap"]["wasReplayed"], false,
+            "{branch} call #1 should not be replayed: {r1}"
+        );
+
+        let r2: Value = client
+            .post(format!("{}/graphql", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .header("Idempotency-Key", key)
+            .json(&json!({ "query": query }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            r2["errors"].as_array().is_none_or(|e| e.is_empty()),
+            "{branch} call #2 replay failed: {r2}"
+        );
+        assert_eq!(
+            r2["extensions"]["gap"]["wasReplayed"], true,
+            "{branch} call #2 must report wasReplayed: true: {r2}"
+        );
+    }
+
+    // Reusing `idem-http-audio-1` with different args triggers GAP_IDEMPOTENCY_CONFLICT
+    let conflict_resp = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Idempotency-Key", "idem-http-audio-1")
+        .json(&json!({
+            "query": r#"mutation { saveEqPreset(name: "DifferentPreset", gains: [2,0,0,0,0,0,0,0,0,0]) }"#
+        }))
+        .send()
+        .await
+        .unwrap();
+    let conflict_body: Value = conflict_resp.json().await.unwrap();
+    assert_eq!(
+        conflict_body["errors"][0]["extensions"]["code"],
+        "GAP_IDEMPOTENCY_CONFLICT",
+        "reusing Idempotency-Key with different args must fail with GAP_IDEMPOTENCY_CONFLICT: {conflict_body}"
+    );
+}
+
+#[tokio::test]
+async fn v124_child_node_federation_ngc_peer_service_security_and_hops() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default fail-closed: `/readyz` reports `federationInbound: false` and `/gap/ngc/v1/Describe`
+    //    returns 403 JSON GAP_FORBIDDEN (NOT HTML SPA!)
+    let ready_off: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready_off["federationInbound"], false);
+
+    let desc_off = client
+        .post(format!("{}/gap/ngc/v1/Describe", gw.base_url))
+        .header("Content-Type", "application/json")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(desc_off.status(), StatusCode::FORBIDDEN);
+    let desc_off_ct = desc_off
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        desc_off_ct.contains("application/json"),
+        "disabled /gap/ngc/v1/Describe must return JSON, not HTML: ct={desc_off_ct}"
+    );
+    let desc_off_json: Value = desc_off.json().await.unwrap();
+    assert_eq!(desc_off_json["errors"][0]["extensions"]["code"], "GAP_FORBIDDEN");
+
+    // 2. Enable federation inbound with a dedicated peer token
+    let peer_token = "federation-dedicated-peer-token-123";
+    gw.handles.set_federation_inbound_enabled(true);
+    gw.handles.set_federation_peer_token(Some(peer_token.to_owned()));
+    gw.gap_http.peer.set_inbound_enabled(true);
+    gw.gap_http.peer.set_peer_token(Some(peer_token));
+
+    let ready_on: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready_on["federationInbound"], true);
+
+    // 3. Reject missing token, wrong token, AND desktop `server_token` (`FED-008` Zero Token Passthrough)
+    for (label, tok_opt) in [
+        ("missing_token", None),
+        ("wrong_token", Some("not-the-peer-token")),
+        ("desktop_server_token_passthrough", Some(gw.master_token.as_str())),
+    ] {
+        let mut req = client
+            .post(format!("{}/gap/ngc/v1/Describe", gw.base_url))
+            .header("Content-Type", "application/json")
+            .json(&json!({}));
+        if let Some(tok) = tok_opt {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "{label} must be rejected 401/403, got {}",
+            resp.status()
+        );
+    }
+
+    // 4. Valid peer token: Describe returns operations from all 7 branches
+    let desc_ok = client
+        .post(format!("{}/gap/ngc/v1/Describe", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(desc_ok.status(), StatusCode::OK);
+    let desc_val: Value = desc_ok.json().await.unwrap();
+    let ops = desc_val["description"]["operations"]
+        .as_array()
+        .expect("Describe.description.operations");
+    for branch in ["library.", "audio.", "sync.", "rooms.", "media.", "librarian.", "system."] {
+        assert!(
+            ops.iter().any(|op| {
+                op["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with(branch))
+            }),
+            "Describe must include operations from branch `{branch}`"
+        );
+    }
+
+    // 5. Projected `Query` + `x-gap-execution-receipt: true` -> `x-gap-peer-receipt` response header
+    let query_ok = client
+        .post(format!("{}/gap/ngc/v1/Query", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .header("x-gap-execution-receipt", "true")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "peer-q-1",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"]
+            },
+            "operation": "system.getAuthInfo",
+            "arguments": {},
+            "selection": {
+                "fields": [{ "name": "permission" }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_ok.status(), StatusCode::OK);
+    assert!(
+        query_ok.headers().contains_key("x-gap-peer-receipt"),
+        "expected x-gap-peer-receipt response header on Query"
+    );
+    let ndjson_text = query_ok.text().await.unwrap();
+    let first_line = ndjson_text.lines().next().expect("ndjson row line");
+    let chunk: Value = serde_json::from_str(first_line).unwrap();
+    let row = &chunk["rows"]["rows"][0];
+    assert!(row.get("permission").is_some(), "projected permission missing: {chunk}");
+    assert!(row.get("is_guest").is_none(), "omitted is_guest must be projected out: {chunk}");
+
+    // 6. `host:desktop` Mutate ops AND impersonated `claimed_principal: "agent:desktop"` MUST fail 403
+    for (op, args, claimed) in [
+        ("system.setApiKey", json!({ "apiKey": "sk-spoof" }), None),
+        ("system.setFederationInboundEnabled", json!({ "enabled": false }), None),
+        (
+            "library.deleteTrack",
+            json!({ "id": "t1" }),
+            Some(json!({ "id": "agent:desktop", "kind": "AGENT", "delegationChain": ["human:x"] })),
+        ),
+    ] {
+        let mut ctx_obj = json!({
+            "tenantId": "omni-music",
+            "requestId": "peer-host-deny",
+            "hopCount": 1,
+            "remainingCostUnits": 100,
+            "tracePath": ["remote-parent"],
+            "idempotencyKey": format!("peer-deny-{op}")
+        });
+        if let Some(cp) = claimed {
+            ctx_obj["principal"] = cp;
+        }
+        let deny_resp = client
+            .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+            .bearer_auth(peer_token)
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "ctx": ctx_obj,
+                "operation": op,
+                "arguments": args
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            deny_resp.status(),
+            StatusCode::FORBIDDEN,
+            "peer Mutate `{op}` must be rejected 403, got {} body={}",
+            deny_resp.status(),
+            deny_resp.text().await.unwrap_or_default()
+        );
+    }
+
+    // 7. Allowed peer Mutate with Idempotency-Key + `x-gap-execution-receipt: true` -> `x-gap-peer-receipt`
+    let mut_ok = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .header("x-gap-execution-receipt", "true")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "peer-mut-ok-1",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"],
+                "idempotencyKey": "peer-pl-idem-1"
+            },
+            "operation": "library.createPlaylist",
+            "arguments": { "name": "Peer Playlist" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mut_ok.status(), StatusCode::OK);
+    assert!(
+        mut_ok.headers().contains_key("x-gap-peer-receipt"),
+        "expected x-gap-peer-receipt header on Mutate"
+    );
+    let mut_val: Value = mut_ok.json().await.unwrap();
+    assert_eq!(mut_val["outcome"], "OUTCOME_APPLIED");
+
+    // 8. Hop-limit (`hopCount > 4`) -> GAP_HOP_LIMIT, and Loop (`omni-music-hub` in tracePath) -> GAP_LOOP_DETECTED
+    let hop_err = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "peer-hop-5",
+                "hopCount": 5,
+                "remainingCostUnits": 100,
+                "tracePath": ["p1", "p2", "p3", "p4", "p5"],
+                "idempotencyKey": "peer-hop-limit"
+            },
+            "operation": "library.createPlaylist",
+            "arguments": { "name": "TooManyHops" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!hop_err.status().is_success());
+    let hop_text = hop_err.text().await.unwrap();
+    assert!(
+        hop_text.contains("GAP_HOP_LIMIT"),
+        "expected GAP_HOP_LIMIT, got: {hop_text}"
+    );
+
+    let loop_err = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "peer-loop",
+                "hopCount": 2,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-1", "omni-music-hub"],
+                "idempotencyKey": "peer-loop-detect"
+            },
+            "operation": "library.createPlaylist",
+            "arguments": { "name": "LoopDetect" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!loop_err.status().is_success());
+    let loop_text = loop_err.text().await.unwrap();
+    assert!(
+        loop_text.contains("GAP_LOOP_DETECTED"),
+        "expected GAP_LOOP_DETECTED, got: {loop_text}"
+    );
+}
+

@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { buildGapRequest, extractGapEnvelopeError } from '../../src/lib/gapClient';
 
 let daemonPort = 38799;
 let DAEMON_BASE = `http://127.0.0.1:${daemonPort}`;
@@ -33,21 +34,43 @@ async function apiCall(
   cmd: string,
   body: Record<string, unknown> = {},
 ): Promise<{ status: number; ok: boolean; data: any }> {
-  const res = await fetch(`${DAEMON_BASE}/api/command/${cmd}`, {
+  const gapReq = buildGapRequest(cmd, body);
+  const res = await fetch(`${DAEMON_BASE}/graphql?op=${encodeURIComponent(cmd)}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      Accept: 'application/graphql-response+json, application/json',
       Authorization: `Bearer ${tok}`,
+      ...(gapReq.idempotencyKey ? { 'Idempotency-Key': gapReq.idempotencyKey } : {}),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      query: gapReq.query,
+      operationName: gapReq.operationName,
+      variables: gapReq.variables,
+    }),
   });
   const text = await res.text();
-  let data: any = null;
+  let parsed: any = null;
   try {
-    data = text ? JSON.parse(text) : null;
+    parsed = text ? JSON.parse(text) : null;
   } catch {
-    data = text;
+    return { status: res.status, ok: false, data: text };
   }
+  const gapErr = extractGapEnvelopeError(parsed, res.ok ? 400 : res.status);
+  if (
+    gapErr &&
+    (!parsed?.data || parsed.data.res === undefined || parsed.data.res === null)
+  ) {
+    return {
+      status: res.ok ? gapErr.status : res.status,
+      ok: false,
+      data: { error: gapErr.message, errors: parsed?.errors },
+    };
+  }
+  const data =
+    parsed && typeof parsed === 'object' && 'data' in parsed
+      ? gapReq.normalizeResult(parsed.data?.res)
+      : parsed;
   return { status: res.status, ok: res.ok, data };
 }
 
@@ -115,7 +138,7 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
                         name: 'gap_mutate',
                         arguments: {
                           query:
-                            'mutation { clientPlaybackAction(action: "apply_preset", preset: "Acoustic") }',
+                            'mutation { clientPlaybackAction(action: "apply_preset", preset: "Acoustic") { ok targetDeviceId action target } }',
                         },
                       },
                     },
@@ -135,7 +158,7 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
                         name: 'gap_mutate',
                         arguments: {
                           query:
-                            'mutation { roomCreate(name: "Phòng AI Bàn 9", visibility: "public", playbackMode: "sync") }',
+                            'mutation { roomCreate(name: "Phòng AI Bàn 9", visibility: "public", playbackMode: "sync") { room { meta { id name } } member_token } }',
                         },
                       },
                     },
@@ -294,7 +317,13 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
     const guestPlaylistAttempt = await apiCall(guestToken, 'create_playlist', {
       name: 'Should Fail',
     });
-    expect(guestPlaylistAttempt.status).toBe(403);
+    expect([400, 403]).toContain(guestPlaylistAttempt.status);
+    const playlistCodes = (guestPlaylistAttempt.data?.errors ?? []).map(
+      (e: any) => e?.extensions?.code,
+    );
+    expect(
+      playlistCodes.some((c: unknown) => c === 'GAP_UNKNOWN_FIELD' || c === 'GAP_FORBIDDEN'),
+    ).toBe(true);
 
     const guestPublishAttempt = await apiCall(guestToken, 'publish_playback_state', {
       snapshot: {
@@ -310,7 +339,13 @@ test.describe('Live Isolated Daemon (:38799): Guest Personal/Room AI Parity & Ve
         updated_at: Math.floor(Date.now() / 1000),
       },
     });
-    expect(guestPublishAttempt.status).toBe(403);
+    expect([400, 403]).toContain(guestPublishAttempt.status);
+    const publishCodes = (guestPublishAttempt.data?.errors ?? []).map(
+      (e: any) => e?.extensions?.code,
+    );
+    expect(
+      publishCodes.some((c: unknown) => c === 'GAP_UNKNOWN_FIELD' || c === 'GAP_FORBIDDEN'),
+    ).toBe(true);
 
     // Create an Admin chat session so we can prove Guest cannot read/delete Admin's session
     const adminChatRes = await apiCall(adminToken, 'agent_chat', {

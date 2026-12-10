@@ -3,7 +3,11 @@
 //! Server-provided text only ever enters an error after [`sanitize_text`] (control characters removed, clipped) and
 //! after the connector's own secrets were replaced by [`Redactor`].
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
+use gap_sec::vault::{REDACTED_TOKEN, Redactor as SecRedactor, SecretString};
 
 /// Failure of an MCP exchange.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +44,9 @@ pub enum McpError {
     /// Connection establishment failed.
     #[error("MCP connection failed")]
     Connect,
+    /// Outbound HTTP endpoint denied by `EgressGuard` (`SEC-075`).
+    #[error("outbound MCP endpoint denied by egress guard")]
+    EgressDenied,
     /// Any other transport failure.
     #[error("MCP transport error")]
     Transport,
@@ -57,29 +64,48 @@ pub fn sanitize_text(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// Replaces every occurrence of a known secret in server-provided text (`INV-15`).
+/// Removes control characters from `raw`, applies `redactor` before clipping, and clips to `max_chars` (`INV-15`).
+#[must_use]
+pub fn sanitize_and_redact(raw: &str, redactor: &Redactor, max_chars: usize) -> String {
+    let clean = sanitize_text(raw, usize::MAX);
+    redactor.apply(&clean).chars().take(max_chars).collect()
+}
+
+/// Thin wrapper delegating outbound MCP secret redaction to [`gap_sec::vault::Redactor`]
+/// (`SEC-041`, `INV-15`, `ADR-034`).
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    secrets: Vec<String>,
+    inner: Arc<SecRedactor>,
 }
 
 impl Redactor {
-    /// Creates a redactor for `secrets` (empty strings are ignored).
+    /// Creates a redactor registering `secrets` (empty strings are ignored) on top of
+    /// `gap_sec::vault::Redactor`'s built-in `SEC-041` / `ADR-034` rules.
     #[must_use]
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
+        let inner = SecRedactor::new();
+        for secret in secrets {
+            if !secret.is_empty() {
+                inner.register_secret(&SecretString::new(secret));
+            }
+        }
         Self {
-            secrets: secrets.into_iter().filter(|s| !s.is_empty()).collect(),
+            inner: Arc::new(inner),
         }
     }
 
-    /// Returns `text` with every secret replaced by `[REDACTED]`.
+    /// Returns `text` scrubbed through [`gap_sec::vault::Redactor::redact_text`] with
+    /// canonical redaction markers formatted as `[REDACTED]`.
     #[must_use]
     pub fn apply(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for secret in &self.secrets {
-            out = out.replace(secret.as_str(), "[REDACTED]");
-        }
-        out
+        let normalized = if text.contains("[REDACTED]") {
+            Cow::Owned(text.replace("[REDACTED]", REDACTED_TOKEN))
+        } else {
+            Cow::Borrowed(text)
+        };
+        self.inner
+            .redact_text(&normalized)
+            .replace(REDACTED_TOKEN, "[REDACTED]")
     }
 }
 
@@ -99,7 +125,7 @@ impl McpError {
             )
             .with_retry(true, 100),
             Self::Rpc { code, message } => {
-                let text = redactor.apply(&sanitize_text(&message, MAX_SERVER_TEXT_CHARS));
+                let text = sanitize_and_redact(&message, redactor, MAX_SERVER_TEXT_CHARS);
                 NgcErrorInfo::new(
                     NgcErrorCode::UpstreamError,
                     format!("upstream MCP server returned error {code}: {text}"),
@@ -120,6 +146,10 @@ impl McpError {
             Self::HttpStatus(status) => NgcErrorInfo::new(
                 NgcErrorCode::UpstreamError,
                 format!("upstream MCP HTTP status {status}"),
+            ),
+            Self::EgressDenied => NgcErrorInfo::new(
+                NgcErrorCode::PermissionDenied,
+                "outbound MCP endpoint denied by egress guard",
             ),
             Self::Transport => {
                 NgcErrorInfo::new(NgcErrorCode::UpstreamError, "upstream MCP transport error")
@@ -176,5 +206,127 @@ mod tests {
             McpError::FrameTooLarge.into_ngc(&r).code,
             NgcErrorCode::UpstreamError
         );
+        assert_eq!(
+            McpError::EgressDenied.into_ngc(&r).code,
+            NgcErrorCode::PermissionDenied
+        );
+    }
+
+    // spec: INV-15, CMP-010, CMP-012
+    #[test]
+    fn redacts_secret_spanning_past_max_server_text_chars_before_clipping() {
+        use crate::outbound::jsonrpc::{Incoming, decode_frame};
+        use crate::outbound::map::map_call_result;
+
+        let secret = "sk-live-supersecret-canary-9876543210";
+        let redactor = Redactor::new([secret.to_owned()]);
+
+        for offset in [185_usize, 195_usize] {
+            let prefix = "a".repeat(offset);
+            let frame = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "error": {
+                    "code": -32000,
+                    "message": format!("{prefix}{secret}\u{0}\u{1b}[31m")
+                }
+            });
+            let Incoming::Response {
+                outcome: Err(rpc_err),
+                ..
+            } = decode_frame(frame.to_string().as_bytes(), 4096).expect("decode_frame")
+            else {
+                panic!("expected RPC error");
+            };
+            let ngc = rpc_err.into_ngc(&redactor);
+            assert!(
+                !ngc.message().contains("sk-live") && !ngc.message().contains("sk-"),
+                "offset {offset}: RPC error leaked secret prefix: {}",
+                ngc.message()
+            );
+            assert!(!ngc.message().contains('\u{0}') && !ngc.message().contains('\u{1b}'));
+            assert!(ngc.message().chars().count() <= 300);
+            if offset == 185 {
+                assert!(
+                    ngc.message().contains("[REDACTED]"),
+                    "offset {offset}: expected [REDACTED] marker: {}",
+                    ngc.message()
+                );
+            }
+
+            let call_res = serde_json::json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("{prefix}{secret}\n\u{1b}[31m")
+                }]
+            });
+            let tool_err = map_call_result(&call_res, &redactor).expect_err("isError");
+            assert!(
+                !tool_err.message().contains("sk-live") && !tool_err.message().contains("sk-"),
+                "offset {offset}: map_call_result leaked secret prefix: {}",
+                tool_err.message()
+            );
+            assert!(!tool_err.message().contains('\n') && !tool_err.message().contains('\u{1b}'));
+            assert!(tool_err.message().chars().count() <= 300);
+            if offset == 185 {
+                assert!(
+                    tool_err.message().contains("[REDACTED]"),
+                    "offset {offset}: expected [REDACTED] marker: {}",
+                    tool_err.message()
+                );
+            }
+        }
+    }
+
+    // spec: SEC-041, INV-15
+    // ADR-034
+    #[test]
+    fn delegates_unregistered_sec_041_patterns_to_gap_sec_redactor_idempotently() {
+        let redactor = Redactor::default();
+        for (label, raw, canary) in [
+            (
+                "bearer",
+                "upstream Bearer raw_tok_9911 failed",
+                "raw_tok_9911",
+            ),
+            (
+                "aws",
+                "denied for AKIAIOSFODNN7EXAMPLE",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            (
+                "jwt",
+                "bad eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_secret_99",
+                "sig_secret_99",
+            ),
+            (
+                "userinfo",
+                "dial https://alice:hunter2@db.internal:5432/app",
+                "hunter2",
+            ),
+            (
+                "auth_header",
+                "Authorization: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+            ),
+            ("kv_secret", "api_key=raw_key_8877 failed", "raw_key_8877"),
+            (
+                "pem",
+                "-----BEGIN PRIVATE KEY-----\nMIIBODY\n-----END PRIVATE KEY-----",
+                "MIIBODY",
+            ),
+        ] {
+            let once = redactor.apply(raw);
+            assert!(
+                !once.contains(canary),
+                "{label}: canary `{canary}` leaked: {once}"
+            );
+            assert!(
+                once.contains("[REDACTED]"),
+                "{label}: expected [REDACTED]: {once}"
+            );
+            assert_eq!(redactor.apply(&once), once, "{label}: not idempotent");
+        }
     }
 }

@@ -9,24 +9,27 @@ pub mod server;
 #[cfg(test)]
 mod tests;
 
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gap_core::error::{ErrorCode, GapError, GapResult};
 use gap_core::traits::BoxFuture;
+use gap_net::{GapNetError, HttpClient, HttpRequest as NetHttpRequest};
 use gap_route::s1_adapter::DecisionBackend;
 use gap_route::{GroupOption, SINK_OPTION_KEY, SINK_OPTION_TEXT, sanitize_default};
+use gap_sec::egress::EgressPolicy;
+use http::header::{ACCEPT, CONTENT_TYPE};
 
 use crate::candle::sequence::DEFAULT_HEAD_MAX_LEN;
-pub use egress::{
-    DefaultSidecarEgressGuard, EgressGuardHook, ParsedEndpoint, resolve_and_validate,
+use crate::providers::types::{
+    choice_answer_from_logits, noul_answer_from_logits, score_answer_from_logits,
 };
+use crate::providers::{DecisionBatchResponse, DecisionQuestion, MultiHeadDecisionBackend};
+pub use egress::{EgressGuardHook, GapSecEgressHook, ParsedEndpoint, resolve_and_validate};
 pub use protocol::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpResponseFrame, MAX_HTTP_HEADER_BYTES, SystemOneBatchRequest,
-    SystemOneBatchResponse, SystemOneRequest, SystemOneResponse, read_http_response,
-    serialize_json_value,
+    SystemOneBatchResponse, SystemOneRequest, SystemOneResponse, serialize_json_value,
 };
 pub use server::LoopbackSidecarServer;
 
@@ -68,7 +71,7 @@ impl SidecarConfig {
             connect_timeout: DEFAULT_SIDECAR_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_SIDECAR_IO_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            egress_guard: DefaultSidecarEgressGuard::strict().into_hook(),
+            egress_guard: GapSecEgressHook::strict().into_hook(),
         }
     }
 
@@ -76,7 +79,7 @@ impl SidecarConfig {
     #[must_use]
     pub fn loopback(endpoint: impl Into<String>) -> Self {
         let mut cfg = Self::strict(endpoint);
-        cfg.egress_guard = DefaultSidecarEgressGuard::loopback_allowed().into_hook();
+        cfg.egress_guard = GapSecEgressHook::for_loopback_endpoint(&cfg.endpoint).into_hook();
         cfg
     }
 }
@@ -131,11 +134,12 @@ impl HttpSidecar {
         let path = self.parsed.request_path("/v1/systemone");
         let frame = self.post_json(&path, &body, timeout)?;
         if frame.status_code != 200 {
+            let scrubbed = gap_sec::vault::Redactor::new().redact_error_message(&frame.body);
             return Err(GapError::new(
                 ErrorCode::DiscoveryDegraded,
                 format!(
-                    "/v1/systemone returned HTTP {}: {}",
-                    frame.status_code, frame.body
+                    "/v1/systemone returned HTTP {}: {scrubbed}",
+                    frame.status_code
                 ),
             ));
         }
@@ -174,11 +178,12 @@ impl HttpSidecar {
         let path = self.parsed.request_path("/v1/systemone/batch");
         let frame = self.post_json(&path, &body, timeout)?;
         if frame.status_code != 200 {
+            let scrubbed = gap_sec::vault::Redactor::new().redact_error_message(&frame.body);
             return Err(GapError::new(
                 ErrorCode::DiscoveryDegraded,
                 format!(
-                    "/v1/systemone/batch returned HTTP {}: {}",
-                    frame.status_code, frame.body
+                    "/v1/systemone/batch returned HTTP {}: {scrubbed}",
+                    frame.status_code
                 ),
             ));
         }
@@ -193,46 +198,48 @@ impl HttpSidecar {
         timeout: Duration,
     ) -> GapResult<HttpResponseFrame> {
         let effective_total = timeout.max(Duration::from_millis(1));
-        let started = Instant::now();
+        let mut pinned = resolve_and_validate(&self.parsed, self.config.egress_guard.as_ref())?;
+        pinned.path_and_query = path.to_owned();
 
-        let addrs = resolve_and_validate(&self.parsed, self.config.egress_guard.as_ref())?;
-        let connect_budget = self
-            .config
-            .connect_timeout
-            .min(effective_total)
-            .max(Duration::from_millis(1));
-        let mut stream = connect_first(&addrs, connect_budget)?;
+        let target_url = format!("http://{}{path}", pinned.host_header);
+        let req = NetHttpRequest::post(target_url, json_body.as_bytes().to_vec())
+            .with_header(
+                CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            )
+            .with_header(ACCEPT, http::HeaderValue::from_static("application/json"))
+            .with_timeout(effective_total)
+            .with_max_response_bytes(self.config.max_response_bytes)
+            .with_max_redirects(0);
 
-        let remaining = effective_total.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "sidecar request timeout exhausted during connect",
-            ));
-        }
+        let client = HttpClient::new(EgressPolicy::default())
+            .with_timeout(effective_total)
+            .with_max_response_bytes(self.config.max_response_bytes)
+            .with_max_redirects(0);
+        let resp = client
+            .send_pinned_blocking(&pinned, req)
+            .map_err(|err| match err {
+                GapNetError::BodyTooLarge { max_bytes } => GapError::new(
+                    ErrorCode::DiscoveryDegraded,
+                    format!("sidecar response_too_large: body exceeds {max_bytes} bytes"),
+                ),
+                other => GapError::new(
+                    ErrorCode::DiscoveryDegraded,
+                    gap_sec::vault::Redactor::new()
+                        .redact_error_message(&format!("sidecar HTTP request failed: {other}")),
+                ),
+            })?;
 
-        let _ = stream.set_write_timeout(Some(remaining));
-        let _ = stream.set_read_timeout(Some(remaining));
-
-        let http_req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
-            self.parsed.host_header(),
-            json_body.len()
-        );
-        stream.write_all(http_req.as_bytes()).map_err(|err| {
+        let body = String::from_utf8(resp.body.to_vec()).map_err(|_| {
             GapError::new(
                 ErrorCode::DiscoveryDegraded,
-                format!("sidecar HTTP write timeout/error: {err}"),
+                "sidecar HTTP response body is not valid UTF-8",
             )
         })?;
-        stream.flush().map_err(|err| {
-            GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar HTTP flush error: {err}"),
-            )
-        })?;
-
-        read_http_response(&mut stream, self.config.max_response_bytes)
+        Ok(HttpResponseFrame {
+            status_code: resp.status.as_u16(),
+            body,
+        })
     }
 }
 
@@ -266,19 +273,88 @@ impl DecisionBackend for HttpSidecar {
     }
 }
 
-fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> GapResult<TcpStream> {
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
-        }
+impl MultiHeadDecisionBackend for HttpSidecar {
+    fn model_id(&self) -> &str {
+        &self.config.model_id
     }
-    let detail = last_err.map_or_else(|| "no addresses".to_owned(), |e| e.to_string());
-    Err(GapError::new(
-        ErrorCode::DiscoveryDegraded,
-        format!("failed to connect to sidecar endpoint: {detail}"),
-    ))
+
+    fn evaluate_batch(
+        &self,
+        state_jcs: &str,
+        questions: &BTreeMap<String, DecisionQuestion>,
+        timeout: Duration,
+    ) -> GapResult<DecisionBatchResponse> {
+        let mut answers = BTreeMap::new();
+        for (key, question) in questions {
+            match question {
+                DecisionQuestion::Choice {
+                    instructions,
+                    criteria,
+                } => {
+                    if criteria.len() < 2 {
+                        return Err(GapError::new(
+                            ErrorCode::ValidationError,
+                            format!("CHOICE question `{key}` requires at least 2 criteria"),
+                        ));
+                    }
+                    let opts: Vec<GroupOption> = criteria
+                        .iter()
+                        .map(|(k, desc)| GroupOption {
+                            key: k.clone(),
+                            text: desc.clone(),
+                            prior: 0.0,
+                        })
+                        .collect();
+                    let logits = self.score_choice_sync(state_jcs, instructions, &opts, timeout)?;
+                    answers.insert(key.clone(), choice_answer_from_logits(criteria, &logits));
+                }
+                DecisionQuestion::Score {
+                    instructions,
+                    criteria,
+                } => {
+                    if criteria.len() < 2 {
+                        return Err(GapError::new(
+                            ErrorCode::ValidationError,
+                            format!("SCORE question `{key}` requires at least 2 criteria"),
+                        ));
+                    }
+                    let opts: Vec<GroupOption> = criteria
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, desc)| GroupOption {
+                            key: idx.to_string(),
+                            text: desc.clone(),
+                            prior: 0.0,
+                        })
+                        .collect();
+                    let logits = self.score_choice_sync(state_jcs, instructions, &opts, timeout)?;
+                    answers.insert(key.clone(), score_answer_from_logits(criteria, &logits));
+                }
+                DecisionQuestion::Noul { instructions } => {
+                    let opts = [
+                        GroupOption {
+                            key: "yes".to_owned(),
+                            text: "affirmative true supported".to_owned(),
+                            prior: 0.0,
+                        },
+                        GroupOption {
+                            key: "no".to_owned(),
+                            text: "negative false unsupported".to_owned(),
+                            prior: 0.0,
+                        },
+                    ];
+                    let logits = self.score_choice_sync(state_jcs, instructions, &opts, timeout)?;
+                    answers.insert(key.clone(), noul_answer_from_logits(&logits));
+                }
+            }
+        }
+        Ok(DecisionBatchResponse {
+            model: self.config.model_id.clone(),
+            answers,
+            input_tokens: 0,
+            output_tokens: 0,
+        })
+    }
 }
 
 fn build_request(state_jcs: &str, question: &str, options: &[GroupOption]) -> SystemOneRequest {

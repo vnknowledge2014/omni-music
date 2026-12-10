@@ -41,7 +41,8 @@ use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_ngc_sdk::core::{ServerConfig, ServerCore};
 use gap_ngc_sdk::grpc::GrpcClient;
 use gap_proto::ngc::v1::{
-    HealthRequest, HealthResponse, QueryRequest, QueryResponse, ServingStatus,
+    Event, HealthRequest, HealthResponse, MutateRequest, MutateResponse, QueryRequest,
+    QueryResponse, ServingStatus, SubscribeRequest,
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant as TokioInstant, Sleep, sleep, sleep_until};
@@ -61,19 +62,15 @@ use resilience::{classify_error_code, is_retryable, jittered_backoff};
 
 // ─── Streams ─────────────────────────────────────────────────────────────────
 
-/// Stream wrapper enforcing `CallScope::cancel` and `CallScope::deadline` on a streamed query.
-struct ScopedQueryStream {
-    inner: Option<BoxStream<QueryResponse>>,
+/// Stream wrapper enforcing `CallScope::cancel` and `CallScope::deadline` on a streamed RPC.
+struct ScopedStream<T> {
+    inner: Option<BoxStream<T>>,
     cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
     sleep: Pin<Box<Sleep>>,
 }
 
-impl ScopedQueryStream {
-    fn new(
-        inner: BoxStream<QueryResponse>,
-        cancel: CancellationToken,
-        deadline: TokioInstant,
-    ) -> Self {
+impl<T> ScopedStream<T> {
+    fn new(inner: BoxStream<T>, cancel: CancellationToken, deadline: TokioInstant) -> Self {
         Self {
             inner: Some(inner),
             cancel_fut: Box::pin(cancel.cancelled_owned()),
@@ -86,8 +83,8 @@ impl ScopedQueryStream {
     }
 }
 
-impl Stream for ScopedQueryStream {
-    type Item = NgcResult<QueryResponse>;
+impl<T: 'static> Stream for ScopedStream<T> {
+    type Item = NgcResult<T>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -128,8 +125,8 @@ impl Stream for ScopedQueryStream {
 
 /// Stream wrapper that records a telemetry outcome exactly once at the first terminal event.
 /// Dropped-without-completion = no record + probe permit released without outcome.
-struct AccountedStream {
-    inner: Option<BoxStream<QueryResponse>>,
+struct AccountedStream<T> {
+    inner: Option<BoxStream<T>>,
     slot: Arc<TelemetrySlot>,
     counters: Arc<AtomicCounters>,
     probe_permit: Option<ProbePermit>,
@@ -140,7 +137,7 @@ struct AccountedStream {
     recorded: bool,
 }
 
-impl AccountedStream {
+impl<T> AccountedStream<T> {
     fn elapsed_now(&self) -> Now {
         let wall = self.clock.now_instant();
         let elapsed = wall.saturating_duration_since(self.epoch);
@@ -176,8 +173,8 @@ impl AccountedStream {
     }
 }
 
-impl Stream for AccountedStream {
-    type Item = NgcResult<QueryResponse>;
+impl<T: 'static> Stream for AccountedStream<T> {
+    type Item = NgcResult<T>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -215,6 +212,38 @@ pub trait BranchClient: Send + Sync + 'static {
         scope: CallScope,
     ) -> Pin<Box<dyn Future<Output = NgcResult<BoxStream<QueryResponse>>> + Send + '_>>;
 
+    /// Executes a unary `Mutate` RPC against this branch under `scope` (`NGC-030`).
+    ///
+    /// Default returns `UNIMPLEMENTED` so existing `Query`-only mocks remain compatible.
+    fn mutate(
+        &self,
+        _request: MutateRequest,
+        _scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<MutateResponse>> + Send + '_>> {
+        Box::pin(async {
+            Err(NgcErrorInfo::new(
+                NgcErrorCode::Unimplemented,
+                "branch client does not implement Mutate",
+            ))
+        })
+    }
+
+    /// Opens a streaming `Subscribe` RPC against this branch under `scope` (`GQLX-009`).
+    ///
+    /// Default returns `UNIMPLEMENTED` so `Query`-only mocks remain compatible.
+    fn subscribe(
+        &self,
+        _request: SubscribeRequest,
+        _scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<BoxStream<Event>>> + Send + '_>> {
+        Box::pin(async {
+            Err(NgcErrorInfo::new(
+                NgcErrorCode::Unimplemented,
+                "branch client does not implement Subscribe",
+            ))
+        })
+    }
+
     /// Reports the branch's health status.
     /// Default returns `Serving` so existing clients keep working without change.
     fn health(
@@ -250,6 +279,41 @@ impl BranchClient for GrpcClient {
             let cancel = scope.cancel.clone();
             let deadline = scope.deadline;
             let metadata = scope.metadata;
+            let (stream, resp_meta) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+                }
+                () = sleep_until(deadline) => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::DeadlineExceeded, "call deadline exceeded"));
+                }
+                res = self.query_with_metadata_and_response_metadata(request, &metadata) => res?,
+            };
+            if let Some(raw) = resp_meta.get(gap_ngc_sdk::peer::HDR_PEER_RECEIPT) {
+                gap_ngc_sdk::peer::record_collected_peer_receipt_json(raw);
+            }
+            Ok(Box::pin(ScopedStream::new(stream, cancel, deadline)) as BoxStream<_>)
+        })
+    }
+
+    fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<BoxStream<Event>>> + Send + '_>> {
+        Box::pin(async move {
+            if scope.cancel.is_cancelled() {
+                return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+            }
+            if TokioInstant::now() >= scope.deadline {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::DeadlineExceeded,
+                    "call deadline exceeded",
+                ));
+            }
+            let cancel = scope.cancel.clone();
+            let deadline = scope.deadline;
+            let metadata = scope.metadata;
             let stream = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -258,9 +322,9 @@ impl BranchClient for GrpcClient {
                 () = sleep_until(deadline) => {
                     return Err(NgcErrorInfo::new(NgcErrorCode::DeadlineExceeded, "call deadline exceeded"));
                 }
-                res = self.query_with_metadata(request, &metadata) => res?,
+                res = self.subscribe_with_metadata(request, &metadata) => res?,
             };
-            Ok(Box::pin(ScopedQueryStream::new(stream, cancel, deadline)) as BoxStream<_>)
+            Ok(Box::pin(ScopedStream::new(stream, cancel, deadline)) as BoxStream<_>)
         })
     }
 
@@ -269,6 +333,41 @@ impl BranchClient for GrpcClient {
         request: HealthRequest,
     ) -> Pin<Box<dyn Future<Output = NgcResult<HealthResponse>> + Send + '_>> {
         Box::pin(async move { self.health(request).await })
+    }
+
+    fn mutate(
+        &self,
+        request: MutateRequest,
+        scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<MutateResponse>> + Send + '_>> {
+        Box::pin(async move {
+            if scope.cancel.is_cancelled() {
+                return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+            }
+            if TokioInstant::now() >= scope.deadline {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::DeadlineExceeded,
+                    "call deadline exceeded",
+                ));
+            }
+            let cancel = scope.cancel.clone();
+            let deadline = scope.deadline;
+            let metadata = scope.metadata;
+            let (resp, resp_meta) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+                }
+                () = sleep_until(deadline) => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::DeadlineExceeded, "call deadline exceeded"));
+                }
+                res = self.mutate_with_metadata_and_response_metadata(request, &metadata) => res?,
+            };
+            if let Some(raw) = resp_meta.get(gap_ngc_sdk::peer::HDR_PEER_RECEIPT) {
+                gap_ngc_sdk::peer::record_collected_peer_receipt_json(raw);
+            }
+            Ok(resp)
+        })
     }
 }
 
@@ -343,7 +442,40 @@ impl<C: Connector> BranchClient for InProcess<C> {
                 res = self.core.query(request, metadata, cancel.clone()) => res?,
             };
             let boxed: BoxStream<QueryResponse> = Box::pin(core_stream);
-            Ok(Box::pin(ScopedQueryStream::new(boxed, cancel, deadline)) as BoxStream<_>)
+            Ok(Box::pin(ScopedStream::new(boxed, cancel, deadline)) as BoxStream<_>)
+        })
+    }
+
+    fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<BoxStream<Event>>> + Send + '_>> {
+        Box::pin(async move {
+            if scope.cancel.is_cancelled() {
+                return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+            }
+            if TokioInstant::now() >= scope.deadline {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::DeadlineExceeded,
+                    "call deadline exceeded",
+                ));
+            }
+            let cancel = scope.cancel.clone();
+            let deadline = scope.deadline;
+            let metadata = scope.metadata;
+            let core_stream = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+                }
+                () = sleep_until(deadline) => {
+                    return Err(NgcErrorInfo::new(NgcErrorCode::DeadlineExceeded, "call deadline exceeded"));
+                }
+                res = self.core.subscribe(request, metadata, cancel.clone()) => res?,
+            };
+            let boxed: BoxStream<Event> = Box::pin(core_stream);
+            Ok(Box::pin(ScopedStream::new(boxed, cancel, deadline)) as BoxStream<_>)
         })
     }
 
@@ -355,6 +487,37 @@ impl<C: Connector> BranchClient for InProcess<C> {
             self.core
                 .health(request, BTreeMap::new(), CancellationToken::new())
                 .await
+        })
+    }
+
+    fn mutate(
+        &self,
+        request: MutateRequest,
+        scope: CallScope,
+    ) -> Pin<Box<dyn Future<Output = NgcResult<MutateResponse>> + Send + '_>> {
+        Box::pin(async move {
+            if scope.cancel.is_cancelled() {
+                return Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"));
+            }
+            if TokioInstant::now() >= scope.deadline {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::DeadlineExceeded,
+                    "call deadline exceeded",
+                ));
+            }
+            let cancel = scope.cancel.clone();
+            let deadline = scope.deadline;
+            let metadata = scope.metadata;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    Err(NgcErrorInfo::new(NgcErrorCode::Cancelled, "call cancelled"))
+                }
+                () = sleep_until(deadline) => {
+                    Err(NgcErrorInfo::new(NgcErrorCode::DeadlineExceeded, "call deadline exceeded"))
+                }
+                res = self.core.mutate(request, metadata, cancel.clone()) => res,
+            }
         })
     }
 }
@@ -456,6 +619,7 @@ pub struct ConnectorRegistryBuilder {
     clock: Arc<dyn Clock>,
     rng_seed: Option<u64>,
     resilience: ResilienceConfig,
+    secret_redactor: Arc<gap_sec::vault::Redactor>,
 }
 
 impl Default for ConnectorRegistryBuilder {
@@ -465,6 +629,7 @@ impl Default for ConnectorRegistryBuilder {
             clock: Arc::new(SystemClock),
             rng_seed: None,
             resilience: ResilienceConfig::default(),
+            secret_redactor: Arc::new(gap_sec::vault::Redactor::new()),
         }
     }
 }
@@ -475,6 +640,25 @@ impl fmt::Debug for ConnectorRegistryBuilder {
             .field("entries", &self.entries.len())
             .finish()
     }
+}
+
+fn sanitize_uid_label(
+    secret_redactor: &gap_sec::vault::Redactor,
+    uid: &BranchUid,
+    label: Option<&str>,
+) -> Arc<str> {
+    if let Some(l) = label {
+        let scrubbed = secret_redactor.redact_text(l);
+        if !scrubbed.is_empty() && scrubbed.len() <= 64 && !scrubbed.chars().any(char::is_control) {
+            return Arc::from(scrubbed.as_str());
+        }
+    }
+    let raw = uid.to_string();
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    Arc::from(s.as_str())
 }
 
 impl ConnectorRegistryBuilder {
@@ -499,20 +683,16 @@ impl ConnectorRegistryBuilder {
         self
     }
 
-    fn sanitize_label(uid: &BranchUid, label: Option<&str>) -> Arc<str> {
-        if let Some(l) = label
-            && !l.is_empty()
-            && l.len() <= 64
-            && !l.chars().any(char::is_control)
-        {
-            return Arc::from(l);
-        }
-        let raw = uid.to_string();
-        let s: String = raw
-            .chars()
-            .map(|c| if c.is_control() { '_' } else { c })
-            .collect();
-        Arc::from(s.as_str())
+    /// Injects a shared gateway [`gap_sec::vault::Redactor`] used to scrub branch metric labels
+    /// (`SEC-041`, `ADR-034`, `INV-15`).
+    #[must_use]
+    pub fn with_secret_redactor(mut self, redactor: Arc<gap_sec::vault::Redactor>) -> Self {
+        self.secret_redactor = redactor;
+        self
+    }
+
+    fn sanitize_label(&self, uid: &BranchUid, label: Option<&str>) -> Arc<str> {
+        sanitize_uid_label(&self.secret_redactor, uid, label)
     }
 
     /// Registers `client` for `uid` (single replica, v0 compat).
@@ -535,7 +715,7 @@ impl ConnectorRegistryBuilder {
         max_in_flight: u32,
         metadata: BTreeMap<String, String>,
     ) -> Self {
-        let label = Self::sanitize_label(&uid, None);
+        let label = self.sanitize_label(&uid, None);
         let params = gap_balance::slot::SlotParams {
             max_in_flight,
             default_timeout_ms: 5_000,
@@ -563,7 +743,7 @@ impl ConnectorRegistryBuilder {
         max_in_flight: u32,
         specs: Vec<ReplicaSpec>,
     ) -> Self {
-        let label_arc = Self::sanitize_label(&uid, Some(label));
+        let label_arc = self.sanitize_label(&uid, Some(label));
         let replicas: Vec<Replica> = specs
             .into_iter()
             .enumerate()
@@ -606,6 +786,7 @@ impl ConnectorRegistryBuilder {
             epoch,
             rng_seed: self.rng_seed,
             resilience: self.resilience,
+            secret_redactor: self.secret_redactor,
         }
     }
 }
@@ -620,6 +801,38 @@ pub struct ConnectorRegistry {
     epoch: TokioInstant,
     rng_seed: Option<u64>,
     resilience: ResilienceConfig,
+    secret_redactor: Arc<gap_sec::vault::Redactor>,
+}
+
+/// Wait-free hot-swappable handle to the active [`ConnectorRegistry`] (`FED-014`, `INV-02`).
+///
+/// Request handlers call [`Self::current`] (`ArcSwap::load_full`) without locking, while the
+/// control plane atomically installs rebuilt registries via [`Self::swap`].
+#[derive(Debug)]
+pub struct ConnectorRegistryHandle {
+    inner: arc_swap::ArcSwap<ConnectorRegistry>,
+}
+
+impl ConnectorRegistryHandle {
+    /// Wraps `initial` in a wait-free [`ConnectorRegistryHandle`].
+    #[must_use]
+    pub fn new(initial: Arc<ConnectorRegistry>) -> Self {
+        Self {
+            inner: arc_swap::ArcSwap::new(initial),
+        }
+    }
+
+    /// Loads a pinned handle to the active [`ConnectorRegistry`] without locking (`INV-02`).
+    #[inline]
+    #[must_use]
+    pub fn current(&self) -> Arc<ConnectorRegistry> {
+        self.inner.load_full()
+    }
+
+    /// Atomically swaps in `next` and returns the previously active [`ConnectorRegistry`].
+    pub fn swap(&self, next: Arc<ConnectorRegistry>) -> Arc<ConnectorRegistry> {
+        self.inner.swap(next)
+    }
 }
 
 impl Default for ConnectorRegistry {
@@ -636,6 +849,7 @@ impl Clone for ConnectorRegistry {
             epoch: self.epoch,
             rng_seed: self.rng_seed,
             resilience: self.resilience.clone(),
+            secret_redactor: Arc::clone(&self.secret_redactor),
         }
     }
 }
@@ -720,6 +934,51 @@ impl ConnectorRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns a new immutable [`ConnectorRegistry`] with `uid` inserted or replaced,
+    /// preserving live [`RegisteredBranch`] handles for all other branches (`FED-014`, `INV-02`).
+    #[must_use]
+    pub fn with_branch_upserted(
+        &self,
+        uid: BranchUid,
+        client: Arc<dyn BranchClient>,
+        max_in_flight: u32,
+    ) -> Self {
+        self.with_branch_upserted_with_metadata(uid, client, max_in_flight, BTreeMap::new())
+    }
+
+    /// Returns a new immutable [`ConnectorRegistry`] with `uid` inserted or replaced with static
+    /// call `metadata`, preserving live [`RegisteredBranch`] handles for all other branches
+    /// (`FED-014`, `INV-02`).
+    #[must_use]
+    pub fn with_branch_upserted_with_metadata(
+        &self,
+        uid: BranchUid,
+        client: Arc<dyn BranchClient>,
+        max_in_flight: u32,
+        metadata: BTreeMap<String, String>,
+    ) -> Self {
+        let mut next = self.clone();
+        let label = sanitize_uid_label(&next.secret_redactor, &uid, None);
+        let params = gap_balance::slot::SlotParams {
+            max_in_flight: max_in_flight.max(1),
+            default_timeout_ms: 5_000,
+            label,
+        };
+        let replica = Replica::new(uid, params, ReplicaSpec { client, metadata });
+        next.entries
+            .insert(uid, RegisteredBranch::new_single(replica));
+        next
+    }
+
+    /// Returns a new immutable [`ConnectorRegistry`] with `uid` removed, preserving live
+    /// [`RegisteredBranch`] handles for all remaining branches (`FED-014`, `INV-02`).
+    #[must_use]
+    pub fn without_branch(&self, uid: &BranchUid) -> Self {
+        let mut next = self.clone();
+        next.entries.remove(uid);
+        next
     }
 
     /// V0-compat: acquires a bulkhead permit for the first replica without queueing.
@@ -1046,6 +1305,299 @@ impl ConnectorRegistry {
         Err(BranchQueryError::Connector(last_error.unwrap_or_else(
             || NgcErrorInfo::new(NgcErrorCode::Internal, "open_query exhausted retries"),
         )))
+    }
+
+    /// Executes a unary `Mutate` RPC on branch `uid` with circuit-breaker admission, non-queueing
+    /// bulkhead, and RAII `InFlightGuard` (never retried; `NGC-030`, `INV-02`, `INV-12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BranchQueryError::Registry`] on unknown/unhealthy/saturated branch or
+    /// [`BranchQueryError::Connector`] on upstream RPC error.
+    pub async fn call_mutate(
+        &self,
+        uid: &BranchUid,
+        request: MutateRequest,
+        scope: CallScope,
+    ) -> Result<MutateResponse, BranchQueryError> {
+        let Some(branch) = self.entries.get(uid) else {
+            return Err(BranchQueryError::Registry(GapError::new(
+                ErrorCode::BranchUnavailable,
+                format!("no client registered for branch `{uid}`"),
+            )));
+        };
+
+        if scope.cancel.is_cancelled() {
+            return Err(BranchQueryError::Connector(NgcErrorInfo::new(
+                NgcErrorCode::Cancelled,
+                "call cancelled before dispatch",
+            )));
+        }
+        if TokioInstant::now() >= scope.deadline {
+            return Err(BranchQueryError::Connector(NgcErrorInfo::new(
+                NgcErrorCode::DeadlineExceeded,
+                "call deadline exceeded before dispatch",
+            )));
+        }
+
+        let now = self.now();
+        let mut rng = match self.rng_seed {
+            Some(seed) => XorShift64::new(seed),
+            None => XorShift64::with_thread_local(|r| *r),
+        };
+        let candidates: Vec<Candidate<'_>> = branch
+            .replicas
+            .iter()
+            .map(|entry| Candidate {
+                uid: entry.replica.tiebreak,
+                slot: &entry.replica.slot,
+            })
+            .collect();
+
+        let Some(branch_idx) = select_excluding(&candidates, &[], now, &mut rng) else {
+            return Err(BranchQueryError::Registry(GapError::new(
+                ErrorCode::BranchUnavailable,
+                format!("branch `{uid}` all replicas open"),
+            )));
+        };
+        let entry = &branch.replicas[branch_idx];
+
+        let probe_permit = match entry.replica.slot.breaker().admit(now) {
+            Admission::Allowed => None,
+            Admission::Probe(permit) => Some(permit),
+            Admission::Rejected { retry_after } => {
+                entry
+                    .counters
+                    .breaker_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BranchQueryError::Registry(
+                    GapError::new(
+                        ErrorCode::BranchUnavailable,
+                        format!(
+                            "branch `{uid}` breaker Open (retry_after={}ms)",
+                            retry_after.as_millis()
+                        ),
+                    )
+                    .with_retry(
+                        true,
+                        Some(u32::try_from(retry_after.as_millis()).unwrap_or(u32::MAX)),
+                    ),
+                ));
+            }
+        };
+
+        let _bulkhead_permit = match Arc::clone(&entry.replica.bulkhead).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                entry
+                    .counters
+                    .bulkhead_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BranchQueryError::Registry(
+                    GapError::new(
+                        ErrorCode::Overloaded,
+                        format!("branch `{uid}` all replicas saturated"),
+                    )
+                    .with_retry(true, None),
+                ));
+            }
+        };
+
+        let _in_flight_guard = InFlightGuard::acquire(&entry.replica.slot);
+        let mut merged_scope = scope;
+        for (k, v) in &entry.replica.metadata {
+            merged_scope
+                .metadata
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+
+        let call_start = Instant::now();
+        let res = entry.replica.client.mutate(request, merged_scope).await;
+        let latency = call_start.elapsed();
+        let now_rec = self.now();
+        match &res {
+            Ok(_) => {
+                if let Some(permit) = probe_permit {
+                    permit.record(Outcome::Ok, latency, now_rec);
+                } else {
+                    entry.replica.slot.record(Outcome::Ok, latency, now_rec);
+                }
+                entry.counters.calls_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                let outcome = classify_error_code(err.code);
+                if let Some(permit) = probe_permit {
+                    permit.record(outcome, latency, now_rec);
+                } else {
+                    entry.replica.slot.record(outcome, latency, now_rec);
+                }
+                match outcome {
+                    Outcome::Ok => {}
+                    Outcome::Failure => {
+                        entry.counters.calls_failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Outcome::ClientError => {
+                        entry
+                            .counters
+                            .calls_client_error
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        res.map_err(BranchQueryError::Connector)
+    }
+
+    /// Opens a streaming `Subscribe` RPC on branch `uid` with circuit-breaker admission,
+    /// non-queueing bulkhead during dial, and RAII `InFlightGuard` (`GQLX-009`, `INV-02`, `INV-12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BranchQueryError::Registry`] on unknown/unhealthy/saturated branch or
+    /// [`BranchQueryError::Connector`] on upstream RPC error.
+    pub async fn open_subscribe(
+        &self,
+        uid: &BranchUid,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> Result<BoxStream<Event>, BranchQueryError> {
+        let Some(branch) = self.entries.get(uid) else {
+            return Err(BranchQueryError::Registry(GapError::new(
+                ErrorCode::BranchUnavailable,
+                format!("no client registered for branch `{uid}`"),
+            )));
+        };
+        if scope.cancel.is_cancelled() {
+            return Err(BranchQueryError::Connector(NgcErrorInfo::new(
+                NgcErrorCode::Cancelled,
+                "call cancelled before dispatch",
+            )));
+        }
+        if TokioInstant::now() >= scope.deadline {
+            return Err(BranchQueryError::Connector(NgcErrorInfo::new(
+                NgcErrorCode::DeadlineExceeded,
+                "call deadline exceeded before dispatch",
+            )));
+        }
+
+        let now = self.now();
+        let mut rng = match self.rng_seed {
+            Some(seed) => XorShift64::new(seed),
+            None => XorShift64::with_thread_local(|r| *r),
+        };
+        let candidates: Vec<Candidate<'_>> = branch
+            .replicas
+            .iter()
+            .map(|entry| Candidate {
+                uid: entry.replica.tiebreak,
+                slot: &entry.replica.slot,
+            })
+            .collect();
+
+        let Some(branch_idx) = select_excluding(&candidates, &[], now, &mut rng) else {
+            return Err(BranchQueryError::Registry(GapError::new(
+                ErrorCode::BranchUnavailable,
+                format!("branch `{uid}` all replicas open"),
+            )));
+        };
+        let entry = &branch.replicas[branch_idx];
+
+        let probe_permit = match entry.replica.slot.breaker().admit(now) {
+            Admission::Allowed => None,
+            Admission::Probe(permit) => Some(permit),
+            Admission::Rejected { retry_after } => {
+                entry
+                    .counters
+                    .breaker_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BranchQueryError::Registry(
+                    GapError::new(
+                        ErrorCode::BranchUnavailable,
+                        format!(
+                            "branch `{uid}` breaker Open (retry_after={}ms)",
+                            retry_after.as_millis()
+                        ),
+                    )
+                    .with_retry(
+                        true,
+                        Some(u32::try_from(retry_after.as_millis()).unwrap_or(u32::MAX)),
+                    ),
+                ));
+            }
+        };
+
+        let _bulkhead_permit = match Arc::clone(&entry.replica.bulkhead).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                entry
+                    .counters
+                    .bulkhead_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BranchQueryError::Registry(
+                    GapError::new(
+                        ErrorCode::Overloaded,
+                        format!("branch `{uid}` all replicas saturated"),
+                    )
+                    .with_retry(true, None),
+                ));
+            }
+        };
+
+        let in_flight_guard = InFlightGuard::acquire(&entry.replica.slot);
+        let mut merged_scope = scope;
+        for (k, v) in &entry.replica.metadata {
+            merged_scope
+                .metadata
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+
+        let call_start = Instant::now();
+        let stream_result = entry.replica.client.subscribe(request, merged_scope).await;
+        drop(_bulkhead_permit);
+
+        match stream_result {
+            Ok(stream) => {
+                let accounted = AccountedStream {
+                    inner: Some(stream),
+                    slot: Arc::clone(&entry.replica.slot),
+                    counters: Arc::clone(&entry.counters),
+                    probe_permit,
+                    _in_flight: Some(in_flight_guard),
+                    start: call_start,
+                    epoch: std::time::Instant::now()
+                        .checked_sub(self.epoch.elapsed())
+                        .unwrap_or_else(std::time::Instant::now),
+                    clock: Arc::clone(&self.clock),
+                    recorded: false,
+                };
+                Ok(Box::pin(accounted) as BoxStream<Event>)
+            }
+            Err(err) => {
+                let outcome = classify_error_code(err.code);
+                let latency = call_start.elapsed();
+                let now_rec = self.now();
+                if let Some(permit) = probe_permit {
+                    permit.record(outcome, latency, now_rec);
+                } else {
+                    entry.replica.slot.record(outcome, latency, now_rec);
+                }
+                match outcome {
+                    Outcome::Ok => {}
+                    Outcome::Failure => {
+                        entry.counters.calls_failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Outcome::ClientError => {
+                        entry
+                            .counters
+                            .calls_client_error
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(BranchQueryError::Connector(err))
+            }
+        }
     }
 }
 

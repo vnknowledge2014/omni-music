@@ -28,9 +28,11 @@ use gap_core::snapshot::{
 };
 use gap_core::traits::{
     BoxFuture, DiscoveryOutcome, DiscoveryRequest, DiscoveryResolution, DiscoveryService,
-    ElementKind, ElementSearch, GraphqlEngine, GraphqlRequest, GraphqlResponse, SearchHit,
+    ElementKind, ElementSearch, Embedder, GraphqlEngine, GraphqlRequest, GraphqlResponse, SearchHit,
 };
-use gap_exec::connector_layer::{BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, InProcess};
+use gap_exec::connector_layer::{
+    BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, ConnectorRegistryHandle, InProcess,
+};
 use gap_exec::join::{
     ForeachBatchFetcher, ForeachChunkOutput, JoinErrorMode, JoinExecConfig, execute_foreach_join,
 };
@@ -58,11 +60,16 @@ use gap_plan::traverse::{
 };
 use gap_plan::{PlanCache, PlanCacheConfig, PlanConfig};
 use gap_proto::ngc::v1::{
-    ApprovalProof, CallContext, ConnectorDescription, QueryRequest, Selection as ProtoSelection,
-    SelectionField as ProtoSelectionField, VariableSet, query_response,
+    ApprovalProof, CallContext, CancelTaskRequest, ConnectorDescription, GetTaskRequest,
+    QueryRequest, Selection as ProtoSelection, SelectionField as ProtoSelectionField,
+    StartTaskRequest, TaskStatus as ProtoTaskStatus, VariableSet, query_response,
 };
-use gap_ql::visibility::{Visibility, execute_visible_introspection};
-use gap_ql::{ValidatedOperation, validate_document_with_visibility};
+use gap_ql::persisted::PersistedOperationId;
+use gap_ql::visibility::{
+    Visibility, execute_introspection_selections, has_schema_introspection_fields,
+    split_introspection_from_operation,
+};
+use gap_ql::{ValidatedOperation, scrub_gap_error_suggestions, validate_document_with_visibility};
 use gap_route::{
     AbstentionReason, BaselineRouter, DecisionBackend, DiscoveryConfig, ResolveConstraints,
     RouteDiscoveryService, RoutingModel, S1AdapterConfig, S1RouterAdapter, SearchRequest,
@@ -73,6 +80,8 @@ use gap_sec::authz::{
     FieldClassification, FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy,
     ResourceAttributes, TouchedFieldRef, TouchedPlanSurface, authorize_plan_surface,
 };
+use gap_sec::session_risk::{SessionRiskConfig, SessionRiskTracker};
+use gap_sec::vault::{Redactor, SecretString};
 use gap_snapshot::{BranchInput, SnapshotBuilder, SnapshotHandle, compose};
 use gap_store::tasks::{
     TaskQueryFilter, TaskRecord, TaskStatus, TaskStore, TaskTransitionRequest,
@@ -81,14 +90,27 @@ use gap_store::{
     Caller as StoreCaller, ContextStore, EdgeId, EdgeResolution, EdgeType, NewEdge, NewNode, NodeId,
     NodeType, Provenance, ScopeSpec,
 };
+use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
+use crate::connectors::OmniRuntimeHandles;
+use crate::gap_gateway::a2a_backend::OmniA2aTextAgent;
 use crate::gap_gateway::caller_ctx::{
     OMNI_CALLER_CTX, OmniCallerCtx, caller_ctx_from_request, omni_tenant_id,
-    sanitize_graphql_inputs, strip_c1_keys_from_json_value,
+    sanitize_graphql_inputs, scope_caller_ctx, strip_c1_keys_from_json_value,
 };
+use crate::gap_gateway::embeddings::{
+    PrecomputedOmniEmbeddings, build_bounded_index_from_snapshot, build_env_embedder,
+    precompute_snapshot_embeddings,
+};
+use crate::gap_gateway::engine_extensions::{
+    BuiltinPipelineRequest, OmniDelegatedStepClient, OmniPersistedOpStore, ReceiptAttachInput,
+    attach_signed_execution_receipt, evaluate_operation_session_risk, exec_gap_decide,
+    exec_gap_pipeline, exec_subscription_stream, is_non_gap_task_payload,
+};
+use crate::gap_gateway::s1_transport::{OmniDecisionService, OmniS1Backend};
 use crate::gap_gateway::schema_projector::{
     coerce_value_to_graphql_type, project_mutation_result,
 };
@@ -379,14 +401,86 @@ impl<C: Connector> Connector for SharedConnector<C> {
     }
 }
 
+/// Object-safe native NGC task delegation target for in-process connectors.
+pub(crate) trait BranchTaskTarget: Send + Sync {
+    fn start_task<'a>(
+        &'a self,
+        request: StartTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus>;
+
+    fn get_task<'a>(
+        &'a self,
+        request: GetTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus>;
+
+    fn cancel_task<'a>(
+        &'a self,
+        request: CancelTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus>;
+}
+
+impl<C: Connector + 'static> BranchTaskTarget for SharedConnector<C> {
+    fn start_task<'a>(
+        &'a self,
+        request: StartTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus> {
+        Box::pin(async move {
+            self.0
+                .start_task(request, scope)
+                .await
+                .map_err(|e| GapError::new(ErrorCode::BranchError, e.message()))
+        })
+    }
+
+    fn get_task<'a>(
+        &'a self,
+        request: GetTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus> {
+        Box::pin(async move {
+            self.0
+                .get_task(request, scope)
+                .await
+                .map_err(|e| GapError::new(ErrorCode::TaskNotFound, e.message()))
+        })
+    }
+
+    fn cancel_task<'a>(
+        &'a self,
+        request: CancelTaskRequest,
+        scope: CallScope,
+    ) -> TaskFuture<'a, ProtoTaskStatus> {
+        Box::pin(async move {
+            self.0
+                .cancel_task(request, scope)
+                .await
+                .map_err(|e| GapError::new(ErrorCode::TaskNotFound, e.message()))
+        })
+    }
+}
+
+type EmbedBranchRegistrar = Arc<
+    dyn Fn(
+            EmbeddedGatewayBuilder,
+        ) -> Result<EmbeddedGatewayBuilder, gap_server::assemble::ServerConfigError>
+        + Send
+        + Sync,
+>;
+
 /// Registered branch specification + live in-process execution clients.
 #[derive(Clone)]
 pub struct BranchRegistration {
     pub input: BranchInput,
     pub client: Arc<dyn BranchClient>,
     pub mutator: Arc<dyn MutationTarget>,
+    pub(crate) task_target: Arc<dyn BranchTaskTarget>,
     /// Optional `<mutation_name> -> <branch.compensate_op>` table for `REVERSIBLE` mutations & sagas.
     pub compensate_ops: BTreeMap<String, String>,
+    pub(crate) embed_registrar: Option<EmbedBranchRegistrar>,
 }
 
 impl BranchRegistration {
@@ -436,13 +530,22 @@ impl BranchRegistration {
         let srv_cfg = ServerConfig::default();
         let client: Arc<dyn BranchClient> =
             Arc::new(InProcess::from_connector(shared.clone(), srv_cfg));
-        let mutator: Arc<dyn MutationTarget> = Arc::new(SdkMutationTarget::new(Arc::new(shared)));
+        let task_target: Arc<dyn BranchTaskTarget> = Arc::new(shared.clone());
+        let mutator: Arc<dyn MutationTarget> =
+            Arc::new(SdkMutationTarget::new(Arc::new(shared.clone())));
+        let embed_branch_id = branch_id;
+        let embed_connector = shared;
+        let embed_registrar: EmbedBranchRegistrar = Arc::new(move |builder| {
+            builder.with_branch(embed_branch_id.as_str(), trust, embed_connector.clone())
+        });
 
         Ok(Self {
             input,
             client,
             mutator,
+            task_target,
             compensate_ops,
+            embed_registrar: Some(embed_registrar),
         })
     }
 }
@@ -490,7 +593,8 @@ impl GapqlStepRunner for EngineGapqlRunner {
                 extensions: JsonMap::new(),
             };
             let engine = OmniGapEngine { inner };
-            let resp = engine.execute(ctx, req).await;
+            let caller = caller_ctx_from_request(ctx);
+            let resp = scope_caller_ctx(caller, engine.execute(ctx, req)).await;
             if let Some(first_err) = resp.errors.into_iter().next() {
                 return Err(first_err);
             }
@@ -511,7 +615,7 @@ pub(crate) struct OmniGapEngineInner {
     pub stores: OmniGapStores,
     pub clock: Arc<dyn Clock>,
     pub snapshot: Arc<SnapshotHandle>,
-    pub registry: Arc<ArcSwap<ConnectorRegistry>>,
+    pub registry_handle: Arc<ConnectorRegistryHandle>,
     pub plan_cache: Arc<PlanCache>,
     pub policy: Arc<CompiledPolicySet>,
     pub auto_approve_policy: Arc<CompiledPolicySet>,
@@ -519,11 +623,22 @@ pub(crate) struct OmniGapEngineInner {
     pub mutation_pipeline: Arc<MutationPipeline>,
     pub saga_runner: Arc<SagaRunner>,
     pub discovery: Arc<ArcSwap<RouteDiscoveryService<Arc<dyn RoutingModel>>>>,
+    pub redactor: Arc<Redactor>,
+    pub registered_secrets: std::sync::Mutex<Vec<String>>,
+    pub s1_backend: Arc<RwLock<Option<Arc<dyn DecisionBackend>>>>,
+    pub typed_s1_backend: Arc<RwLock<Option<Arc<OmniS1Backend>>>>,
+    pub decision_service: Arc<OmniDecisionService>,
+    pub embedder: RwLock<Option<Arc<dyn Embedder>>>,
+    pub precomputed_embeddings: RwLock<Option<PrecomputedOmniEmbeddings>>,
     pub decision_log: Arc<InMemoryDecisionLog>,
+    pub session_risk: Arc<SessionRiskTracker>,
+    pub persisted_ops: Arc<OmniPersistedOpStore>,
     pub task_engine: RwLock<Option<Arc<TaskEngine>>>,
     pub media_cancel_hook: RwLock<Option<MediaCancelHook>>,
+    pub handles: Arc<RwLock<Option<Weak<OmniRuntimeHandles>>>>,
     pub cursor_key: CursorKey,
     catalog: RwLock<EngineCatalogState>,
+    pub embedded: Arc<tokio::sync::OnceCell<Arc<EmbeddedGateway>>>,
 }
 
 impl std::fmt::Debug for OmniGapEngine {
@@ -551,7 +666,9 @@ impl OmniGapEngine {
         initial_snapshot.policy_version = policy.policy_version_u64();
         let snapshot = Arc::new(SnapshotHandle::new(initial_snapshot));
 
-        let registry = Arc::new(ArcSwap::from_pointee(ConnectorRegistryBuilder::default().build()));
+        let registry_handle = Arc::new(ConnectorRegistryHandle::new(Arc::new(
+            ConnectorRegistryBuilder::default().build(),
+        )));
         let plan_cache = Arc::new(PlanCache::new(PlanCacheConfig::default()));
 
         let approval_gate = Arc::new(ApprovalGate::new(
@@ -579,8 +696,10 @@ impl OmniGapEngine {
             Arc::new(NoopSagaAlertSink) as Arc<dyn SagaAlertSink>,
         ));
 
+        let redactor = Arc::new(Redactor::new());
         let discovery = Arc::new(ArcSwap::from_pointee(build_discovery_service(
             Arc::new(BaselineRouter::default()),
+            None,
             Arc::clone(&policy),
             Arc::clone(&snapshot),
         )));
@@ -590,11 +709,27 @@ impl OmniGapEngine {
         );
         let cursor_key = CursorKey::from_array(cursor_seed);
 
+        let session_risk = Arc::new(SessionRiskTracker::with_clock(
+            SessionRiskConfig::default(),
+            Arc::clone(&clock),
+        ));
+        let persisted_ops = Arc::new(OmniPersistedOpStore::new());
+        let s1_backend = Arc::new(RwLock::new(None));
+        let typed_s1_backend = Arc::new(RwLock::new(None));
+        let handles_slot = Arc::new(RwLock::new(None));
+        let decision_service = Arc::new(OmniDecisionService::new(
+            Arc::clone(&typed_s1_backend),
+            Arc::clone(&s1_backend),
+            Arc::clone(&handles_slot),
+            Arc::clone(&redactor),
+            Duration::from_secs(10),
+        ));
+
         let inner = Arc::new(OmniGapEngineInner {
             stores,
             clock: Arc::clone(&clock),
             snapshot,
-            registry,
+            registry_handle,
             plan_cache,
             policy,
             auto_approve_policy,
@@ -602,23 +737,36 @@ impl OmniGapEngine {
             mutation_pipeline,
             saga_runner,
             discovery,
+            redactor,
+            registered_secrets: std::sync::Mutex::new(Vec::new()),
+            s1_backend,
+            typed_s1_backend,
+            decision_service,
+            embedder: RwLock::new(None),
+            precomputed_embeddings: RwLock::new(None),
             decision_log: Arc::new(InMemoryDecisionLog::new()),
+            session_risk,
+            persisted_ops,
             task_engine: RwLock::new(None),
             media_cancel_hook: RwLock::new(None),
+            handles: handles_slot,
             cursor_key,
             catalog: RwLock::new(EngineCatalogState::default()),
+            embedded: Arc::new(tokio::sync::OnceCell::new()),
         });
 
         let step_runner = Arc::new(EngineGapqlRunner {
             engine: Arc::downgrade(&inner),
         });
+        let delegated_client = Arc::new(OmniDelegatedStepClient::new(Arc::downgrade(&inner)));
         let task_engine = Arc::new(
             TaskEngine::new(
                 Arc::clone(&inner.stores.tasks) as Arc<dyn gap_store::tasks::TaskStore>,
                 TaskEngineConfig::default(),
             )
             .with_clock(clock)
-            .with_gapql_runner(step_runner),
+            .with_gapql_runner(step_runner)
+            .with_delegated_client(delegated_client),
         );
         if let Ok(mut guard) = inner.task_engine.write() {
             *guard = Some(task_engine);
@@ -627,19 +775,350 @@ impl OmniGapEngine {
         Ok(Self { inner })
     }
 
-    /// Configures a System-1 [`DecisionBackend`] (e.g. `ReceptronLayaBackend` over
-    /// `ReqwestDecisionTransport`) on `RouteDiscoveryService` (with automatic baseline fallback).
-    pub fn set_s1_backend(&self, backend: Option<Arc<dyn DecisionBackend>>) {
-        let router: Arc<dyn RoutingModel> = match backend {
+    /// Returns a cloned handle to the shared [`Redactor`] (`SEC-041`, `ADR-034`).
+    #[must_use]
+    pub fn redactor(&self) -> Arc<Redactor> {
+        Arc::clone(&self.inner.redactor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn a2a_text_agent_for_test(&self) -> OmniA2aTextAgent {
+        OmniA2aTextAgent::new(Arc::downgrade(&self.inner), Arc::clone(&self.inner.clock))
+    }
+
+    /// Registers a runtime secret (`server_token`, `guest_token`, API keys) with the shared
+    /// [`Redactor`] and mirrors it into [`EmbeddedGateway`]'s transport `secret_redactor`.
+    pub fn register_secret(&self, secret: &str) {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            let sec = SecretString::from_slice(trimmed);
+            self.inner.redactor.register_secret(&sec);
+            if let Ok(mut list) = self.inner.registered_secrets.lock() {
+                if !list.iter().any(|existing| existing == trimmed) {
+                    list.push(trimmed.to_owned());
+                }
+            }
+            if let Some(gw) = self.inner.embedded.get() {
+                gw.assembled().app_state.secret_redactor.register_secret(&sec);
+            }
+        }
+    }
+
+    /// Lazily constructs and caches the zero-fork `GAP v1.2.6` [`EmbeddedGateway`] backed by
+    /// `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
+    /// and [`OmniA2aTextAgent`].
+    pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
+        self.inner
+            .embedded
+            .get_or_try_init(|| {
+                Box::pin(async {
+                    let embedded_dir = self.inner.stores.gap_dir.join("embedded");
+                    let policy_dir = embedded_dir.join("policies");
+                    ensure_embedded_policy_files(&policy_dir)?;
+
+                    let signing_key_hex = self.inner.stores.approval_signing_key_hex()?;
+                    let mut cfg = gap_core::config::GapConfig {
+                        profile: gap_core::config::Profile::Prod,
+                        ..Default::default()
+                    };
+                    cfg.gateway.default_tenant = omni_tenant_id();
+                    cfg.gateway.max_hops = OMNI_MAX_HOPS;
+                    cfg.gateway.facade_spotlight = true;
+                    cfg.gateway.graphql_field_suggestions = Some(false);
+                    cfg.auth.allow_anonymous = false;
+                    cfg.security.policy_dir = policy_dir.display().to_string();
+                    cfg.security.four_eyes_approval = false;
+                    cfg.audit.receipts_enabled = true;
+                    cfg.audit.sync_read_receipts = true;
+                    cfg.audit.signing_key_secret = Some(gap_core::config::SecretRef::Env {
+                        var: "OMNI_GAP_SIGNING_KEY_HEX".to_owned(),
+                    });
+                    cfg.federation.inbound_enabled = false;
+                    cfg.federation.node_id = OMNI_NODE_ID.to_owned();
+                    cfg.federation.max_hops = OMNI_MAX_HOPS;
+
+                    let registrars: Vec<EmbedBranchRegistrar> = self
+                        .inner
+                        .catalog
+                        .read()
+                        .map_err(|_| {
+                            GapError::new(
+                                ErrorCode::Internal,
+                                "catalog lock poisoned during embedded gateway initialization",
+                            )
+                        })?
+                        .branches
+                        .values()
+                        .filter_map(|b| b.embed_registrar.clone())
+                        .collect();
+
+                    let a2a_base_url = self
+                        .runtime_handles()
+                        .and_then(|h| {
+                            h.headless_server_handle
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|s| format!("http://127.0.0.1:{}", s.port)))
+                        })
+                        .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+
+                    let mut builder = EmbeddedGatewayBuilder::from_config(cfg)
+                        .with_base_dir(&embedded_dir)
+                        .with_sqlite_path(embedded_dir.join("gateway.db"))
+                        .with_env("OMNI_GAP_SIGNING_KEY_HEX", signing_key_hex)
+                        .with_peer_inbound(false)
+                        .with_a2a_base_url(a2a_base_url)
+                        .with_cedar_policy(OMNI_CEDAR_POLICIES)
+                        .map_err(|err| {
+                            GapError::new(
+                                ErrorCode::Internal,
+                                format!("failed to compile Omni Cedar policies on EmbeddedGateway: {err}"),
+                            )
+                        })?
+                        .with_decision_service(
+                            Arc::clone(&self.inner.decision_service)
+                                as Arc<dyn gap_core::decision::DecisionEvaluationService>,
+                        )
+                        .with_a2a_text_agent(Arc::new(OmniA2aTextAgent::new(
+                            Arc::downgrade(&self.inner),
+                            Arc::clone(&self.inner.clock),
+                        )));
+
+                    for registrar in registrars {
+                        builder = registrar(builder).map_err(|err| {
+                            GapError::new(
+                                ErrorCode::Internal,
+                                format!("failed to register branch on EmbeddedGateway: {err}"),
+                            )
+                        })?;
+                    }
+
+                    let gw = Box::pin(builder.build()).await.map_err(|err| {
+                        GapError::new(
+                            ErrorCode::Internal,
+                            format!("EmbeddedGateway initialization failed: {err}"),
+                        )
+                    })?;
+
+                    if !gw.warnings().is_empty() {
+                        let branch_count = gw.assembled().snapshot_handle.pin().branches.len();
+                        let summary: Vec<String> = gw
+                            .warnings()
+                            .iter()
+                            .map(|w| format!("{}: {}", w.branch_id, w.message))
+                            .collect();
+                        if branch_count >= 7 {
+                            return Err(GapError::new(
+                                ErrorCode::Internal,
+                                format!(
+                                    "EmbeddedGateway reported composition warnings: {}",
+                                    summary.join("; ")
+                                ),
+                            ));
+                        }
+                        tracing::warn!(
+                            "EmbeddedGateway partial-branch composition warnings: {}",
+                            summary.join("; ")
+                        );
+                    }
+
+                    if let Ok(secrets) = self.inner.registered_secrets.lock() {
+                        let target_redactor = &gw.assembled().app_state.secret_redactor;
+                        for sec in secrets.iter() {
+                            target_redactor.register_secret(&SecretString::from_slice(sec));
+                        }
+                    }
+
+                    Ok(Arc::new(gw))
+                })
+            })
+            .await
+            .map(Arc::clone)
+    }
+
+    /// Exposes the zero-fork `gap-transport` explicit router (`router_without_fallback`) from
+    /// [`Self::embedded_gateway`].
+    pub async fn embedded_routes_explicit(&self) -> GapResult<axum::Router> {
+        Ok(Box::pin(self.embedded_gateway()).await?.routes_explicit())
+    }
+
+    /// Evaluates a bounded non-generative `GQL-025` decision batch via [`OmniDecisionService`],
+    /// enforcing Cedar `Action::"Discover"` authorization on `gap.decide` without instantiating
+    /// a duplicate [`EmbeddedGateway`].
+    pub async fn decide(
+        &self,
+        ctx: &RequestContext,
+        req: gap_core::decision::DecideBatchRequest,
+    ) -> GapResult<gap_core::decision::DecisionBatchView> {
+        use gap_core::decision::DecisionEvaluationService as _;
+
+        let res = ResourceAttributes::operation(
+            "gap.decide",
+            omni_tenant_id(),
+            "gap",
+            gap_core::snapshot::TrustTier::T0,
+            gap_core::snapshot::SideEffectLevel::None,
+        );
+        let caller = caller_ctx_from_request(ctx);
+        let authz_ctx =
+            AuthzContext::from_request(ctx, self.inner.clock.unix_millis(), caller.taint_risk_score);
+        if self
+            .inner
+            .policy
+            .evaluate_single(&ctx.principal, AuthzAction::Discover, &res, &authz_ctx)
+            .decision
+            != DecisionKind::Allow
+        {
+            return Err(GapError::new(ErrorCode::Forbidden, "access denied"));
+        }
+        Box::pin(self.inner.decision_service.evaluate_decisions(ctx, req)).await
+    }
+
+    fn rebuild_discovery_service(&self) {
+        let backend_opt = self
+            .inner
+            .s1_backend
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let embedder_opt = self.inner.embedder.read().ok().and_then(|g| g.clone());
+        let router: Arc<dyn RoutingModel> = match backend_opt {
             Some(be) => Arc::new(S1RouterAdapter::new(be, S1AdapterConfig::default())),
             None => Arc::new(BaselineRouter::default()),
         };
         let service = build_discovery_service(
             router,
+            embedder_opt,
             Arc::clone(&self.inner.policy),
             Arc::clone(&self.inner.snapshot),
         );
         self.inner.discovery.store(Arc::new(service));
+    }
+
+    /// Configures a System-1 [`DecisionBackend`] (e.g. `ReceptronLayaBackend` over
+    /// `ReqwestDecisionTransport`) on `RouteDiscoveryService` (with automatic baseline fallback).
+    pub fn set_s1_backend(&self, backend: Option<Arc<dyn DecisionBackend>>) {
+        if backend.is_none() {
+            if let Ok(mut tg) = self.inner.typed_s1_backend.write() {
+                *tg = None;
+            }
+        }
+        if let Ok(mut guard) = self.inner.s1_backend.write() {
+            *guard = backend;
+        }
+        self.rebuild_discovery_service();
+    }
+
+    /// Configures a concrete [`OmniS1Backend`] for both `RouteDiscoveryService` and `Query.gap.decide`.
+    pub fn set_typed_s1_backend(&self, backend: Option<Arc<OmniS1Backend>>) {
+        if let Ok(mut guard) = self.inner.typed_s1_backend.write() {
+            *guard = backend.clone();
+        }
+        let trait_obj = backend.map(|b| b as Arc<dyn DecisionBackend>);
+        if let Ok(mut guard) = self.inner.s1_backend.write() {
+            *guard = trait_obj;
+        }
+        self.rebuild_discovery_service();
+    }
+
+    /// Returns the active concrete [`OmniS1Backend`] if configured or initialized in runtime settings.
+    #[must_use]
+    pub fn typed_s1_backend(&self) -> Option<Arc<OmniS1Backend>> {
+        if let Ok(guard) = self.inner.typed_s1_backend.read() {
+            if let Some(ref be) = *guard {
+                return Some(Arc::clone(be));
+            }
+        }
+        if let Some(handles) = self.runtime_handles() {
+            return crate::app_settings::get_or_init_active_s1_backend(&handles.app_data_dir());
+        }
+        None
+    }
+
+    /// Returns the raw [`DecisionBackend`] configured on this engine, if any.
+    #[must_use]
+    pub fn raw_s1_backend(&self) -> Option<Arc<dyn DecisionBackend>> {
+        self.inner.s1_backend.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn from_inner(inner: Arc<OmniGapEngineInner>) -> Self {
+        Self { inner }
+    }
+
+    /// Attaches weak [`OmniRuntimeHandles`] so delegated `librarian` tasks can invoke `agent_chat_with_gap`.
+    pub fn set_runtime_handles(&self, handles: Weak<OmniRuntimeHandles>) {
+        if let Ok(mut guard) = self.inner.handles.write() {
+            *guard = Some(handles);
+        }
+    }
+
+    #[must_use]
+    pub fn runtime_handles(&self) -> Option<Arc<OmniRuntimeHandles>> {
+        self.inner
+            .handles
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+    }
+
+    /// Configures an M13 [`Embedder`] and optional precomputed dense vectors for [`BoundedElementIndex`],
+    /// rebuilding `RouteDiscoveryService` and republishing the active snapshot index when needed.
+    pub fn set_embedder_with_vectors(
+        &self,
+        embedder: Option<Arc<dyn Embedder>>,
+        precomputed: Option<PrecomputedOmniEmbeddings>,
+    ) -> GapResult<u64> {
+        if let Ok(mut guard) = self.inner.embedder.write() {
+            *guard = embedder;
+        }
+        if let Ok(mut guard) = self.inner.precomputed_embeddings.write() {
+            *guard = precomputed;
+        }
+        self.rebuild_discovery_service();
+        let catalog = self.inner.catalog.read().map_err(|_| {
+            GapError::new(
+                ErrorCode::Internal,
+                "catalog lock poisoned during embedder refresh",
+            )
+        })?;
+        if catalog.branches.is_empty() {
+            return Ok(self.inner.snapshot.generation());
+        }
+        self.publish_catalog_locked(&catalog)
+    }
+
+    /// Initializes optional M13 embeddings from `OMNI_GAP_EMBEDDING_*` env vars.
+    ///
+    /// When unset (default), performs zero network calls and preserves deterministic
+    /// `MultilingualElementSearch` BM25 discovery. When configured, precomputes vectors and
+    /// switches the index to [`gap_snapshot::BoundedElementIndex`] with automatic
+    /// `GAP_DISCOVERY_DEGRADED` BM25 fallback on error/timeout/dimension mismatch.
+    pub async fn attach_configured_embeddings(&self) {
+        let embedder = match build_env_embedder(Arc::clone(&self.inner.redactor)) {
+            Ok(Some(emb)) => emb,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    "{}",
+                    self.inner
+                        .redactor
+                        .redact_error_message(&format!("GAP_DISCOVERY_DEGRADED: {err}"))
+                );
+                return;
+            }
+        };
+
+        let snap = self.pin_snapshot();
+        let branches: Vec<Arc<gap_core::snapshot::BranchDescriptor>> =
+            snap.branches.values().cloned().collect();
+        let precomputed =
+            precompute_snapshot_embeddings(&branches, &*embedder, 64, &self.inner.redactor).await;
+        if let Some(ref warn) = precomputed.degraded_warning {
+            tracing::warn!("{warn}");
+        }
+        if let Err(err) = self.set_embedder_with_vectors(Some(embedder), Some(precomputed)) {
+            tracing::warn!("failed to attach configured GAP embeddings: {err}");
+        }
     }
 
     /// Registers/replaces branches and cross-branch joins, recomposes the supergraph schema &
@@ -712,12 +1191,33 @@ impl OmniGapEngine {
         }
         next.joins = Arc::new(join_graph);
 
-        let search_index = MultilingualElementSearch::build_from_snapshot(&next)?;
-        next.index = Arc::new(search_index);
+        let precomputed_opt = self
+            .inner
+            .precomputed_embeddings
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let has_embedder = self
+            .inner
+            .embedder
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if has_embedder {
+            let bounded = build_bounded_index_from_snapshot(
+                &next,
+                &next.tenant_id,
+                precomputed_opt.as_ref(),
+            )?;
+            next.index = Arc::new(bounded);
+        } else {
+            let search_index = MultilingualElementSearch::build_from_snapshot(&next)?;
+            next.index = Arc::new(search_index);
+        }
         if next.calibration.is_none() {
             let key = gap_route::CalibrationVersionKey {
                 router_model_id: "baseline".to_owned(),
-                embedding_model_id: None,
+                embedding_model_id: next.index.embedding_model_id().map(str::to_owned),
                 option_format_version: gap_route::s1_adapter::OPTION_FORMAT_VERSION,
             };
             next.calibration = Some(Arc::new(gap_core::snapshot::CalibrationTable {
@@ -755,7 +1255,10 @@ impl OmniGapEngine {
                     .map_or(64, |l| l.max_in_flight.max(1)),
             );
         }
-        self.inner.registry.store(Arc::new(reg_builder.build()));
+        let _ = self
+            .inner
+            .registry_handle
+            .swap(Arc::new(reg_builder.build()));
 
         self.inner.snapshot.publish(next).map_err(|err| {
             GapError::new(
@@ -799,6 +1302,77 @@ impl OmniGapEngine {
         Arc::clone(&self.inner.policy)
     }
 
+    /// Returns a cloned handle to the compiled auto-approve Cedar policy set.
+    #[must_use]
+    pub fn auto_approve_policy(&self) -> Arc<CompiledPolicySet> {
+        Arc::clone(&self.inner.auto_approve_policy)
+    }
+
+    /// Returns the gateway [`Clock`].
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.inner.clock)
+    }
+
+    /// Returns the active lock-free [`ConnectorRegistry`] snapshot.
+    #[must_use]
+    pub fn registry(&self) -> Arc<ConnectorRegistry> {
+        self.inner.registry_handle.current()
+    }
+
+    /// Returns a cloned handle to the gateway [`InMemoryDecisionLog`].
+    #[must_use]
+    pub fn decision_log(&self) -> Arc<InMemoryDecisionLog> {
+        Arc::clone(&self.inner.decision_log)
+    }
+
+    /// Returns a cloned handle to the [`MutationPipeline`].
+    #[must_use]
+    pub fn mutation_pipeline(&self) -> Arc<MutationPipeline> {
+        Arc::clone(&self.inner.mutation_pipeline)
+    }
+
+    /// Returns the Rule-of-Two [`SessionRiskTracker`].
+    #[must_use]
+    pub fn session_risk(&self) -> Arc<SessionRiskTracker> {
+        Arc::clone(&self.inner.session_risk)
+    }
+
+    /// Returns the Apollo APQ [`OmniPersistedOpStore`].
+    #[must_use]
+    pub fn persisted_ops(&self) -> Arc<OmniPersistedOpStore> {
+        Arc::clone(&self.inner.persisted_ops)
+    }
+
+    /// Registers a persisted GraphQL operation (strictly gated to `host:desktop` AdminSchema callers).
+    pub fn register_persisted_operation(
+        &self,
+        ctx: &RequestContext,
+        document: &str,
+    ) -> GapResult<PersistedOperationId> {
+        let caller = caller_ctx_from_request(ctx);
+        let authz_ctx =
+            AuthzContext::from_request(ctx, self.inner.clock.unix_millis(), caller.taint_risk_score);
+        self.inner.persisted_ops.register_admin_operation(
+            &self.inner.policy,
+            self.inner.stores.audit.as_ref(),
+            self.inner.clock.as_ref(),
+            ctx,
+            &authz_ctx,
+            document,
+        )
+    }
+
+    /// Resolves an APQ document by `extensions.persistedQuery.sha256Hash` without registering it.
+    #[must_use]
+    pub fn resolve_apq_query(&self, extensions: Option<&JsonMap<String, JsonValue>>) -> Option<String> {
+        self.inner
+            .persisted_ops
+            .resolve_request(None, extensions)
+            .ok()
+            .map(|r| r.query)
+    }
+
     /// Registers a gateway hook invoked when `gap.cancelTask(id)` runs so external
     /// connector background tasks (e.g. `MediaConnector` `yt-dlp` downloads) abort cleanly.
     pub fn set_media_cancel_hook(&self, hook: Option<MediaCancelHook>) {
@@ -818,7 +1392,11 @@ impl OmniGapEngine {
     ) -> GapResult<SagaOutcome> {
         let mutator = self.mutator_for_branch(branch)?;
         let caller_ctx = caller_ctx_from_request(ctx);
-        let authz_context = AuthzContext::from_request(ctx, self.inner.clock.unix_millis(), 0);
+        let authz_context = AuthzContext::from_request(
+            ctx,
+            self.inner.clock.unix_millis(),
+            caller_ctx.taint_risk_score,
+        );
         let saga_ctx = SagaRunContext {
             saga_id: saga_id.into(),
             tenant_scope: ctx.tenant_scope(),
@@ -829,6 +1407,7 @@ impl OmniGapEngine {
             auto_approve_policies: Some(Arc::clone(&self.inner.auto_approve_policy)),
             connector_supports_idempotency,
             step_deadline_ms: 15_000,
+            snapshot: Some(Arc::clone(&ctx.snapshot)),
             cancel: CancellationToken::new(),
         };
         let resolved_steps: Vec<SagaStep> = steps
@@ -858,13 +1437,122 @@ impl OmniGapEngine {
             .await
     }
 
-    /// Streams GraphQL execution frames for `/graphql/stream` & `/api/ag-ui/chat` readiness.
+    /// Streams GraphQL execution frames for `/graphql/stream` and live `Subscription` operations.
     pub fn execute_stream<'a>(
         &'a self,
         ctx: &'a RequestContext,
         req: GraphqlRequest,
     ) -> Pin<Box<dyn Stream<Item = GraphqlResponse> + Send + 'a>> {
-        Box::pin(stream::once(self.execute(ctx, req)))
+        let generation = ctx.snapshot.generation;
+        if ctx.tenant != omni_tenant_id() || ctx.principal.tenant != omni_tenant_id() {
+            return Box::pin(stream::once(async move {
+                error_graphql_response(
+                    generation,
+                    GapError::new(ErrorCode::Forbidden, "access denied: invalid tenant"),
+                )
+            }));
+        }
+        if ctx.hop > OMNI_MAX_HOPS {
+            return Box::pin(stream::once(async move {
+                error_graphql_response(
+                    generation,
+                    GapError::new(
+                        ErrorCode::HopLimit,
+                        format!(
+                            "peer hop count {} exceeds max_hops {} (INV-20)",
+                            ctx.hop, OMNI_MAX_HOPS
+                        ),
+                    ),
+                )
+            }));
+        }
+
+        let resolved = match self
+            .inner
+            .persisted_ops
+            .resolve_request(req.query.as_deref(), Some(&req.extensions))
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return Box::pin(stream::once(async move {
+                    error_graphql_response(generation, err)
+                }));
+            }
+        };
+
+        let caller_ctx = caller_ctx_from_request(ctx);
+        let is_agent = ctx.principal.kind == PrincipalKind::Agent;
+        let sanitized_vars = match sanitize_graphql_inputs(
+            &caller_ctx,
+            is_agent,
+            &resolved.query,
+            Some(JsonValue::Object(req.variables.clone())),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return Box::pin(stream::once(async move {
+                    error_graphql_response(generation, err)
+                }));
+            }
+        };
+
+        let base_authz = AuthzContext::from_request(
+            ctx,
+            self.inner.clock.unix_millis(),
+            caller_ctx.taint_risk_score,
+        );
+        let visibility = OmniVisibility::new(
+            Arc::clone(&self.inner.policy),
+            Arc::clone(&ctx.snapshot),
+            ctx.principal.clone(),
+            base_authz,
+        );
+        let validated = match validate_document_with_visibility(
+            Valid::assume_valid_ref(ctx.snapshot.schema.as_ref()),
+            &resolved.query,
+            req.operation_name.as_deref(),
+            &sanitized_vars,
+            &visibility,
+        ) {
+            Ok(v) => v,
+            Err(errs) => {
+                let mut resp = errors_graphql_response(generation, errs);
+                self.finalize_response_errors(&visibility, &mut resp);
+                return Box::pin(stream::once(async move { resp }));
+            }
+        };
+
+        let is_subscription = validated
+            .operation()
+            .is_some_and(|op| op.operation_type == OperationType::Subscription);
+
+        if is_subscription {
+            let Some(op) = validated.operation() else {
+                return Box::pin(stream::once(async move {
+                    error_graphql_response(
+                        generation,
+                        GapError::new(ErrorCode::ValidationError, "missing subscription operation"),
+                    )
+                }));
+            };
+            let (authz_ctx, _taint) = evaluate_operation_session_risk(
+                &self.inner.session_risk,
+                ctx,
+                &caller_ctx,
+                self.inner.clock.unix_millis(),
+                op,
+                &validated,
+            );
+            exec_subscription_stream(self, ctx, caller_ctx, validated, sanitized_vars, authz_ctx)
+        } else {
+            let single_req = GraphqlRequest {
+                query: Some(resolved.query),
+                operation_name: req.operation_name,
+                variables: sanitized_vars,
+                extensions: req.extensions,
+            };
+            Box::pin(stream::once(self.execute(ctx, single_req)))
+        }
     }
 
     /// Builds a [`RequestContext`] from verified `OmniCallerCtx` bound to the current pinned snapshot.
@@ -878,7 +1566,8 @@ impl OmniGapEngine {
         }
     }
 
-    fn mutator_for_branch(&self, branch_id: &str) -> GapResult<Arc<dyn MutationTarget>> {
+    /// Returns the registered [`MutationTarget`] for `branch_id`.
+    pub fn mutator_for_branch(&self, branch_id: &str) -> GapResult<Arc<dyn MutationTarget>> {
         let catalog = self
             .inner
             .catalog
@@ -896,7 +1585,30 @@ impl OmniGapEngine {
             })
     }
 
-    fn compensate_for_mutation(&self, branch_id: &str, op_name: &str) -> Option<String> {
+    pub(crate) fn task_target_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> GapResult<Arc<dyn BranchTaskTarget>> {
+        let catalog = self
+            .inner
+            .catalog
+            .read()
+            .map_err(|_| GapError::new(ErrorCode::Internal, "catalog lock poisoned"))?;
+        catalog
+            .branches
+            .get(&BranchId::new(branch_id)?)
+            .map(|b| Arc::clone(&b.task_target))
+            .ok_or_else(|| {
+                GapError::new(
+                    ErrorCode::UnknownField,
+                    format!("task target branch `{branch_id}` is not registered"),
+                )
+            })
+    }
+
+    /// Resolves the `@compensate(with: "...")` operation name for `(branch_id, op_name)`.
+    #[must_use]
+    pub fn compensate_for_mutation(&self, branch_id: &str, op_name: &str) -> Option<String> {
         if let Ok(catalog) = self.inner.catalog.read() {
             if let Ok(bid) = BranchId::new(branch_id) {
                 if let Some(comp) = catalog
@@ -1030,6 +1742,7 @@ impl DiscoveryService for OmniGapEngine {
 
 fn build_discovery_service(
     router: Arc<dyn RoutingModel>,
+    embedder: Option<Arc<dyn Embedder>>,
     policy: Arc<CompiledPolicySet>,
     snapshot: Arc<SnapshotHandle>,
 ) -> RouteDiscoveryService<Arc<dyn RoutingModel>> {
@@ -1040,7 +1753,7 @@ fn build_discovery_service(
 
     let policy_for_vis = Arc::clone(&policy);
     let snapshot_for_vis = Arc::clone(&snapshot);
-    RouteDiscoveryService::new(router, None, cfg).with_visibility_factory(Arc::new(move |principal| {
+    RouteDiscoveryService::new(router, embedder, cfg).with_visibility_factory(Arc::new(move |principal| {
         Box::new(PrincipalPolicyVisibility {
             policy: Arc::clone(&policy_for_vis),
             snapshot: Arc::clone(&snapshot_for_vis),
@@ -1080,6 +1793,17 @@ impl Visibility for PrincipalPolicyVisibility {
     }
 }
 
+struct BuiltinRootCall<'a> {
+    ctx: &'a RequestContext,
+    caller_ctx: &'a OmniCallerCtx,
+    validated: &'a ValidatedOperation,
+    variables: &'a JsonMap<String, JsonValue>,
+    req_extensions: &'a JsonMap<String, JsonValue>,
+    is_outer_registered: bool,
+    visibility: &'a OmniVisibility,
+    authz_ctx: &'a AuthzContext,
+}
+
 impl OmniGapEngine {
     async fn execute_internal(&self, ctx: &RequestContext, req: GraphqlRequest) -> GraphqlResponse {
         let generation = ctx.snapshot.generation;
@@ -1103,12 +1827,15 @@ impl OmniGapEngine {
             );
         }
 
-        let Some(query_text) = req.query.as_deref() else {
-            return error_graphql_response(
-                generation,
-                GapError::new(ErrorCode::ValidationError, "GraphQL query string is required"),
-            );
+        let resolved = match self
+            .inner
+            .persisted_ops
+            .resolve_request(req.query.as_deref(), Some(&req.extensions))
+        {
+            Ok(r) => r,
+            Err(err) => return error_graphql_response(generation, err),
         };
+        let query_text = resolved.query.as_str();
 
         let caller_ctx = caller_ctx_from_request(ctx);
         let is_agent = ctx.principal.kind == PrincipalKind::Agent;
@@ -1124,12 +1851,14 @@ impl OmniGapEngine {
             Err(err) => return error_graphql_response(generation, err),
         };
 
-        let authz_ctx = AuthzContext::from_request(ctx, self.inner.clock.unix_millis(), 0);
-        let visibility = OmniVisibility::new(
+        let now_ms = self.inner.clock.unix_millis();
+        let base_authz_ctx =
+            AuthzContext::from_request(ctx, now_ms, caller_ctx.taint_risk_score);
+        let base_visibility = OmniVisibility::new(
             Arc::clone(&self.inner.policy),
             Arc::clone(&ctx.snapshot),
             ctx.principal.clone(),
-            authz_ctx.clone(),
+            base_authz_ctx,
         );
 
         let validated = match validate_document_with_visibility(
@@ -1137,10 +1866,14 @@ impl OmniGapEngine {
             query_text,
             req.operation_name.as_deref(),
             &sanitized_vars,
-            &visibility,
+            &base_visibility,
         ) {
             Ok(v) => v,
-            Err(errs) => return errors_graphql_response(generation, errs),
+            Err(errs) => {
+                let mut resp = errors_graphql_response(generation, errs);
+                self.finalize_response_errors(&base_visibility, &mut resp);
+                return resp;
+            }
         };
 
         let Some(op) = validated.operation() else {
@@ -1150,84 +1883,187 @@ impl OmniGapEngine {
             );
         };
 
-        // Scope `OMNI_CALLER_CTX` across the ENTIRE execution pipeline (Query, Mutation, Join, Task).
-        OMNI_CALLER_CTX
-            .scope(caller_ctx.clone(), async {
-                if op.operation_type == OperationType::Query
-                    && is_pure_introspection_op(&validated.document, op)
-                {
-                    return self.exec_introspection(
-                        ctx,
-                        query_text,
-                        req.operation_name.as_deref(),
-                        &sanitized_vars,
-                        &visibility,
-                    );
-                }
+        let (authz_ctx, taint_summary) = evaluate_operation_session_risk(
+            &self.inner.session_risk,
+            ctx,
+            &caller_ctx,
+            now_ms,
+            op,
+            &validated,
+        );
+        let visibility = OmniVisibility::new(
+            Arc::clone(&self.inner.policy),
+            Arc::clone(&ctx.snapshot),
+            ctx.principal.clone(),
+            authz_ctx.clone(),
+        );
 
-                if op_touches_builtin_root(op) {
-                    return self
-                        .exec_builtin_root(ctx, &validated, &sanitized_vars, &authz_ctx)
-                        .await;
-                }
+        let (split_res, has_intro, target_op_fallback) = {
+            let split = split_introspection_from_operation(&validated);
+            let h = split.as_ref().is_ok_and(|(_, has_intro)| *has_intro);
+            (split, h, op)
+        };
+        let _ = (has_intro, target_op_fallback);
 
-                match op.operation_type {
-                    OperationType::Query => {
-                        self.exec_query_with_joins(
-                            ctx,
-                            query_text,
-                            &validated,
-                            &sanitized_vars,
-                            &authz_ctx,
-                        )
-                        .await
-                    }
-                    OperationType::Mutation => {
-                        self.exec_mutation_pipeline(
-                            ctx,
-                            &req,
-                            &validated,
-                            &sanitized_vars,
-                            &authz_ctx,
-                        )
-                        .await
-                    }
-                    OperationType::Subscription => error_graphql_response(
-                        generation,
-                        GapError::new(
-                            ErrorCode::UnsupportedFeature,
-                            "subscriptions are served via execute_stream",
-                        ),
+        let (mut resp, branch_op_opt) = if !visibility.has_admin_schema()
+            && has_schema_introspection_fields(&validated)
+        {
+            (
+                error_graphql_response(
+                    generation,
+                    GapError::new(
+                        ErrorCode::Forbidden,
+                        "GraphQL schema introspection is disabled for this caller",
                     ),
-                }
-            })
-            .await
+                ),
+                None,
+            )
+        } else {
+            // Scope `OMNI_CALLER_CTX` across the ENTIRE execution pipeline (Query, Mutation, Join, Task).
+            OMNI_CALLER_CTX
+                .scope(caller_ctx.clone(), async {
+                    match split_res {
+                        Err(err) => (error_graphql_response(generation, err), None),
+                        Ok((None, true)) => (
+                            self.exec_introspection_selections(ctx, &validated, &visibility),
+                            None,
+                        ),
+                        Ok((branch_op_opt, has_intro)) => {
+                            let target_validated = branch_op_opt.as_ref().unwrap_or(&validated);
+                            let target_op = target_validated.operation().unwrap_or(op);
+                            let mut base_resp = if op_touches_builtin_root(target_op) {
+                                self.exec_builtin_root(BuiltinRootCall {
+                                    ctx,
+                                    caller_ctx: &caller_ctx,
+                                    validated: target_validated,
+                                    variables: &sanitized_vars,
+                                    req_extensions: &req.extensions,
+                                    is_outer_registered: resolved.is_registered,
+                                    visibility: &visibility,
+                                    authz_ctx: &authz_ctx,
+                                })
+                                .await
+                            } else {
+                                match target_op.operation_type {
+                                    OperationType::Query => {
+                                        self.exec_query_with_joins(
+                                            ctx,
+                                            query_text,
+                                            target_validated,
+                                            &sanitized_vars,
+                                            &authz_ctx,
+                                        )
+                                        .await
+                                    }
+                                    OperationType::Mutation => {
+                                        self.exec_mutation_pipeline(
+                                            ctx,
+                                            &req,
+                                            target_validated,
+                                            &sanitized_vars,
+                                            &authz_ctx,
+                                        )
+                                        .await
+                                    }
+                                    OperationType::Subscription => error_graphql_response(
+                                        generation,
+                                        GapError::new(
+                                            ErrorCode::UnsupportedFeature,
+                                            "subscriptions are served via execute_stream",
+                                        ),
+                                    ),
+                                }
+                            };
+                            if has_intro {
+                                match execute_introspection_selections(
+                                    ctx.snapshot.schema.as_ref(),
+                                    &validated,
+                                    &visibility,
+                                ) {
+                                    Ok(intro_map) => {
+                                        let target = base_resp
+                                            .data
+                                            .get_or_insert_with(|| JsonValue::Object(JsonMap::new()));
+                                        if let Some(obj) = target.as_object_mut() {
+                                            obj.extend(intro_map);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        base_resp.errors.push(err);
+                                    }
+                                }
+                            }
+                            (base_resp, branch_op_opt)
+                        }
+                    }
+                })
+                .await
+        };
+
+        self.finalize_response_errors(&visibility, &mut resp);
+        let parsed_proof = parse_approval_proof_from_extensions(&req.extensions);
+        let receipt_validated = branch_op_opt.as_ref().unwrap_or(&validated);
+        let receipt_op = receipt_validated.operation().unwrap_or(op);
+        attach_signed_execution_receipt(
+            ReceiptAttachInput {
+                engine: self,
+                ctx,
+                req_extensions: &req.extensions,
+                query_text,
+                variables: &sanitized_vars,
+                op: Some(receipt_op),
+                validated: Some(receipt_validated),
+                taint_summary,
+                approval_proof: parsed_proof.as_ref(),
+            },
+            &mut resp,
+        );
+        resp
     }
 
-    fn exec_introspection(
+    fn finalize_response_errors(&self, visibility: &OmniVisibility, resp: &mut GraphqlResponse) {
+        if resp.errors.is_empty() {
+            return;
+        }
+        let scrub_suggestions = !visibility.has_admin_schema();
+        let redactor = &self.inner.redactor;
+        resp.errors = std::mem::take(&mut resp.errors)
+            .into_iter()
+            .map(|err| {
+                let err = if scrub_suggestions {
+                    scrub_gap_error_suggestions(err)
+                } else {
+                    err
+                };
+                let scrubbed = redactor.redact_error_message(err.message());
+                if scrubbed == err.message() {
+                    err
+                } else {
+                    let mut out = GapError::new(err.extensions.code, scrubbed);
+                    out.locations = err.locations;
+                    out.path = err.path;
+                    out.extensions = err.extensions;
+                    out
+                }
+            })
+            .collect();
+    }
+
+    fn exec_introspection_selections(
         &self,
         ctx: &RequestContext,
-        query: &str,
-        op_name: Option<&str>,
-        variables: &JsonMap<String, JsonValue>,
+        validated: &ValidatedOperation,
         visibility: &OmniVisibility,
     ) -> GraphqlResponse {
-        match execute_visible_introspection(
-            Valid::assume_valid_ref(ctx.snapshot.schema.as_ref()),
-            query,
-            op_name,
-            variables,
-            visibility,
-        ) {
-            Ok(resp) => {
-                let data_json = resp.get("data").cloned().unwrap_or(JsonValue::Null);
+        match execute_introspection_selections(ctx.snapshot.schema.as_ref(), validated, visibility) {
+            Ok(intro_map) => {
                 let mut exts = JsonMap::new();
                 exts.insert(
                     "gap".to_owned(),
                     json!({ "generation": ctx.snapshot.generation, "partial": false }),
                 );
                 GraphqlResponse {
-                    data: Some(data_json),
+                    data: Some(JsonValue::Object(intro_map)),
                     errors: Vec::new(),
                     extensions: exts,
                 }
@@ -1292,7 +2128,7 @@ impl OmniGapEngine {
         // 3. Execute LHS fetches via ExecLayer.
         let mut lhs_fetch_ops = Vec::new();
         collect_fetch_ops(&lhs_plan.root, &mut lhs_fetch_ops);
-        let registry = self.inner.registry.load_full();
+        let registry = self.inner.registry_handle.current();
         let exec_layer = ExecLayer::new(registry).with_clock(Arc::clone(&self.inner.clock));
         let deadline = TokioInstant::now() + Duration::from_secs(30);
         let exec_req = ExecRequest::new(Arc::clone(&ctx.snapshot), Arc::new(lhs_plan), deadline)
@@ -1430,7 +2266,7 @@ impl OmniGapEngine {
                 )
             })?;
 
-        let registry = self.inner.registry.load_full();
+        let registry = self.inner.registry_handle.current();
         let keys: Vec<ExecJoinKeyPair> = spec
             .edge
             .keys
@@ -1702,7 +2538,10 @@ impl OmniGapEngine {
                 four_eyes: false,
                 idempotency_key: idem_key,
                 approval_proof: parsed_approval_proof.clone(),
+                approval_claim: None,
+                is_compensation: false,
                 auto_approve_policies: Some(Arc::clone(&self.inner.auto_approve_policy)),
+                remaining_cost_units: None,
                 deadline_ms: 15_000,
                 cancel: CancellationToken::new(),
             };
@@ -1751,6 +2590,13 @@ impl OmniGapEngine {
                     pending_approvals.push(pending);
                     data_map.insert(resp_key.to_owned(), JsonValue::Null);
                 }
+                Ok(MutationExecutionResult::ApprovalDeferred) => {
+                    errors.push(GapError::new(
+                        ErrorCode::ApprovalRequired,
+                        "mutation requires human approval",
+                    ));
+                    data_map.insert(resp_key.to_owned(), JsonValue::Null);
+                }
                 Err(err) => {
                     errors.push(err);
                     data_map.insert(resp_key.to_owned(), JsonValue::Null);
@@ -1782,13 +2628,17 @@ impl OmniGapEngine {
         }
     }
 
-    async fn exec_builtin_root(
-        &self,
-        ctx: &RequestContext,
-        validated: &ValidatedOperation,
-        variables: &JsonMap<String, JsonValue>,
-        authz_ctx: &AuthzContext,
-    ) -> GraphqlResponse {
+    async fn exec_builtin_root(&self, call: BuiltinRootCall<'_>) -> GraphqlResponse {
+        let BuiltinRootCall {
+            ctx,
+            caller_ctx,
+            validated,
+            variables,
+            req_extensions,
+            is_outer_registered,
+            visibility,
+            authz_ctx,
+        } = call;
         let generation = ctx.snapshot.generation;
         let Some(op) = validated.operation() else {
             return error_graphql_response(
@@ -2035,6 +2885,63 @@ impl OmniGapEngine {
                                             &ctx.snapshot.schema,
                                             "Task",
                                             raw,
+                                            &sub.selection_set,
+                                            &validated.document,
+                                            variables,
+                                        );
+                                        gap_obj.insert(sub_key.to_owned(), val);
+                                    }
+                                    Err(err) => {
+                                        errors.push(err);
+                                        gap_obj.insert(sub_key.to_owned(), JsonValue::Null);
+                                    }
+                                }
+                            }
+                            (OperationType::Query, "decide") => {
+                                match Box::pin(exec_gap_decide(self, ctx, sub, variables, authz_ctx))
+                                    .await
+                                {
+                                    Ok(raw) => {
+                                        let val = project_builtin_json(
+                                            &ctx.snapshot.schema,
+                                            "DecisionBatch",
+                                            raw,
+                                            &sub.selection_set,
+                                            &validated.document,
+                                            variables,
+                                        );
+                                        gap_obj.insert(sub_key.to_owned(), val);
+                                    }
+                                    Err(err) => {
+                                        errors.push(err);
+                                        gap_obj.insert(sub_key.to_owned(), JsonValue::Null);
+                                    }
+                                }
+                            }
+                            (OperationType::Query, "pipeline")
+                            | (OperationType::Mutation, "runPipeline") => {
+                                match exec_gap_pipeline(BuiltinPipelineRequest {
+                                    engine: self,
+                                    ctx,
+                                    caller_ctx,
+                                    validated,
+                                    variables,
+                                    req_extensions,
+                                    is_outer_registered,
+                                    visibility,
+                                })
+                                .await
+                                {
+                                    Ok(outcome) => {
+                                        errors.extend(outcome.errors);
+                                        if let Some(receipt_val) = outcome.receipt {
+                                            extra_gap_meta
+                                                .insert("receipt".to_owned(), receipt_val);
+                                        }
+                                        let val = project_builtin_json(
+                                            &ctx.snapshot.schema,
+                                            "PipelineResult",
+                                            outcome.data,
                                             &sub.selection_set,
                                             &validated.document,
                                             variables,
@@ -2451,6 +3358,9 @@ impl OmniGapEngine {
 
         let mut filtered: Vec<(TaskId, JsonValue)> = Vec::new();
         for rec in &all {
+            if is_non_gap_task_payload(&rec.payload_json) {
+                continue;
+            }
             if let Some(after) = after_id {
                 if rec.task_id <= after {
                     continue;
@@ -3616,21 +4526,6 @@ fn set_value_at_path_parts(
     }
 }
 
-fn is_pure_introspection_op(
-    doc: &Valid<ExecutableDocument>,
-    op: &apollo_compiler::executable::Operation,
-) -> bool {
-    let mut fields = Vec::new();
-    let mut visiting = BTreeSet::new();
-    if collect_exec_fields(doc, &op.selection_set.selections, &mut visiting, &mut fields).is_err() {
-        return false;
-    }
-    !fields.is_empty()
-        && fields
-            .iter()
-            .all(|f| matches!(f.name.as_str(), "__schema" | "__type"))
-}
-
 fn op_touches_builtin_root(op: &apollo_compiler::executable::Operation) -> bool {
     op.selection_set.selections.iter().any(|sel| match sel {
         Selection::Field(f) => {
@@ -3640,7 +4535,7 @@ fn op_touches_builtin_root(op: &apollo_compiler::executable::Operation) -> bool 
     })
 }
 
-fn collect_exec_fields<'a>(
+pub(crate) fn collect_exec_fields<'a>(
     doc: &'a Valid<ExecutableDocument>,
     selections: &'a [Selection],
     visiting: &mut BTreeSet<&'a str>,
@@ -3670,7 +4565,7 @@ fn collect_exec_fields<'a>(
     Ok(())
 }
 
-fn resolve_field_arguments_json(
+pub(crate) fn resolve_field_arguments_json(
     field: &Field,
     variables: &JsonMap<String, JsonValue>,
 ) -> GapResult<JsonMap<String, JsonValue>> {
@@ -3765,6 +4660,7 @@ fn ast_selection_to_plan_fields(selections: &[Selection]) -> Vec<SelectionField>
             out.push(SelectionField {
                 name: f.name.as_str().to_owned(),
                 alias: f.alias.as_ref().map(|a| a.as_str().to_owned()),
+                type_condition: None,
                 directives: Vec::new(),
                 children: ast_selection_to_plan_fields(&f.selection_set.selections),
             });
@@ -3773,7 +4669,7 @@ fn ast_selection_to_plan_fields(selections: &[Selection]) -> Vec<SelectionField>
     out
 }
 
-fn parse_approval_proof_from_extensions(
+pub(crate) fn parse_approval_proof_from_extensions(
     extensions: &JsonMap<String, JsonValue>,
 ) -> Option<ApprovalProof> {
     let obj = extensions
@@ -3846,7 +4742,30 @@ pub(crate) fn approval_proof_to_json(proof: &ApprovalProof) -> JsonValue {
     })
 }
 
-fn project_builtin_json(
+pub(crate) fn build_call_context(ctx: &RequestContext) -> CallContext {
+    CallContext {
+        tenant_id: ctx.tenant.as_str().to_owned(),
+        request_id: ctx.request_id.to_string(),
+        traceparent: format!(
+            "00-{}-{}-{:02x}",
+            gap_sec::crypto::hex_encode(&ctx.trace.trace_id),
+            gap_sec::crypto::hex_encode(&ctx.trace.span_id),
+            ctx.trace.trace_flags,
+        ),
+        deadline_unix_ms: 0,
+        remaining_cost_units: 1000,
+        principal: None,
+        hop_count: u32::from(ctx.hop),
+        trace_path: ctx.trace.path.clone(),
+        idempotency_key: ctx
+            .idempotency_key
+            .as_ref()
+            .map_or_else(String::new, |k| k.as_str().to_owned()),
+        snapshot_generation: ctx.snapshot.generation,
+    }
+}
+
+pub(crate) fn project_builtin_json(
     schema: &Schema,
     type_name: &str,
     raw: JsonValue,
@@ -3934,7 +4853,7 @@ fn search_response_to_json(sr: &gap_route::SearchResponse) -> JsonValue {
     })
 }
 
-fn task_status_graphql_str(status: TaskStatus) -> &'static str {
+pub(crate) fn task_status_graphql_str(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Submitted => "SUBMITTED",
         TaskStatus::Working => "WORKING",
@@ -3952,7 +4871,10 @@ fn task_record_or_approval_to_json(
     rejection_reason: Option<&str>,
     last_seq: Option<u64>,
 ) -> GapResult<JsonValue> {
-    if let Ok(view) = gap_exec::tasks::TaskView::from_record(task) {
+    if let Ok(mut view) = gap_exec::tasks::TaskView::from_record(task) {
+        if let Some(seq) = last_seq {
+            view.last_seq = view.last_seq.max(seq);
+        }
         return Ok(task_view_to_json(&view));
     }
     if let Ok(pending) = serde_json::from_str::<PendingApproval>(&task.payload_json) {
@@ -4155,6 +5077,7 @@ fn parse_submit_task_input(obj: &JsonMap<String, JsonValue>) -> GapResult<Submit
             .get("idempotencyKey")
             .and_then(JsonValue::as_str)
             .map(str::to_owned),
+        saga: obj.get("saga").and_then(JsonValue::as_bool).unwrap_or(false),
     })
 }
 
@@ -4167,7 +5090,7 @@ fn unwrap_schema_named_type(mut ty: &Type) -> &Name {
     }
 }
 
-fn error_graphql_response(generation: u64, err: GapError) -> GraphqlResponse {
+pub(crate) fn error_graphql_response(generation: u64, err: GapError) -> GraphqlResponse {
     errors_graphql_response(generation, vec![err])
 }
 
@@ -4235,3 +5158,82 @@ const fn branch_status_str(s: gap_core::snapshot::BranchStatus) -> &'static str 
 
 #[allow(dead_code)]
 const _SNAPSHOT_VER_ASSERT: u32 = SNAPSHOT_FORMAT_VERSION;
+
+fn ensure_embedded_policy_files(policy_dir: &std::path::Path) -> GapResult<()> {
+    std::fs::create_dir_all(policy_dir).map_err(|err| {
+        GapError::new(
+            ErrorCode::Internal,
+            format!(
+                "failed to create embedded policy directory `{}`: {err}",
+                policy_dir.display()
+            ),
+        )
+    })?;
+    write_private_policy_file(&policy_dir.join("schema.cedarschema"), DEFAULT_CEDAR_SCHEMA)?;
+    write_private_policy_file(
+        &policy_dir.join("auto-approve.cedar"),
+        OMNI_AUTO_APPROVE_POLICIES,
+    )?;
+    Ok(())
+}
+
+fn write_private_policy_file(path: &std::path::Path, contents: &str) -> GapResult<()> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(GapError::new(
+                ErrorCode::ValidationError,
+                format!("refusing symlink at policy path `{}`", path.display()),
+            ));
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(GapError::new(
+                ErrorCode::ValidationError,
+                format!("refusing symlink at temp policy path `{}`", tmp.display()),
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|err| {
+        GapError::new(
+            ErrorCode::Internal,
+            format!(
+                "failed to create temp policy file `{}`: {err}",
+                tmp.display()
+            ),
+        )
+    })?;
+    f.write_all(contents.as_bytes()).map_err(|err| {
+        GapError::new(
+            ErrorCode::Internal,
+            format!("failed to write policy file `{}`: {err}", path.display()),
+        )
+    })?;
+    f.sync_all().map_err(|err| {
+        GapError::new(
+            ErrorCode::Internal,
+            format!("failed to flush policy file `{}`: {err}", path.display()),
+        )
+    })?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|err| {
+        GapError::new(
+            ErrorCode::Internal,
+            format!(
+                "failed to promote policy file `{}`: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(())
+}

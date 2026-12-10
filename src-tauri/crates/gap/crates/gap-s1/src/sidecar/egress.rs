@@ -1,26 +1,21 @@
-//! Egress validation and SSRF/metadata protections for [`super::HttpSidecar`] (`RTE-041`, `WP-M5-06`).
+//! Thin egress adapter delegating 100% of System-1 SSRF validation, URL hardening, and DNS pinning
+//! to `gap_sec::egress` (`ADR-033 §1`, `SEC-075`, `SEC-076`, `RTE-049`).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 use gap_core::error::{ErrorCode, GapError, GapResult};
+use gap_sec::egress::{
+    DnsResolver, EgressGuard, EgressPolicy, PinnedEndpoint, Scheme, StdDnsResolver,
+    parse_target_url,
+};
 
-const METADATA_HOSTS: &[&str] = &[
-    "metadata.google.internal",
-    "metadata",
-    "instance-data",
-    "169.254.169.254",
-    "100.100.100.200",
-    "fd00:ec2::254",
-];
-
-/// Parsed `http://` sidecar base endpoint.
+/// Parsed `http://` sidecar base endpoint validated through [`gap_sec::egress::parse_target_url`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEndpoint {
     /// Original sanitized endpoint URL without trailing slash.
     pub canonical_url: String,
-    /// Hostname or IP literal (without IPv6 brackets).
+    /// Normalized lowercase hostname or IP literal (without IPv6 brackets).
     pub host: String,
     /// Explicit or default (`80`) TCP port.
     pub port: u16,
@@ -29,62 +24,38 @@ pub struct ParsedEndpoint {
 }
 
 impl ParsedEndpoint {
-    /// Parses and validates an `http://` sidecar URL (`RTE-041`).
+    /// Parses and validates an `http://` sidecar URL via [`gap_sec::egress::parse_target_url`] (`RTE-041`, `SEC-075`).
     ///
     /// Rejects non-`http://` schemes, embedded userinfo (`@`), query strings (`?`), URL fragments
-    /// (`#`), control characters, and empty hosts.
+    /// (`#`), control characters, IPv6 zone IDs, non-canonical numeric IPv4 spellings, path
+    /// traversal (`..`), and empty hosts.
     ///
     /// # Errors
     ///
-    /// Returns [`GapError`] when `raw` violates endpoint URL syntax rules.
+    /// Returns [`GapError`] (`ErrorCode::DiscoveryDegraded`) when `raw` violates endpoint URL syntax rules.
     pub fn parse(raw: &str) -> GapResult<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: contains whitespace or control characters",
-            ));
-        }
-
-        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-            GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: scheme must be `http://`",
-            )
-        })?;
-
-        if rest.contains('?') || rest.contains('#') {
+        if trimmed.contains('?') || trimmed.contains('#') {
             return Err(GapError::new(
                 ErrorCode::DiscoveryDegraded,
                 "invalid sidecar endpoint: query strings and fragments are forbidden",
             ));
         }
 
-        let (authority, raw_path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
-
-        if authority.is_empty() || authority.contains('@') {
+        let parsed = parse_target_url(trimmed).map_err(|err| {
+            GapError::new(
+                ErrorCode::DiscoveryDegraded,
+                format!("invalid sidecar endpoint: {err}"),
+            )
+        })?;
+        if parsed.scheme != Scheme::Http {
             return Err(GapError::new(
                 ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: missing host or forbidden userinfo `@`",
+                "invalid sidecar endpoint: scheme must be `http://`",
             ));
         }
 
-        let (host, port) = parse_authority(authority)?;
-        if host.is_empty() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: empty host",
-            ));
-        }
-
-        let mut base_path = raw_path.trim_end_matches('/').to_owned();
+        let mut base_path = parsed.path_and_query.trim_end_matches('/').to_owned();
         if base_path.contains("..") {
             return Err(GapError::new(
                 ErrorCode::DiscoveryDegraded,
@@ -97,6 +68,8 @@ impl ParsedEndpoint {
             base_path = prefix.to_owned();
         }
 
+        let host = parsed.normalized_host;
+        let port = parsed.port;
         let host_display = if host.contains(':') {
             format!("[{host}]")
         } else {
@@ -137,290 +110,133 @@ impl ParsedEndpoint {
     }
 }
 
-fn parse_authority(authority: &str) -> GapResult<(String, u16)> {
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']').ok_or_else(|| {
-            GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: unclosed IPv6 host bracket",
-            )
-        })?;
-        let host = after_open[..close].to_ascii_lowercase();
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            80
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            parse_port(port_str)?
-        } else {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "invalid sidecar endpoint: malformed bracketed host/port",
-            ));
-        };
-        return Ok((host, port));
-    }
-
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) if !host.contains(':') => {
-            Ok((host.to_ascii_lowercase(), parse_port(port_str)?))
-        }
-        Some(_) => Err(GapError::new(
-            ErrorCode::DiscoveryDegraded,
-            "invalid sidecar endpoint: IPv6 literals must be bracketed `[::1]:port`",
-        )),
-        None => Ok((authority.to_ascii_lowercase(), 80)),
-    }
-}
-
-fn parse_port(raw: &str) -> GapResult<u16> {
-    let port: u16 = raw.parse().map_err(|_| {
-        GapError::new(
-            ErrorCode::DiscoveryDegraded,
-            format!("invalid sidecar TCP port `{raw}`"),
-        )
-    })?;
-    if port == 0 {
-        return Err(GapError::new(
-            ErrorCode::DiscoveryDegraded,
-            "invalid sidecar TCP port `0`",
-        ));
-    }
-    Ok(port)
-}
-
-/// Pluggable egress-guard hook invoked before any sidecar TCP connection is opened (`WP-M5-06`).
+/// Pluggable egress-guard hook invoked before any System-1 sidecar/provider TCP connection is opened
+/// (`RTE-049`, `ADR-033 §1`).
 pub trait EgressGuardHook: Send + Sync + fmt::Debug {
-    /// Validates `endpoint` and its resolved `SocketAddr` candidates prior to `connect`.
+    /// Validates `endpoint` and returns a DNS-pinned [`PinnedEndpoint`] ready to dial without
+    /// performing a secondary DNS lookup (`SEC-075`, `RTE-049`).
     ///
     /// # Errors
     ///
-    /// Returns [`GapError`] when egress policy forbids the target host or IP address.
-    fn check_endpoint(&self, endpoint: &ParsedEndpoint, resolved: &[SocketAddr]) -> GapResult<()>;
+    /// Returns [`GapError`] (`ErrorCode::DiscoveryDegraded`) when egress policy forbids the target
+    /// scheme, host, or resolved IP address, or when DNS resolution fails.
+    fn pin_endpoint(&self, endpoint: &ParsedEndpoint) -> GapResult<PinnedEndpoint>;
 }
 
-/// Fail-closed default egress guard blocking metadata IPs, unspecified/multicast ranges, private
-/// RFC1918 subnets (by default), and loopback addresses unless explicitly enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefaultSidecarEgressGuard {
-    /// Permit `127.0.0.0/8`, `::1`, and `localhost` for local sidecar daemons (`omni decide`).
-    pub allow_loopback: bool,
-    /// Permit private RFC1918 / ULA addresses (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`).
-    pub allow_private: bool,
-    /// Optional explicit host allow-list (lowercase exact match). Empty means allow non-blocked hosts.
-    pub allowed_hosts: Vec<String>,
+/// Thin [`EgressGuardHook`] adapter delegating 100% of SSRF enforcement and DNS pinning to
+/// [`gap_sec::egress::EgressGuard`] (`ADR-033 §1`, `SEC-075`, `RTE-049`).
+#[derive(Debug, Clone)]
+pub struct GapSecEgressHook<R = StdDnsResolver> {
+    guard: EgressGuard<R>,
 }
 
-impl Default for DefaultSidecarEgressGuard {
+impl Default for GapSecEgressHook<StdDnsResolver> {
     fn default() -> Self {
         Self::strict()
     }
 }
 
-impl DefaultSidecarEgressGuard {
-    /// Strict production egress guard: blocks loopback, private subnets, link-local, and metadata IPs.
+impl GapSecEgressHook<StdDnsResolver> {
+    /// Constructs a hook backed by [`StdDnsResolver`] enforcing `policy`.
     #[must_use]
-    pub const fn strict() -> Self {
+    pub fn from_policy(policy: EgressPolicy) -> Self {
         Self {
-            allow_loopback: false,
-            allow_private: false,
-            allowed_hosts: Vec::new(),
+            guard: EgressGuard::new(policy),
         }
     }
 
-    /// Guard permitting local loopback (`127.0.0.1` / `[::1]`) while blocking metadata and remote private CIDRs.
+    /// Strict fail-closed hook backed by [`EgressPolicy::default()`] (blocks cleartext HTTP,
+    /// loopback, RFC 1918/4193 private networks, IANA special-purpose ranges, cloud metadata, and
+    /// all embedded-IPv4 IPv6 transition forms).
     #[must_use]
-    pub const fn loopback_allowed() -> Self {
-        Self {
-            allow_loopback: true,
-            allow_private: false,
-            allowed_hosts: Vec::new(),
-        }
+    pub fn strict() -> Self {
+        Self::from_policy(EgressPolicy::default())
     }
 
-    /// Wraps this guard inside `Arc<dyn EgressGuardHook>`.
+    /// Local-development loopback hook backed by [`EgressPolicy::loopback_dev()`] (permits
+    /// cleartext `http://` ONLY to `127.0.0.1`, `::1`, and loopback-pinned `localhost`).
+    #[must_use]
+    pub fn loopback_allowed() -> Self {
+        Self::from_policy(EgressPolicy::loopback_dev())
+    }
+
+    /// Builds a loopback hook scoped to `endpoint`: if `endpoint` targets a specific loopback IP
+    /// literal (e.g. `127.0.0.2`), permits that loopback address alongside `EgressPolicy::loopback_dev()`
+    /// without ever implicitly allow-listing non-loopback or metadata targets (`SEC-075`).
+    #[must_use]
+    pub fn for_loopback_endpoint(endpoint: &str) -> Self {
+        let mut policy = EgressPolicy::loopback_dev();
+        if let Ok(parsed) = parse_target_url(endpoint.trim())
+            && parsed.literal_ip.is_some_and(|ip| ip.is_loopback())
+            && !policy
+                .allow_insecure_http_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&parsed.normalized_host))
+        {
+            policy
+                .allow_insecure_http_hosts
+                .push(parsed.normalized_host);
+        }
+        Self::from_policy(policy)
+    }
+
+    /// Builds a branch-scoped egress hook via [`EgressPolicy::for_branch`] (`SEC-075`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GapError`] (`ErrorCode::DiscoveryDegraded`) when any `egress_allow` entry is invalid.
+    pub fn for_branch<I, S>(
+        endpoint: &str,
+        allow_insecure: bool,
+        egress_allow: I,
+    ) -> GapResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let policy = EgressPolicy::for_branch(endpoint, allow_insecure, egress_allow)
+            .map_err(|err| GapError::new(ErrorCode::DiscoveryDegraded, err.to_string()))?;
+        Ok(Self::from_policy(policy))
+    }
+}
+
+impl<R: DnsResolver + fmt::Debug + 'static> GapSecEgressHook<R> {
+    /// Wraps a custom [`EgressGuard`] (e.g. with a scripted [`gap_sec::egress::SequenceResolver`]).
+    #[must_use]
+    pub const fn new(guard: EgressGuard<R>) -> Self {
+        Self { guard }
+    }
+
+    /// Borrows the underlying [`EgressGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &EgressGuard<R> {
+        &self.guard
+    }
+
+    /// Wraps this hook inside `Arc<dyn EgressGuardHook>`.
     #[must_use]
     pub fn into_hook(self) -> Arc<dyn EgressGuardHook> {
         Arc::new(self)
     }
+}
 
-    /// Checks whether `host` name itself violates static host policies before DNS lookup.
-    pub fn check_host_name(&self, host: &str) -> GapResult<()> {
-        let lower = host.trim_end_matches('.').to_ascii_lowercase();
-        if !self.allowed_hosts.is_empty() && !self.allowed_hosts.iter().any(|h| h == &lower) {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: host `{lower}` not in allowed_hosts"),
-            ));
-        }
-
-        if METADATA_HOSTS.iter().any(|blocked| *blocked == lower) || lower.ends_with(".internal") {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: metadata/internal host `{lower}` forbidden"),
-            ));
-        }
-
-        if !self.allow_loopback && lower == "localhost" {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "sidecar egress blocked: loopback host `localhost` disallowed",
-            ));
-        }
-
-        if let Ok(ip) = lower.parse::<IpAddr>() {
-            return self.check_ip(ip);
-        }
-
-        Ok(())
-    }
-
-    /// Checks a resolved `IpAddr` against SSRF / metadata / private / loopback policies.
-    pub fn check_ip(&self, ip: IpAddr) -> GapResult<()> {
-        match ip {
-            IpAddr::V4(v4) => self.check_ipv4(v4),
-            IpAddr::V6(v6) => self.check_ipv6(v6),
-        }
-    }
-
-    fn check_ipv4(&self, ip: Ipv4Addr) -> GapResult<()> {
-        let [a, b, c, _d] = ip.octets();
-        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: non-routable IPv4 `{ip}`"),
-            ));
-        }
-        // Link-local 169.254.0.0/16 (AWS/GCP/Azure metadata 169.254.169.254) and CGNAT 100.64.0.0/10 (Alibaba 100.100.100.200).
-        if (a == 169 && b == 254) || (a == 100 && (64..=127).contains(&b)) {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: link-local/metadata IPv4 `{ip}`"),
-            ));
-        }
-        // Documentation / benchmark / reserved ranges.
-        if (a == 192 && b == 0 && c == 2)
-            || (a == 198 && b == 51 && c == 100)
-            || (a == 203 && b == 0 && c == 113)
-            || (a == 198 && (b == 18 || b == 19))
-            || a >= 240
-            || a == 0
-        {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: reserved IPv4 `{ip}`"),
-            ));
-        }
-        if ip.is_loopback() && !self.allow_loopback {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: loopback IPv4 `{ip}`"),
-            ));
-        }
-        if ip.is_private() && !self.allow_private {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: private IPv4 `{ip}`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_ipv6(&self, ip: Ipv6Addr) -> GapResult<()> {
-        if let Some(mapped) = ip.to_ipv4_mapped() {
-            return self.check_ipv4(mapped);
-        }
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: non-routable IPv6 `{ip}`"),
-            ));
-        }
-        let segs = ip.segments();
-        // Always block AWS IPv6 metadata `fd00:ec2::254` and link-local `fe80::/10`.
-        if ip
-            == "fd00:ec2::254"
-                .parse::<Ipv6Addr>()
-                .unwrap_or(Ipv6Addr::UNSPECIFIED)
-            || (segs[0] & 0xffc0) == 0xfe80
-        {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: link-local/metadata IPv6 `{ip}`"),
-            ));
-        }
-        if ip.is_loopback() && !self.allow_loopback {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: loopback IPv6 `{ip}`"),
-            ));
-        }
-        if ip.is_unique_local() && !self.allow_private {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("sidecar egress blocked: unique-local IPv6 `{ip}`"),
-            ));
-        }
-        Ok(())
+impl<R: DnsResolver + fmt::Debug> EgressGuardHook for GapSecEgressHook<R> {
+    fn pin_endpoint(&self, endpoint: &ParsedEndpoint) -> GapResult<PinnedEndpoint> {
+        self.guard
+            .check_and_pin(&endpoint.canonical_url)
+            .map_err(|err| GapError::new(ErrorCode::DiscoveryDegraded, err.to_string()))
     }
 }
 
-impl EgressGuardHook for DefaultSidecarEgressGuard {
-    fn check_endpoint(&self, endpoint: &ParsedEndpoint, resolved: &[SocketAddr]) -> GapResult<()> {
-        self.check_host_name(&endpoint.host)?;
-        if resolved.is_empty() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!(
-                    "sidecar egress blocked: host `{}` resolved zero addresses",
-                    endpoint.host
-                ),
-            ));
-        }
-        for addr in resolved {
-            self.check_ip(addr.ip())?;
-        }
-        Ok(())
-    }
-}
-
-/// Resolves `endpoint` and runs `guard.check_endpoint`, returning pinned [`SocketAddr`]s ready to
-/// dial (eliminating TOCTOU DNS rebinding between check and `connect`).
+/// Validates and DNS-pins `endpoint` through `guard`, returning a [`PinnedEndpoint`] ready to dial
+/// via [`PinnedEndpoint::connect_tcp`] (eliminating TOCTOU DNS rebinding between check and connect).
 ///
 /// # Errors
 ///
-/// Returns [`GapError`] on DNS failure, empty address set, or egress guard denial.
+/// Returns [`GapError`] (`ErrorCode::DiscoveryDegraded`) on DNS failure or egress policy denial.
 pub fn resolve_and_validate(
     endpoint: &ParsedEndpoint,
     guard: &dyn EgressGuardHook,
-) -> GapResult<Vec<SocketAddr>> {
-    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        let resolved = vec![SocketAddr::new(ip, endpoint.port)];
-        guard.check_endpoint(endpoint, &resolved)?;
-        return Ok(resolved);
-    }
-
-    let lower_host = endpoint.host.trim_end_matches('.').to_ascii_lowercase();
-    if METADATA_HOSTS.iter().any(|blocked| *blocked == lower_host)
-        || lower_host.ends_with(".internal")
-    {
-        return Err(GapError::new(
-            ErrorCode::DiscoveryDegraded,
-            format!("sidecar egress blocked: metadata/internal host `{lower_host}` forbidden"),
-        ));
-    }
-
-    let addrs: Vec<SocketAddr> = (endpoint.host.as_str(), endpoint.port)
-        .to_socket_addrs()
-        .map_err(|err| {
-            GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!(
-                    "failed to resolve sidecar host `{}:{}`: {err}",
-                    endpoint.host, endpoint.port
-                ),
-            )
-        })?
-        .collect();
-    guard.check_endpoint(endpoint, &addrs)?;
-    Ok(addrs)
+) -> GapResult<PinnedEndpoint> {
+    guard.pin_endpoint(endpoint)
 }

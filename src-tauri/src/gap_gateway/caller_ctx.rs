@@ -36,6 +36,8 @@ pub struct OmniCallerCtx {
     pub client_ip: IpAddr,
     /// `true` iff invoked directly from the native desktop Tauri IPC shell.
     pub is_desktop_ipc: bool,
+    /// Explicit caller taint/risk score propagated through `Principal.attrs["taint_risk_score"]`.
+    pub taint_risk_score: i64,
 }
 
 impl OmniCallerCtx {
@@ -48,6 +50,7 @@ impl OmniCallerCtx {
             paired_device_id: None,
             client_ip,
             is_desktop_ipc: true,
+            taint_risk_score: 0,
         }
     }
 
@@ -60,6 +63,7 @@ impl OmniCallerCtx {
             paired_device_id: None,
             client_ip,
             is_desktop_ipc: false,
+            taint_risk_score: 0,
         }
     }
 
@@ -72,6 +76,7 @@ impl OmniCallerCtx {
             paired_device_id: Some(device_id.into()),
             client_ip,
             is_desktop_ipc: false,
+            taint_risk_score: 0,
         }
     }
 
@@ -84,6 +89,7 @@ impl OmniCallerCtx {
             paired_device_id: None,
             client_ip,
             is_desktop_ipc: false,
+            taint_risk_score: 0,
         }
     }
 
@@ -204,6 +210,10 @@ fn build_principal(
             .attrs
             .insert("paired_device_id".to_owned(), AttrValue::Text(dev.clone()));
     }
+    principal.attrs.insert(
+        "taint_risk_score".to_owned(),
+        AttrValue::Int(ctx.taint_risk_score.max(0)),
+    );
     principal
 }
 
@@ -326,6 +336,10 @@ pub fn caller_ctx_from_request(ctx: &RequestContext) -> OmniCallerCtx {
             .unwrap_or_else(|_| IpAddr::from([127, 0, 0, 1])),
         _ => IpAddr::from([127, 0, 0, 1]),
     };
+    let taint_risk_score = match ctx.principal.attrs.get("taint_risk_score") {
+        Some(AttrValue::Int(score)) => (*score).max(0),
+        _ => 0,
+    };
 
     OmniCallerCtx {
         permission,
@@ -333,6 +347,7 @@ pub fn caller_ctx_from_request(ctx: &RequestContext) -> OmniCallerCtx {
         paired_device_id,
         client_ip,
         is_desktop_ipc,
+        taint_risk_score,
     }
 }
 

@@ -16,9 +16,14 @@ import { isDesktopOnly, getDesktopOnlyMessage } from './hostCapabilities'
 import { safeLocalGet, safeLocalRemove, safeLocalSet } from './storage'
 import { safeRandomUuid } from './uuid'
 import {
+  GapClient,
+  GapSdkError,
   buildGapBatchRequest,
   buildGapRequest,
+  computePersistedSha256,
   extractGapEnvelopeError,
+  type AgUiChatEvent,
+  type AgUiChatInput,
   type GapBatchCallItem,
   type GapGraphqlEnvelope,
 } from './gapClient'
@@ -181,6 +186,7 @@ export function setAuthToken(token: string) {
   sseFailures = 0
   if (prev !== token) {
     sseHasOpenedOnce = false
+    sseNeedsReconnectResync = false
     resignLeadershipAndClose()
     if (handlers.size > 0 && !isTauri()) {
       ensureSse()
@@ -232,6 +238,7 @@ function signalAuthFailure(failedToken?: string, broadcastToPeers = true): boole
     authFailurePending = false
     sseFailures = 0
     sseHasOpenedOnce = false
+    sseNeedsReconnectResync = false
     closeSse()
     ensureSse()
     if (typeof window !== 'undefined') {
@@ -242,6 +249,7 @@ function signalAuthFailure(failedToken?: string, broadcastToPeers = true): boole
   clearAuthToken()
   authFailurePending = true
   sseHasOpenedOnce = false
+  sseNeedsReconnectResync = false
   closeSse()
   if (broadcastToPeers && current) {
     postSseChannelMessage({ type: 'auth-failed', sender: tabId, token: current })
@@ -469,6 +477,31 @@ export async function callBatch<T extends unknown[] = unknown[]>(
   return batchReq.extractResults(body?.data) as T
 }
 
+export interface FederationStatus {
+  inbound_enabled: boolean
+  node_id: string
+  max_hops: number
+  http_path: string
+  grpc_path: string
+  peer_token_configured: boolean
+  peer_token?: string | null
+}
+
+/** Query current GAP Child-Node Federation status (desktop host only). */
+export function getFederationStatus(): Promise<FederationStatus> {
+  return call<FederationStatus>('get_federation_status')
+}
+
+/** Toggle inbound GAP Child-Node Federation (`/gap/ngc/v1/*`, `/gap.ngc.v1.Connector/*`). */
+export function setFederationInboundEnabled(enabled: boolean): Promise<FederationStatus> {
+  return call<FederationStatus>('set_federation_inbound_enabled', { enabled })
+}
+
+/** Rotate the inbound GAP Child-Node Federation peer bearer token. */
+export function rotateFederationPeerToken(): Promise<FederationStatus> {
+  return call<FederationStatus>('rotate_federation_peer_token')
+}
+
 // ── Events ───────────────────────────────────────────────────────────
 
 const SSE_CHANNEL_NAME = 'omni_sse_v1'
@@ -486,13 +519,200 @@ interface SseLeaderLease {
 
 type SseChannelMessage =
   | { type: 'sse-event'; sender: string; url: string; event: string; payload: unknown }
+  | { type: 'want-branches'; sender: string; url: string; branches: GapSubscriptionBranch[] }
   | { type: 'leader-hello'; sender: string; url: string; hidden: boolean }
   | { type: 'leader-bye'; sender: string; url: string }
   | { type: 'auth-failed'; sender: string; token: string }
 
-/** Shared SSE connection, held by at most one elected browser tab per origin. */
+type GapSubscriptionBranch = 'library' | 'sync' | 'rooms' | 'media'
+
+const LIBRARY_EVENTS = new Set([
+  'library-updated',
+  'playlists_changed',
+  'playlist-updated',
+  'favorites-updated',
+  'metadata_fixed',
+  'audio-library-updated',
+  'custom_presets_changed',
+  'agent-favorite-toggled',
+  'apply-lyrics',
+  'lyrics-updated',
+  'fingerprint-progress',
+  'shazam-state',
+])
+
+const SYNC_EVENTS = new Set([
+  'playback-state',
+  'playback-remote-command',
+  'agent-audio-eq',
+  'agent-playback-control',
+  'agent-queue-control',
+  'agent-device-control',
+  'agent-navigate',
+  'agent-sleep-timer',
+  'agent-settings',
+  'agent-mini-player',
+  'agent-tool-status',
+  'omni-agent-turn-meta',
+  'agent-external-chat-turn',
+  'omni-agent-system-response',
+  'omni-client-playback',
+  'omni-client-queue',
+  'omni-client-navigate',
+  'omni-client-sleep-timer',
+])
+
+const MEDIA_EVENTS = new Set([
+  'download_progress',
+  'download-progress',
+  'download-complete',
+  'download-error',
+  'agent-download-finished',
+  'gap_task_progress',
+  'stream-progress',
+  'stream-buffered',
+  'stream-upgrade-available',
+  'agent-download',
+  'agent-ai-sync-lyrics',
+])
+
+const HOST_LOCAL_EVENTS = new Set([
+  'audio-ended',
+  'audio-position',
+  'audio-duration',
+  'audio-error',
+  'os-media-play',
+  'os-media-pause',
+  'os-media-toggle',
+  'os-media-next',
+  'os-media-prev',
+  'fix-metadata-progress',
+  'agent-confirm-destructive',
+  'shazam-agent-result',
+  'sse-resync',
+  'sse-lagged',
+])
+
+const SUBSCRIPTION_QUERIES: Record<GapSubscriptionBranch, { operationName: string; query: string }> = {
+  library: {
+    operationName: 'LibraryEvents',
+    query:
+      'subscription LibraryEvents { res: libraryUpdated { event playlist_id track_id detail timestamp_ms } }',
+  },
+  sync: {
+    operationName: 'SyncEvents',
+    query:
+      'subscription SyncEvents { res: playbackStateChanged { event device_id target_device_id command action tab minutes value payload_json timestamp_ms } }',
+  },
+  rooms: {
+    operationName: 'RoomEvents',
+    query:
+      'subscription RoomEvents { res: roomEvents { event roomId room_id device_id role is_playing position_seconds volume report_count payload_json timestamp_ms } }',
+  },
+  media: {
+    operationName: 'MediaEvents',
+    query:
+      'subscription MediaEvents { res: downloadProgress { event phase percent title error taskId payload_json timestamp_ms } }',
+  },
+}
+
+function eventBranchFor(eventName: string): GapSubscriptionBranch | null {
+  if (HOST_LOCAL_EVENTS.has(eventName) || eventName.startsWith('room-audio-')) {
+    return null
+  }
+  if (eventName.startsWith('room-') || eventName === 'agent-room-action') {
+    return 'rooms'
+  }
+  if (LIBRARY_EVENTS.has(eventName)) return 'library'
+  if (SYNC_EVENTS.has(eventName)) return 'sync'
+  if (MEDIA_EVENTS.has(eventName)) return 'media'
+  return null
+}
+
+const peerWantedBranches = new Map<string, Set<GapSubscriptionBranch>>()
+
+function desiredBranches(): GapSubscriptionBranch[] {
+  const out = new Set<GapSubscriptionBranch>()
+  for (const ev of handlers.keys()) {
+    const branch = eventBranchFor(ev)
+    if (branch) out.add(branch)
+  }
+  for (const peerSet of peerWantedBranches.values()) {
+    for (const branch of peerSet) out.add(branch)
+  }
+  return Array.from(out)
+}
+
+function parseMaybeJson(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  const trimmed = raw.trim()
+  if (!trimmed) return raw
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return raw
+  }
+}
+
+function extractBranchEvent(
+  branch: GapSubscriptionBranch,
+  record: Record<string, unknown>,
+): { event: string; payload: unknown } | null {
+  const evName = typeof record.event === 'string' ? record.event : ''
+  if (!evName) return null
+
+  if (typeof record.payload_json === 'string' && record.payload_json.length > 0) {
+    return { event: evName, payload: parseMaybeJson(record.payload_json) }
+  }
+
+  if (branch === 'library') {
+    const detail = typeof record.detail === 'string' ? record.detail : undefined
+    const playlistId = typeof record.playlist_id === 'string' ? record.playlist_id : undefined
+    const trackId = typeof record.track_id === 'string' ? record.track_id : undefined
+    if (detail !== undefined) {
+      if (evName === 'shazam-state' || (playlistId !== undefined && detail === playlistId)) {
+        return { event: evName, payload: detail }
+      }
+      if (detail.startsWith('{') || detail.startsWith('[') || detail.startsWith('"')) {
+        return { event: evName, payload: parseMaybeJson(detail) }
+      }
+      return { event: evName, payload: detail }
+    }
+    if (playlistId !== undefined) return { event: evName, payload: playlistId }
+    if (trackId !== undefined) return { event: evName, payload: { track_id: trackId } }
+    return { event: evName, payload: null }
+  }
+
+  if (branch === 'sync') {
+    if (record.snapshot !== undefined && record.snapshot !== null) {
+      return { event: evName, payload: record.snapshot }
+    }
+    const reconstructed: Record<string, unknown> = {}
+    for (const k of ['device_id', 'target_device_id', 'command', 'action', 'tab', 'minutes', 'value']) {
+      if (record[k] !== undefined && record[k] !== null) {
+        reconstructed[k] = record[k]
+      }
+    }
+    return { event: evName, payload: reconstructed }
+  }
+
+  if (record.payload !== undefined && record.payload !== null) {
+    return { event: evName, payload: record.payload }
+  }
+
+  const fallback: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(record)) {
+    if (k !== 'event' && k !== 'payload_json' && k !== 'timestamp_ms' && v !== undefined && v !== null) {
+      fallback[k] = v
+    }
+  }
+  return { event: evName, payload: Object.keys(fallback).length > 0 ? fallback : null }
+}
+
+/** Shared GAP subscription streams, held by at most one elected browser tab per origin. */
 let tabId = safeRandomUuid()
-let sse: EventSource | null = null
+const activeStreams = new Map<GapSubscriptionBranch, AbortController>()
+let streamEpoch = 0
 let sseActiveUrl: string | null = null
 let sseChannel: BroadcastChannel | null = null
 let sseLeaderTimer: ReturnType<typeof setInterval> | null = null
@@ -503,9 +723,10 @@ let sseSuspendedWhileHidden = false
 const sseKeepAliveSources = new Set<string>()
 const handlers = new Map<string, Set<(e: BackendEvent<unknown>) => void>>()
 
-/** Consecutive failed SSE connections; used for exponential backoff. */
+/** Consecutive failed subscription streams; used for exponential backoff. */
 let sseFailures = 0
 let sseHasOpenedOnce = false
+let sseNeedsReconnectResync = false
 let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
 let sseRecoveryAttached = false
 
@@ -520,7 +741,8 @@ function shouldHoldSse(): boolean {
 function currentSseUrl(): string | null {
   const token = authToken()
   if (!token) return null
-  return `${apiBaseUrl()}/api/events?token=${encodeURIComponent(token)}`
+  const tokenDigest = computePersistedSha256(token).slice(0, 16)
+  return `${apiBaseUrl()}/graphql/stream#t=${tokenDigest}`
 }
 
 function emitLocalEvent(event: string, payload: unknown) {
@@ -612,8 +834,15 @@ function closeLocalSseOnly() {
     clearTimeout(sseTieCheckTimer)
     sseTieCheckTimer = null
   }
-  sse?.close()
-  sse = null
+  streamEpoch += 1
+  for (const ctrl of activeStreams.values()) {
+    try {
+      ctrl.abort()
+    } catch {
+      /* ignore abort errors */
+    }
+  }
+  activeStreams.clear()
   sseActiveUrl = null
 }
 
@@ -638,11 +867,11 @@ function closeSseChannel() {
 }
 
 function scheduleJitteredFollowerElection() {
-  if (sseFollowerElectionTimer || sse || !shouldHoldSse()) return
+  if (sseFollowerElectionTimer || activeStreams.size > 0 || !shouldHoldSse()) return
   const delay = 15 + Math.floor(Math.random() * 35)
   sseFollowerElectionTimer = setTimeout(() => {
     sseFollowerElectionTimer = null
-    if (!sse && shouldHoldSse()) {
+    if (activeStreams.size === 0 && shouldHoldSse()) {
       ensureSse()
     }
   }, delay)
@@ -661,12 +890,34 @@ function ensureSseChannel() {
           sseHasOpenedOnce = true
           emitLocalEvent(msg.event, msg.payload)
         }
+      } else if (msg.type === 'want-branches') {
+        if (url && msg.url === url && Array.isArray(msg.branches)) {
+          if (msg.branches.length === 0) {
+            peerWantedBranches.delete(msg.sender)
+          } else {
+            peerWantedBranches.set(msg.sender, new Set(msg.branches))
+          }
+          if (activeStreams.size > 0) {
+            ensureSse()
+          }
+        }
       } else if (msg.type === 'leader-hello') {
-        if (sse && url && msg.url === url && isForeignActiveLeader(readLeaderLease(), url)) {
+        if (
+          activeStreams.size > 0 &&
+          url &&
+          msg.url === url &&
+          isForeignActiveLeader(readLeaderLease(), url)
+        ) {
           closeLocalSseOnly()
         }
       } else if (msg.type === 'leader-bye') {
-        if (url && msg.url === url && !sse && shouldHoldSse() && (handlers.size > 0 || sseHasOpenedOnce)) {
+        if (
+          url &&
+          msg.url === url &&
+          activeStreams.size === 0 &&
+          shouldHoldSse() &&
+          (handlers.size > 0 || sseHasOpenedOnce)
+        ) {
           scheduleJitteredFollowerElection()
         }
       } else if (msg.type === 'auth-failed') {
@@ -684,15 +935,15 @@ function ensureSseChannel() {
 function startLeaderTimer(url: string) {
   if (sseLeaderTimer) return
   // Only run lease maintenance when tab coordination storage/channel exists and we
-  // actually have active listeners or an open socket.
+  // actually have active listeners or an open stream.
   if (typeof localStorage === 'undefined' && typeof BroadcastChannel === 'undefined') return
   sseLeaderTimer = setInterval(() => {
     const activeUrl = currentSseUrl()
-    if (!activeUrl || activeUrl !== url || (!sse && handlers.size === 0)) {
+    if (!activeUrl || activeUrl !== url || (activeStreams.size === 0 && desiredBranches().length === 0)) {
       clearSseTimers()
       return
     }
-    if (sse) {
+    if (activeStreams.size > 0) {
       if (!shouldHoldSse()) {
         suspendSseForBackground(true)
         return
@@ -703,7 +954,7 @@ function startLeaderTimer(url: string) {
         return
       }
       writeLeaderLease(activeUrl)
-    } else if (shouldHoldSse() && handlers.size > 0) {
+    } else if (shouldHoldSse() && desiredBranches().length > 0) {
       const lease = readLeaderLease()
       if (!isForeignActiveLeader(lease, activeUrl)) {
         ensureSse()
@@ -731,7 +982,7 @@ function suspendSseForBackground(force = false) {
   if (!force && (sseKeepAliveSources.size > 0 || !isPageHidden())) {
     return
   }
-  if (sse || sseLeaderTimer || readLeaderLease()?.tabId === tabId) {
+  if (activeStreams.size > 0 || sseLeaderTimer || readLeaderLease()?.tabId === tabId) {
     sseSuspendedWhileHidden = true
     resignLeadershipAndClose()
   }
@@ -782,9 +1033,14 @@ function handleStorageLeaseChange(ev: StorageEvent) {
   if (ev.key !== SSE_LEADER_KEY) return
   const url = currentSseUrl()
   if (!url) return
-  if (sse && isForeignActiveLeader(readLeaderLease(), url)) {
+  if (activeStreams.size > 0 && isForeignActiveLeader(readLeaderLease(), url)) {
     closeLocalSseOnly()
-  } else if (!ev.newValue && !sse && shouldHoldSse() && (handlers.size > 0 || sseHasOpenedOnce)) {
+  } else if (
+    !ev.newValue &&
+    activeStreams.size === 0 &&
+    shouldHoldSse() &&
+    (desiredBranches().length > 0 || sseHasOpenedOnce)
+  ) {
     scheduleJitteredFollowerElection()
   }
 }
@@ -796,15 +1052,12 @@ export function reconnectSseNow() {
     sseReconnectTimer = null
   }
   sseFailures = 0
-  if (sse && typeof EventSource !== 'undefined' && sse.readyState === EventSource.CLOSED) {
-    closeLocalSseOnly()
-  }
-  if (!sse && (handlers.size > 0 || sseSuspendedWhileHidden)) {
+  if (activeStreams.size === 0 && (desiredBranches().length > 0 || sseSuspendedWhileHidden)) {
     ensureSse()
   }
 }
 
-/** Keep SSE alive while the tab is hidden (used during active background playback). */
+/** Keep GAP subscriptions alive while the tab is hidden (used during active background playback). */
 export function setSseBackgroundKeepAlive(sourceId: string, active: boolean) {
   if (active) {
     sseKeepAliveSources.add(sourceId)
@@ -812,7 +1065,10 @@ export function setSseBackgroundKeepAlive(sourceId: string, active: boolean) {
       clearTimeout(sseHideTimer)
       sseHideTimer = null
     }
-    if (!isTauri() && (sseSuspendedWhileHidden || (!sse && handlers.size > 0))) {
+    if (
+      !isTauri() &&
+      (sseSuspendedWhileHidden || (activeStreams.size === 0 && desiredBranches().length > 0))
+    ) {
       sseSuspendedWhileHidden = false
       ensureSse()
     }
@@ -828,9 +1084,9 @@ export function setSseBackgroundKeepAlive(sourceId: string, active: boolean) {
   }
 }
 
-/** Diagnostic/test helper: true when this tab currently holds an open EventSource. */
+/** Diagnostic/test helper: true when this tab currently holds an active GAP subscription stream. */
 export function hasActiveSseConnection(): boolean {
-  return sse !== null
+  return activeStreams.size > 0
 }
 
 function attachSseRecoveryListeners() {
@@ -869,14 +1125,160 @@ function detachSseRecoveryListeners() {
   }
 }
 
+function handleStreamFailure(
+  branch: GapSubscriptionBranch,
+  ctrl: AbortController,
+  epoch: number,
+  token: string,
+  err?: unknown,
+  markResyncOnRecover = true,
+) {
+  if (ctrl.signal.aborted || streamEpoch !== epoch || activeStreams.get(branch) !== ctrl) {
+    return
+  }
+  sseFailures += 1
+  if (markResyncOnRecover) {
+    sseNeedsReconnectResync = true
+  }
+  closeLocalSseOnly()
+  const hadLease = readLeaderLease()?.tabId === tabId
+  clearOwnLeaderLease()
+  const url = currentSseUrl()
+  if (hadLease && url) {
+    postSseChannelMessage({ type: 'leader-bye', sender: tabId, url })
+  }
+
+  if (err instanceof GapSdkError && err.status === 401) {
+    signalAuthFailure(token)
+    return
+  }
+
+  const currentTok = authToken()
+  if (!currentTok) return
+  if (shouldHoldSse() && desiredBranches().length > 0) {
+    const delay = Math.min(1000 * Math.pow(2, sseFailures - 1), 30000)
+    if (sseReconnectTimer) clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null
+      ensureSse()
+    }, delay)
+  }
+
+  if (typeof fetch === 'function') {
+    const gapReq = buildGapRequest('get_auth_info')
+    void Promise.resolve(
+      fetch(`${apiBaseUrl()}/graphql?op=get_auth_info`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentTok}`,
+        },
+        body: JSON.stringify({
+          query: gapReq.query,
+          operationName: gapReq.operationName,
+          variables: gapReq.variables,
+        }),
+      }),
+    )
+      .then((res) => {
+        if (res && res.status === 401) {
+          signalAuthFailure(currentTok)
+        }
+      })
+      .catch(() => {})
+  }
+}
+
+async function runBranchSubscription(
+  branch: GapSubscriptionBranch,
+  url: string,
+  token: string,
+  ctrl: AbortController,
+  epoch: number,
+) {
+  const client = new GapClient({ baseUrl: apiBaseUrl(), token })
+  const spec = SUBSCRIPTION_QUERIES[branch]
+  let openedAt = 0
+  let receivedEvent = false
+  try {
+    for await (const frame of client.streamOperation<Record<string, unknown>>(
+      spec.query,
+      undefined,
+      {
+        operationName: spec.operationName,
+        signal: ctrl.signal,
+        onOpen: () => {
+          if (ctrl.signal.aborted || streamEpoch !== epoch || activeStreams.get(branch) !== ctrl) {
+            return
+          }
+          if (isForeignActiveLeader(readLeaderLease(), url)) {
+            closeLocalSseOnly()
+            return
+          }
+          openedAt = Date.now()
+          writeLeaderLease(url)
+          const shouldEmitResync = sseNeedsReconnectResync
+          sseHasOpenedOnce = true
+          sseNeedsReconnectResync = false
+          if (shouldEmitResync) {
+            sseFailures = 0
+            emitLocalEvent('sse-resync', { reason: 'reconnect' })
+          }
+        },
+      },
+    )) {
+      if (ctrl.signal.aborted || streamEpoch !== epoch || activeStreams.get(branch) !== ctrl) {
+        return
+      }
+      if (frame.event === 'complete') {
+        break
+      }
+      if (frame.event === 'error') {
+        throw new GapSdkError(frame.rawData || 'GraphQL subscription stream error')
+      }
+      const resObj = frame.data?.data?.res
+      if (!resObj || typeof resObj !== 'object') {
+        if (frame.data?.errors?.length) {
+          throw new GapSdkError(
+            frame.data.errors[0]?.message || 'GraphQL subscription error',
+          )
+        }
+        continue
+      }
+      const extracted = extractBranchEvent(branch, resObj as Record<string, unknown>)
+      if (!extracted) continue
+      receivedEvent = true
+      sseFailures = 0
+      if (branch === 'media' && extracted.event === 'metadata_fixed' && activeStreams.has('library')) {
+        continue
+      }
+      emitLocalEvent(extracted.event, extracted.payload)
+      postSseChannelMessage({
+        type: 'sse-event',
+        sender: tabId,
+        url,
+        event: extracted.event,
+        payload: extracted.payload,
+      })
+    }
+    const stableStream = receivedEvent || (openedAt > 0 && Date.now() - openedAt >= 2000)
+    if (stableStream) {
+      sseFailures = 0
+    }
+    handleStreamFailure(branch, ctrl, epoch, token, undefined, stableStream)
+  } catch (err) {
+    handleStreamFailure(branch, ctrl, epoch, token, err, true)
+  }
+}
+
 function ensureSse() {
-  if (isTauri() || typeof EventSource === 'undefined') return
+  if (isTauri() || typeof fetch !== 'function') return
 
   const token = authToken()
-  // Without a token /api/events answers 401 — and EventSource retries a failed
-  // connection FOREVER, which floods the server with sockets until it stops
-  // answering anything. Never open the stream unauthenticated.
   if (!token) return
+  const needed = desiredBranches()
+  if (needed.length === 0) return
+
   attachSseRecoveryListeners()
 
   if (!shouldHoldSse()) {
@@ -884,22 +1286,26 @@ function ensureSse() {
     return
   }
 
-  ensureSseChannel()
-  const url = `${apiBaseUrl()}/api/events?token=${encodeURIComponent(token)}`
+  if (sseReconnectTimer && sseFailures === 0) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
+  }
 
-  if (sse) {
-    if (sseActiveUrl === url && sse.readyState !== EventSource.CLOSED) {
-      return
-    }
+  ensureSseChannel()
+  const url = currentSseUrl()
+  if (!url) return
+
+  if (sseActiveUrl && sseActiveUrl !== url && activeStreams.size > 0) {
     resignLeadershipAndClose()
   }
 
-  // Shared-SSE leader election across same-origin tabs/Spaces: if another active
-  // tab holds a valid lease for this URL, stay as a BroadcastChannel follower
-  // instead of opening another persistent HTTP/1.1 connection.
+  // Shared-stream leader election across same-origin tabs/Spaces: if another active
+  // tab holds a valid lease for this host+token, stay as a BroadcastChannel follower
+  // instead of opening duplicate HTTP/1.1 subscription streams.
   if (typeof localStorage !== 'undefined') {
     const existing = readLeaderLease()
     if (isForeignActiveLeader(existing, url)) {
+      postSseChannelMessage({ type: 'want-branches', sender: tabId, url, branches: needed })
       startLeaderTimer(url)
       return
     }
@@ -907,14 +1313,26 @@ function ensureSse() {
     postSseChannelMessage({ type: 'leader-hello', sender: tabId, url, hidden: isPageHidden() })
   }
 
-  let instance: EventSource
-  try {
-    instance = new EventSource(url)
-    sse = instance
-    sseActiveUrl = url
-  } catch {
-    clearOwnLeaderLease()
-    return
+  const neededSet = new Set<GapSubscriptionBranch>(needed)
+  for (const [branch, ctrl] of activeStreams.entries()) {
+    if (!neededSet.has(branch)) {
+      try {
+        ctrl.abort()
+      } catch {
+        /* ignore */
+      }
+      activeStreams.delete(branch)
+    }
+  }
+
+  sseActiveUrl = url
+  const epoch = streamEpoch
+  for (const branch of needed) {
+    if (activeStreams.has(branch)) continue
+    if (typeof AbortController === 'undefined') return
+    const ctrl = new AbortController()
+    activeStreams.set(branch, ctrl)
+    void runBranchSubscription(branch, url, token, ctrl, epoch)
   }
 
   startLeaderTimer(url)
@@ -922,85 +1340,122 @@ function ensureSse() {
     if (sseTieCheckTimer) clearTimeout(sseTieCheckTimer)
     sseTieCheckTimer = setTimeout(() => {
       sseTieCheckTimer = null
-      if (sse === instance && isForeignActiveLeader(readLeaderLease(), url)) {
+      if (activeStreams.size > 0 && isForeignActiveLeader(readLeaderLease(), url)) {
         closeLocalSseOnly()
       }
     }, 45)
   }
-
-  instance.onopen = () => {
-    if (sse !== instance) return
-    if (isForeignActiveLeader(readLeaderLease(), url)) {
-      closeLocalSseOnly()
-      return
-    }
-    sseFailures = 0
-    writeLeaderLease(url)
-    if (sseHasOpenedOnce) {
-      emitLocalEvent('sse-resync', { reason: 'reconnect' })
-    } else {
-      sseHasOpenedOnce = true
-    }
-  }
-  instance.onmessage = (ev) => {
-    if (sse !== instance) return
-    try {
-      const { event, payload } = JSON.parse(ev.data)
-      emitLocalEvent(event, payload)
-      postSseChannelMessage({ type: 'sse-event', sender: tabId, url, event, payload })
-    } catch {
-      /* ignore malformed frames */
-    }
-  }
-  instance.onerror = () => {
-    if (sse !== instance) return
-    sseFailures += 1
-    closeLocalSseOnly()
-    const hadLease = readLeaderLease()?.tabId === tabId
-    clearOwnLeaderLease()
-    if (hadLease) {
-      postSseChannelMessage({ type: 'leader-bye', sender: tabId, url })
-    }
-    const token = authToken()
-    if (!token) return
-    if (shouldHoldSse() && handlers.size > 0) {
-      const delay = Math.min(1000 * Math.pow(2, sseFailures - 1), 30000)
-      if (sseReconnectTimer) clearTimeout(sseReconnectTimer)
-      sseReconnectTimer = setTimeout(() => {
-        sseReconnectTimer = null
-        ensureSse()
-      }, delay)
-    }
-
-    if (typeof fetch === 'function') {
-      const gapReq = buildGapRequest('get_auth_info')
-      void Promise.resolve(
-        fetch(`${apiBaseUrl()}/graphql?op=get_auth_info`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            query: gapReq.query,
-            operationName: gapReq.operationName,
-            variables: gapReq.variables,
-          }),
-        }),
-      )
-        .then((res) => {
-          if (res && res.status === 401) {
-            signalAuthFailure(token)
-          }
-        })
-        .catch(() => {})
-    }
-  }
 }
 
-/** Drop the event stream, e.g. after the server rejected our token. */
+/** Drop the event streams, e.g. after the server rejected our token. */
 function closeSse() {
   resignLeadershipAndClose()
+}
+
+export interface AgUiStreamCallbacks {
+  onToolStart?: (toolName: string) => void
+  onToolDone?: () => void
+  onTextDelta?: (delta: string, accumulated: string) => void
+  onMetaSource?: (source: 'llm' | 'system_one') => void
+}
+
+function normalizeChatSource(raw: unknown): 'llm' | 'system_one' | undefined {
+  return raw === 'system_one' ? 'system_one' : raw === 'llm' ? 'llm' : undefined
+}
+
+/**
+ * Stream an AI Librarian turn in Browser/LAN mode over `POST /ag-ui` SSE.
+ * Handles `401` token rotation/fallback identically to `call()`.
+ */
+export async function streamAgUiChat(
+  input: AgUiChatInput,
+  callbacks: AgUiStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<{ text: string; source: 'llm' | 'system_one' }> {
+  const attempt = async (retryOnRecoveredToken: boolean): Promise<{ text: string; source: 'llm' | 'system_one' }> => {
+    const token = authToken()
+    const client = new GapClient({ baseUrl: apiBaseUrl(), token })
+    let text = ''
+    let source: 'llm' | 'system_one' = 'llm'
+    let runError: string | null = null
+
+    try {
+      for await (const ev of client.streamAgUi(input, { signal })) {
+        const metaSrc = normalizeChatSource(
+          (ev.metadata as Record<string, unknown> | undefined)?.source,
+        )
+        if (metaSrc) {
+          source = metaSrc
+          callbacks.onMetaSource?.(metaSrc)
+        }
+        switch (ev.type) {
+          case 'TOOL_CALL_START':
+            if (typeof ev.toolCallName === 'string' && ev.toolCallName) {
+              callbacks.onToolStart?.(ev.toolCallName)
+            }
+            break
+          case 'TOOL_CALL_END':
+          case 'TOOL_CALL_RESULT':
+            callbacks.onToolDone?.()
+            break
+          case 'TEXT_MESSAGE_CONTENT':
+            if (typeof ev.delta === 'string' && ev.delta.length > 0) {
+              text += ev.delta
+              callbacks.onTextDelta?.(ev.delta, text)
+            }
+            break
+          case 'RUN_ERROR':
+            if (typeof ev.message === 'string' && ev.message.trim()) {
+              runError = ev.message
+            } else {
+              runError = 'Agent run failed'
+            }
+            break
+          case 'RUN_FINISHED': {
+            const res = ev.result as Record<string, unknown> | string | undefined
+            const resSrc =
+              typeof res === 'object' && res ? normalizeChatSource(res.source) : undefined
+            if (resSrc) {
+              source = resSrc
+              callbacks.onMetaSource?.(resSrc)
+            }
+            if (!text && !runError) {
+              if (typeof res === 'string' && res) {
+                text = res
+              } else if (res && typeof res === 'object' && typeof res.reply === 'string') {
+                text = res.reply
+              }
+            }
+            break
+          }
+          case 'CUSTOM':
+            if (ev.name === 'agent-turn-meta' && ev.value && typeof ev.value === 'object') {
+              const customSrc = normalizeChatSource((ev.value as Record<string, unknown>).source)
+              if (customSrc) {
+                source = customSrc
+                callbacks.onMetaSource?.(customSrc)
+              }
+            }
+            break
+        }
+      }
+    } catch (err) {
+      if (err instanceof GapSdkError && err.status === 401) {
+        if (retryOnRecoveredToken && signalAuthFailure(token)) {
+          return attempt(false)
+        }
+        throw new Error('Unauthorized')
+      }
+      throw err
+    }
+
+    if (runError && !text) {
+      throw new Error(runError)
+    }
+    return { text, source }
+  }
+
+  return attempt(true)
 }
 
 /**
@@ -1015,7 +1470,6 @@ export async function subscribe<T = unknown>(
     return tauriListen<T>(event, handler as (e: { payload: T }) => void)
   }
 
-  ensureSse()
   const typed = handler as (e: BackendEvent<unknown>) => void
   let set = handlers.get(event)
   if (!set) {
@@ -1023,14 +1477,28 @@ export async function subscribe<T = unknown>(
     handlers.set(event, set)
   }
   set.add(typed)
+  ensureSse()
 
   return () => {
     const s = handlers.get(event)
     if (!s) return
     s.delete(typed)
     if (s.size === 0) handlers.delete(event)
-    if (handlers.size === 0) {
+    const remaining = desiredBranches()
+    if (handlers.size === 0 || remaining.length === 0) {
       resignLeadershipAndClose()
+    } else {
+      const remainingSet = new Set(remaining)
+      for (const [branch, ctrl] of activeStreams.entries()) {
+        if (!remainingSet.has(branch)) {
+          try {
+            ctrl.abort()
+          } catch {
+            /* ignore */
+          }
+          activeStreams.delete(branch)
+        }
+      }
     }
   }
 }
@@ -1081,9 +1549,11 @@ export function __resetTransport() {
   closeSseChannel()
   detachSseRecoveryListeners()
   handlers.clear()
+  peerWantedBranches.clear()
   sseKeepAliveSources.clear()
   sseFailures = 0
   sseHasOpenedOnce = false
+  sseNeedsReconnectResync = false
   sseSuspendedWhileHidden = false
   authFailurePending = false
   tabId = safeRandomUuid()

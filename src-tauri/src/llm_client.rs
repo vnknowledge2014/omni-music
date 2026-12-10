@@ -86,6 +86,15 @@ impl LlmProvider {
         (provider, model_name)
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        match self {
+            LlmProvider::Ollama { base_url, .. } | LlmProvider::OpenAi { base_url, .. } => {
+                is_local_endpoint(base_url)
+            }
+            LlmProvider::Anthropic { .. } => false,
+        }
+    }
+
     /// Refuse to send an unauthenticated request to a provider that needs a key.
     ///
     /// Both send paths used to omit the `Authorization` header whenever the key
@@ -181,7 +190,7 @@ pub fn normalize_openai_chat_completions_url(base_url: &str) -> String {
 ///
 /// Matches on the host alone: a path or query containing the word "localhost"
 /// must not make a remote endpoint look local.
-fn is_local_endpoint(base_url: &str) -> bool {
+pub(crate) fn is_local_endpoint(base_url: &str) -> bool {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
         // Empty means "the built-in local Ollama default".
@@ -205,13 +214,24 @@ pub struct LlmClient {
 impl LlmClient {
     /// Create a new async LLM client.
     pub fn new(provider: LlmProvider, model_name: String) -> Self {
+        match &provider {
+            LlmProvider::Ollama { api_key, .. }
+            | LlmProvider::OpenAi { api_key, .. }
+            | LlmProvider::Anthropic { api_key } => {
+                crate::secrets::register_redactor_secret(api_key);
+            }
+        }
+        let is_local = provider.is_local();
+        let mut builder = reqwest::Client::builder()
+            // Matches the agent loop: a cold local model spends most of a
+            // minute loading before it emits a single token.
+            .timeout(std::time::Duration::from_secs(180));
+        if is_local {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::builder()
-                // Matches the agent loop: a cold local model spends most of a
-                // minute loading before it emits a single token.
-                .timeout(std::time::Duration::from_secs(180))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client,
             provider,
             model_name,
         }
@@ -282,21 +302,21 @@ impl LlmClient {
         let res = request_builder
             .send()
             .await
-            .map_err(|e| AppError::Llm(format!("Connection error: {}", e)))?;
+            .map_err(|e| AppError::Llm(crate::secrets::redact_secret_text(&format!("Connection error: {}", e))))?;
 
         let status = res.status();
         if !status.is_success() {
             let error_text = res.text().await.unwrap_or_default();
-            return Err(AppError::Llm(format!(
+            return Err(AppError::Llm(crate::secrets::redact_secret_text(&format!(
                 "API error ({}): {}",
                 status, error_text
-            )));
+            ))));
         }
 
         let raw_text = res
             .text()
             .await
-            .map_err(|e| AppError::Llm(format!("Response read error: {}", e)))?;
+            .map_err(|e| AppError::Llm(crate::secrets::redact_secret_text(&format!("Response read error: {}", e))))?;
 
         let (_json_res, response_text) = parse_response_body(&raw_text)?;
 
@@ -313,11 +333,15 @@ impl LlmClient {
         if let Some(e) = self.provider.auth_error() {
             return Err(e);
         }
-        let client = reqwest::blocking::Client::builder()
+        let mut builder = reqwest::blocking::Client::builder()
             // Runs on a blocking worker during downloads, so it stays tighter
             // than the interactive path — but 30 s was below the cold-start
             // time of every local model on this machine.
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(120));
+        if self.provider.is_local() {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| AppError::Llm(format!("Failed to build blocking client: {}", e)))?;
 
@@ -375,20 +399,20 @@ impl LlmClient {
 
         let res = request_builder
             .send()
-            .map_err(|e| AppError::Llm(format!("Connection error: {}", e)))?;
+            .map_err(|e| AppError::Llm(crate::secrets::redact_secret_text(&format!("Connection error: {}", e))))?;
 
         let status = res.status();
         if !status.is_success() {
             let error_text = res.text().unwrap_or_default();
-            return Err(AppError::Llm(format!(
+            return Err(AppError::Llm(crate::secrets::redact_secret_text(&format!(
                 "API error ({}): {}",
                 status, error_text
-            )));
+            ))));
         }
 
         let raw_text = res
             .text()
-            .map_err(|e| AppError::Llm(format!("Response read error: {}", e)))?;
+            .map_err(|e| AppError::Llm(crate::secrets::redact_secret_text(&format!("Response read error: {}", e))))?;
 
         let (_json_res, response_text) = parse_response_body(&raw_text)?;
 
@@ -490,11 +514,11 @@ pub fn parse_response_body(raw: &str) -> Result<(Value, String), AppError> {
 
     // ── Normal JSON ──
     let json_res: Value = serde_json::from_str(trimmed).map_err(|e| {
-        AppError::Llm(format!(
+        AppError::Llm(crate::secrets::redact_secret_text(&format!(
             "JSON parse error: {} — body: {}",
             e,
             trimmed.chars().take(200).collect::<String>()
-        ))
+        )))
     })?;
 
     // Extract content based on response structure
@@ -638,5 +662,17 @@ mod tests {
             "https://ollama.com/v1/chat/completions"
         );
         assert!(!is_ollama_cloud_url("https://evil.example.com/ollama.com"));
+    }
+
+    #[test]
+    fn test_llm_error_redaction_scrubs_registered_api_key() {
+        let synthetic_key = "sk-omni-llm-secret-unit-test-987654";
+        crate::secrets::register_redactor_secret(synthetic_key);
+        let raw_err = format!("upstream 401 unauthorized: Bearer {synthetic_key} rejected");
+        let redacted = crate::secrets::redact_secret_text(&raw_err);
+        assert!(
+            !redacted.contains(synthetic_key),
+            "API key must be scrubbed from upstream error messages: {redacted}"
+        );
     }
 }

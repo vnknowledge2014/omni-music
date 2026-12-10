@@ -3,7 +3,9 @@
 //! `INV-15`).
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -12,12 +14,26 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use toml::Table;
 
-use crate::ids::TenantId;
+use crate::ids::{BranchId, TenantId};
+use crate::snapshot::TrustTier;
 
 mod branches;
+mod embeddings;
 pub use branches::{
-    ApiKeySpec, BranchAuthKind, BranchAuthSpec, BranchProtocol, BranchSpec, McpBranchSpec,
-    McpTransportKind, OpenApiBranchSpec, validate_branches_and_keys,
+    A2aBranchSpec, ApiKeySpec, BranchAuthKind, BranchAuthSpec, BranchProtocol, BranchSpec,
+    CliBranchSpec, CliOpKind, CliOperationBranchSpec, CliSideEffectKind, CodeBranchSpec,
+    GraphqlAuthBranchKind, GraphqlAuthBranchSpec, GraphqlBatchKind, GraphqlBranchSpec,
+    GrpcBranchSpec, HasuraJwtAlgSpec, McpBranchSpec, McpTransportKind, NdcBranchSpec,
+    OlapAuthBranchKind, OlapAuthBranchSpec, OlapBranchSpec, OlapColumnBranchSpec, OlapEngineKind,
+    OlapScalarBranchKind, OlapTableBranchSpec, OpenApiBranchSpec, PeerBranchSpec,
+    PeerTransportKind, SqlBranchSpec, SqlColumnSpec, SqlColumnTypeKind, SqlDialectKind, SqlOpKind,
+    SqlOperationSpec, SurrealAuthBranchKind, SurrealAuthBranchSpec, SurrealBranchSpec,
+    SurrealSqlEndpointModeConfig, VectorBackendKind, VectorBranchSpec, validate_branches_and_keys,
+};
+use branches::{has_embedded_userinfo, is_http_url};
+pub use embeddings::{
+    DEFAULT_EMBEDDING_MODEL, EmbeddingAuthHeaderKind, EmbeddingPoolingKind, EmbeddingProviderKind,
+    EmbeddingsConfig,
 };
 
 /// Prefix for environment variable overrides (`GAP_SERVER__LISTEN=...`).
@@ -257,6 +273,19 @@ pub enum OperationMode {
 }
 
 /// `[server]` listener and graceful-shutdown settings (`OPS-002`, `OPS-005`, `RUN-090`).
+/// Post-quantum TLS 1.3 and HTTP/3 QUIC key-exchange policy (`SEC-112`, `ADR-041`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PqcTlsMode {
+    /// Prefer `X25519MLKEM768` (`0x11EC`) hybrid post-quantum key exchange and 256-bit AEADs
+    /// while permitting `X25519` fallback for classical-only peers.
+    #[default]
+    HybridPreferred,
+    /// Require `X25519MLKEM768` (`0x11EC`) hybrid post-quantum key exchange and TLS 1.3
+    /// 256-bit AEADs only; classical-only peers fail closed.
+    StrictPqcOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -280,6 +309,9 @@ pub struct ServerConfig {
     /// Permits ephemeral self-signed TLS 1.3 cert generation strictly in `profile = "dev"` (`OPS-005`).
     #[serde(default)]
     pub tls_self_signed_dev: bool,
+    /// Post-quantum hybrid TLS 1.3 / HTTP/3 QUIC key-exchange mode (`SEC-112`, `ADR-041`).
+    #[serde(default)]
+    pub pqc_tls_mode: PqcTlsMode,
 }
 
 impl Default for ServerConfig {
@@ -293,11 +325,13 @@ impl Default for ServerConfig {
             tls_cert_secret: None,
             tls_key_secret: None,
             tls_self_signed_dev: false,
+            pqc_tls_mode: PqcTlsMode::HybridPreferred,
         }
     }
 }
 
-/// `[gateway]` tenant, operation-mode, and facade settings (`ADR-018`, `GQL-060`, `INV-20`, `SEC-083`).
+/// `[gateway]` tenant, operation-mode, facade, and anti-harvesting settings (`ADR-018`, `ADR-043`,
+/// `GQL-060`, `GQL-063`, `GQL-064`, `INV-20`, `SEC-083`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct GatewayConfig {
@@ -310,6 +344,16 @@ pub struct GatewayConfig {
     pub max_hops: u8,
     /// Wrap `T2` branch results in `<gap:untrusted>` spotlighting tags (`SEC-083`, default `true`).
     pub facade_spotlight: bool,
+    /// Emit schema-neighbor hints (`"Did you mean ...?"`, `didYouMean`, `template`) on GraphQL
+    /// syntax/validation errors (`GQL-063`, `GQL-070`). When unset, defaults to `true` in `dev`
+    /// and `false` in `prod` to thwart automated Caido/proxy schema harvesting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_field_suggestions: Option<bool>,
+    /// Reject `__schema` and `__type` introspection root fields for callers without `admin:schema`
+    /// scope (`GQL-064`, default `false` to preserve `GQL-062` caller-scoped introspection unless
+    /// hardened).
+    #[serde(default)]
+    pub graphql_disable_introspection: bool,
 }
 
 impl Default for GatewayConfig {
@@ -319,6 +363,8 @@ impl Default for GatewayConfig {
             operation_mode: None,
             max_hops: 4,
             facade_spotlight: true,
+            graphql_field_suggestions: None,
+            graphql_disable_introspection: false,
         }
     }
 }
@@ -349,6 +395,12 @@ pub struct LimitsConfig {
     pub request_deadline_ms: u64,
     /// Max registered branches for bounded metric cardinality (`1..=10_000`, default `1_000`, `OPS-020`).
     pub max_branches: u32,
+    /// Max steps per dataflow pipeline (`1..=64`, default `16`, `FLOW-005`).
+    pub max_pipeline_steps: u32,
+    /// Max multiplicative fan-out per pipeline step (`1..=10_000`, default `1_000`, `FLOW-005`).
+    pub max_pipeline_fanout: u32,
+    /// Allow bounded per-key fallback when `max_batch_size == 0` (`false` default, `FLOW-006`).
+    pub allow_per_key_fallback: bool,
 }
 
 impl Default for LimitsConfig {
@@ -365,6 +417,9 @@ impl Default for LimitsConfig {
             max_variables: 100,
             request_deadline_ms: 30_000,
             max_branches: 1_000,
+            max_pipeline_steps: 16,
+            max_pipeline_fanout: 1_000,
+            allow_per_key_fallback: false,
         }
     }
 }
@@ -544,6 +599,283 @@ impl Default for RouterSectionConfig {
     }
 }
 
+/// Optional constrained LLM enricher provider configured under `[ingest.enricher]` (`ING-030`, `ING-036`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EnricherProviderKind {
+    /// Deterministic no-op `NullEnricher` (default; zero outbound LLM calls).
+    #[default]
+    Null,
+    /// Built-in deterministic heuristic enricher (`HeuristicConstrainedBackend`).
+    Heuristic,
+    /// OpenAI-compatible `/chat/completions` endpoint (Ollama, `llama.cpp`, `vLLM`, OpenAI, Azure OpenAI).
+    OpenaiCompatible,
+    /// Anthropic `/v1/messages` endpoint with forced JSON-schema `tool_choice`.
+    Anthropic,
+}
+
+/// HTTP authentication header format for `openai_compatible` enricher endpoints (`ING-036`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EnricherAuthHeaderKind {
+    /// Standard `Authorization: Bearer <secret>` header (default).
+    #[default]
+    Bearer,
+    /// Azure OpenAI `api-key: <secret>` header.
+    ApiKey,
+}
+
+fn default_anthropic_version() -> String {
+    "2023-06-01".to_owned()
+}
+
+fn default_pqc_tls_mode() -> String {
+    "hybrid_preferred".to_owned()
+}
+
+/// Optional control-plane LLM enricher settings (`[ingest.enricher]`, `ING-030`..`ING-038`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnricherSectionConfig {
+    /// Selected enricher backend (`null` by default; `ING-030`, `ING-036`).
+    pub provider: EnricherProviderKind,
+    /// Base or full HTTP(S) endpoint URL (required for `openai_compatible` and `anthropic`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Provider model identifier (required for `openai_compatible` and `anthropic`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// External credential reference for provider authentication (`INV-15`, `SEC-041`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_secret: Option<SecretRef>,
+    /// Authentication header format for `openai_compatible` endpoints (`bearer` or `api_key`, `ING-036`).
+    pub auth_header: EnricherAuthHeaderKind,
+    /// Optional Azure OpenAI `api-version` query parameter for `openai_compatible` endpoints (`ING-036`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub azure_api_version: Option<String>,
+    /// `anthropic-version` HTTP header sent to Anthropic `/v1/messages` (default `"2023-06-01"`, `ING-036`).
+    pub anthropic_version: String,
+    /// Explicit opt-in required before dispatching prompts to `Cloud`-classified endpoints (`false` default, `ING-033`, `ING-037`).
+    pub allow_cloud_enrichment: bool,
+    /// Scrub secrets, internal hosts/IPs, and sensitive examples prior to cloud prompt dispatch (`true` default, `ING-033`, `SEC-042`).
+    pub redact_before_cloud: bool,
+    /// Permit cleartext `http://` ONLY for `Local` endpoints (`false` default, `ING-037`).
+    pub allow_insecure_http: bool,
+    /// Additional loopback/private IPv4 or IPv6 CIDR prefixes treated as `Local` endpoints (`ING-037`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_cidrs: Vec<String>,
+    /// Per-call outbound enricher HTTP timeout in milliseconds (`500..=300_000`, default `30_000`, `ING-037`).
+    pub timeout_ms: u64,
+    /// Maximum retries on malformed/invalid LLM output before falling back to `NullEnricher` (`0..=5`, default `2`, `ING-035`).
+    pub max_retries: usize,
+    /// Maximum untrusted payload bytes per enricher prompt (`512..=131_072`, default `16_384`, `ING-032`).
+    pub max_prompt_bytes: usize,
+    /// Maximum outbound enricher HTTP response body in bytes (`4_096..=4_194_304`, default `524_288`, `ING-037`).
+    pub max_response_bytes: usize,
+    /// Maximum generation token limit requested from the provider (`128..=16_384`, default `2_048`).
+    pub max_tokens: u32,
+    /// Request JSON object output via `response_format` on `openai_compatible` endpoints (`true` default).
+    pub use_response_format: bool,
+    /// Extra custom HTTP headers appended to outbound enricher requests (framing and auth headers forbidden).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// Optional custom PEM CA certificate bundle secret reference (`INV-15`, `ING-037`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_ca_secret: Option<SecretRef>,
+    /// Optional mTLS client certificate secret reference (`INV-15`, `ING-037`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert_secret: Option<SecretRef>,
+    /// Optional mTLS client private key secret reference (`INV-15`, `ING-037`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_key_secret: Option<SecretRef>,
+    /// Load host system root CA certificates when `tls_ca_secret` is omitted (`true` default, `ING-037`).
+    pub use_system_ca_bundle: bool,
+    /// Post-quantum TLS 1.3 mode for outbound enricher HTTPS (`hybrid_preferred`, `hybrid_strict`, or `classical_only`, `SEC-112`, `ING-037`).
+    pub pqc_tls_mode: String,
+}
+
+impl Default for EnricherSectionConfig {
+    fn default() -> Self {
+        Self {
+            provider: EnricherProviderKind::Null,
+            endpoint: None,
+            model: None,
+            api_key_secret: None,
+            auth_header: EnricherAuthHeaderKind::Bearer,
+            azure_api_version: None,
+            anthropic_version: default_anthropic_version(),
+            allow_cloud_enrichment: false,
+            redact_before_cloud: true,
+            allow_insecure_http: false,
+            local_cidrs: Vec::new(),
+            timeout_ms: 30_000,
+            max_retries: 2,
+            max_prompt_bytes: 16_384,
+            max_response_bytes: 524_288,
+            max_tokens: 2_048,
+            use_response_format: true,
+            extra_headers: BTreeMap::new(),
+            tls_ca_secret: None,
+            tls_client_cert_secret: None,
+            tls_client_key_secret: None,
+            use_system_ca_bundle: true,
+            pqc_tls_mode: default_pqc_tls_mode(),
+        }
+    }
+}
+
+/// `[ingest]` control-plane schema extraction and enrichment settings (`spec/05-ingestion.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngestConfig {
+    /// Optional constrained LLM enricher settings (`[ingest.enricher]`, `ING-030`..`ING-038`).
+    #[serde(default)]
+    pub enricher: EnricherSectionConfig,
+}
+
+/// `[audit]` execution receipt, Merkle anchor, and read-sequencing settings (`REC-001`..`REC-010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Allow opt-in W3C VC v2.0 `ExecutionReceipt` emission (`REC-006`, default `true`).
+    pub receipts_enabled: bool,
+    /// Route read-query receipt sequencing via isolated non-blocking MPSC channel (`REC-007`, default `false`).
+    pub sync_read_receipts: bool,
+    /// Emit per-tenant HMAC-pseudonymous `auditChainCommitment` (`REC-008`, default `true`).
+    pub pseudonymous_chain_id: bool,
+    /// Enable `AuditAnchorV2` Merkle root commitments (`REC-004`, default `true`).
+    pub anchor_v2_enabled: bool,
+    /// Interval between offline Merkle anchor emissions in seconds (`10..=86_400`, default `600`, `SEC-091`).
+    pub anchor_interval_secs: u64,
+    /// Optional DID / URI issuer identifier for emitted receipts (`REC-001`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Optional verification-method key identifier (`REC-001`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Ed25519 signing key reference for receipt Data Integrity proofs (`INV-15`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_key_secret: Option<SecretRef>,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            receipts_enabled: true,
+            sync_read_receipts: false,
+            pseudonymous_chain_id: true,
+            anchor_v2_enabled: true,
+            anchor_interval_secs: 600,
+            issuer: None,
+            key_id: None,
+            signing_key_secret: None,
+        }
+    }
+}
+
+/// `[federation.mtls]` SPIFFE / mutual-TLS settings for peer federation (`FED-002`, `FED-008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeerMtlsConfig {
+    /// CA certificate bundle secret reference (`INV-15`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_secret: Option<SecretRef>,
+    /// Node mTLS certificate secret reference (`INV-15`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_secret: Option<SecretRef>,
+    /// Node mTLS private key secret reference (`INV-15`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_secret: Option<SecretRef>,
+    /// Require verified client certificates on inbound `NgcPeerService` (`true` default).
+    pub require_client_cert: bool,
+}
+
+impl Default for PeerMtlsConfig {
+    fn default() -> Self {
+        Self {
+            ca_cert_secret: None,
+            cert_secret: None,
+            key_secret: None,
+            require_client_cert: true,
+        }
+    }
+}
+
+/// `[federation.token_exchange]` RFC 8693 OAuth Token Exchange settings (`FED-008`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TokenExchangeConfig {
+    /// OAuth 2.0 token exchange endpoint (`https://...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// OAuth client identifier for RFC 8693 exchange requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// OAuth client secret reference (`INV-15`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<SecretRef>,
+    /// Default attenuated scopes requested when delegating to peer nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_scopes: Vec<String>,
+}
+
+/// `[[federation.peers]]` declarative peer node entry (`FED-002`, `FED-005`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// Unique peer node identifier (`[a-z][a-z0-9_-]{1,62}`).
+    pub id: BranchId,
+    /// Trust tier (`T2` default per `FED-005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustTier>,
+    /// Peer endpoint (`http://` or `https://`).
+    pub endpoint: String,
+    /// Transport protocol (`grpc` or `http`).
+    #[serde(default)]
+    pub transport: PeerTransportKind,
+    /// RFC 8707 audience/resource indicator for token exchange (`FED-008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_indicator: Option<String>,
+    /// Obtain scoped RFC 8693 exchanged token for end-user delegation (`FED-008`).
+    #[serde(default)]
+    pub needs_end_user_delegation: bool,
+    /// Permit cleartext `http://` to a non-loopback host.
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+/// `[federation]` multi-node `NGC-042` supergraph federation settings (`FED-001`..`FED-012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationConfig {
+    /// Enable inbound `NgcPeerService` exposure (`false` default per `FED-002`).
+    pub inbound_enabled: bool,
+    /// Stable node identifier stamped in `CallContext.trace_path` (`INV-20`, default `"gap-node"`).
+    pub node_id: String,
+    /// Maximum federation forwarding hops (`1..=16`, default `4`, `FED-009`, `INV-20`).
+    pub max_hops: u8,
+    /// Mutual-TLS settings for peer-to-peer links (`FED-008`).
+    pub mtls: PeerMtlsConfig,
+    /// RFC 8693 Token Exchange settings (`FED-008`).
+    pub token_exchange: TokenExchangeConfig,
+    /// Declared outbound federation peers (`FED-002`, `FED-005`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerConfig>,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            inbound_enabled: false,
+            node_id: "gap-node".to_owned(),
+            max_hops: 4,
+            mtls: PeerMtlsConfig::default(),
+            token_exchange: TokenExchangeConfig::default(),
+            peers: Vec::new(),
+        }
+    }
+}
+
 /// Root `gap.toml` configuration (`spec/00-conventions.md` §8).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -566,6 +898,16 @@ pub struct GapConfig {
     pub telemetry: TelemetryConfig,
     /// Discovery System-1 decision router configuration (`ADR-028`, `INV-17`).
     pub router: RouterSectionConfig,
+    /// Universal local and cloud embedding provider settings (`[embeddings]`, `ADR-045`, `RTE-007`..`RTE-009`, `ING-039`).
+    #[serde(default)]
+    pub embeddings: EmbeddingsConfig,
+    /// Ingestion control-plane and optional LLM enricher configuration (`ING-030`..`ING-038`).
+    #[serde(default)]
+    pub ingest: IngestConfig,
+    /// Multi-node supergraph federation settings (`FED-001`..`FED-012`).
+    pub federation: FederationConfig,
+    /// Execution receipt and audit anchor settings (`REC-001`..`REC-010`).
+    pub audit: AuditConfig,
     /// Branch inventory the gateway is assembled from (`[[branches]]`).
     pub branches: Vec<BranchSpec>,
     /// API keys the gateway accepts, as `blake3` digests (`[[api_keys]]`, `SEC-001`).
@@ -573,28 +915,86 @@ pub struct GapConfig {
 }
 
 fn is_bool_leaf(path: &[String]) -> bool {
+    let seg0 = path.first().map(String::as_str);
+    let seg1 = path.get(1).map(String::as_str);
+    let seg2 = path.get(2).map(String::as_str);
+    if path.len() == 3 {
+        return matches!(
+            (seg0, seg1, seg2),
+            (
+                Some("federation"),
+                Some("mtls"),
+                Some("require_client_cert")
+            ) | (
+                Some("ingest"),
+                Some("enricher"),
+                Some(
+                    "allow_cloud_enrichment"
+                        | "redact_before_cloud"
+                        | "allow_insecure_http"
+                        | "use_response_format"
+                        | "use_system_ca_bundle"
+                )
+            )
+        );
+    }
     matches!(
-        (
-            path.first().map(String::as_str),
-            path.get(1).map(String::as_str)
-        ),
+        (seg0, seg1),
         (Some("server"), Some("tls_self_signed_dev"))
-            | (Some("gateway"), Some("facade_spotlight"))
+            | (
+                Some("gateway"),
+                Some(
+                    "facade_spotlight"
+                        | "graphql_field_suggestions"
+                        | "graphql_disable_introspection"
+                ),
+            )
+            | (Some("limits"), Some("allow_per_key_fallback"))
             | (Some("auth"), Some("allow_anonymous"))
             | (
                 Some("security"),
                 Some("four_eyes_approval" | "allow_unsandboxed")
             )
             | (Some("telemetry"), Some("log_json"))
+            | (
+                Some("embeddings"),
+                Some("normalize_l2" | "allow_cloud_embeddings" | "allow_insecure_http"),
+            )
+            | (Some("federation"), Some("inbound_enabled"))
+            | (
+                Some("audit"),
+                Some(
+                    "receipts_enabled"
+                        | "sync_read_receipts"
+                        | "pseudonymous_chain_id"
+                        | "anchor_v2_enabled"
+                )
+            )
     ) && path.len() == 2
 }
 
 fn is_int_leaf(path: &[String]) -> bool {
+    let seg0 = path.first().map(String::as_str);
+    let seg1 = path.get(1).map(String::as_str);
+    let seg2 = path.get(2).map(String::as_str);
+    if path.len() == 3 {
+        return matches!(
+            (seg0, seg1, seg2),
+            (
+                Some("ingest"),
+                Some("enricher"),
+                Some(
+                    "timeout_ms"
+                        | "max_retries"
+                        | "max_prompt_bytes"
+                        | "max_response_bytes"
+                        | "max_tokens"
+                )
+            )
+        );
+    }
     matches!(
-        (
-            path.first().map(String::as_str),
-            path.get(1).map(String::as_str)
-        ),
+        (seg0, seg1),
         (Some("server"), Some("shutdown_grace_ms"))
             | (Some("gateway"), Some("max_hops"))
             | (
@@ -611,6 +1011,8 @@ fn is_int_leaf(path: &[String]) -> bool {
                         | "max_variables"
                         | "request_deadline_ms"
                         | "max_branches"
+                        | "max_pipeline_steps"
+                        | "max_pipeline_fanout"
                 )
             )
             | (Some("auth"), Some("clock_skew_secs"))
@@ -620,6 +1022,21 @@ fn is_int_leaf(path: &[String]) -> bool {
             )
             | (Some("telemetry"), Some("slow_ms"))
             | (Some("router"), Some("timeout_ms"))
+            | (
+                Some("embeddings"),
+                Some(
+                    "dimension"
+                        | "truncate_dimensions"
+                        | "timeout_ms"
+                        | "discovery_timeout_ms"
+                        | "batch_size"
+                        | "max_concurrency"
+                        | "cache_entries"
+                        | "cache_ttl_secs",
+                ),
+            )
+            | (Some("federation"), Some("max_hops"))
+            | (Some("audit"), Some("anchor_interval_secs"))
     ) && path.len() == 2
 }
 
@@ -694,6 +1111,16 @@ impl GapConfig {
         }
     }
 
+    /// Whether GraphQL validation errors may emit field/argument neighbor suggestions (`GQL-063`:
+    /// `true` in `dev`, `false` in `prod` when `[gateway].graphql_field_suggestions` is unset).
+    #[must_use]
+    pub const fn effective_graphql_field_suggestions(&self) -> bool {
+        match self.gateway.graphql_field_suggestions {
+            Some(v) => v,
+            None => matches!(self.profile, Profile::Dev),
+        }
+    }
+
     /// Parses `gap.toml` text without reading process environment variables.
     ///
     /// # Errors
@@ -748,21 +1175,6 @@ impl GapConfig {
     ///
     /// Returns [`ConfigError::Validation`] on the first out-of-range or unsafe setting.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        fn check_range<T: PartialOrd + fmt::Display>(
-            field: &'static str,
-            val: T,
-            min: T,
-            max: T,
-        ) -> Result<(), ConfigError> {
-            if val < min || val > max {
-                return Err(ConfigError::Validation {
-                    field,
-                    reason: format!("value {val} outside allowed range {min}..={max}"),
-                });
-            }
-            Ok(())
-        }
-
         if self.profile == Profile::Prod && self.auth.allow_anonymous {
             return Err(ConfigError::Validation {
                 field: "auth.allow_anonymous",
@@ -857,6 +1269,93 @@ impl GapConfig {
             600_000,
         )?;
         check_range("limits.max_branches", self.limits.max_branches, 1, 10_000)?;
+        check_range(
+            "limits.max_pipeline_steps",
+            self.limits.max_pipeline_steps,
+            1,
+            64,
+        )?;
+        check_range(
+            "limits.max_pipeline_fanout",
+            self.limits.max_pipeline_fanout,
+            1,
+            10_000,
+        )?;
+        check_range(
+            "audit.anchor_interval_secs",
+            self.audit.anchor_interval_secs,
+            10,
+            86_400,
+        )?;
+        check_range("federation.max_hops", self.federation.max_hops, 1, 16)?;
+        if (self.federation.inbound_enabled || !self.federation.peers.is_empty())
+            && self.federation.node_id.trim().is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "federation.node_id",
+                reason: "federation.node_id must not be empty when federation is configured"
+                    .to_owned(),
+            });
+        }
+        if self.federation.mtls.cert_secret.is_some() != self.federation.mtls.key_secret.is_some() {
+            return Err(ConfigError::Validation {
+                field: "federation.mtls.cert_secret",
+                reason: "`federation.mtls.cert_secret` and `federation.mtls.key_secret` must either both be set or both omitted (`INV-15`)"
+                    .to_owned(),
+            });
+        }
+        if self.profile == Profile::Prod
+            && self.federation.inbound_enabled
+            && (self.federation.mtls.cert_secret.is_none()
+                || self.federation.mtls.key_secret.is_none()
+                || (self.federation.mtls.ca_cert_secret.is_none() && self.auth.jwks_uri.is_none()))
+        {
+            return Err(ConfigError::Validation {
+                field: "federation.inbound_enabled",
+                reason: "inbound federation in `prod` requires mTLS certs and either `federation.mtls.ca_cert_secret` or `auth.jwks_uri` (`FED-002`)"
+                    .to_owned(),
+            });
+        }
+        if let Some(ep) = &self.federation.token_exchange.endpoint
+            && (ep.trim().is_empty() || !is_http_url(ep) || has_embedded_userinfo(ep))
+        {
+            return Err(ConfigError::Validation {
+                field: "federation.token_exchange.endpoint",
+                reason:
+                    "must be a non-empty http:// or https:// URL without embedded credentials (INV-15)"
+                        .to_owned(),
+            });
+        }
+        let mut peer_ids = BTreeSet::new();
+        for (i, peer) in self.federation.peers.iter().enumerate() {
+            if !peer_ids.insert(peer.id.as_str()) {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("federation.peers[{i}].id"),
+                    reason: "duplicate peer id".to_owned(),
+                });
+            }
+            if !is_http_url(&peer.endpoint) || has_embedded_userinfo(&peer.endpoint) {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("federation.peers[{i}].endpoint"),
+                    reason:
+                        "must be an http:// or https:// URL without embedded credentials (INV-15)"
+                            .to_owned(),
+                });
+            }
+            if peer.needs_end_user_delegation
+                && peer
+                    .resource_indicator
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("federation.peers[{i}].resource_indicator"),
+                    reason:
+                        "needs_end_user_delegation = true requires a non-empty resource_indicator"
+                            .to_owned(),
+                });
+            }
+        }
         check_range("auth.clock_skew_secs", self.auth.clock_skew_secs, 0, 60)?;
         check_range(
             "storage.blocking_pool_threads",
@@ -912,6 +1411,8 @@ impl GapConfig {
                     .to_owned(),
             });
         }
+        validate_enricher_config(&self.ingest.enricher)?;
+        embeddings::validate_embeddings_config(&self.embeddings)?;
         Ok(())
     }
 
@@ -933,6 +1434,388 @@ impl GapConfig {
         rendered.push('\n');
         Ok(rendered)
     }
+}
+
+fn check_range<T: PartialOrd + fmt::Display>(
+    field: &'static str,
+    val: T,
+    min: T,
+    max: T,
+) -> Result<(), ConfigError> {
+    if val < min || val > max {
+        return Err(ConfigError::Validation {
+            field,
+            reason: format!("value {val} outside allowed range {min}..={max}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_enricher_config(cfg: &EnricherSectionConfig) -> Result<(), ConfigError> {
+    if let Some(ep) = &cfg.endpoint {
+        if !is_http_url(ep) || has_embedded_userinfo(ep) || ep.chars().any(char::is_control) {
+            return Err(ConfigError::Validation {
+                field: "ingest.enricher.endpoint",
+                reason:
+                    "must be a valid http:// or https:// URL without embedded credentials (INV-15)"
+                        .to_owned(),
+            });
+        }
+        if ep.starts_with("http://") && !cfg.allow_insecure_http {
+            return Err(ConfigError::Validation {
+                field: "ingest.enricher.endpoint",
+                reason: "cleartext `http://` enricher endpoints require `ingest.enricher.allow_insecure_http = true` (`ING-037`)".to_owned(),
+            });
+        }
+    }
+
+    if matches!(
+        cfg.provider,
+        EnricherProviderKind::OpenaiCompatible | EnricherProviderKind::Anthropic
+    ) {
+        if cfg
+            .endpoint
+            .as_deref()
+            .is_none_or(|ep| ep.trim().is_empty())
+        {
+            return Err(ConfigError::Validation {
+                field: "ingest.enricher.endpoint",
+                reason: "`ingest.enricher.endpoint` is required when `provider` is `openai_compatible` or `anthropic` (`ING-036`)".to_owned(),
+            });
+        }
+        if cfg.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            return Err(ConfigError::Validation {
+                field: "ingest.enricher.model",
+                reason: "`ingest.enricher.model` is required when `provider` is `openai_compatible` or `anthropic` (`ING-036`)".to_owned(),
+            });
+        }
+    }
+    if cfg
+        .model
+        .as_deref()
+        .is_some_and(|m| m.chars().any(char::is_control))
+    {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.model",
+            reason: "model identifier must not contain control characters".to_owned(),
+        });
+    }
+
+    if cfg.provider == EnricherProviderKind::Anthropic
+        && cfg.allow_cloud_enrichment
+        && cfg.api_key_secret.is_none()
+    {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.api_key_secret",
+            reason: "`ingest.enricher.api_key_secret` is required when `provider = \"anthropic\"` and `allow_cloud_enrichment = true` (`ING-036`, `INV-15`)".to_owned(),
+        });
+    }
+
+    if cfg.anthropic_version.trim().is_empty()
+        || cfg.anthropic_version.chars().any(char::is_control)
+    {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.anthropic_version",
+            reason: "must be a non-empty version string without control characters (`ING-036`)"
+                .to_owned(),
+        });
+    }
+    if let Some(ver) = &cfg.azure_api_version
+        && (ver.trim().is_empty() || ver.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.azure_api_version",
+            reason: "must be a non-empty version token without whitespace or control characters (`ING-036`)".to_owned(),
+        });
+    }
+
+    check_range("ingest.enricher.timeout_ms", cfg.timeout_ms, 500, 300_000)?;
+    check_range("ingest.enricher.max_retries", cfg.max_retries, 0, 5)?;
+    check_range(
+        "ingest.enricher.max_prompt_bytes",
+        cfg.max_prompt_bytes,
+        512,
+        131_072,
+    )?;
+    check_range(
+        "ingest.enricher.max_response_bytes",
+        cfg.max_response_bytes,
+        4_096,
+        4_194_304,
+    )?;
+    check_range("ingest.enricher.max_tokens", cfg.max_tokens, 128, 16_384)?;
+
+    if cfg.tls_client_cert_secret.is_some() != cfg.tls_client_key_secret.is_some() {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.tls_client_cert_secret",
+            reason: "`ingest.enricher.tls_client_cert_secret` and `ingest.enricher.tls_client_key_secret` must either both be set or both omitted (`INV-15`)".to_owned(),
+        });
+    }
+
+    if !matches!(
+        cfg.pqc_tls_mode.as_str(),
+        "hybrid_preferred" | "hybrid_strict" | "classical_only"
+    ) {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.pqc_tls_mode",
+            reason: "must be `hybrid_preferred`, `hybrid_strict`, or `classical_only` (`SEC-112`, `ING-037`)".to_owned(),
+        });
+    }
+
+    for (name, value) in &cfg.extra_headers {
+        validate_enricher_extra_header(name, value)?;
+    }
+
+    for cidr in &cfg.local_cidrs {
+        validate_local_cidr(cidr)?;
+    }
+
+    Ok(())
+}
+
+fn validate_enricher_extra_header(name: &str, value: &str) -> Result<(), ConfigError> {
+    let valid_token = !name.is_empty()
+        && name.trim() == name
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        });
+    if !valid_token {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.extra_headers",
+            reason: format!(
+                "header name `{name}` must be a non-empty RFC 9110 token without whitespace or control characters"
+            ),
+        });
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization"
+            | "x-api-key"
+            | "api-key"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "cookie"
+            | "proxy-authorization"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.extra_headers",
+            reason: format!("forbidden enricher header name `{name}`"),
+        });
+    }
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(ConfigError::Validation {
+            field: "ingest.enricher.extra_headers",
+            reason: format!("header value for `{name}` contains forbidden control characters"),
+        });
+    }
+    Ok(())
+}
+
+const fn v4_cidr_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+const fn v6_cidr_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+const fn v4_bits(octets: [u8; 4], prefix: u8) -> (u32, u8) {
+    (u32::from_be_bytes(octets) & v4_cidr_mask(prefix), prefix)
+}
+
+const fn v6_bits(segments: [u16; 8], prefix: u8) -> (u128, u8) {
+    let raw = u128::from_be_bytes(
+        Ipv6Addr::new(
+            segments[0],
+            segments[1],
+            segments[2],
+            segments[3],
+            segments[4],
+            segments[5],
+            segments[6],
+            segments[7],
+        )
+        .octets(),
+    );
+    (raw & v6_cidr_mask(prefix), prefix)
+}
+
+const fn v4_contained_in(net: u32, prefix: u8, super_net: u32, super_prefix: u8) -> bool {
+    prefix >= super_prefix && (net & v4_cidr_mask(super_prefix)) == super_net
+}
+
+const fn v4_overlaps(net_a: u32, prefix_a: u8, net_b: u32, prefix_b: u8) -> bool {
+    let min_prefix = if prefix_a < prefix_b {
+        prefix_a
+    } else {
+        prefix_b
+    };
+    let mask = v4_cidr_mask(min_prefix);
+    (net_a & mask) == (net_b & mask)
+}
+
+const fn v6_contained_in(net: u128, prefix: u8, super_net: u128, super_prefix: u8) -> bool {
+    prefix >= super_prefix && (net & v6_cidr_mask(super_prefix)) == super_net
+}
+
+const fn v6_overlaps(net_a: u128, prefix_a: u8, net_b: u128, prefix_b: u8) -> bool {
+    let min_prefix = if prefix_a < prefix_b {
+        prefix_a
+    } else {
+        prefix_b
+    };
+    let mask = v6_cidr_mask(min_prefix);
+    (net_a & mask) == (net_b & mask)
+}
+
+fn validate_local_cidr(raw: &str) -> Result<(), ConfigError> {
+    validate_local_cidr_for("ingest.enricher.local_cidrs", raw)
+}
+
+fn validate_local_cidr_for(field: &'static str, raw: &str) -> Result<(), ConfigError> {
+    const ALLOWED_V4: &[(u32, u8)] = &[
+        v4_bits([127, 0, 0, 0], 8),    // loopback
+        v4_bits([10, 0, 0, 0], 8),     // RFC 1918
+        v4_bits([172, 16, 0, 0], 12),  // RFC 1918
+        v4_bits([192, 168, 0, 0], 16), // RFC 1918
+        v4_bits([100, 64, 0, 0], 10),  // RFC 6598
+    ];
+    const FORBIDDEN_V4: &[(u32, u8)] = &[
+        v4_bits([169, 254, 169, 254], 32), // AWS/GCP/Azure/OpenStack IMDS
+        v4_bits([169, 254, 170, 2], 32),   // AWS ECS IMDS
+        v4_bits([100, 100, 100, 200], 32), // Alibaba Cloud IMDS
+        v4_bits([169, 254, 0, 0], 16),     // Link-local
+        v4_bits([0, 0, 0, 0], 8),          // Unspecified
+        v4_bits([224, 0, 0, 0], 4),        // Multicast
+    ];
+    const ALLOWED_V6: &[(u128, u8)] = &[
+        v6_bits([0, 0, 0, 0, 0, 0, 0, 1], 128),    // loopback ::1/128
+        v6_bits([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7), // RFC 4193
+    ];
+    const FORBIDDEN_V6: &[(u128, u8)] = &[
+        v6_bits([0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254], 128), // AWS EC2 IPv6 IMDS
+        v6_bits([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),            // Link-local
+        v6_bits([0, 0, 0, 0, 0, 0, 0, 0], 128),                // Unspecified
+        v6_bits([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),             // Multicast
+    ];
+
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::Validation {
+            field,
+            reason: "CIDR entry must be non-empty without whitespace or control characters"
+                .to_owned(),
+        });
+    }
+    let Some((ip_str, prefix_str)) = raw.split_once('/') else {
+        return Err(ConfigError::Validation {
+            field,
+            reason: format!("invalid CIDR `{raw}`: expected `<ip>/<prefix>`"),
+        });
+    };
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::Validation {
+            field,
+            reason: format!("invalid CIDR prefix in `{raw}`"),
+        });
+    }
+    let prefix: u8 = prefix_str.parse().map_err(|_| ConfigError::Validation {
+        field,
+        reason: format!("invalid CIDR prefix in `{raw}`"),
+    })?;
+    let ip: IpAddr = ip_str.parse().map_err(|_| ConfigError::Validation {
+        field,
+        reason: format!("invalid CIDR IP address in `{raw}`"),
+    })?;
+
+    match ip {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return Err(ConfigError::Validation {
+                    field,
+                    reason: format!("IPv4 CIDR prefix out of range in `{raw}`"),
+                });
+            }
+            let net = u32::from_be_bytes(v4.octets()) & v4_cidr_mask(prefix);
+            let allowed = ALLOWED_V4
+                .iter()
+                .any(|&(s_net, s_pref)| v4_contained_in(net, prefix, s_net, s_pref));
+            let overlaps_forbidden = FORBIDDEN_V4
+                .iter()
+                .any(|&(f_net, f_pref)| v4_overlaps(net, prefix, f_net, f_pref));
+            if !allowed || overlaps_forbidden {
+                return Err(ConfigError::Validation {
+                    field,
+                    reason: format!(
+                        "CIDR `{raw}` must be strictly contained in loopback/RFC1918/RFC4193/RFC6598 and must not overlap cloud metadata, link-local, unspecified, multicast, or public ranges (`ING-037`, `ING-039`)"
+                    ),
+                });
+            }
+        }
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return Err(ConfigError::Validation {
+                    field,
+                    reason: format!("IPv6 CIDR prefix out of range in `{raw}`"),
+                });
+            }
+            let net = u128::from_be_bytes(v6.octets()) & v6_cidr_mask(prefix);
+            let allowed = ALLOWED_V6
+                .iter()
+                .any(|&(s_net, s_pref)| v6_contained_in(net, prefix, s_net, s_pref));
+            let overlaps_forbidden = FORBIDDEN_V6
+                .iter()
+                .any(|&(f_net, f_pref)| v6_overlaps(net, prefix, f_net, f_pref));
+            if !allowed || overlaps_forbidden {
+                return Err(ConfigError::Validation {
+                    field,
+                    reason: format!(
+                        "CIDR `{raw}` must be strictly contained in loopback/RFC1918/RFC4193/RFC6598 and must not overlap cloud metadata, link-local, unspecified, multicast, or public ranges (`ING-037`, `ING-039`)"
+                    ),
+                });
+            }
+        }
+    }
+    let _ = Ipv4Addr::UNSPECIFIED;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1051,7 +1934,7 @@ max_cost_units = 10000
         assert!(empty_seg.is_err());
     }
 
-    // spec: OPS-001
+    // spec: OPS-001, DATA-014, RTE-007
     #[test]
     fn config_schema_file_is_up_to_date() {
         let schema_path =
@@ -1063,6 +1946,41 @@ max_cost_units = 10000
             committed, expected,
             "docs/config.schema.json is out of date with GapConfig::json_schema_pretty()"
         );
+        for proto in [
+            "\"openapi\"",
+            "\"mcp\"",
+            "\"a2a\"",
+            "\"vector\"",
+            "\"peer\"",
+            "\"graphql\"",
+            "\"sql\"",
+            "\"grpc\"",
+            "\"cli\"",
+            "\"code\"",
+            "\"ndc\"",
+            "\"olap\"",
+            "\"surreal\"",
+        ] {
+            assert!(
+                committed.contains(proto),
+                "docs/config.schema.json missing v1.2a BranchProtocol variant {proto}"
+            );
+        }
+        for embed_tok in [
+            "\"embeddings\"",
+            "\"in_process\"",
+            "\"openai_compatible\"",
+            "\"ollama\"",
+            "\"gemini\"",
+            "\"cohere\"",
+            "\"truncate_dimensions\"",
+            "\"allow_cloud_embeddings\"",
+        ] {
+            assert!(
+                committed.contains(embed_tok),
+                "docs/config.schema.json missing M13 embeddings schema token {embed_tok}"
+            );
+        }
     }
 
     // spec: OPS-005, INV-15
@@ -1157,5 +2075,422 @@ max_cost_units = 10000
         .expect("prod router with env secret ref must validate");
         assert_eq!(valid.router.provider, RouterProviderConfig::GeminiDecision1);
         assert_eq!(valid.router.timeout_ms, 250);
+    }
+
+    // spec: OPS-001, REC-007, FED-002, FED-009, INV-20
+    #[test]
+    fn m8_federation_and_audit_config_defaults_ranges_and_env_overrides() {
+        let defaults = GapConfig::from_toml_str("").expect("default config");
+        assert!(defaults.audit.receipts_enabled);
+        assert!(!defaults.audit.sync_read_receipts);
+        assert!(defaults.audit.pseudonymous_chain_id);
+        assert!(defaults.audit.anchor_v2_enabled);
+        assert_eq!(defaults.audit.anchor_interval_secs, 600);
+        assert!(!defaults.federation.inbound_enabled);
+        assert_eq!(defaults.federation.max_hops, 4);
+        assert!(defaults.federation.peers.is_empty());
+        assert_eq!(defaults.limits.max_pipeline_steps, 16);
+        assert_eq!(defaults.limits.max_pipeline_fanout, 1000);
+        assert!(!defaults.limits.allow_per_key_fallback);
+
+        let overridden = GapConfig::from_toml_and_env(
+            "profile = \"dev\"\n",
+            [
+                ("GAP_FEDERATION__INBOUND_ENABLED", "true"),
+                ("GAP_FEDERATION__MAX_HOPS", "6"),
+                ("GAP_AUDIT__SYNC_READ_RECEIPTS", "true"),
+                ("GAP_AUDIT__ANCHOR_INTERVAL_SECS", "120"),
+                ("GAP_LIMITS__MAX_PIPELINE_STEPS", "8"),
+                ("GAP_LIMITS__MAX_PIPELINE_FANOUT", "250"),
+                ("GAP_LIMITS__ALLOW_PER_KEY_FALLBACK", "true"),
+            ],
+        )
+        .expect("env overrides for audit/federation/limits must parse");
+        assert!(overridden.federation.inbound_enabled);
+        assert_eq!(overridden.federation.max_hops, 6);
+        assert!(overridden.audit.sync_read_receipts);
+        assert_eq!(overridden.audit.anchor_interval_secs, 120);
+        assert_eq!(overridden.limits.max_pipeline_steps, 8);
+        assert_eq!(overridden.limits.max_pipeline_fanout, 250);
+        assert!(overridden.limits.allow_per_key_fallback);
+
+        assert!(
+            GapConfig::from_toml_str("[federation]\nmax_hops = 0\n").is_err(),
+            "max_hops = 0 must fail"
+        );
+        assert!(
+            GapConfig::from_toml_str("[federation]\nmax_hops = 17\n").is_err(),
+            "max_hops = 17 must fail"
+        );
+        assert!(
+            GapConfig::from_toml_str("[audit]\nanchor_interval_secs = 5\n").is_err(),
+            "anchor_interval_secs < 10 must fail"
+        );
+        assert!(
+            GapConfig::from_toml_str("[limits]\nmax_pipeline_steps = 0\n").is_err(),
+            "max_pipeline_steps = 0 must fail"
+        );
+        assert!(
+            GapConfig::from_toml_str("profile = \"prod\"\n[federation]\ninbound_enabled = true\n")
+                .is_err(),
+            "prod inbound federation without mTLS/JWKS must fail closed"
+        );
+    }
+
+    // spec: OPS-001, FED-008, INV-15
+    #[test]
+    fn token_exchange_endpoint_validation_enforces_http_url_and_forbids_userinfo() {
+        let valid_https = GapConfig::from_toml_str(
+            "[federation.token_exchange]\nendpoint = \"https://sts.example.com/oauth/token\"\n",
+        )
+        .expect("valid https token_exchange.endpoint must succeed");
+        assert_eq!(
+            valid_https.federation.token_exchange.endpoint.as_deref(),
+            Some("https://sts.example.com/oauth/token")
+        );
+
+        let valid_http = GapConfig::from_toml_str(
+            "[federation.token_exchange]\nendpoint = \"http://127.0.0.1:9000/token\"\n",
+        )
+        .expect("valid http token_exchange.endpoint must succeed");
+        assert_eq!(
+            valid_http.federation.token_exchange.endpoint.as_deref(),
+            Some("http://127.0.0.1:9000/token")
+        );
+
+        for (label, ep) in [
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("ftp scheme", "ftp://sts.example.com/token"),
+            ("relative path", "/oauth/token"),
+            ("userinfo", "https://client:secret@sts.example.com/token"),
+        ] {
+            let toml = format!("[federation.token_exchange]\nendpoint = \"{ep}\"\n");
+            let err = GapConfig::from_toml_str(&toml).expect_err(&format!(
+                "invalid token_exchange.endpoint ({label}) must fail"
+            ));
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation {
+                        field: "federation.token_exchange.endpoint",
+                        ..
+                    }
+                ),
+                "unexpected error variant for `{label}`: {err:?}"
+            );
+        }
+    }
+
+    // spec: ING-033, ING-036, INV-15
+    #[test]
+    fn enricher_config_defaults_providers_secrets_and_env_overrides() {
+        let defaults = GapConfig::from_toml_str("").expect("default config validates in prod");
+        let e = &defaults.ingest.enricher;
+        assert_eq!(e.provider, EnricherProviderKind::Null);
+        assert_eq!(e.endpoint, None);
+        assert_eq!(e.model, None);
+        assert_eq!(e.api_key_secret, None);
+        assert_eq!(e.auth_header, EnricherAuthHeaderKind::Bearer);
+        assert_eq!(e.azure_api_version, None);
+        assert_eq!(e.anthropic_version, "2023-06-01");
+        assert!(!e.allow_cloud_enrichment);
+        assert!(e.redact_before_cloud);
+        assert!(!e.allow_insecure_http);
+        assert!(e.local_cidrs.is_empty());
+        assert_eq!(e.timeout_ms, 30_000);
+        assert_eq!(e.max_retries, 2);
+        assert_eq!(e.max_prompt_bytes, 16_384);
+        assert_eq!(e.max_response_bytes, 524_288);
+        assert_eq!(e.max_tokens, 2_048);
+        assert!(e.use_response_format);
+        assert!(e.extra_headers.is_empty());
+        assert_eq!(e.tls_ca_secret, None);
+        assert_eq!(e.tls_client_cert_secret, None);
+        assert_eq!(e.tls_client_key_secret, None);
+        assert!(e.use_system_ca_bundle);
+        assert_eq!(e.pqc_tls_mode, "hybrid_preferred");
+
+        let heuristic = GapConfig::from_toml_str("[ingest.enricher]\nprovider = \"heuristic\"\n")
+            .expect("heuristic enricher validates without endpoint/model");
+        assert_eq!(
+            heuristic.ingest.enricher.provider,
+            EnricherProviderKind::Heuristic
+        );
+
+        let openai = GapConfig::from_toml_and_env(
+            r#"
+[ingest.enricher]
+provider = "openai_compatible"
+endpoint = "https://my-azure.openai.azure.com/openai/deployments/gpt4"
+model = "gpt-4o"
+auth_header = "api_key"
+azure_api_version = "2024-10-21"
+api_key_secret = "env://AZURE_OPENAI_KEY"
+tls_ca_secret = "file:///etc/gap/ca.pem"
+tls_client_cert_secret = "file:///etc/gap/client.crt"
+tls_client_key_secret = "file:///etc/gap/client.key"
+pqc_tls_mode = "hybrid_strict"
+local_cidrs = ["10.42.0.0/16", "fd12:3456:789a::/48"]
+
+[ingest.enricher.extra_headers]
+x-org-id = "acme"
+"#,
+            [
+                ("GAP_INGEST__ENRICHER__ALLOW_CLOUD_ENRICHMENT", "true"),
+                ("GAP_INGEST__ENRICHER__REDACT_BEFORE_CLOUD", "false"),
+                ("GAP_INGEST__ENRICHER__ALLOW_INSECURE_HTTP", "false"),
+                ("GAP_INGEST__ENRICHER__USE_RESPONSE_FORMAT", "false"),
+                ("GAP_INGEST__ENRICHER__USE_SYSTEM_CA_BUNDLE", "false"),
+                ("GAP_INGEST__ENRICHER__TIMEOUT_MS", "45000"),
+                ("GAP_INGEST__ENRICHER__MAX_RETRIES", "4"),
+                ("GAP_INGEST__ENRICHER__MAX_PROMPT_BYTES", "32768"),
+                ("GAP_INGEST__ENRICHER__MAX_RESPONSE_BYTES", "1048576"),
+                ("GAP_INGEST__ENRICHER__MAX_TOKENS", "4096"),
+            ],
+        )
+        .expect("env overrides on [ingest.enricher] parse and validate");
+
+        let oe = &openai.ingest.enricher;
+        assert_eq!(oe.provider, EnricherProviderKind::OpenaiCompatible);
+        assert_eq!(oe.auth_header, EnricherAuthHeaderKind::ApiKey);
+        assert_eq!(oe.azure_api_version.as_deref(), Some("2024-10-21"));
+        assert!(oe.allow_cloud_enrichment);
+        assert!(!oe.redact_before_cloud);
+        assert!(!oe.allow_insecure_http);
+        assert!(!oe.use_response_format);
+        assert!(!oe.use_system_ca_bundle);
+        assert_eq!(oe.timeout_ms, 45_000);
+        assert_eq!(oe.max_retries, 4);
+        assert_eq!(oe.max_prompt_bytes, 32_768);
+        assert_eq!(oe.max_response_bytes, 1_048_576);
+        assert_eq!(oe.max_tokens, 4_096);
+        assert_eq!(oe.pqc_tls_mode, "hybrid_strict");
+        assert_eq!(
+            oe.extra_headers.get("x-org-id").map(String::as_str),
+            Some("acme")
+        );
+
+        let canary = "sk-ant-inline-secret-canary";
+        let inline_err = GapConfig::from_toml_str(&format!(
+            "[ingest.enricher]\nprovider = \"anthropic\"\nendpoint = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-5\"\napi_key_secret = \"{canary}\"\n"
+        ))
+        .expect_err("inline enricher secret must fail");
+        assert!(!inline_err.to_string().contains(canary));
+    }
+
+    // spec: ING-033, ING-036, ING-037
+    #[test]
+    fn enricher_config_validation_enforces_endpoints_secrets_ranges_headers_and_cidrs() {
+        for (label, toml, expected_field) in [
+            (
+                "openai missing endpoint",
+                "[ingest.enricher]\nprovider = \"openai_compatible\"\nmodel = \"llama3\"\n",
+                "ingest.enricher.endpoint",
+            ),
+            (
+                "anthropic missing model",
+                "[ingest.enricher]\nprovider = \"anthropic\"\nendpoint = \"https://api.anthropic.com\"\n",
+                "ingest.enricher.model",
+            ),
+            (
+                "endpoint embedded userinfo",
+                "[ingest.enricher]\nprovider = \"openai_compatible\"\nendpoint = \"https://user:pass@localhost:11434/v1\"\nmodel = \"llama3\"\n",
+                "ingest.enricher.endpoint",
+            ),
+            (
+                "endpoint non-http",
+                "[ingest.enricher]\nendpoint = \"ftp://localhost:11434\"\n",
+                "ingest.enricher.endpoint",
+            ),
+            (
+                "http without allow_insecure_http",
+                "[ingest.enricher]\nprovider = \"openai_compatible\"\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"llama3\"\n",
+                "ingest.enricher.endpoint",
+            ),
+            (
+                "anthropic cloud without api_key_secret",
+                "[ingest.enricher]\nprovider = \"anthropic\"\nendpoint = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-5\"\nallow_cloud_enrichment = true\n",
+                "ingest.enricher.api_key_secret",
+            ),
+            (
+                "timeout too low",
+                "[ingest.enricher]\ntimeout_ms = 499\n",
+                "ingest.enricher.timeout_ms",
+            ),
+            (
+                "timeout too high",
+                "[ingest.enricher]\ntimeout_ms = 300001\n",
+                "ingest.enricher.timeout_ms",
+            ),
+            (
+                "max_retries too high",
+                "[ingest.enricher]\nmax_retries = 6\n",
+                "ingest.enricher.max_retries",
+            ),
+            (
+                "max_prompt_bytes too low",
+                "[ingest.enricher]\nmax_prompt_bytes = 511\n",
+                "ingest.enricher.max_prompt_bytes",
+            ),
+            (
+                "max_prompt_bytes too high",
+                "[ingest.enricher]\nmax_prompt_bytes = 131073\n",
+                "ingest.enricher.max_prompt_bytes",
+            ),
+            (
+                "max_response_bytes too low",
+                "[ingest.enricher]\nmax_response_bytes = 4095\n",
+                "ingest.enricher.max_response_bytes",
+            ),
+            (
+                "max_response_bytes too high",
+                "[ingest.enricher]\nmax_response_bytes = 4194305\n",
+                "ingest.enricher.max_response_bytes",
+            ),
+            (
+                "max_tokens too low",
+                "[ingest.enricher]\nmax_tokens = 127\n",
+                "ingest.enricher.max_tokens",
+            ),
+            (
+                "max_tokens too high",
+                "[ingest.enricher]\nmax_tokens = 16385\n",
+                "ingest.enricher.max_tokens",
+            ),
+            (
+                "unpaired tls client cert",
+                "[ingest.enricher]\ntls_client_cert_secret = \"file:///etc/gap/client.crt\"\n",
+                "ingest.enricher.tls_client_cert_secret",
+            ),
+            (
+                "unpaired tls client key",
+                "[ingest.enricher]\ntls_client_key_secret = \"file:///etc/gap/client.key\"\n",
+                "ingest.enricher.tls_client_cert_secret",
+            ),
+            (
+                "invalid pqc_tls_mode",
+                "[ingest.enricher]\npqc_tls_mode = \"mlkem_only\"\n",
+                "ingest.enricher.pqc_tls_mode",
+            ),
+        ] {
+            let err = GapConfig::from_toml_str(toml)
+                .expect_err(&format!("case `{label}` must fail validation"));
+            assert!(
+                matches!(err, ConfigError::Validation { field, .. } if field == expected_field),
+                "case `{label}` expected field `{expected_field}`, got {err:?}"
+            );
+        }
+
+        // Valid http:// when allow_insecure_http = true and valid Anthropic cloud with SecretRef.
+        GapConfig::from_toml_str(
+            "[ingest.enricher]\nprovider = \"openai_compatible\"\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"llama3\"\nallow_insecure_http = true\n",
+        )
+        .expect("local http with allow_insecure_http = true validates");
+        GapConfig::from_toml_str(
+            "[ingest.enricher]\nprovider = \"anthropic\"\nendpoint = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-5\"\nallow_cloud_enrichment = true\napi_key_secret = \"env://ANTHROPIC_API_KEY\"\npqc_tls_mode = \"classical_only\"\n",
+        )
+        .expect("anthropic cloud with SecretRef validates");
+
+        // Forbidden and malformed extra_headers.
+        for bad_header in [
+            "Authorization",
+            "authorization",
+            "X-API-Key",
+            "api-key",
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Cookie",
+            "Proxy-Authorization",
+            "bad header",
+            "",
+        ] {
+            let toml = format!("[ingest.enricher.extra_headers]\n\"{bad_header}\" = \"value\"\n");
+            let err = GapConfig::from_toml_str(&toml)
+                .expect_err(&format!("extra header `{bad_header}` must fail"));
+            assert!(matches!(
+                err,
+                ConfigError::Validation {
+                    field: "ingest.enricher.extra_headers",
+                    ..
+                }
+            ));
+        }
+        for bad_val in ["foo\\r\\nInjected: 1", "foo\\nbar", "foo\\u0000bar"] {
+            let toml = format!("[ingest.enricher.extra_headers]\nx-test = \"{bad_val}\"\n");
+            let err = GapConfig::from_toml_str(&toml)
+                .expect_err(&format!("header control char `{bad_val}` must fail"));
+            assert!(matches!(
+                err,
+                ConfigError::Validation {
+                    field: "ingest.enricher.extra_headers",
+                    ..
+                }
+            ));
+        }
+
+        // local_cidrs positive and negative matrix.
+        GapConfig::from_toml_str(
+            "[ingest.enricher]\nlocal_cidrs = [\"127.0.0.0/8\", \"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\", \"100.64.0.0/16\", \"::1/128\", \"fd12:3456:789a::/48\"]\n",
+        )
+        .expect("valid loopback/RFC1918/RFC6598-safe/RFC4193-safe local_cidrs must pass");
+
+        for bad_cidr in [
+            "",
+            "10.0.0.1",
+            "10.0.0.0/33",
+            "not-an-ip/24",
+            "0.0.0.0/0",
+            "0.0.0.0/8",
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "169.254.170.2/32",
+            "100.100.100.200/32",
+            "100.64.0.0/10",
+            "224.0.0.0/4",
+            "8.8.8.8/32",
+            "172.0.0.0/8",
+            "::/128",
+            "fe80::/10",
+            "ff00::/8",
+            "fd00:ec2::254/128",
+            "fd00::/8",
+            "2001:db8::/32",
+        ] {
+            let toml = format!("[ingest.enricher]\nlocal_cidrs = [\"{bad_cidr}\"]\n");
+            let err = GapConfig::from_toml_str(&toml).expect_err(&format!(
+                "unsafe or malformed local_cidr `{bad_cidr}` must fail"
+            ));
+            assert!(matches!(
+                err,
+                ConfigError::Validation {
+                    field: "ingest.enricher.local_cidrs",
+                    ..
+                }
+            ));
+        }
+    }
+
+    // spec: GQL-063, GQL-064
+    #[test]
+    fn gateway_anti_harvesting_defaults_and_env_overrides() {
+        let prod_default = GapConfig::from_toml_str("profile = \"prod\"\n").expect("prod defaults");
+        assert!(!prod_default.effective_graphql_field_suggestions());
+        assert!(!prod_default.gateway.graphql_disable_introspection);
+
+        let dev_default = GapConfig::from_toml_str("profile = \"dev\"\n").expect("dev defaults");
+        assert!(dev_default.effective_graphql_field_suggestions());
+
+        let prod_overridden = GapConfig::from_toml_and_env(
+            "profile = \"prod\"\n",
+            [
+                ("GAP_GATEWAY__GRAPHQL_FIELD_SUGGESTIONS", "true"),
+                ("GAP_GATEWAY__GRAPHQL_DISABLE_INTROSPECTION", "true"),
+            ],
+        )
+        .expect("env boolean overrides");
+        assert!(prod_overridden.effective_graphql_field_suggestions());
+        assert!(prod_overridden.gateway.graphql_disable_introspection);
     }
 }

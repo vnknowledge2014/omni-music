@@ -10,7 +10,6 @@ import {
 describe('backend transport resilience', () => {
   const originalWindow = globalThis.window
   const originalFetch = globalThis.fetch
-  const originalEventSource = globalThis.EventSource
 
   beforeEach(() => {
     __resetTransport()
@@ -30,15 +29,6 @@ describe('backend transport resilience', () => {
       },
     })
     vi.stubGlobal('window', winStub)
-
-    // Mock EventSource so ensureSse() after HTTP success is inert in Node.
-    class FakeEventSource {
-      onmessage: ((e: MessageEvent) => void) | null = null
-      onerror: ((e: Event) => void) | null = null
-      onopen: ((e: Event) => void) | null = null
-      close = vi.fn()
-    }
-    vi.stubGlobal('EventSource', FakeEventSource)
   })
 
   afterEach(() => {
@@ -46,7 +36,6 @@ describe('backend transport resilience', () => {
     vi.unstubAllGlobals()
     if (originalWindow !== undefined) globalThis.window = originalWindow
     if (originalFetch !== undefined) globalThis.fetch = originalFetch
-    if (originalEventSource !== undefined) globalThis.EventSource = originalEventSource
   })
 
   it('captures early 401 auth failure before listener mount and clears it on consume or setAuthToken', async () => {

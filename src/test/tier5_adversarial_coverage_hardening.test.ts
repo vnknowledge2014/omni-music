@@ -490,9 +490,12 @@ describe('Tier 5.2: Password Brute Force Protection & HTTP 429 Barrier', () => {
     // Assert 429 error generation in room_join
     expect(roomRs).toContain('429: Too many join attempts')
 
-    // Assert 429 status code mapping in server.rs command_handler
+    // Assert 429 status code mapping in server.rs & gap_gateway/http.rs
+    const gapHttpRsPath = path.join(REPO_ROOT, 'src-tauri', 'src', 'gap_gateway', 'http.rs')
+    const gapHttpRs = fs.readFileSync(gapHttpRsPath, 'utf-8')
     expect(serverRs).toContain('StatusCode::TOO_MANY_REQUESTS')
-    expect(serverRs).toMatch(/e\.starts_with\("429"\)\s*\|\|\s*e\.contains\("Rate limit"\)\s*\|\|\s*e\.contains\("Too many"\)/)
+    expect(gapHttpRs).toContain('StatusCode::TOO_MANY_REQUESTS')
+    expect(gapHttpRs).toContain('check_graphql_or_chat_rate_limit')
   })
 })
 

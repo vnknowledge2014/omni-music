@@ -10,8 +10,8 @@ use futures_util::Stream;
 use futures_util::stream::{self, StreamExt};
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
-use gap_ngc_sdk::error::{json_map_to_prost_struct, prost_struct_to_json_map};
-use gap_ngc_sdk::foreach::{ForeachConfig, foreach};
+use gap_ngc_sdk::error::{json_map_to_prost_struct, prost_struct_to_json_map_strict};
+use gap_ngc_sdk::foreach::{ForeachConfig, SlotRows, foreach, truncate_rows_to_byte_cap};
 use gap_proto::NGC_WIRE_VERSION;
 use gap_proto::ngc::v1::{
     Capabilities, Complete, ConnectorDescription, DescribeRequest, DescribeResponse, HealthRequest,
@@ -464,20 +464,16 @@ impl<T: McpTransport> McpConnector<T> {
     }
 }
 
-fn rows_response(rows: Vec<Value>, max_bytes: u64) -> (Vec<prost_types::Struct>, bool) {
-    let mut out = Vec::with_capacity(rows.len());
-    let mut acc: u64 = 0;
-    for row in rows {
-        let Value::Object(map) = row else { continue };
-        let size =
-            u64::try_from(serde_json::to_vec(&map).map_or(0, |v| v.len())).unwrap_or(u64::MAX);
-        if acc.saturating_add(size) > max_bytes {
-            return (out, true);
-        }
-        acc = acc.saturating_add(size);
-        out.push(json_map_to_prost_struct(&map));
-    }
-    (out, false)
+fn rows_response(rows: Vec<Value>, max_bytes: u64) -> SlotRows {
+    let mut out: Vec<prost_types::Struct> = rows
+        .into_iter()
+        .filter_map(|row| match row {
+            Value::Object(map) => Some(json_map_to_prost_struct(&map)),
+            _ => None,
+        })
+        .collect();
+    let truncated = truncate_rows_to_byte_cap(&mut out, max_bytes);
+    SlotRows::with_truncated(out, truncated)
 }
 
 impl<T: McpTransport> Connector for McpConnector<T> {
@@ -515,10 +511,10 @@ impl<T: McpTransport> Connector for McpConnector<T> {
             .map_err(|e| e.into_ngc(&self.inner.redactor))?;
         let op = self.prepare(&disc, &request)?;
         let permit = self.acquire()?;
-        let base_args = request
-            .arguments
-            .as_ref()
-            .map_or_else(Map::new, prost_struct_to_json_map);
+        let base_args = match request.arguments.as_ref() {
+            Some(st) => prost_struct_to_json_map_strict(st)?,
+            None => Map::new(),
+        };
         let attempts = Arc::new(AtomicU32::new(0));
         let max_bytes = self.inner.cfg.max_response_bytes;
 
@@ -529,15 +525,15 @@ impl<T: McpTransport> Connector for McpConnector<T> {
             let inner: BoxStream<QueryResponse> = Box::pin(
                 stream::once(async move {
                     let rows = this.call_op(&op, &base_args, &scope, &attempts_c).await?;
-                    let (rows, truncated) = rows_response(rows, max_bytes);
-                    let total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+                    let slot = rows_response(rows, max_bytes);
+                    let total = u64::try_from(slot.rows.len()).unwrap_or(u64::MAX);
                     let latency_us =
                         u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
                     Ok::<_, NgcErrorInfo>(vec![
                         QueryResponse {
                             chunk: Some(query_response::Chunk::Rows(RowSetChunk {
                                 foreach_index: 0,
-                                rows,
+                                rows: slot.rows,
                                 last_for_index: true,
                                 error: None,
                             })),
@@ -545,7 +541,7 @@ impl<T: McpTransport> Connector for McpConnector<T> {
                         QueryResponse {
                             chunk: Some(query_response::Chunk::Complete(Complete {
                                 next_cursor: String::new(),
-                                truncated,
+                                truncated: slot.truncated,
                                 rows_total: total,
                                 upstream_calls: attempts_c.load(Ordering::Acquire),
                                 latency_us,
@@ -580,15 +576,19 @@ impl<T: McpTransport> Connector for McpConnector<T> {
                 let scope = scope_c.clone();
                 let attempts = Arc::clone(&attempts_c);
                 async move {
-                    let mut results: Vec<NgcResult<Vec<prost_types::Struct>>> =
-                        Vec::with_capacity(batch.len());
+                    let mut results: Vec<NgcResult<SlotRows>> = Vec::with_capacity(batch.len());
                     for set in &batch {
                         let mut merged = base_args.clone();
-                        merged.extend(prost_struct_to_json_map(set));
+                        match prost_struct_to_json_map_strict(set) {
+                            Ok(vars) => merged.extend(vars),
+                            Err(err) => {
+                                results.push(Err(err));
+                                continue;
+                            }
+                        }
                         match this.call_op(&op, &merged, &scope, &attempts).await {
                             Ok(rows) => {
-                                let (rows, _truncated) = rows_response(rows, max_bytes);
-                                results.push(Ok(rows));
+                                results.push(Ok(rows_response(rows, max_bytes)));
                             }
                             Err(err)
                                 if matches!(
@@ -605,59 +605,9 @@ impl<T: McpTransport> Connector for McpConnector<T> {
                 }
             },
         )?;
-        let (chunks, _sdk_calls) = run.into_parts();
-        struct State {
-            chunks: BoxStream<RowSetChunk>,
-            attempts: Arc<AtomicU32>,
-            rows_total: u64,
-            done: bool,
-        }
-        let inner: BoxStream<QueryResponse> = Box::pin(stream::unfold(
-            State {
-                chunks,
-                attempts,
-                rows_total: 0,
-                done: false,
-            },
-            |mut st| async move {
-                if st.done {
-                    return None;
-                }
-                match st.chunks.next().await {
-                    Some(Ok(chunk)) => {
-                        st.rows_total = st
-                            .rows_total
-                            .saturating_add(u64::try_from(chunk.rows.len()).unwrap_or(u64::MAX));
-                        Some((
-                            Ok(QueryResponse {
-                                chunk: Some(query_response::Chunk::Rows(chunk)),
-                            }),
-                            st,
-                        ))
-                    }
-                    Some(Err(err)) => {
-                        st.done = true;
-                        Some((Err(err), st))
-                    }
-                    None => {
-                        st.done = true;
-                        let complete = Complete {
-                            next_cursor: String::new(),
-                            truncated: false,
-                            rows_total: st.rows_total,
-                            upstream_calls: st.attempts.load(Ordering::Acquire),
-                            latency_us: 0,
-                        };
-                        Some((
-                            Ok(QueryResponse {
-                                chunk: Some(query_response::Chunk::Complete(complete)),
-                            }),
-                            st,
-                        ))
-                    }
-                }
-            },
-        ));
+        let inner = run
+            .with_upstream_calls(attempts)
+            .into_bounded_query_stream(max_bytes);
         Ok(Box::pin(GuardedStream {
             inner,
             _permit: permit,

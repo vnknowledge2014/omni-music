@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 use gap_core::error::{ErrorCode, GapError, GapResult};
 use gap_route::s1_adapter::{DecisionBackend, S1_CHOICE_QUESTION};
 use gap_route::{GroupOption, SINK_OPTION_KEY, SINK_OPTION_TEXT};
+use gap_sec::egress::{EgressGuard, EgressPolicy, PinnedEndpoint, SequenceResolver};
 
-use super::egress::{
-    DefaultSidecarEgressGuard, EgressGuardHook, ParsedEndpoint, resolve_and_validate,
-};
-use super::protocol::{SystemOneRequest, read_http_response};
+use super::egress::{EgressGuardHook, GapSecEgressHook, ParsedEndpoint, resolve_and_validate};
+use super::protocol::SystemOneRequest;
 use super::{HttpSidecar, LoopbackSidecarServer, SidecarConfig};
 use crate::candle::{LayaCandle, Precision, parse_json};
 
@@ -109,12 +108,12 @@ fn sidecar_single_and_batch_roundtrip_matches_laya_candle_golden_oracle() {
         assert!((s - d).abs() <= 1e-5, "batch[1] mismatch: {s} vs {d}");
     }
 
-    // Also verify `omni decide --endpoint` compatible request JSON roundtrip + chunked HTTP parser.
+    // Also verify `omni decide --endpoint` compatible request JSON roundtrip + chunked HTTP via gap-net.
     let omni_req = SystemOneRequest {
         head: "choice".to_owned(),
         state_jcs: state_a.to_owned(),
         question: S1_CHOICE_QUESTION.to_owned(),
-        options: opts_a,
+        options: opts_a.clone(),
         temperature: 1.0,
     };
     let parsed_req = parse_json(&omni_req.to_json_string()).expect("valid request JSON");
@@ -123,11 +122,24 @@ fn sidecar_single_and_batch_roundtrip_matches_laya_candle_golden_oracle() {
         Some("choice")
     );
 
-    let chunked_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n19\r\n{\"logits\":[1.0,0.2,-0.5]}\r\n0\r\n\r\n";
-    let mut cursor = std::io::Cursor::new(&chunked_raw[..]);
-    let frame = read_http_response(&mut cursor, 4096).expect("chunked decode");
-    assert_eq!(frame.status_code, 200);
-    assert_eq!(frame.body, r#"{"logits":[1.0,0.2,-0.5]}"#);
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked listener");
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = chunked_listener.accept() {
+            let mut drain = [0u8; 2048];
+            let _ = stream.read(&mut drain);
+            let chunked_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n19\r\n{\"logits\":[1.0,0.2,-0.5]}\r\n0\r\n\r\n";
+            let _ = stream.write_all(chunked_raw);
+        }
+    });
+    let chunked_sidecar =
+        HttpSidecar::new(SidecarConfig::loopback(format!("http://{chunked_addr}")))
+            .expect("chunked sidecar");
+    let chunked_logits = chunked_sidecar
+        .score_choice_sync(state_a, S1_CHOICE_QUESTION, &opts_a, Duration::from_secs(2))
+        .expect("chunked HTTP/1.1 decoded via gap-net hyper");
+    assert_eq!(chunked_logits, vec![1.0, 0.2, -0.5]);
+    let _ = chunked_srv.join();
 }
 
 // spec: RTE-044
@@ -202,14 +214,11 @@ fn sidecar_enforces_io_timeout_and_response_size_cap_rte_044() {
 struct CountingEgressHook {
     calls: AtomicUsize,
     block_port: u16,
+    inner: GapSecEgressHook,
 }
 
 impl EgressGuardHook for CountingEgressHook {
-    fn check_endpoint(
-        &self,
-        endpoint: &ParsedEndpoint,
-        _resolved: &[std::net::SocketAddr],
-    ) -> GapResult<()> {
+    fn pin_endpoint(&self, endpoint: &ParsedEndpoint) -> GapResult<PinnedEndpoint> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if endpoint.port == self.block_port {
             return Err(GapError::new(
@@ -217,11 +226,11 @@ impl EgressGuardHook for CountingEgressHook {
                 "custom hook blocked port",
             ));
         }
-        Ok(())
+        self.inner.pin_endpoint(endpoint)
     }
 }
 
-// spec: RTE-041, RTE-044
+// spec: RTE-041, RTE-044, SEC-075
 #[test]
 fn sidecar_egress_guard_blocks_metadata_private_userinfo_and_unpermitted_loopback() {
     for bad_url in [
@@ -237,8 +246,9 @@ fn sidecar_egress_guard_blocks_metadata_private_userinfo_and_unpermitted_loopbac
         );
     }
 
-    // Strict guard blocks metadata, RFC1918 private subnets, and loopback unless permitted.
-    let strict = DefaultSidecarEgressGuard::strict();
+    // Strict guard (`gap_sec::egress::EgressPolicy::default()`) blocks metadata, RFC1918 private
+    // subnets, cleartext remote HTTP, and loopback unless explicitly permitted.
+    let strict = GapSecEgressHook::strict();
     for blocked in [
         "http://169.254.169.254:80",
         "http://100.100.100.200:80",
@@ -256,12 +266,19 @@ fn sidecar_egress_guard_blocks_metadata_private_userinfo_and_unpermitted_loopbac
         assert_eq!(err.code(), ErrorCode::DiscoveryDegraded);
     }
 
-    // Loopback-allowed permits 127.0.0.1 while STILL blocking cloud metadata and private CIDRs.
-    let loopback_ok = DefaultSidecarEgressGuard::loopback_allowed();
+    // Loopback-allowed permits 127.0.0.1 and [::1] while STILL blocking cloud metadata & private CIDRs.
+    let loopback_ok = GapSecEgressHook::loopback_allowed();
     let local_ep = ParsedEndpoint::parse("http://127.0.0.1:8080/v1/systemone").unwrap();
-    assert!(resolve_and_validate(&local_ep, &loopback_ok).is_ok());
+    let pinned_local = resolve_and_validate(&local_ep, &loopback_ok).unwrap();
+    assert_eq!(
+        pinned_local.primary_addr(),
+        SocketAddr::from(([127, 0, 0, 1], 8080))
+    );
     assert_eq!(local_ep.base_path, "");
     assert_eq!(local_ep.request_path("/v1/systemone"), "/v1/systemone");
+
+    let local_v6 = ParsedEndpoint::parse("http://[::1]:8080/v1/systemone").unwrap();
+    assert!(resolve_and_validate(&local_v6, &loopback_ok).is_ok());
 
     let meta_ep = ParsedEndpoint::parse("http://169.254.169.254:80").unwrap();
     assert!(resolve_and_validate(&meta_ep, &loopback_ok).is_err());
@@ -270,6 +287,7 @@ fn sidecar_egress_guard_blocks_metadata_private_userinfo_and_unpermitted_loopbac
     let hook = Arc::new(CountingEgressHook {
         calls: AtomicUsize::new(0),
         block_port: 19_999,
+        inner: GapSecEgressHook::loopback_allowed(),
     });
     let mut custom_cfg = SidecarConfig::loopback("http://127.0.0.1:19999");
     custom_cfg.egress_guard = Arc::clone(&hook) as Arc<dyn EgressGuardHook>;
@@ -285,4 +303,186 @@ fn sidecar_egress_guard_blocks_metadata_private_userinfo_and_unpermitted_loopbac
         .expect_err("custom hook must block connect");
     assert!(err.to_string().contains("custom hook blocked port"));
     assert_eq!(hook.calls.load(Ordering::Relaxed), 1);
+}
+
+// spec: RTE-049, SEC-075, SEC-076
+#[test]
+fn sidecar_egress_guard_blocks_ipv6_tunnels_iana_ranges_sublocalhost_and_odd_ipv4_spellings() {
+    let strict = GapSecEgressHook::strict();
+    let loopback_ok = GapSecEgressHook::loopback_allowed();
+
+    // 1. Non-canonical numeric IPv4 spellings, zone IDs, backslash authority, trailing-dot
+    // localhost, and multiple trailing dots fail fast via `gap_sec::egress::parse_target_url`.
+    for bad_url in [
+        "http://0177.0.0.1:8080/v1/systemone",
+        "http://2130706433:8080/v1/systemone",
+        "http://0x7f000001:8080/v1/systemone",
+        "http://0x7f.0.0.1:8080/v1/systemone",
+        "http://127.1:8080/v1/systemone",
+        "http://127.0.0.1.:8080/v1/systemone",
+        "http://[fe80::1%25eth0]:8080/v1/systemone",
+        "http://[fe80::1%lo0]:8080/v1/systemone",
+        "http://127.0.0.1\\@example.com:8080/v1/systemone",
+        "http://example.com../v1/systemone",
+        "http://localhost.:8080/v1/systemone",
+        "http://sub.localhost.:8080/v1/systemone",
+    ] {
+        assert!(
+            ParsedEndpoint::parse(bad_url).is_err(),
+            "ParsedEndpoint::parse must reject `{bad_url}`"
+        );
+    }
+
+    // 2. IPv6 transition/tunnel encodings (SIIT, IPv4-compatible, NAT64 well-known & local-use,
+    // 6to4, Teredo, ISATAP) and IANA special-purpose ranges (`fec0::/10`, `2001:db8::/32`,
+    // `3fff::/20`, `100::/64`, `2001:2::/48`, `5f00::/16`) must all be blocked even when
+    // `allow_insecure` is set on the target URL via `GapSecEgressHook::for_branch`.
+    for blocked_ipv6_url in [
+        "http://[::ffff:0:169.254.169.254]/v1/systemone",
+        "http://[::ffff:0:127.0.0.1]/v1/systemone",
+        "http://[::ffff:0:10.0.0.1]/v1/systemone",
+        "http://[::169.254.169.254]/v1/systemone",
+        "http://[::127.0.0.1]/v1/systemone",
+        "http://[64:ff9b::169.254.169.254]/v1/systemone",
+        "http://[64:ff9b:1::10.0.0.1]/v1/systemone",
+        "http://[64:ff9b:1::8.8.8.8]/v1/systemone",
+        "http://[2002:a9fe:a9fe::]/v1/systemone",
+        "http://[2002:7f00:0001::]/v1/systemone",
+        "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/v1/systemone",
+        "http://[2001:1234::5efe:169.254.169.254]/v1/systemone",
+        "http://[2001:1234::200:5efe:10.0.0.1]/v1/systemone",
+        "http://[2001:1234::300:5efe:169.254.169.254]/v1/systemone",
+        "http://[fec0::1]/v1/systemone",
+        "http://[2001:db8::1]/v1/systemone",
+        "http://[3fff::1]/v1/systemone",
+        "http://[100::1]/v1/systemone",
+        "http://[2001:2::1]/v1/systemone",
+        "http://[5f00::1]/v1/systemone",
+    ] {
+        let ep = ParsedEndpoint::parse(blocked_ipv6_url)
+            .expect("syntactically valid IPv6 SSRF test vector");
+        let err = resolve_and_validate(&ep, &strict)
+            .expect_err(&format!("strict guard must block `{blocked_ipv6_url}`"));
+        assert_eq!(err.code(), ErrorCode::DiscoveryDegraded);
+        let err_loopback = resolve_and_validate(&ep, &loopback_ok).expect_err(&format!(
+            "loopback_allowed must still block tunnel/IANA `{blocked_ipv6_url}`"
+        ));
+        assert_eq!(err_loopback.code(), ErrorCode::DiscoveryDegraded);
+
+        let branch_insecure = GapSecEgressHook::for_branch(blocked_ipv6_url, true, [""; 0])
+            .expect("branch policy builds");
+        let err_branch = resolve_and_validate(&ep, &branch_insecure).expect_err(&format!(
+            "for_branch(allow_insecure=true) must still block `{blocked_ipv6_url}`"
+        ));
+        assert_eq!(err_branch.code(), ErrorCode::DiscoveryDegraded);
+    }
+
+    // 3. `localhost`, `*.localhost`, and `.local` hosts fail pre-resolution under `strict()`.
+    for blocked_host_url in [
+        "http://localhost:8080/v1/systemone",
+        "http://sub.localhost:8080/v1/systemone",
+        "http://localhost.localdomain:8080/v1/systemone",
+        "http://ip6-localhost:8080/v1/systemone",
+        "http://ip6-loopback:8080/v1/systemone",
+        "http://sidecar.local:8080/v1/systemone",
+    ] {
+        let ep = ParsedEndpoint::parse(blocked_host_url).expect("valid host URL syntax");
+        let err = resolve_and_validate(&ep, &strict)
+            .expect_err(&format!("strict guard must block `{blocked_host_url}`"));
+        assert_eq!(err.code(), ErrorCode::DiscoveryDegraded);
+    }
+
+    // 4. Explicitly allow-listed cleartext HTTP to globally routable IPv6 and public 6to4/Teredo
+    // addresses succeeds via `GapSecEgressHook::for_branch(..., true, [])`, while `strict()` denies
+    // cleartext `http://` per `SEC-075`.
+    for public_url in [
+        "http://[2606:4700:4700::1111]:8080/v1/systemone",
+        "http://[2002:5db8:d822::1]:8080/v1/systemone",
+        // Teredo with public server 65.54.227.120 and public client 8.8.8.8 (!0x08080808 = 0xf7f7f7f7)
+        "http://[2001:0000:4136:e378:0000:ffff:f7f7:f7f7]:8080/v1/systemone",
+    ] {
+        let ep = ParsedEndpoint::parse(public_url).expect("valid public IPv6 URL");
+        assert!(
+            resolve_and_validate(&ep, &strict).is_err(),
+            "strict guard must deny cleartext http:// to `{public_url}`"
+        );
+        let allowed_http =
+            GapSecEgressHook::for_branch(public_url, true, [""; 0]).expect("valid branch policy");
+        assert!(
+            resolve_and_validate(&ep, &allowed_http).is_ok(),
+            "explicit allow_insecure branch policy should permit public IPv6 `{public_url}`"
+        );
+    }
+}
+
+// spec: SEC-075, SEC-076, RTE-041, RTE-049
+#[test]
+fn sidecar_egress_guard_blocks_teredo_server_ipv4_iana_v4_and_dns_rebinding() {
+    let strict = GapSecEgressHook::strict();
+    let loopback_ok = GapSecEgressHook::loopback_allowed();
+
+    for blocked_url in [
+        // Teredo with server=169.254.169.254 and public client=8.8.8.8
+        "http://[2001:0000:a9fe:a9fe:0000:ffff:f7f7:f7f7]/v1/systemone",
+        // Teredo with server=127.0.0.1 and public client=8.8.8.8
+        "http://[2001:0000:7f00:0001:0000:ffff:f7f7:f7f7]/v1/systemone",
+        // Teredo with server=10.0.0.1 and public client=8.8.8.8
+        "http://[2001:0000:0a00:0001:0000:ffff:f7f7:f7f7]/v1/systemone",
+        // 192.0.0.0/24 IETF Protocol Assignments & 192.88.99.0/24 deprecated 6to4 relay (direct & tunnelled)
+        "http://192.0.0.1:8080/v1/systemone",
+        "http://192.88.99.1:8080/v1/systemone",
+        "http://[::ffff:192.0.0.1]:8080/v1/systemone",
+        "http://[64:ff9b::192.0.0.1]:8080/v1/systemone",
+        "http://[2002:c000:0001::1]:8080/v1/systemone",
+    ] {
+        let ep = ParsedEndpoint::parse(blocked_url).expect("valid blocked URL syntax");
+        let err_strict = resolve_and_validate(&ep, &strict)
+            .expect_err(&format!("strict guard must block `{blocked_url}`"));
+        assert_eq!(err_strict.code(), ErrorCode::DiscoveryDegraded);
+        let err_loopback = resolve_and_validate(&ep, &loopback_ok).expect_err(&format!(
+            "loopback_allowed must still block `{blocked_url}`"
+        ));
+        assert_eq!(err_loopback.code(), ErrorCode::DiscoveryDegraded);
+        let branch_insecure =
+            GapSecEgressHook::for_branch(blocked_url, true, [""; 0]).expect("branch policy builds");
+        let err_branch = resolve_and_validate(&ep, &branch_insecure).expect_err(&format!(
+            "for_branch(allow_insecure=true) must still block `{blocked_url}`"
+        ));
+        assert_eq!(err_branch.code(), ErrorCode::DiscoveryDegraded);
+    }
+
+    // DNS rebinding via `gap_sec::egress::SequenceResolver`: first lookup returns public IP,
+    // second lookup rebinds to cloud metadata `169.254.169.254` -> fail closed (`SEC-076`, `RTE-049`).
+    let policy = EgressPolicy::for_branch("http://s1.example.com:8080/v1/systemone", true, [""; 0])
+        .expect("branch policy");
+    let rebind_hook = GapSecEgressHook::new(EgressGuard::with_resolver(
+        policy,
+        SequenceResolver::new(vec![
+            vec![SocketAddr::from(([93, 184, 216, 34], 8080))],
+            vec![SocketAddr::from(([169, 254, 169, 254], 8080))],
+        ]),
+    ));
+    let ep = ParsedEndpoint::parse("http://s1.example.com:8080/v1/systemone").expect("valid URL");
+    let pinned = resolve_and_validate(&ep, &rebind_hook).expect("first public lookup pins");
+    assert_eq!(
+        pinned.primary_addr(),
+        SocketAddr::from(([93, 184, 216, 34], 8080))
+    );
+    let rebind_err = resolve_and_validate(&ep, &rebind_hook)
+        .expect_err("second lookup rebound to metadata MUST fail");
+    assert_eq!(rebind_err.code(), ErrorCode::DiscoveryDegraded);
+
+    // Poisoned `localhost` resolving to RFC 1918 private IP is rejected even under `loopback_dev`.
+    let poisoned_lh_hook = GapSecEgressHook::new(EgressGuard::with_resolver(
+        EgressPolicy::loopback_dev(),
+        SequenceResolver::new(vec![
+            vec![SocketAddr::from(([127, 0, 0, 1], 8080))],
+            vec![SocketAddr::from(([10, 0, 0, 5], 8080))],
+        ]),
+    ));
+    let lh_ep = ParsedEndpoint::parse("http://localhost:8080/v1/systemone").expect("valid URL");
+    assert!(resolve_and_validate(&lh_ep, &poisoned_lh_hook).is_ok());
+    let lh_err = resolve_and_validate(&lh_ep, &poisoned_lh_hook)
+        .expect_err("poisoned localhost -> 10.0.0.5 MUST fail");
+    assert_eq!(lh_err.code(), ErrorCode::DiscoveryDegraded);
 }

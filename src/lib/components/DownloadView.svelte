@@ -10,6 +10,7 @@
   import { isYouTubeUrl, formatViewCount } from '../youtubeUtils';
   import { getDownloadQuality, getAutoFixMetadata } from '../settingsState.svelte.ts';
   import { authState } from '../authState.svelte';
+  import { sanitizeLocaleHtml } from '../security';
   import OmniSelect from './OmniSelect.svelte';
 
   const playlistLimitOptions = $derived([
@@ -384,8 +385,8 @@
     <div class="instructions">
       <h3>{i18n.t('views.how_it_works')}</h3>
       <ol>
-        <li>{@html i18n.t('download.tip_search')}</li>
-        <li>{@html i18n.t('download.tip_paste')}</li>
+        <li>{@html sanitizeLocaleHtml(i18n.t('download.tip_search'))}</li>
+        <li>{@html sanitizeLocaleHtml(i18n.t('download.tip_paste'))}</li>
         <li>{i18n.t('views.step_3')}</li>
         <li>{i18n.t('views.step_4')}</li>
       </ol>

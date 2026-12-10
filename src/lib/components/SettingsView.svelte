@@ -23,10 +23,36 @@
     Loader2,
     AlertCircle,
     Trash2,
+    Copy,
+    X,
+    RefreshCw,
+    Terminal,
+    BookOpen,
+    KeyRound,
   } from '@lucide/svelte'
   import { audioState } from '../audio.svelte.ts'
   import { authState } from '../authState.svelte'
-  import { settingsState, DEFAULT_MENU_IDS, DEFAULT_API_BASE_URL, DEFAULT_AGENT_MODEL, DEFAULT_SYSTEM_ONE_URL, getDownloadQuality, setDownloadQuality, getAutoFixMetadata, setAutoFixMetadata, type DownloadQuality } from '../settingsState.svelte.ts'
+  import type { FederationStatus } from '../backend'
+  import {
+    settingsState,
+    DEFAULT_MENU_IDS,
+    DEFAULT_API_BASE_URL,
+    DEFAULT_AGENT_MODEL,
+    DEFAULT_SYSTEM_ONE_URL,
+    DEFAULT_SYSTEM_ONE_PROVIDER,
+    DEFAULT_OLLAMA_SYSTEM_ONE_URL,
+    DEFAULT_OLLAMA_SYSTEM_ONE_MODEL,
+    DEFAULT_GEMINI_SYSTEM_ONE_URL,
+    DEFAULT_GEMINI_SYSTEM_ONE_MODEL,
+    DEFAULT_JEV_SYSTEM_ONE_URL,
+    DEFAULT_JEV_SYSTEM_ONE_MODEL,
+    type SystemOneProviderId,
+    getDownloadQuality,
+    setDownloadQuality,
+    getAutoFixMetadata,
+    setAutoFixMetadata,
+    type DownloadQuality,
+  } from '../settingsState.svelte.ts'
 
   let libraryFolders: { id: string; path: string }[] = $state([])
 
@@ -36,7 +62,7 @@
   import { toasts } from '../toastState.svelte'
   import OmniSelect from './OmniSelect.svelte'
   import QRCode from 'qrcode'
-  import DOMPurify from 'dompurify'
+  import { sanitizeQrSvg } from '../security'
 
   const languageOptions = $derived<Array<{ value: Locale; label: string }>>([
     { value: 'en', label: i18n.t('settings.language_en') },
@@ -88,6 +114,7 @@
     loadAgentSettings()
     loadSystemOneStatus()
     loadPairedDevices()
+    loadFederationStatus()
   })
 
   let cacheSize = $state('—')
@@ -123,11 +150,21 @@
         api_base_url: string
         use_system_one: boolean
         system_one_url: string | null
+        system_one_provider?: string
+        system_one_model?: string | null
       }
       agentModel = s.agent_model || DEFAULT_AGENT_MODEL
       apiBaseUrl = s.api_base_url || DEFAULT_API_BASE_URL
       useSystemOne = s.use_system_one ?? false
-      systemOneUrl = s.system_one_url || DEFAULT_SYSTEM_ONE_URL
+      if (s.system_one_provider && isKnownSystemOneProvider(s.system_one_provider)) {
+        systemOneProvider = s.system_one_provider
+      }
+      if (s.system_one_model !== undefined && s.system_one_model !== null) {
+        systemOneModel = s.system_one_model
+      }
+      if (s.system_one_url) {
+        systemOneUrl = s.system_one_url
+      }
       lastSavedModel = agentModel
       lastSavedBaseUrl = apiBaseUrl
       // One-time migration from the localStorage era (write-capable clients only).
@@ -296,6 +333,122 @@
     }
   }
 
+  // ── GAP Supergraph Child-Node Federation (desktop-host only) ─────
+  let federationStatus = $state<FederationStatus | null>(null)
+  let federationEnabled = $state(false)
+  let federationLoading = $state(false)
+  let federationRotating = $state(false)
+  let showFederationToken = $state(false)
+  let federationCopied = $state(false)
+
+  function normalizeWildcardEndpoint(rawPath: string | undefined, fallbackPath: string): string {
+    const clean = (rawPath || fallbackPath).replace(/\/\*+$/, '').replace(/\/+$/, '')
+    return `${clean}/*`
+  }
+
+  const federationHttpPath = $derived(
+    normalizeWildcardEndpoint(federationStatus?.http_path, '/gap/ngc/v1'),
+  )
+  const federationGrpcPath = $derived(
+    normalizeWildcardEndpoint(federationStatus?.grpc_path, '/gap.ngc.v1.Connector'),
+  )
+  const federationPeerToken = $derived(federationStatus?.peer_token ?? '')
+  const maskedFederationToken = $derived.by(() => {
+    if (!federationPeerToken) return '••••••••••••••••'
+    if (federationPeerToken.length <= 10) return '••••••••••••'
+    return `${federationPeerToken.slice(0, 6)}••••••••••••${federationPeerToken.slice(-4)}`
+  })
+
+  async function loadFederationStatus() {
+    if (!isTauri()) return
+    try {
+      const status = await settingsState.refreshFederationStatus()
+      federationStatus = status
+      federationEnabled = Boolean(status?.inbound_enabled)
+    } catch (e) {
+      console.warn('federation status unavailable:', e)
+    }
+  }
+
+  async function toggleFederationInbound() {
+    if (!isTauri() || federationLoading) return
+    const nextEnabled = federationEnabled
+    federationLoading = true
+    try {
+      const status = await settingsState.setFederationInbound(nextEnabled)
+      federationStatus = status
+      federationEnabled = Boolean(status?.inbound_enabled)
+      toasts.success(
+        federationEnabled
+          ? i18n.t('settings.federation_enabled')
+          : i18n.t('settings.federation_disabled'),
+      )
+    } catch (e: any) {
+      federationEnabled = !nextEnabled
+      toasts.error(i18n.t('settings.status_save_failed', { error: e?.message || e }))
+    } finally {
+      federationLoading = false
+    }
+  }
+
+  async function copyFederationToken() {
+    const tok = federationPeerToken
+    if (!tok) return
+    let copied = false
+    try {
+      await navigator.clipboard.writeText(tok)
+      copied = true
+    } catch {
+      copied = false
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = tok
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        copied = document.execCommand('copy')
+        document.body.removeChild(ta)
+      } catch {
+        copied = false
+      }
+    }
+    if (copied) {
+      federationCopied = true
+      toasts.success(i18n.t('settings.federation_token_copied'))
+      setTimeout(() => {
+        federationCopied = false
+      }, 2000)
+    }
+  }
+
+  async function handleRotateFederationToken() {
+    if (!isTauri() || federationRotating) return
+    if (
+      !(await askHuman(i18n.t('settings.federation_token_rotate_confirm'), {
+        title: i18n.t('settings.federation_token_rotate'),
+        okLabel: i18n.t('settings.federation_token_rotate'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
+    federationRotating = true
+    try {
+      const status = await settingsState.rotateFederationToken()
+      federationStatus = status
+      showFederationToken = true
+      toasts.success(i18n.t('settings.federation_token_rotated'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    } finally {
+      federationRotating = false
+    }
+  }
+
   async function refreshGuestQr() {
     if (!serverInfo?.guestLanUrl || !guestAccess) {
       guestQrSvg = ''
@@ -308,7 +461,7 @@
         margin: 2,
         errorCorrectionLevel: 'M',
       })
-      guestQrSvg = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
+      guestQrSvg = sanitizeQrSvg(svg)
     } catch (e) {
       console.warn('Guest QR generation failed:', e)
       guestQrSvg = ''
@@ -439,7 +592,7 @@
     const cmd = `omnimusic pair --host ${host} --code ${pairingSession.code}`
     try {
       const svg = await QRCode.toString(cmd, { type: 'svg', width: 180, margin: 2, errorCorrectionLevel: 'M' })
-      pairingQrSvg = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
+      pairingQrSvg = sanitizeQrSvg(svg)
     } catch (e) {
       console.warn('QR generation failed:', e)
       pairingQrSvg = ''
@@ -551,47 +704,228 @@
     { id: 'anthropic/claude-3-opus', name: 'Claude 3 Opus (Cloud)' },
   ]
 
-  // System-1 (Laya) fast-brain toggle
-  let useSystemOne = $state(false)
-  let systemOneUrl = $state(DEFAULT_SYSTEM_ONE_URL)
-  let systemOneStatus = $state<'unknown' | 'running' | 'idle' | 'not_installed' | 'error'>('unknown')
-  let systemOneLoading = $state(false)
+  // System-1 Multi-Provider Decision AI (GAP gap-s1)
+  type OllamaDecisionModel = {
+    name: string
+    family?: string | null
+    size_bytes?: number | null
+    capabilities?: string[]
+  }
+  type SystemOneStatusPayload = {
+    enabled: boolean
+    reachable: boolean
+    installed: boolean
+    url: string
+    provider?: string
+    effective_provider?: string
+    model?: string
+    effective_model?: string
+    has_api_key?: boolean
+    ollama_reachable?: boolean
+    ollama_decision_models?: OllamaDecisionModel[]
+    laya_daemon_installed?: boolean
+    latency_ms?: number | null
+    error_detail?: string | null
+  }
 
-  async function loadSystemOneStatus() {
-    if (!isTauri()) return
-    try {
-      const s = (await call('get_system_one_status')) as {
-        enabled: boolean
-        reachable: boolean
-        installed: boolean
-        url: string
-      }
-      useSystemOne = s.enabled
-      systemOneUrl = s.url || DEFAULT_SYSTEM_ONE_URL
-      if (s.reachable) {
-        systemOneStatus = 'running'
-      } else if (!s.enabled) {
-        systemOneStatus = s.installed ? 'idle' : 'not_installed'
-      } else {
-        systemOneStatus = 'error'
-      }
-    } catch (e) {
-      console.error('Failed to load System-1 status:', e)
-      systemOneStatus = useSystemOne ? 'error' : 'idle'
+  function isKnownSystemOneProvider(v: string): v is SystemOneProviderId {
+    return v === 'auto' || v === 'ollama' || v === 'gemini' || v === 'jev_custom' || v === 'laya_daemon'
+  }
+
+  function formatSizeGb(bytes?: number | null): string {
+    if (!bytes || bytes < 1_000_000) return ''
+    return bytes >= 1_000_000_000
+      ? ` (${(bytes / 1_000_000_000).toFixed(2)} GB)`
+      : ` (${Math.round(bytes / 1_000_000)} MB)`
+  }
+
+  function defaultEndpointForProvider(p: SystemOneProviderId): string {
+    switch (p) {
+      case 'ollama':
+      case 'auto':
+        return DEFAULT_OLLAMA_SYSTEM_ONE_URL
+      case 'gemini':
+        return DEFAULT_GEMINI_SYSTEM_ONE_URL
+      case 'jev_custom':
+        return DEFAULT_JEV_SYSTEM_ONE_URL
+      case 'laya_daemon':
+        return DEFAULT_SYSTEM_ONE_URL
     }
   }
 
-  async function toggleSystemOne() {
+  function defaultModelForProvider(p: SystemOneProviderId): string {
+    switch (p) {
+      case 'ollama':
+      case 'auto':
+        return systemOneOllamaModels[0]?.name || DEFAULT_OLLAMA_SYSTEM_ONE_MODEL
+      case 'gemini':
+        return DEFAULT_GEMINI_SYSTEM_ONE_MODEL
+      case 'jev_custom':
+        return DEFAULT_JEV_SYSTEM_ONE_MODEL
+      case 'laya_daemon':
+        return 'convaiinnovations/laya'
+    }
+  }
+
+  function formatProviderShort(p: string): string {
+    switch (p) {
+      case 'ollama':
+        return 'Ollama'
+      case 'gemini':
+        return 'Gemini'
+      case 'jev_custom':
+        return 'Jev'
+      case 'laya_daemon':
+        return 'Laya'
+      default:
+        return p
+    }
+  }
+
+  function formatSystemOneError(code?: string | null): string {
+    if (!code) return ''
+    switch (code) {
+      case 'ollama_unreachable':
+        return i18n.t('settings.system_one_err_ollama_unreachable')
+      case 'model_not_pulled':
+        return i18n.t('settings.system_one_err_model_not_pulled')
+      case 'missing_api_key':
+        return i18n.t('settings.system_one_err_missing_api_key')
+      case 'laya_not_installed':
+        return i18n.t('settings.system_one_err_laya_not_installed')
+      case 'laya_daemon_unreachable':
+        return i18n.t('settings.system_one_err_laya_unreachable')
+      default:
+        return code
+    }
+  }
+
+  let useSystemOne = $state(false)
+  let systemOneProvider = $state<SystemOneProviderId>(DEFAULT_SYSTEM_ONE_PROVIDER)
+  let systemOneEffectiveProvider = $state<string>('ollama')
+  let systemOneModel = $state('')
+  let systemOneEffectiveModel = $state(DEFAULT_OLLAMA_SYSTEM_ONE_MODEL)
+  let systemOneUrl = $state('')
+  let systemOneEffectiveUrl = $state(DEFAULT_OLLAMA_SYSTEM_ONE_URL)
+  let systemOneHasApiKey = $state(false)
+  let systemOneApiKeyInput = $state('')
+  let showSystemOneApiKey = $state(false)
+  let systemOneOllamaReachable = $state(false)
+  let systemOneOllamaModels = $state<OllamaDecisionModel[]>([])
+  let systemOneLatencyMs = $state<number | null>(null)
+  let systemOneErrorDetail = $state<string | null>(null)
+  let systemOneStatus = $state<'unknown' | 'running' | 'idle' | 'not_installed' | 'error'>('unknown')
+  let systemOneLoading = $state(false)
+  let systemOneTesting = $state(false)
+  let systemOneTestFeedback = $state('')
+  let systemOneCustomModelMode = $state(false)
+
+  let systemOneGuideDialog = $state<HTMLDialogElement | null>(null)
+  let systemOneGuideTab = $state<'ollama' | 'gemini' | 'jev' | 'laya'>('ollama')
+  let systemOneCopiedId = $state<string | null>(null)
+  let guidePressedOutside = false
+
+  const systemOneProviderOptions = $derived([
+    { value: 'auto' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_auto') },
+    { value: 'ollama' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_ollama') },
+    { value: 'gemini' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_gemini') },
+    { value: 'jev_custom' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_jev') },
+    { value: 'laya_daemon' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_laya') },
+  ])
+
+  const systemOneModelOptions = $derived([
+    ...systemOneOllamaModels.map((m) => ({
+      value: m.name,
+      label: `${m.name}${formatSizeGb(m.size_bytes)}`,
+    })),
+    { value: '__custom__', label: i18n.t('settings.system_one_model_custom_option') },
+  ])
+
+  const systemOneSelectedModelOption = $derived.by(() => {
+    const target = systemOneModel.trim() || systemOneEffectiveModel
+    if (systemOneOllamaModels.some((m) => m.name === target)) return target
+    return systemOneOllamaModels[0]?.name ?? '__custom__'
+  })
+
+  const showOllamaModelSelect = $derived(
+    (systemOneProvider === 'ollama' || systemOneProvider === 'auto') &&
+      systemOneOllamaModels.length > 0 &&
+      !systemOneCustomModelMode,
+  )
+
+  const systemOneNeedsApiKey = $derived(
+    systemOneProvider === 'gemini' ||
+      systemOneProvider === 'jev_custom' ||
+      (systemOneProvider === 'auto' &&
+        (systemOneEffectiveProvider === 'gemini' || systemOneEffectiveProvider === 'jev_custom')),
+  )
+
+  async function loadSystemOneStatus(probe = false) {
+    if (!isTauri()) return
+    try {
+      const s = (await call('get_system_one_status', probe ? { probe: true } : {})) as SystemOneStatusPayload
+      useSystemOne = Boolean(s.enabled)
+      if (s.provider && isKnownSystemOneProvider(s.provider)) {
+        systemOneProvider = s.provider
+      }
+      systemOneEffectiveProvider = s.effective_provider || systemOneProvider
+      if (typeof s.model === 'string') {
+        systemOneModel = s.model
+      }
+      systemOneEffectiveModel = s.effective_model || defaultModelForProvider(systemOneProvider)
+      systemOneEffectiveUrl = s.url || defaultEndpointForProvider(systemOneProvider)
+      systemOneHasApiKey = Boolean(s.has_api_key)
+      systemOneOllamaReachable = Boolean(s.ollama_reachable)
+      systemOneOllamaModels = Array.isArray(s.ollama_decision_models) ? s.ollama_decision_models : []
+      systemOneLatencyMs = typeof s.latency_ms === 'number' ? s.latency_ms : null
+      systemOneErrorDetail = s.error_detail ?? null
+
+      if (
+        systemOneModel.trim() &&
+        systemOneOllamaModels.length > 0 &&
+        !systemOneOllamaModels.some((m) => m.name === systemOneModel.trim())
+      ) {
+        systemOneCustomModelMode = true
+      }
+
+      if (!s.enabled && !probe) {
+        systemOneStatus = s.installed ? 'idle' : 'not_installed'
+      } else if (s.reachable) {
+        systemOneStatus = 'running'
+      } else {
+        systemOneStatus = 'error'
+      }
+      return s
+    } catch (e) {
+      console.error('Failed to load System-1 status:', e)
+      systemOneStatus = useSystemOne ? 'error' : 'idle'
+      systemOneErrorDetail = String(e)
+      return null
+    }
+  }
+
+  async function saveSystemOneConfig(extra?: { clearApiKey?: boolean }) {
     if (!isTauri()) return
     systemOneLoading = true
+    systemOneTestFeedback = ''
     try {
-      await call('set_system_one_enabled', { enabled: useSystemOne })
-      await loadSystemOneStatus()
+      await call('set_system_one_enabled', {
+        enabled: useSystemOne,
+        provider: systemOneProvider,
+        model: systemOneModel.trim(),
+        systemOneUrl: systemOneUrl.trim(),
+        ...(systemOneApiKeyInput.trim() ? { apiKey: systemOneApiKeyInput.trim() } : {}),
+        ...(extra?.clearApiKey ? { clearApiKey: true } : {}),
+      })
+      if (systemOneApiKeyInput.trim() || extra?.clearApiKey) {
+        systemOneApiKeyInput = ''
+        showSystemOneApiKey = false
+      }
+      await loadSystemOneStatus(false)
       settingsStatus = useSystemOne
-        ? i18n.t('settings.system_one_enabled')
+        ? i18n.t('settings.system_one_saved')
         : i18n.t('settings.system_one_disabled')
     } catch (e) {
-      useSystemOne = !useSystemOne
       settingsStatus = i18n.t('settings.status_save_failed', { error: e })
     } finally {
       systemOneLoading = false
@@ -599,8 +933,182 @@
     setTimeout(() => { settingsStatus = '' }, 4000)
   }
 
+  async function toggleSystemOne() {
+    await saveSystemOneConfig()
+  }
+
+  async function handleSystemOneProviderChange(nextProvider: SystemOneProviderId) {
+    systemOneProvider = nextProvider
+    systemOneUrl = ''
+    systemOneCustomModelMode = false
+    systemOneModel = ''
+    await saveSystemOneConfig()
+  }
+
+  function handleOllamaModelSelect(selected: string) {
+    if (selected === '__custom__') {
+      systemOneCustomModelMode = true
+      return
+    }
+    systemOneCustomModelMode = false
+    systemOneModel = selected
+  }
+
+  async function testSystemOneConnection() {
+    if (!isTauri()) return
+    systemOneTesting = true
+    systemOneTestFeedback = ''
+    try {
+      await call('set_system_one_enabled', {
+        enabled: useSystemOne,
+        provider: systemOneProvider,
+        model: systemOneModel.trim(),
+        systemOneUrl: systemOneUrl.trim(),
+        ...(systemOneApiKeyInput.trim() ? { apiKey: systemOneApiKeyInput.trim() } : {}),
+      })
+      if (systemOneApiKeyInput.trim()) {
+        systemOneApiKeyInput = ''
+        showSystemOneApiKey = false
+      }
+      const s = await loadSystemOneStatus(true)
+      if (s?.reachable) {
+        systemOneTestFeedback = i18n.t('settings.system_one_test_ok', {
+          provider: formatProviderShort(s.effective_provider || systemOneProvider),
+          model: s.effective_model || systemOneModel || systemOneEffectiveModel,
+          ms: s.latency_ms ?? 0,
+        })
+      } else {
+        systemOneTestFeedback = i18n.t('settings.system_one_test_fail', {
+          error: formatSystemOneError(s?.error_detail) || i18n.t('settings.system_one_error'),
+        })
+      }
+    } catch (e) {
+      systemOneTestFeedback = i18n.t('settings.system_one_test_fail', { error: String(e) })
+    } finally {
+      systemOneTesting = false
+    }
+  }
+
   function openLayaInstallGuide() {
-    window.open('https://github.com/receptron/laya', '_blank')
+    const active = systemOneProvider === 'auto' ? systemOneEffectiveProvider : systemOneProvider
+    if (active === 'gemini') systemOneGuideTab = 'gemini'
+    else if (active === 'jev_custom') systemOneGuideTab = 'jev'
+    else if (active === 'laya_daemon') systemOneGuideTab = 'laya'
+    else systemOneGuideTab = 'ollama'
+
+    if (systemOneGuideDialog && !systemOneGuideDialog.open) {
+      systemOneGuideDialog.showModal()
+    }
+  }
+
+  function closeSystemOneGuide() {
+    if (systemOneGuideDialog?.open) {
+      systemOneGuideDialog.close()
+    }
+  }
+
+  function isPointerOutsideGuideDialog(e: PointerEvent, dialog: HTMLDialogElement): boolean {
+    const rect = dialog.getBoundingClientRect()
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    )
+  }
+
+  function handleGuideDialogPointerDown(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      systemOneGuideDialog
+    ) {
+      guidePressedOutside = isPointerOutsideGuideDialog(e, systemOneGuideDialog)
+    }
+  }
+
+  function handleGuideDialogPointerUp(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      systemOneGuideDialog
+    ) {
+      const releasedOutside = isPointerOutsideGuideDialog(e, systemOneGuideDialog)
+      if (guidePressedOutside && releasedOutside) {
+        closeSystemOneGuide()
+      }
+      guidePressedOutside = false
+    }
+  }
+
+  async function copyGuideCommand(id: string, text: string) {
+    let copied = false
+    try {
+      await navigator.clipboard.writeText(text)
+      copied = true
+    } catch {
+      copied = false
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        copied = document.execCommand('copy')
+        document.body.removeChild(ta)
+      } catch {
+        copied = false
+      }
+    }
+    if (copied) {
+      systemOneCopiedId = id
+      toasts.success(i18n.t('settings.system_one_copied_cmd'))
+      setTimeout(() => {
+        if (systemOneCopiedId === id) systemOneCopiedId = null
+      }, 2000)
+    }
+  }
+
+  async function applyGuideProviderPreset(
+    provider: SystemOneProviderId,
+    presetModel?: string,
+  ) {
+    systemOneProvider = provider
+    systemOneUrl = ''
+    systemOneModel = presetModel ?? ''
+    systemOneCustomModelMode = false
+    if (provider === 'ollama' || provider === 'auto') {
+      useSystemOne = true
+    }
+    closeSystemOneGuide()
+    if (isTauri()) {
+      await saveSystemOneConfig()
+    }
+  }
+
+  async function openOfficialSystemOneDoc(target: 'ollama_docs' | 'gemini_docs' | 'jev_docs' | 'laya_docs') {
+    const fallbackUrl =
+      target === 'ollama_docs'
+        ? 'https://ollama.com/library'
+        : target === 'gemini_docs'
+          ? 'https://aistudio.google.com/apikey'
+          : target === 'jev_docs'
+            ? 'https://typesafe.ai'
+            : 'https://github.com/receptron/laya'
+    if (isTauri()) {
+      try {
+        await call('open_web_ui', { target })
+        return
+      } catch (e) {
+        toasts.error(String(e))
+        return
+      }
+    }
+    window.open(fallbackUrl, '_blank', 'noopener,noreferrer')
   }
   $effect(() => {
     // track both
@@ -1094,7 +1602,12 @@
           <span class="setting-label">{i18n.t('settings.system_one_label')}</span>
           <span class="description">{i18n.t('settings.system_one_desc')}</span>
           {#if isTauri()}
-            <span class="system-one-url">{systemOneUrl}</span>
+            <span class="system-one-url">
+              {systemOneEffectiveUrl}
+              {#if systemOneOllamaReachable}
+                · {i18n.t('settings.system_one_detected_ollama', { count: systemOneOllamaModels.length })}
+              {/if}
+            </span>
           {/if}
         </div>
         <div class="setting-action row">
@@ -1112,27 +1625,161 @@
               />
               <span class="toggle-slider"></span>
             </label>
-            <span class="system-one-badge {systemOneStatus}">
+            <span class="system-one-badge {systemOneStatus}" data-testid="system-one-status-badge">
               {#if systemOneStatus === 'running'}
-                <Cpu size={14} />
-                {i18n.t('settings.system_one_running')}
+                <Cpu size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_running')} · {formatProviderShort(systemOneEffectiveProvider)} · {systemOneEffectiveModel}{#if systemOneLatencyMs !== null} · {systemOneLatencyMs}ms{/if}
               {:else if systemOneStatus === 'idle' || systemOneStatus === 'not_installed'}
                 {i18n.t('settings.system_one_idle')}
               {:else if systemOneStatus === 'error'}
+                <AlertTriangle size={14} aria-hidden="true" />
                 {i18n.t('settings.system_one_error')}
               {:else}
                 {i18n.t('settings.system_one_checking')}
               {/if}
             </span>
-            {#if systemOneStatus === 'not_installed' || systemOneStatus === 'error'}
-              <button type="button" class="api-key-btn" onclick={openLayaInstallGuide}>
-                <ExternalLink size={14} />
-                {i18n.t('settings.system_one_install')}
-              </button>
-            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              data-testid="system-one-test-btn"
+              onclick={testSystemOneConnection}
+              disabled={systemOneTesting || systemOneLoading}
+            >
+              {#if systemOneTesting}
+                <Loader2 size={14} class="spin" aria-hidden="true" />
+                {i18n.t('settings.system_one_testing')}
+              {:else}
+                <RefreshCw size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_test_btn')}
+              {/if}
+            </button>
           {/if}
+          <button
+            type="button"
+            class="api-key-btn"
+            data-testid="system-one-guide-btn"
+            onclick={openLayaInstallGuide}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            {i18n.t('settings.system_one_install')}
+          </button>
         </div>
       </div>
+      {#if isTauri()}
+        <div class="system-one-config-panel" data-testid="system-one-config-panel">
+          <div class="system-one-field">
+            <span class="system-one-field-label">{i18n.t('settings.system_one_provider_label')}</span>
+            <OmniSelect
+              class="settings-select"
+              options={systemOneProviderOptions}
+              value={systemOneProvider}
+              onchange={handleSystemOneProviderChange}
+              ariaLabel={i18n.t('settings.system_one_provider_label')}
+              testId="system-one-provider-select"
+            />
+          </div>
+
+          <div class="system-one-field">
+            <span class="system-one-field-label">{i18n.t('settings.system_one_model_label')}</span>
+            {#if showOllamaModelSelect}
+              <OmniSelect
+                class="settings-select"
+                options={systemOneModelOptions}
+                value={systemOneSelectedModelOption}
+                onchange={handleOllamaModelSelect}
+                ariaLabel={i18n.t('settings.system_one_model_label')}
+                testId="system-one-model-select"
+              />
+            {:else}
+              <input
+                type="text"
+                class="model-input"
+                aria-label={i18n.t('settings.system_one_model_label')}
+                placeholder={defaultModelForProvider(systemOneProvider)}
+                bind:value={systemOneModel}
+              />
+            {/if}
+          </div>
+
+          <div class="system-one-field">
+            <span class="system-one-field-label">{i18n.t('settings.system_one_endpoint_label')}</span>
+            <input
+              type="text"
+              class="model-input"
+              aria-label={i18n.t('settings.system_one_endpoint_label')}
+              placeholder={defaultEndpointForProvider(systemOneProvider)}
+              bind:value={systemOneUrl}
+            />
+          </div>
+
+          {#if systemOneNeedsApiKey}
+            <div class="system-one-field">
+              <span class="system-one-field-label">
+                {i18n.t('settings.system_one_api_key_label')}
+                {#if systemOneHasApiKey}
+                  <span class="system-one-key-pill">
+                    <KeyRound size={11} aria-hidden="true" />
+                    {i18n.t('settings.system_one_api_key_saved')}
+                  </span>
+                {/if}
+              </span>
+              <div class="system-one-key-controls">
+                <input
+                  type={showSystemOneApiKey ? 'text' : 'password'}
+                  aria-label={i18n.t('settings.system_one_api_key_label')}
+                  placeholder={systemOneHasApiKey
+                    ? i18n.t('settings.keychain_placeholder')
+                    : i18n.t('settings.system_one_api_key_placeholder')}
+                  bind:value={systemOneApiKeyInput}
+                />
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() => (showSystemOneApiKey = !showSystemOneApiKey)}
+                  aria-label={showSystemOneApiKey ? i18n.t('settings.api_key_hide') : i18n.t('settings.api_key_show')}
+                >
+                  {#if showSystemOneApiKey}<EyeOff size={14} aria-hidden="true" />{:else}<Eye size={14} aria-hidden="true" />{/if}
+                </button>
+                {#if systemOneHasApiKey}
+                  <button
+                    type="button"
+                    class="api-key-btn danger"
+                    onclick={() => saveSystemOneConfig({ clearApiKey: true })}
+                    disabled={systemOneLoading}
+                  >
+                    {i18n.t('settings.api_key_clear')}
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
+          <div class="system-one-save-row">
+            <button
+              type="button"
+              class="api-key-btn"
+              data-testid="system-one-save-btn"
+              onclick={() => saveSystemOneConfig()}
+              disabled={systemOneLoading}
+            >
+              {#if systemOneLoading}
+                <Loader2 size={14} class="spin" aria-hidden="true" />
+              {:else}
+                <Check size={14} aria-hidden="true" />
+              {/if}
+              {i18n.t('settings.system_one_save_btn')}
+            </button>
+            {#if systemOneTestFeedback}
+              <span class="api-key-status" data-testid="system-one-test-feedback">{systemOneTestFeedback}</span>
+            {:else if systemOneErrorDetail}
+              <span class="system-one-error-hint" data-testid="system-one-error-detail">
+                <AlertTriangle size={13} aria-hidden="true" />
+                {formatSystemOneError(systemOneErrorDetail)}
+              </span>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <div class="divider"></div>
       <div class="setting-item">
         <div class="setting-info">
@@ -1269,6 +1916,113 @@
 
         {#if webUiStatus}
           <span class="api-key-status">{webUiStatus}</span>
+        {/if}
+
+        <div class="divider"></div>
+
+        <!-- GAP Supergraph Child-Node Federation -->
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">{i18n.t('settings.federation_title')}</span>
+            <span class="description">{i18n.t('settings.federation_desc')}</span>
+          </div>
+          <div class="setting-action">
+            <label class="toggle-switch" class:loading={federationLoading} aria-label={i18n.t('settings.federation_title')}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={i18n.t('settings.federation_title')}
+                data-testid="federation-inbound-toggle"
+                bind:checked={federationEnabled}
+                onchange={toggleFederationInbound}
+                disabled={federationLoading}
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        {#if federationEnabled}
+          <div class="guest-card federation-card glass" data-testid="federation-card">
+            <div class="federation-meta-row">
+              <span class="system-one-key-pill">
+                <KeyRound size={11} aria-hidden="true" />
+                {i18n.t('settings.federation_node_meta', {
+                  nodeId: federationStatus?.node_id || 'omni-music',
+                  maxHops: federationStatus?.max_hops ?? 4,
+                })}
+              </span>
+            </div>
+
+            <div class="federation-endpoint-row">
+              <span class="federation-field-label">{i18n.t('settings.federation_http_endpoint')}</span>
+              <code class="guest-url-code" data-testid="federation-http-endpoint">{federationHttpPath}</code>
+            </div>
+
+            <div class="federation-endpoint-row">
+              <span class="federation-field-label">{i18n.t('settings.federation_grpc_endpoint')}</span>
+              <code class="guest-url-code" data-testid="federation-grpc-endpoint">{federationGrpcPath}</code>
+            </div>
+
+            <div class="federation-token-block">
+              <span class="federation-field-label">{i18n.t('settings.federation_peer_token')}</span>
+              <div class="guest-url-row">
+                <code class="guest-url-code" data-testid="federation-peer-token">
+                  {showFederationToken && federationPeerToken ? federationPeerToken : maskedFederationToken}
+                </code>
+                <div class="federation-token-actions">
+                  <button
+                    type="button"
+                    class="api-key-btn"
+                    data-testid="federation-token-reveal-btn"
+                    aria-label={showFederationToken
+                      ? i18n.t('settings.federation_token_hide')
+                      : i18n.t('settings.federation_token_reveal')}
+                    title={showFederationToken
+                      ? i18n.t('settings.federation_token_hide')
+                      : i18n.t('settings.federation_token_reveal')}
+                    disabled={!federationPeerToken}
+                    onclick={() => (showFederationToken = !showFederationToken)}
+                  >
+                    {#if showFederationToken}
+                      <EyeOff size={14} aria-hidden="true" />
+                    {:else}
+                      <Eye size={14} aria-hidden="true" />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="api-key-btn"
+                    data-testid="federation-token-copy-btn"
+                    disabled={!federationPeerToken}
+                    onclick={copyFederationToken}
+                  >
+                    {#if federationCopied}
+                      <Check size={14} aria-hidden="true" />
+                    {:else}
+                      <Copy size={14} aria-hidden="true" />
+                    {/if}
+                    {i18n.t('settings.federation_token_copy')}
+                  </button>
+                  <button
+                    type="button"
+                    class="api-key-btn danger"
+                    data-testid="federation-token-rotate-btn"
+                    disabled={federationRotating}
+                    onclick={handleRotateFederationToken}
+                  >
+                    {#if federationRotating}
+                      <Loader2 size={14} class="spin" aria-hidden="true" />
+                      {i18n.t('settings.rotating')}
+                    {:else}
+                      <RefreshCw size={14} aria-hidden="true" />
+                      {i18n.t('settings.federation_token_rotate')}
+                    {/if}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         {/if}
 
         <div class="divider"></div>
@@ -1505,6 +2259,264 @@
       </div>
     </div>
   {/if}
+
+  <dialog
+    bind:this={systemOneGuideDialog}
+    {...({ closedby: 'any' } as any)}
+    aria-labelledby="system-one-guide-title"
+    class="s1-guide-dialog"
+    data-testid="system-one-guide-dialog"
+    onpointerdown={handleGuideDialogPointerDown}
+    onpointerup={handleGuideDialogPointerUp}
+  >
+    <div class="s1-guide-inner">
+      <div class="s1-guide-head">
+        <div class="s1-guide-title-wrap">
+          <Cpu size={20} aria-hidden="true" />
+          <div>
+            <h2 id="system-one-guide-title">{i18n.t('settings.system_one_guide_title')}</h2>
+            <p class="s1-guide-sub">{i18n.t('settings.system_one_guide_subtitle')}</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label={i18n.t('common.close')}
+          data-testid="system-one-guide-close"
+          onclick={closeSystemOneGuide}
+        >
+          <X size={20} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div class="segmented-control s1-guide-tabs" role="tablist" aria-label={i18n.t('settings.system_one_guide_title')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={systemOneGuideTab === 'ollama'}
+          class="seg-btn"
+          class:active={systemOneGuideTab === 'ollama'}
+          data-testid="s1-tab-ollama"
+          onclick={() => (systemOneGuideTab = 'ollama')}
+        >
+          {i18n.t('settings.system_one_tab_ollama')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={systemOneGuideTab === 'gemini'}
+          class="seg-btn"
+          class:active={systemOneGuideTab === 'gemini'}
+          data-testid="s1-tab-gemini"
+          onclick={() => (systemOneGuideTab = 'gemini')}
+        >
+          {i18n.t('settings.system_one_tab_gemini')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={systemOneGuideTab === 'jev'}
+          class="seg-btn"
+          class:active={systemOneGuideTab === 'jev'}
+          data-testid="s1-tab-jev"
+          onclick={() => (systemOneGuideTab = 'jev')}
+        >
+          {i18n.t('settings.system_one_tab_jev')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={systemOneGuideTab === 'laya'}
+          class="seg-btn"
+          class:active={systemOneGuideTab === 'laya'}
+          data-testid="s1-tab-laya"
+          onclick={() => (systemOneGuideTab = 'laya')}
+        >
+          {i18n.t('settings.system_one_tab_laya')}
+        </button>
+      </div>
+
+      <div class="s1-guide-body">
+        {#if systemOneGuideTab === 'ollama'}
+          <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_ollama_desc')}</p>
+          {#if isTauri()}
+            <div class="s1-detected-box" data-testid="s1-ollama-detected-box">
+              {#if systemOneOllamaReachable && systemOneOllamaModels.length > 0}
+                <span class="s1-detected-status ok">
+                  <Check size={14} aria-hidden="true" />
+                  {i18n.t('settings.system_one_detected_ollama', { count: systemOneOllamaModels.length })}
+                </span>
+                <div class="s1-model-chips">
+                  {#each systemOneOllamaModels as mdl}
+                    <button
+                      type="button"
+                      class="s1-model-chip"
+                      onclick={() => applyGuideProviderPreset('ollama', mdl.name)}
+                    >
+                      {mdl.name}{formatSizeGb(mdl.size_bytes)}
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <span class="s1-detected-status warn">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  {i18n.t('settings.system_one_ollama_none_detected')}
+                </span>
+              {/if}
+            </div>
+          {/if}
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_step1')}</p>
+          <div class="s1-cmd-block">
+            <code><Terminal size={14} aria-hidden="true" /> ollama pull laya:322m-multilingual-bf16</code>
+            <button
+              type="button"
+              class="api-key-btn"
+              data-testid="s1-copy-ollama-cmd"
+              onclick={() => copyGuideCommand('ollama-main', 'ollama pull laya:322m-multilingual-bf16')}
+            >
+              {#if systemOneCopiedId === 'ollama-main'}
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copied_cmd')}
+              {:else}
+                <Copy size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copy_cmd')}
+              {/if}
+            </button>
+          </div>
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_step2_alt')}</p>
+          <div class="s1-cmd-block">
+            <code><Terminal size={14} aria-hidden="true" /> ollama pull kev:0.8b-q8_0 &amp;&amp; ollama pull d3:2b-q8_0</code>
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => copyGuideCommand('ollama-alt', 'ollama pull kev:0.8b-q8_0 && ollama pull d3:2b-q8_0')}
+            >
+              {#if systemOneCopiedId === 'ollama-alt'}
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copied_cmd')}
+              {:else}
+                <Copy size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copy_cmd')}
+              {/if}
+            </button>
+          </div>
+          <div class="s1-guide-actions">
+            {#if isTauri()}
+              <button
+                type="button"
+                class="btn-primary press"
+                data-testid="s1-apply-ollama-btn"
+                onclick={() => applyGuideProviderPreset('ollama', systemOneOllamaModels[0]?.name || DEFAULT_OLLAMA_SYSTEM_ONE_MODEL)}
+              >
+                <Check size={15} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_ollama')}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => openOfficialSystemOneDoc('ollama_docs')}
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+              {i18n.t('settings.system_one_open_docs')}
+            </button>
+          </div>
+        {:else if systemOneGuideTab === 'gemini'}
+          <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_gemini_desc')}</p>
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_gemini_step')}</p>
+          <div class="s1-cmd-block">
+            <code>POST https://generativelanguage.googleapis.com/v1beta/decisions (gemini-decision-1)</code>
+          </div>
+          <div class="s1-guide-actions">
+            {#if isTauri()}
+              <button
+                type="button"
+                class="btn-primary press"
+                onclick={() => applyGuideProviderPreset('gemini', DEFAULT_GEMINI_SYSTEM_ONE_MODEL)}
+              >
+                <Check size={15} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_preset')}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => openOfficialSystemOneDoc('gemini_docs')}
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+              {i18n.t('settings.system_one_open_docs')}
+            </button>
+          </div>
+        {:else if systemOneGuideTab === 'jev'}
+          <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_jev_desc')}</p>
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_jev_step')}</p>
+          <div class="s1-cmd-block">
+            <code>POST http://127.0.0.1:8000/v1/systemone (choice / score / noul)</code>
+          </div>
+          <div class="s1-guide-actions">
+            {#if isTauri()}
+              <button
+                type="button"
+                class="btn-primary press"
+                onclick={() => applyGuideProviderPreset('jev_custom', DEFAULT_JEV_SYSTEM_ONE_MODEL)}
+              >
+                <Check size={15} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_preset')}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => openOfficialSystemOneDoc('jev_docs')}
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+              {i18n.t('settings.system_one_open_docs')}
+            </button>
+          </div>
+        {:else}
+          <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_laya_desc')}</p>
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_laya_step')}</p>
+          <div class="s1-cmd-block">
+            <code><Terminal size={14} aria-hidden="true" /> npm install --no-save @receptron/laya</code>
+            <button
+              type="button"
+              class="api-key-btn"
+              data-testid="s1-copy-laya-cmd"
+              onclick={() => copyGuideCommand('laya-npm', 'npm install --no-save @receptron/laya')}
+            >
+              {#if systemOneCopiedId === 'laya-npm'}
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copied_cmd')}
+              {:else}
+                <Copy size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copy_cmd')}
+              {/if}
+            </button>
+          </div>
+          <div class="s1-guide-actions">
+            {#if isTauri()}
+              <button
+                type="button"
+                class="btn-primary press"
+                onclick={() => applyGuideProviderPreset('laya_daemon', 'convaiinnovations/laya')}
+              >
+                <Check size={15} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_preset')}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => openOfficialSystemOneDoc('laya_docs')}
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+              {i18n.t('settings.system_one_open_docs')}
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  </dialog>
 </main>
 
 <style>
@@ -1977,6 +2989,37 @@
     flex-wrap: wrap;
   }
 
+  .federation-card {
+    gap: 12px;
+  }
+
+  .federation-meta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .federation-endpoint-row,
+  .federation-token-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .federation-field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .federation-token-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .btn-sm {
     padding: 6px 12px;
     font-size: 12px;
@@ -2012,6 +3055,246 @@
   .system-one-badge.error {
     color: #ff8787;
     background: rgba(255, 135, 135, 0.12);
+  }
+
+  .system-one-config-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px;
+    margin: 6px 0 8px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .system-one-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .system-one-field-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .system-one-key-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    color: #69db7c;
+    background: rgba(105, 219, 124, 0.12);
+    border: 1px solid rgba(105, 219, 124, 0.25);
+  }
+
+  .system-one-key-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .system-one-save-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  .system-one-error-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: #ff9c9c;
+  }
+
+  .s1-guide-dialog {
+    margin: auto;
+    border: 1px solid var(--glass-border-strong);
+    border-radius: 18px;
+    padding: 0;
+    inline-size: min(640px, calc(100% - 32px));
+    max-inline-size: none;
+    max-block-size: calc(100dvh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--text-h);
+    background: rgba(20, 22, 28, 0.97);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  }
+
+  .s1-guide-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.62);
+    backdrop-filter: blur(6px);
+  }
+
+  .s1-guide-inner {
+    padding: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .s1-guide-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .s1-guide-title-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    color: var(--accent);
+  }
+
+  .s1-guide-title-wrap h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text-h);
+  }
+
+  .s1-guide-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .s1-guide-tabs {
+    width: 100%;
+    overflow-x: auto;
+    justify-content: flex-start;
+  }
+
+  .s1-guide-tabs .seg-btn {
+    padding: 7px 12px;
+    font-size: 12.5px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .s1-guide-tabs .seg-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text-h);
+    font-weight: 600;
+  }
+
+  .s1-guide-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .s1-guide-desc {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-main, var(--text-secondary));
+  }
+
+  .s1-step-label {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .s1-detected-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .s1-detected-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .s1-detected-status.ok {
+    color: #69db7c;
+  }
+
+  .s1-detected-status.warn {
+    color: #ffd479;
+  }
+
+  .s1-model-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .s1-model-chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    background: rgba(var(--accent-rgb), 0.12);
+    color: var(--text-h);
+    font-size: 12px;
+    font-family: var(--font-mono, monospace);
+    cursor: pointer;
+  }
+
+  .s1-model-chip:hover {
+    background: rgba(var(--accent-rgb), 0.24);
+  }
+
+  .s1-cmd-block {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    flex-wrap: wrap;
+  }
+
+  .s1-cmd-block code {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono, monospace);
+    font-size: 12.5px;
+    color: var(--text-h);
+    word-break: break-all;
+  }
+
+  .s1-guide-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 4px;
   }
 
   .toggle.loading {

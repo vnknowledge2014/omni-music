@@ -3,7 +3,15 @@
  * These guard against exfiltration via agent-authored <img> tags.
  */
 import { describe, it, expect } from 'vitest'
-import { isAllowedImageHost, sanitizeImageUrl, safeExternalHref, ALLOWED_IMAGE_HOSTS } from '../lib/security'
+import {
+  isAllowedImageHost,
+  sanitizeImageUrl,
+  safeExternalHref,
+  sanitizeQrSvg,
+  sanitizeLocaleHtml,
+  sanitizeMarkdownHtml,
+  ALLOWED_IMAGE_HOSTS,
+} from '../lib/security'
 
 describe('isAllowedImageHost', () => {
   it('accepts the artwork CDNs the app actually uses', () => {
@@ -62,9 +70,11 @@ describe('sanitizeImageUrl', () => {
     expect(sanitizeImageUrl('omni://localhost/etc/passwd')).toBeNull()
   })
 
-  it('keeps inline data images (no network request)', () => {
+  it('keeps inline raster data images and rejects data:image/svg+xml', () => {
     const png = 'data:image/png;base64,iVBORw0KGgo='
     expect(sanitizeImageUrl(png)).toBe(png)
+    expect(sanitizeImageUrl('data:image/svg+xml,<svg onload=alert(1)>')).toBeNull()
+    expect(sanitizeImageUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBeNull()
   })
 
   it('drops malformed and empty input', () => {
@@ -78,6 +88,14 @@ describe('sanitizeImageUrl', () => {
       expect(host.startsWith('.')).toBe(false)
       expect(host).toContain('.')
     }
+  })
+})
+
+describe('DOMPurify wrappers fail closed without a DOM window', () => {
+  it('returns empty string when called in a windowless Node runtime', () => {
+    expect(sanitizeQrSvg('<svg></svg>')).toBe('')
+    expect(sanitizeLocaleHtml('<strong>ok</strong>')).toBe('')
+    expect(sanitizeMarkdownHtml('<p>ok</p>')).toBe('')
   })
 })
 

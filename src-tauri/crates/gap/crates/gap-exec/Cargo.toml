@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Deterministic ML-free execution engine: batched foreach joins, mutations, sagas, traversals, and durable tasks (L3)."
 
+[lib]
+bench = false                       # otherwise `cargo bench -- --quick` reaches libtest and fails
+
 [features]
 incremental = []
 
 # The dependency set of WP-M1-07 is fixed by work/context/m1-07-brief.md section 2; it was resolved offline before dispatch.
 [dependencies]
 apollo-compiler.workspace = true
+arc-swap.workspace = true
 futures-util.workspace = true
 gap-balance.workspace = true
 gap-core.workspace = true
@@ -31,5 +35,10 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion = { workspace = true, features = ["cargo_bench_support"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
+
+[[bench]]
+name = "pipeline_bench"
+harness = false

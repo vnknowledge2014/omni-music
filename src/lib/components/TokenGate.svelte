@@ -3,6 +3,7 @@
   import { buildGapRequest, extractGapEnvelopeError } from '../gapClient'
   import { KeyRound, TriangleAlert } from '@lucide/svelte'
   import { i18n } from '../i18n/index.svelte.ts'
+  import { sanitizeLocaleHtml } from '../security'
 
   let { onAuthorised }: { onAuthorised: () => void } = $props()
 
@@ -88,8 +89,8 @@
     <div class="how">
       <h2>{i18n.t('token_gate.where_title')}</h2>
       <ol>
-        <li>{@html i18n.t('token_gate.step_1')}</li>
-        <li>{@html i18n.t('token_gate.step_2')}</li>
+        <li>{@html sanitizeLocaleHtml(i18n.t('token_gate.step_1'))}</li>
+        <li>{@html sanitizeLocaleHtml(i18n.t('token_gate.step_2'))}</li>
       </ol>
       <p class="alt">{i18n.t('token_gate.terminal_hint')}</p>
       <code>cat "$HOME/Library/Application Support/com.omnimusic.desktop/server_token"</code>

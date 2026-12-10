@@ -24,7 +24,7 @@ use tauri::Manager;
 use crate::connectors::{
     CallerMeta, OmniRuntimeHandles, arg_i64, arg_str, arg_string_vec, arg_u32, arg_usize,
     caller_meta_and_sanitize, describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
-    ngc_from_domain_err, ngc_invalid, ok_foreach_stream, ok_json_scalar_stream, ok_object_stream,
+    ngc_from_domain_err, ngc_invalid, ok_foreach_stream, ok_object_stream, ok_single_object_stream,
     op_desc, prost_struct_to_map, req_str, strip_branch,
 };
 use crate::gap_gateway::omni_tenant_id;
@@ -65,6 +65,82 @@ type AgentMemory {
     contextNodeId: ID
 }
 
+type TrackSystemOneProfile {
+    mood: String!
+    mood_confidence: Float!
+    focus_fit: Float!
+    workout_energy: Float!
+    relax_calmness: Float!
+    is_instrumental_prob: Float!
+    backend: String!
+}
+
+type TrackAnalysisPayload {
+    suggestion: String
+    vibe: String
+    sentiment: String
+    bpm: Int
+    system_one: TrackSystemOneProfile
+}
+
+type TrackAnalysisResult {
+    analysis: TrackAnalysisPayload!
+}
+
+type EqAnalysisResult {
+    bands: [Float!]!
+    reason: String
+    system_one_confidence: Float
+    backend: String
+}
+
+type AgentChatResult {
+    reply: String!
+    sessionId: ID!
+    ownerDeviceId: ID!
+}
+
+type DeleteChatSessionResult {
+    ok: Boolean!
+    sessionId: ID!
+}
+
+type UndoActionResult {
+    message: String!
+}
+
+type SaveAgentMessageResult {
+    ok: Boolean!
+    sessionId: ID!
+}
+
+type ProcessDownloadFollowupResult {
+    ok: Boolean!
+    message: String
+}
+
+type AgentMemoryResult {
+    ok: Boolean!
+    id: ID!
+    contextNodeId: ID
+}
+
+type DeleteAgentMemoryResult {
+    ok: Boolean!
+    id: ID!
+}
+
+type LibrarianAck {
+    ok: Boolean!
+}
+
+type LearnReasoningResult {
+    ok: Boolean!
+    id: ID!
+    contextNodeId: ID
+    text: String!
+}
+
 type Query {
     getChatSession(sessionId: ID, session_id: ID, deviceId: ID, device_id: ID): [ChatMessageRec!]!
     listChatSessions(limit: Int, deviceId: ID, device_id: ID): [ChatSession!]!
@@ -90,7 +166,7 @@ type Query {
         file_path: String,
         videoId: ID,
         video_id: ID
-    ): JSON!
+    ): TrackAnalysisResult!
     analyzeEq(
         title: String!,
         artist: String!,
@@ -105,7 +181,7 @@ type Query {
         track_id: ID,
         autoApply: Boolean,
         auto_apply: Boolean
-    ): JSON!
+    ): EqAnalysisResult!
 }
 
 type Mutation {
@@ -124,11 +200,11 @@ type Mutation {
         api_key: String,
         deviceId: ID,
         device_id: ID
-    ): JSON!
+    ): AgentChatResult!
 
-    deleteChatSession(sessionId: ID, session_id: ID, deviceId: ID, device_id: ID): JSON!
+    deleteChatSession(sessionId: ID, session_id: ID, deviceId: ID, device_id: ID): DeleteChatSessionResult!
 
-    undoLastAgentAction(entryId: Int, entry_id: Int): JSON!
+    undoLastAgentAction(entryId: Int, entry_id: Int): UndoActionResult!
 
     saveAgentMessage(
         sessionId: ID,
@@ -136,7 +212,7 @@ type Mutation {
         content: String!,
         deviceId: ID,
         device_id: ID
-    ): JSON!
+    ): SaveAgentMessageResult!
 
     processDownloadFollowup(
         sessionId: ID,
@@ -148,7 +224,7 @@ type Mutation {
         url: String!,
         deviceId: ID,
         device_id: ID
-    ): JSON!
+    ): ProcessDownloadFollowupResult!
 
     addAgentMemory(
         memoryType: String,
@@ -160,11 +236,11 @@ type Mutation {
         track_id: ID,
         supersedesId: ID,
         supersedes_id: ID
-    ): JSON!
+    ): AgentMemoryResult!
 
-    deleteAgentMemory(id: ID, compensationToken: String): JSON!
+    deleteAgentMemory(id: ID, compensationToken: String): DeleteAgentMemoryResult!
 
-    clearAgentMemories: JSON!
+    clearAgentMemories: LibrarianAck!
 
     learnReasoning(
         problem: String!,
@@ -172,7 +248,7 @@ type Mutation {
         scope: String,
         supersedesId: ID,
         supersedes_id: ID
-    ): JSON!
+    ): LearnReasoningResult!
 }
 "#;
 
@@ -576,59 +652,59 @@ impl Connector for LibrarianConnector {
                 ex("查看AI长时记忆条目", "query { getAgentMemories { id type content } }"),
             ], "", false, vec!["id"]),
             op_desc("analyzeTrack", ProtoOpKind::Query, SideEffectHint::SeNone, "Analyze mood, story, instrumentation, and themes of a song via LLM/audio.", vec![
-                ex("Analyze musical meaning of a song", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") }"),
-                ex("Phân tích ý nghĩa và cảm xúc bài hát", "query { analyzeTrack(title: \"Lạc Trôi\", artist: \"Sơn Tùng M-TP\") }"),
-                ex("深度解析歌曲情感与音乐背景", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") }"),
+                ex("Analyze musical meaning of a song", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm system_one { mood mood_confidence } } } }"),
+                ex("Phân tích ý nghĩa và cảm xúc bài hát", "query { analyzeTrack(title: \"Lạc Trôi\", artist: \"Sơn Tùng M-TP\") { analysis { suggestion vibe sentiment bpm } } }"),
+                ex("深度解析歌曲情感与音乐背景", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm } } }"),
             ], "", false, vec![]),
             op_desc("analyzeEq", ProtoOpKind::Query, SideEffectHint::SeNone, "Compute optimal 10-band EQ curve tailored to a song's genre and production.", vec![
-                ex("Analyze recommended EQ profile for a song", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\", genre: \"Progressive Rock\") }"),
-                ex("Đề xuất cấu hình EQ phù hợp cho bài hát", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") }"),
-                ex("为歌曲智能分析10段均衡器曲线", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") }"),
+                ex("Analyze recommended EQ profile for a song", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\", genre: \"Progressive Rock\") { bands reason system_one_confidence } }"),
+                ex("Đề xuất cấu hình EQ phù hợp cho bài hát", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") { bands reason } }"),
+                ex("为歌曲智能分析10段均衡器曲线", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") { bands reason } }"),
             ], "", false, vec![]),
-            op_desc("agentChat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Send prompt to the 39-tool System-1/System-2 AI Music Librarian.", vec![
-                ex("Ask AI Music Librarian a question or task", "mutation { agentChat(sessionId: \"s1\", prompt: \"Recommend chill songs\") }"),
-                ex("Nhắn tin hoặc giao việc cho AI Music Librarian", "mutation { agentChat(sessionId: \"s1\", prompt: \"Tạo playlist nhạc Acoustic\") }"),
-                ex("向AI音乐管家发送对话或指令", "mutation { agentChat(sessionId: \"s1\", prompt: \"推荐几首放松的歌\") }"),
+            op_desc("agentChat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Send prompt to the 5-meta-tool System-1/System-2 AI Music Librarian.", vec![
+                ex("Ask AI Music Librarian a question or task", "mutation { agentChat(sessionId: \"s1\", prompt: \"Recommend chill songs\") { reply sessionId ownerDeviceId } }"),
+                ex("Nhắn tin hoặc giao việc cho AI Music Librarian", "mutation { agentChat(sessionId: \"s1\", prompt: \"Tạo playlist nhạc Acoustic\") { reply sessionId } }"),
+                ex("向AI音乐管家发送对话或指令", "mutation { agentChat(sessionId: \"s1\", prompt: \"推荐几首放松的歌\") { reply sessionId } }"),
             ], "", true, vec!["sessionId"]),
             op_desc("deleteChatSession", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a chat session owned by caller device_id.", vec![
-                ex("Delete an owned chat session", "mutation { deleteChatSession(sessionId: \"s1\") }"),
-                ex("Xoá lịch sử phiên trò chuyện", "mutation { deleteChatSession(sessionId: \"s1\") }"),
-                ex("删除归属当前设备的对话记录", "mutation { deleteChatSession(sessionId: \"s1\") }"),
+                ex("Delete an owned chat session", "mutation { deleteChatSession(sessionId: \"s1\") { ok sessionId } }"),
+                ex("Xoá lịch sử phiên trò chuyện", "mutation { deleteChatSession(sessionId: \"s1\") { ok sessionId } }"),
+                ex("删除归属当前设备的对话记录", "mutation { deleteChatSession(sessionId: \"s1\") { ok sessionId } }"),
             ], "", true, vec!["sessionId"]),
             op_desc("undoLastAgentAction", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Undo the last library or metadata action performed by the AI agent.", vec![
-                ex("Undo last AI agent mutation", "mutation { undoLastAgentAction }"),
-                ex("Hoàn tác thao tác gần nhất của AI", "mutation { undoLastAgentAction }"),
-                ex("撤销上一次AI操作", "mutation { undoLastAgentAction }"),
+                ex("Undo last AI agent mutation", "mutation { undoLastAgentAction { message } }"),
+                ex("Hoàn tác thao tác gần nhất của AI", "mutation { undoLastAgentAction { message } }"),
+                ex("撤销上一次AI操作", "mutation { undoLastAgentAction { message } }"),
             ], "", true, vec![]),
             op_desc("saveAgentMessage", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Append an assistant message to an owned chat session.", vec![
-                ex("Save agent follow-up message to session", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"Done\") }"),
-                ex("Lưu tin nhắn phản hồi vào phiên chat", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"Xong\") }"),
-                ex("将消息保存到会话历史", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"完成\") }"),
+                ex("Save agent follow-up message to session", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"Done\") { ok sessionId } }"),
+                ex("Lưu tin nhắn phản hồi vào phiên chat", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"Xong\") { ok sessionId } }"),
+                ex("将消息保存到会话历史", "mutation { saveAgentMessage(sessionId: \"s1\", content: \"完成\") { ok sessionId } }"),
             ], "", true, vec!["sessionId"]),
             op_desc("processDownloadFollowup", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only add completed YouTube downloads to target playlist and post follow-up.", vec![
-                ex("Process completed download follow-up for playlist", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Favorites\", url: \"https://youtube.com/...\") }"),
-                ex("Xử lý hậu kỳ sau khi tải nhạc để thêm vào playlist", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Mix\", url: \"https://youtube.com/...\") }"),
-                ex("下载完成后自动加入目标歌单并通知会话", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Mix\", url: \"https://youtube.com/...\") }"),
+                ex("Process completed download follow-up for playlist", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Favorites\", url: \"https://youtube.com/...\") { ok message } }"),
+                ex("Xử lý hậu kỳ sau khi tải nhạc để thêm vào playlist", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Mix\", url: \"https://youtube.com/...\") { ok message } }"),
+                ex("下载完成后自动加入目标歌单并通知会话", "mutation { processDownloadFollowup(sessionId: \"s1\", targetPlaylist: \"Mix\", url: \"https://youtube.com/...\") { ok message } }"),
             ], "", true, vec!["sessionId"]),
             op_desc("addAgentMemory", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Store a durable long-term memory synced with SqliteContextStore (Private/Global + SUPERSEDES).", vec![
-                ex("Save user music preference to memory", "mutation { addAgentMemory(memoryType: \"preference\", content: \"Likes city pop\", scope: \"private\") }"),
-                ex("Lưu ghi nhớ sở thích âm nhạc lâu dài", "mutation { addAgentMemory(memoryType: \"fact\", content: \"Thích nhạc Jazz\") }"),
-                ex("保存一条长期用户偏好记忆", "mutation { addAgentMemory(memoryType: \"preference\", content: \"喜欢City Pop\") }"),
+                ex("Save user music preference to memory", "mutation { addAgentMemory(memoryType: \"preference\", content: \"Likes city pop\", scope: \"private\") { ok id contextNodeId } }"),
+                ex("Lưu ghi nhớ sở thích âm nhạc lâu dài", "mutation { addAgentMemory(memoryType: \"fact\", content: \"Thích nhạc Jazz\") { ok id contextNodeId } }"),
+                ex("保存一条长期用户偏好记忆", "mutation { addAgentMemory(memoryType: \"preference\", content: \"喜欢City Pop\") { ok id contextNodeId } }"),
             ], "librarian.deleteAgentMemory", true, vec!["memoryType"]),
             op_desc("deleteAgentMemory", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a specific memory item by ID and tombstone in SqliteContextStore.", vec![
-                ex("Delete a memory entry by ID", "mutation { deleteAgentMemory(id: \"m1\") }"),
-                ex("Xoá một mục ghi nhớ theo ID", "mutation { deleteAgentMemory(id: \"m1\") }"),
-                ex("根据ID删除一条记忆", "mutation { deleteAgentMemory(id: \"m1\") }"),
+                ex("Delete a memory entry by ID", "mutation { deleteAgentMemory(id: \"m1\") { ok id } }"),
+                ex("Xoá một mục ghi nhớ theo ID", "mutation { deleteAgentMemory(id: \"m1\") { ok id } }"),
+                ex("根据ID删除一条记忆", "mutation { deleteAgentMemory(id: \"m1\") { ok id } }"),
             ], "", true, vec!["id"]),
             op_desc("clearAgentMemories", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Wipe all long-term agent memories (requires ApprovalGate when called by agent).", vec![
-                ex("Clear all long-term agent memories", "mutation { clearAgentMemories }"),
-                ex("Xoá toàn bộ bộ nhớ dài hạn của AI", "mutation { clearAgentMemories }"),
-                ex("清空所有AI长期记忆", "mutation { clearAgentMemories }"),
+                ex("Clear all long-term agent memories", "mutation { clearAgentMemories { ok } }"),
+                ex("Xoá toàn bộ bộ nhớ dài hạn của AI", "mutation { clearAgentMemories { ok } }"),
+                ex("清空所有AI长期记忆", "mutation { clearAgentMemories { ok } }"),
             ], "", true, vec![]),
             op_desc("learnReasoning", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Agent tool: record a problem-solution lesson into agent memory and SqliteContextStore.", vec![
-                ex("Store problem-solution reasoning lesson", "mutation { learnReasoning(problem: \"Missing LRC\", solution: \"Use webSearch\") }"),
-                ex("Ghi lại bài học kinh nghiệm xử lý lỗi", "mutation { learnReasoning(problem: \"Lỗi tìm lời\", solution: \"Dùng webSearch\") }"),
-                ex("记录问题排查经验到长期推理记忆", "mutation { learnReasoning(problem: \"Missing lyrics\", solution: \"Fallback search\") }"),
+                ex("Store problem-solution reasoning lesson", "mutation { learnReasoning(problem: \"Missing LRC\", solution: \"Use webSearch\") { ok id contextNodeId text } }"),
+                ex("Ghi lại bài học kinh nghiệm xử lý lỗi", "mutation { learnReasoning(problem: \"Lỗi tìm lời\", solution: \"Dùng webSearch\") { ok id text } }"),
+                ex("记录问题排查经验到长期推理记忆", "mutation { learnReasoning(problem: \"Missing lyrics\", solution: \"Fallback search\") { ok id text } }"),
             ], "", true, vec!["problem"]),
         ];
 
@@ -638,8 +714,14 @@ impl Connector for LibrarianConnector {
             "librarian-v1",
             SDL,
             operations,
-            vec!["AgentMemory", "ChatSession", "TrajectoryEventRec"],
-            "39-tool AI Librarian, owner_device_id sessions & SqliteContextStore memory",
+            vec![
+                "AgentMemory",
+                "ChatSession",
+                "TrajectoryEventRec",
+                "TrackAnalysisResult",
+                "EqAnalysisResult",
+            ],
+            "5-meta-tool AI Librarian, owner_device_id sessions & SqliteContextStore memory",
             true,
             false,
         )
@@ -953,7 +1035,7 @@ impl Connector for LibrarianConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
-                ok_json_scalar_stream("analyzeTrack", json!({ "analysis": text }))
+                ok_single_object_stream(Some(json!({ "analysis": text })))
             }
             "analyzeEq" => {
                 let title = req_str(&args, &["title"])?;
@@ -987,7 +1069,7 @@ impl Connector for LibrarianConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
-                ok_json_scalar_stream("analyzeEq", res)
+                ok_single_object_stream(Some(res))
             }
             other => Err(ngc_invalid(format!("unknown librarian query `{other}`"))),
         }

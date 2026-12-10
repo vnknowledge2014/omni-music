@@ -68,59 +68,6 @@ pub fn expected_score(probs: &[f64]) -> f64 {
     round4(exp)
 }
 
-// ── `/v1/systemone` Protocol Types ──────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Question {
-    Choice {
-        instructions: String,
-        criteria: Vec<String>,
-    },
-    Score {
-        instructions: String,
-        criteria: Vec<String>,
-    },
-    Noul {
-        instructions: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Answer {
-    Choice {
-        choice: String,
-        confidence: f64,
-        probabilities: BTreeMap<String, f64>,
-    },
-    Score {
-        score: usize,
-        label: String,
-        expected_score: f64,
-        confidence: f64,
-        probabilities: Vec<f64>,
-    },
-    Noul {
-        answer: bool,
-        probability: f64,
-        confidence: f64,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemOneRequest {
-    pub state: Value,
-    pub questions: BTreeMap<String, Question>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemOneResponse {
-    pub answers: BTreeMap<String, Answer>,
-    pub backend: String,
-    pub latency_ms: u64,
-}
-
 /// Resolve the active `/v1/systemone` endpoint URL if configured via argument or `OMNI_SYSTEM_ONE_URL`.
 pub fn resolve_system_one_endpoint(configured: Option<&str>) -> Option<String> {
     if let Some(u) = configured.map(str::trim).filter(|s| !s.is_empty()) {
@@ -146,197 +93,61 @@ pub fn normalize_system_one_url(raw: &str) -> String {
     }
 }
 
-fn check_remote_health_inner(endpoint: &str, timeout_ms: u64) -> bool {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let health_url = endpoint
-        .trim_end_matches("/v1/systemone")
-        .trim_end_matches("/systemone");
-    let health_url = if health_url.is_empty() {
-        "http://127.0.0.1:8788/health".to_string()
-    } else {
-        format!("{}/health", health_url)
-    };
-    if let Ok(res) = client.get(&health_url).send() {
-        return res.status().is_success();
-    }
-    false
-}
-
-/// Quick health check against a `/v1/systemone` endpoint.
-/// `timeout_ms` is kept short so UI checks don't stall.
-/// Safe to call from both synchronous threads and active Tokio runtimes.
-pub fn check_remote_health(endpoint: &str, timeout_ms: u64) -> bool {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let ep = endpoint.to_string();
-        std::thread::spawn(move || check_remote_health_inner(&ep, timeout_ms))
-            .join()
-            .unwrap_or(false)
-    } else {
-        check_remote_health_inner(endpoint, timeout_ms)
-    }
-}
-
-fn try_query_remote_inner(
+/// Evaluate a typed System-1 `gap_s1::DecisionQuestion` batch through `OmniS1Backend`
+/// (`gap-s1` + `ReqwestDecisionTransport` with `EgressGuard` DNS pinning and PQC TLS).
+fn evaluate_remote_via_gap_s1(
     endpoint: &str,
-    req: &SystemOneRequest,
-) -> Option<BTreeMap<String, Answer>> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(1200))
-        .build()
-        .ok()?;
-    let mut builder = client.post(endpoint).json(req);
-    if let Ok(key) = std::env::var("OMNI_SYSTEM_ONE_API_KEY") {
-        if !key.trim().is_empty() {
-            builder = builder.bearer_auth(key.trim());
-        }
-    }
-    let res = builder.send().ok()?;
-    if !res.status().is_success() {
+    state: &Value,
+    questions: &BTreeMap<String, gap_s1::DecisionQuestion>,
+) -> Option<gap_s1::DecisionBatchResponse> {
+    use crate::gap_gateway::s1_transport::{
+        OmniS1Backend, OmniS1BackendSpec, SystemOneProviderKind,
+    };
+    use gap_core::secret::SecretString;
+
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let val: Value = res.json().ok()?;
-    parse_remote_answers(&val, &req.questions)
-}
 
-/// Attempt to query an external `/v1/systemone` server (`@receptron/laya` daemon or `openjev`).
-/// Safe to call from both synchronous threads and active Tokio runtimes.
-pub fn try_query_remote_blocking(
-    endpoint: &str,
-    req: &SystemOneRequest,
-) -> Option<BTreeMap<String, Answer>> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let ep = endpoint.to_string();
-        let req_clone = req.clone();
-        std::thread::spawn(move || try_query_remote_inner(&ep, &req_clone))
-            .join()
-            .ok()
-            .flatten()
-    } else {
-        try_query_remote_inner(endpoint, req)
-    }
-}
-
-fn parse_remote_answers(
-    raw: &Value,
-    questions: &BTreeMap<String, Question>,
-) -> Option<BTreeMap<String, Answer>> {
-    let root = raw.get("answers").unwrap_or(raw).as_object()?;
-    let mut out = BTreeMap::new();
-
-    for (q_key, q_spec) in questions {
-        let ans_val = root.get(q_key)?;
-        match q_spec {
-            Question::Choice { criteria, .. } => {
-                let choice = ans_val
-                    .get("choice")
-                    .or_else(|| ans_val.get("answer"))
-                    .and_then(|v| v.as_str())?
-                    .to_string();
-                let mut probs_map = BTreeMap::new();
-                let mut probs_vec = Vec::new();
-                if let Some(p_obj) = ans_val.get("probabilities").and_then(|v| v.as_object()) {
-                    for c in criteria {
-                        let p = p_obj.get(c).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        probs_map.insert(c.clone(), round4(p));
-                        probs_vec.push(p);
-                    }
-                }
-                let confidence = ans_val
-                    .get("confidence")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| shannon_confidence(&probs_vec));
-                out.insert(
-                    q_key.clone(),
-                    Answer::Choice {
-                        choice,
-                        confidence: round4(confidence),
-                        probabilities: probs_map,
-                    },
-                );
+    let provider = std::env::var("OMNI_SYSTEM_ONE_PROVIDER")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| SystemOneProviderKind::from_str_lossy(&raw))
+        .unwrap_or_else(|| {
+            if trimmed.contains("generativelanguage.googleapis.com") {
+                SystemOneProviderKind::Gemini
+            } else {
+                SystemOneProviderKind::JevCustom
             }
-            Question::Score { criteria, .. } => {
-                let probs_vec: Vec<f64> = ans_val
-                    .get("probabilities")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_f64()).map(round4).collect())
-                    .unwrap_or_default();
-                let score = ans_val
-                    .get("score")
-                    .and_then(|v| v.as_u64())
-                    .map(|u| u as usize)
-                    .unwrap_or_else(|| {
-                        probs_vec
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| {
-                                a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(idx, _)| idx)
-                            .unwrap_or(0)
-                    });
-                let label = criteria
-                    .get(score)
-                    .cloned()
-                    .unwrap_or_else(|| score.to_string());
-                let exp = ans_val
-                    .get("expected_score")
-                    .or_else(|| ans_val.get("expected"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| expected_score(&probs_vec));
-                let confidence = ans_val
-                    .get("confidence")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| shannon_confidence(&probs_vec));
-                out.insert(
-                    q_key.clone(),
-                    Answer::Score {
-                        score,
-                        label,
-                        expected_score: round4(exp),
-                        confidence: round4(confidence),
-                        probabilities: probs_vec,
-                    },
-                );
-            }
-            Question::Noul { .. } => {
-                let prob = ans_val
-                    .get("probability")
-                    .or_else(|| ans_val.get("probabilities").and_then(|p| p.get("true")))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| {
-                        if ans_val.get("answer").and_then(|v| v.as_bool()) == Some(true) {
-                            0.85
-                        } else {
-                            0.15
-                        }
-                    });
-                let answer = ans_val
-                    .get("answer")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(prob >= 0.5);
-                let confidence = ans_val
-                    .get("confidence")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| shannon_confidence(&[prob, 1.0 - prob]));
-                out.insert(
-                    q_key.clone(),
-                    Answer::Noul {
-                        answer,
-                        probability: round4(prob),
-                        confidence: round4(confidence),
-                    },
-                );
-            }
-        }
-    }
+        });
 
-    Some(out)
+    let model = std::env::var("OMNI_SYSTEM_ONE_MODEL")
+        .ok()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_default();
+
+    let api_key = std::env::var("OMNI_SYSTEM_ONE_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .map(SecretString::new);
+
+    let spec = OmniS1BackendSpec {
+        provider,
+        endpoint: trimmed.to_owned(),
+        model,
+        api_key,
+        timeout: Duration::from_millis(1200),
+    };
+
+    let backend = OmniS1Backend::from_spec(&spec).ok()?;
+    let state_json = state.to_string();
+    backend
+        .evaluate_questions(&state_json, questions, spec.timeout)
+        .ok()
 }
 
 // ── 1. System-1 Lyrics Candidate Picker ─────────────────────────────────────
@@ -396,68 +207,84 @@ pub fn pick_best_lyrics_candidate(
         };
     }
 
-    let option_ids: Vec<String> = candidates.iter().map(|c| c.id.to_string()).collect();
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        "best_candidate".to_string(),
-        Question::Choice {
-            instructions: "Select the candidate ID whose title, artist, version type, and duration best match the local track.".to_string(),
-            criteria: option_ids.clone(),
-        },
-    );
-    questions.insert(
-        "has_valid_match".to_string(),
-        Question::Noul {
-            instructions: "Does at least one candidate genuinely match the local track (within acceptable duration and not a wrong remix/live/acoustic version)?".to_string(),
-        },
-    );
-
-    let state = json!({
-        "local_track": {
-            "title": local_title,
-            "artist": local_artist,
-            "duration_sec": local_duration.round(),
-        },
-        "candidates": candidates.iter().map(|c| json!({
-            "id": c.id.to_string(),
-            "track_name": c.track_name,
-            "artist_name": c.artist_name,
-            "album_name": c.album_name,
-            "duration_sec": c.duration.round(),
-            "has_synced": c.has_synced,
-            "has_plain": c.has_plain,
-        })).collect::<Vec<_>>(),
-    });
-
     if let Some(ep) = resolve_system_one_endpoint(endpoint_opt) {
-        let req = SystemOneRequest { state, questions };
-        if let Some(ans) = try_query_remote_blocking(&ep, &req) {
+        let mut gap_questions = BTreeMap::new();
+        gap_questions.insert(
+            "best_candidate".to_string(),
+            gap_s1::DecisionQuestion::Choice {
+                instructions: "Select the candidate ID whose title, artist, version type, and duration best match the local track.".to_string(),
+                criteria: candidates
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.id.to_string(),
+                            format!(
+                                "{} - {} ({}, {}s)",
+                                c.track_name,
+                                c.artist_name,
+                                c.album_name,
+                                c.duration.round()
+                            ),
+                        )
+                    })
+                    .collect(),
+            },
+        );
+        gap_questions.insert(
+            "has_valid_match".to_string(),
+            gap_s1::DecisionQuestion::Noul {
+                instructions: "Does at least one candidate genuinely match the local track (within acceptable duration and not a wrong remix/live/acoustic version)?".to_string(),
+            },
+        );
+
+        let state = json!({
+            "local_track": {
+                "title": local_title,
+                "artist": local_artist,
+                "duration_sec": local_duration.round(),
+            },
+            "candidates": candidates.iter().map(|c| json!({
+                "id": c.id.to_string(),
+                "track_name": c.track_name,
+                "artist_name": c.artist_name,
+                "album_name": c.album_name,
+                "duration_sec": c.duration.round(),
+                "has_synced": c.has_synced,
+                "has_plain": c.has_plain,
+            })).collect::<Vec<_>>(),
+        });
+
+        if let Some(batch) = evaluate_remote_via_gap_s1(&ep, &state, &gap_questions) {
             if let (
-                Some(Answer::Choice {
+                Some(gap_s1::DecisionAnswer::Choice {
                     choice,
                     confidence,
                     probabilities,
                 }),
-                Some(Answer::Noul {
-                    answer,
-                    probability,
-                    ..
-                }),
-            ) = (ans.get("best_candidate"), ans.get("has_valid_match"))
-            {
-                let picked = if *answer && *probability >= 0.45 {
+                Some(gap_s1::DecisionAnswer::Noul { noul, .. }),
+            ) = (
+                batch.answers.get("best_candidate"),
+                batch.answers.get("has_valid_match"),
+            ) {
+                let prob_f64 = round4(f64::from(*noul));
+                let picked = if prob_f64 >= 0.5 {
                     choice
+                        .trim()
                         .parse::<i64>()
                         .ok()
                         .filter(|id| candidates.iter().any(|c| c.id == *id))
                 } else {
                     None
                 };
+                let probs_map: BTreeMap<String, f64> = probabilities
+                    .iter()
+                    .map(|(k, p)| (k.clone(), round4(f64::from(*p))))
+                    .collect();
                 return LyricsSystemOneDecision {
                     picked_id: picked,
-                    choice_confidence: *confidence,
-                    valid_match_probability: *probability,
-                    probabilities: probabilities.clone(),
+                    choice_confidence: round4(f64::from(*confidence)),
+                    valid_match_probability: prob_f64,
+                    probabilities: probs_map,
                     backend: "system1-remote".to_string(),
                     latency_ms: start.elapsed().as_millis() as u64,
                 };
@@ -811,19 +638,22 @@ pub fn evaluate_track_profile(
         -1.6
     };
 
-    // Optional remote `/v1/systemone` override when daemon is active
+    // Optional remote `/v1/systemone` override via `gap-s1` + `EgressGuard` when daemon is active
     if let Some(ep) = resolve_system_one_endpoint(endpoint_opt) {
         let mut questions = BTreeMap::new();
         questions.insert(
             "mood".to_string(),
-            Question::Choice {
+            gap_s1::DecisionQuestion::Choice {
                 instructions: "Primary emotional mood of this track.".to_string(),
-                criteria: MOOD_LABELS.iter().map(|s| (*s).to_string()).collect(),
+                criteria: MOOD_LABELS
+                    .iter()
+                    .map(|&s| (s.to_string(), s.to_string()))
+                    .collect(),
             },
         );
         questions.insert(
             "focus_fit".to_string(),
-            Question::Score {
+            gap_s1::DecisionQuestion::Score {
                 instructions: "How suitable is this track for deep focus, studying, or coding?"
                     .to_string(),
                 criteria: vec![
@@ -836,7 +666,7 @@ pub fn evaluate_track_profile(
         );
         questions.insert(
             "workout_energy".to_string(),
-            Question::Score {
+            gap_s1::DecisionQuestion::Score {
                 instructions: "How suitable is this track for high-energy workout or running?"
                     .to_string(),
                 criteria: vec![
@@ -849,7 +679,7 @@ pub fn evaluate_track_profile(
         );
         questions.insert(
             "relax_calmness".to_string(),
-            Question::Score {
+            gap_s1::DecisionQuestion::Score {
                 instructions: "How soothing and relaxing is this track for unwinding?".to_string(),
                 criteria: vec![
                     "Harsh".into(),
@@ -861,70 +691,74 @@ pub fn evaluate_track_profile(
         );
         questions.insert(
             "is_instrumental".to_string(),
-            Question::Noul {
+            gap_s1::DecisionQuestion::Noul {
                 instructions: "Is this track predominantly instrumental without lead vocals?"
                     .to_string(),
             },
         );
 
-        let req = SystemOneRequest {
-            state: json!({
-                "title": title,
-                "artist": artist,
-                "album": album,
-                "genre": genre,
-                "bpm": bpm,
-                "duration_sec": duration.round(),
-            }),
-            questions,
-        };
+        let state = json!({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "genre": genre,
+            "bpm": bpm,
+            "duration_sec": duration.round(),
+        });
 
-        if let Some(ans) = try_query_remote_blocking(&ep, &req) {
+        if let Some(batch) = evaluate_remote_via_gap_s1(&ep, &state, &questions) {
             if let (
-                Some(Answer::Choice {
+                Some(gap_s1::DecisionAnswer::Choice {
                     choice: mood,
                     confidence: mood_confidence,
                     probabilities: mood_probabilities,
                 }),
-                Some(Answer::Score {
-                    expected_score: focus_fit,
+                Some(gap_s1::DecisionAnswer::Score {
+                    score: focus_fit, ..
+                }),
+                Some(gap_s1::DecisionAnswer::Score {
+                    score: workout_energy,
                     ..
                 }),
-                Some(Answer::Score {
-                    expected_score: workout_energy,
+                Some(gap_s1::DecisionAnswer::Score {
+                    score: relax_calmness,
                     ..
                 }),
-                Some(Answer::Score {
-                    expected_score: relax_calmness,
-                    ..
-                }),
-                Some(Answer::Noul {
-                    probability: is_instrumental_prob,
+                Some(gap_s1::DecisionAnswer::Noul {
+                    noul: is_instrumental_prob,
                     ..
                 }),
             ) = (
-                ans.get("mood"),
-                ans.get("focus_fit"),
-                ans.get("workout_energy"),
-                ans.get("relax_calmness"),
-                ans.get("is_instrumental"),
+                batch.answers.get("mood"),
+                batch.answers.get("focus_fit"),
+                batch.answers.get("workout_energy"),
+                batch.answers.get("relax_calmness"),
+                batch.answers.get("is_instrumental"),
             ) {
+                let focus_f64 = round4(f64::from(*focus_fit));
+                let workout_f64 = round4(f64::from(*workout_energy));
+                let relax_f64 = round4(f64::from(*relax_calmness));
+                let inst_f64 = round4(f64::from(*is_instrumental_prob));
+                let probs_map: BTreeMap<String, f64> = mood_probabilities
+                    .iter()
+                    .map(|(k, p)| (k.clone(), round4(f64::from(*p))))
+                    .collect();
                 let (suggestion_vi, vibe_summary, sentiment_vi) = build_track_copy_vi(
                     mood,
                     genre,
                     bpm,
-                    *focus_fit,
-                    *workout_energy,
-                    *relax_calmness,
+                    focus_f64,
+                    workout_f64,
+                    relax_f64,
                 );
                 return TrackSystemOneProfile {
                     mood: mood.clone(),
-                    mood_confidence: *mood_confidence,
-                    mood_probabilities: mood_probabilities.clone(),
-                    focus_fit: *focus_fit,
-                    workout_energy: *workout_energy,
-                    relax_calmness: *relax_calmness,
-                    is_instrumental_prob: *is_instrumental_prob,
+                    mood_confidence: round4(f64::from(*mood_confidence)),
+                    mood_probabilities: probs_map,
+                    focus_fit: focus_f64,
+                    workout_energy: workout_f64,
+                    relax_calmness: relax_f64,
+                    is_instrumental_prob: inst_f64,
                     suggestion_vi,
                     vibe_summary,
                     sentiment_vi,
@@ -1191,84 +1025,114 @@ pub struct LayaIntentDecision {
     pub backend: String,
 }
 
-/// Try to route a chat prompt through a remote `/v1/systemone` Laya daemon.
-/// Falls back to `None` if the daemon is unreachable so callers can use the
-/// lexical `route_agent_intent` fallback instead.
-pub fn query_laya_for_intent(
+/// Route a user prompt using the unified `gap-s1` multi-provider backend (`Ollama`,
+/// `Gemini Decision 1`, `Jev`, or `@receptron/laya`).
+pub fn query_gap_s1_for_intent(
     prompt: &str,
     context: Option<&Value>,
-    endpoint: &str,
+    backend: &crate::gap_gateway::s1_transport::OmniS1Backend,
 ) -> Option<LayaIntentDecision> {
     let start = Instant::now();
     let mut questions = BTreeMap::new();
     questions.insert(
         "intent".to_string(),
-        Question::Choice {
+        gap_s1::DecisionQuestion::Choice {
             instructions: "Classify the user's request into exactly one intent category."
                 .to_string(),
-            criteria: INTENT_CATEGORIES.iter().map(|s| s.to_string()).collect(),
+            criteria: vec![
+                (
+                    "playback".to_string(),
+                    "Play, pause, stop, skip next/previous, set volume, shuffle, repeat, or seek audio playback".to_string(),
+                ),
+                (
+                    "queue".to_string(),
+                    "View or manage the upcoming playback queue / up next list".to_string(),
+                ),
+                (
+                    "library_search".to_string(),
+                    "Search local music library by song, artist, album, genre, or favorites".to_string(),
+                ),
+                (
+                    "playlist".to_string(),
+                    "Create, edit, add/remove tracks in, or list user playlists".to_string(),
+                ),
+                (
+                    "audio_eq".to_string(),
+                    "Adjust equalizer bands, bass, treble, audio presets, or sound effects".to_string(),
+                ),
+                (
+                    "lyrics".to_string(),
+                    "Fetch, show, or translate song lyrics".to_string(),
+                ),
+                (
+                    "device_settings".to_string(),
+                    "Navigate app pages, open rooms/settings, sleep timer, or change app preferences".to_string(),
+                ),
+                (
+                    "web_discovery".to_string(),
+                    "Search online, YouTube download/stream, recommendations, or general music conversation".to_string(),
+                ),
+            ],
         },
     );
     questions.insert(
         "needs_llm".to_string(),
-        Question::Noul {
+        gap_s1::DecisionQuestion::Noul {
             instructions:
-                "Does this require reasoning, explanation, conversation, or a multi-step plan?"
+                "Does this request require reasoning, explanation, conversation, playlist creation, or a multi-step plan?"
                     .to_string(),
         },
     );
-    questions.insert(
-        "has_query".to_string(),
-        Question::Noul {
-            instructions: "Does the user mention a specific song, artist, album, or search target?"
-                .to_string(),
-        },
-    );
 
-    let state = json!({
-        "prompt": prompt,
-        "context": context.unwrap_or(&Value::Null),
-    });
+    let state_text = match context {
+        Some(ctx) if !ctx.is_null() => json!({
+            "prompt": prompt,
+            "context": ctx,
+        })
+        .to_string(),
+        _ => prompt.to_string(),
+    };
 
-    let req = SystemOneRequest { state, questions };
-    let answers = try_query_remote_blocking(endpoint, &req)?;
-    let intent_ans = answers.get("intent")?;
-    let Answer::Choice {
+    let batch = backend
+        .evaluate_questions(&state_text, &questions, Duration::from_millis(8000))
+        .ok()?;
+
+    let Some(gap_s1::DecisionAnswer::Choice {
         choice, confidence, ..
-    } = intent_ans
+    }) = batch.answers.get("intent")
     else {
         return None;
     };
+
     let primary_intent = choice.trim().to_string();
     if !INTENT_CATEGORIES.contains(&primary_intent.as_str()) {
         return None;
     }
 
     let needs_llm = matches!(
-        answers.get("needs_llm"),
-        Some(Answer::Noul { answer: true, .. })
-    );
-    let _has_query = matches!(
-        answers.get("has_query"),
-        Some(Answer::Noul { answer: true, .. })
+        batch.answers.get("needs_llm"),
+        Some(gap_s1::DecisionAnswer::Noul { noul, .. }) if *noul >= 0.75
     );
 
-    // Safety gate: keep destructive / complex actions on the LLM path.
     let injection_route = route_agent_intent(prompt, None);
-
     let (tool, args, reply, mapped_needs_llm) =
         map_intent_to_tool_and_args(prompt, &primary_intent)?;
 
-    let backend = format!("laya-{}ms", start.elapsed().as_millis());
+    let backend_tag = format!(
+        "{}:{}-{}ms",
+        backend.provider_label(),
+        backend.model_name(),
+        start.elapsed().as_millis()
+    );
     Some(LayaIntentDecision {
         primary_intent,
-        confidence: *confidence,
+        confidence: round4(f64::from(*confidence)),
         tool,
         args,
         reply,
         needs_llm: needs_llm || mapped_needs_llm,
         is_injection_suspected: injection_route.is_injection_suspected,
-        backend,
+        backend: backend_tag,
     })
 }
 
@@ -1593,20 +1457,33 @@ fn strip_prefix_words(lower_input: &str, prefixes: &[&str]) -> Option<String> {
 fn extract_play_query(lower: &str) -> Option<String> {
     // Ordered longest-prefix-first so `"phát bài X"` strips `"phát bài"`, not just `"phát"`.
     let prefixes = &[
+        "cho tôi nghe bài hát",
         "cho tôi nghe bài",
+        "cho tôi bài hát",
+        "cho tôi nghe",
         "cho tôi bài",
         "phát bài hát",
         "mở bài hát",
         "bật bài hát",
         "nghe bài hát",
+        "play bài hát",
         "phát nhạc bài",
+        "mở nhạc bài",
+        "bật nhạc bài",
+        "play the song",
+        "play the track",
         "phát bài",
         "mở bài",
         "bật bài",
         "nghe bài",
         "hát bài",
+        "play bài",
+        "phát nhạc",
+        "mở nhạc",
+        "bật nhạc",
         "play song",
         "play track",
+        "play music",
         "phát",
         "play",
     ];
@@ -2413,13 +2290,246 @@ mod tests {
             map_intent_to_tool_and_args("xem hàng đợi", "queue").unwrap();
         assert_eq!(args["action"], "show");
         assert!(!needs_llm);
+
+        // 6. Mixed Vietnamese/English and bare play prefixes preserve song query
+        assert_eq!(
+            extract_play_query("play bài hát \"i want it that ways\"").as_deref(),
+            Some("i want it that ways")
+        );
+        assert_eq!(
+            extract_play_query("play i want it that ways").as_deref(),
+            Some("i want it that ways")
+        );
+        assert_eq!(
+            extract_play_query("mở nhạc i want it that way").as_deref(),
+            Some("i want it that way")
+        );
     }
 
     #[tokio::test]
-    async fn test_blocking_health_check_safe_inside_tokio_runtime() {
-        // Calling check_remote_health inside an async runtime must never panic
-        // with `Cannot drop a runtime in a context where blocking is not allowed`.
-        let healthy = check_remote_health("http://127.0.0.1:9/v1/systemone", 50);
-        assert!(!healthy);
+    async fn test_query_gap_s1_for_intent_fast_path_and_llm_escalation() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let state_str = body
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let is_complex = state_str.contains("playlist");
+                let is_borderline = state_str.contains("bài hát");
+                if is_complex {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playlist",
+                                "probabilities": {"playback": 0.05, "playlist": 0.95},
+                                "confidence": 0.95
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.91 }
+                        }
+                    }))
+                } else if is_borderline {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.99, "pause": 0.01},
+                                "confidence": 0.99
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.54 }
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.99, "pause": 0.01},
+                                "confidence": 0.99
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.08 }
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .expect("backend");
+
+        let be_fast = backend.clone();
+        let fast = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("Play Bohemian Rhapsody", None, &be_fast)
+        })
+        .await
+        .unwrap()
+        .expect("fast decision");
+        assert_eq!(fast.primary_intent, "playback");
+        assert_eq!(fast.tool, "playback_control");
+        assert_eq!(fast.args["action"], "play");
+        assert_eq!(fast.args["query"], "bohemian rhapsody");
+        assert!(!fast.needs_llm);
+        assert!(fast.backend.starts_with("ollama:laya:322m-multilingual-bf16-"));
+
+        let be_borderline = backend.clone();
+        let borderline_fast = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("play bài hát \"I want it that ways\"", None, &be_borderline)
+        })
+        .await
+        .unwrap()
+        .expect("borderline fast decision");
+        assert_eq!(borderline_fast.primary_intent, "playback");
+        assert_eq!(borderline_fast.tool, "playback_control");
+        assert_eq!(borderline_fast.args["action"], "play");
+        assert_eq!(borderline_fast.args["query"], "i want it that ways");
+        assert!(!borderline_fast.needs_llm);
+
+        let be_complex = backend;
+        let escalate = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("Tạo playlist chill cho đêm mưa", None, &be_complex)
+        })
+        .await
+        .unwrap()
+        .expect("escalation decision");
+        assert_eq!(escalate.primary_intent, "playlist");
+        assert!(escalate.needs_llm);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_lyrics_and_track_profile_route_via_gap_s1_transport() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let questions = body.get("questions").and_then(Value::as_object);
+                if questions.is_some_and(|q| q.contains_key("best_candidate")) {
+                    Json(json!({
+                        "model": "jev-test",
+                        "answers": {
+                            "best_candidate": {
+                                "type": "choice",
+                                "choice": "102",
+                                "probabilities": { "101": 0.05, "102": 0.95 },
+                                "confidence": 0.95
+                            },
+                            "has_valid_match": {
+                                "type": "noul",
+                                "noul": 0.96,
+                                "confidence": 0.96
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "jev-test",
+                        "answers": {
+                            "mood": {
+                                "type": "choice",
+                                "choice": "Chill",
+                                "probabilities": { "Chill": 0.9, "Happy": 0.1 },
+                                "confidence": 0.9
+                            },
+                            "focus_fit": { "type": "score", "score": 2.75 },
+                            "workout_energy": { "type": "score", "score": 0.45 },
+                            "relax_calmness": { "type": "score", "score": 2.85 },
+                            "is_instrumental": { "type": "noul", "noul": 0.88 }
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://127.0.0.1:{port}/v1/systemone");
+        let candidates = vec![
+            LrcCandidate {
+                id: 101,
+                track_name: "Demo Remix".to_owned(),
+                artist_name: "Artist".to_owned(),
+                album_name: "EP".to_owned(),
+                duration: 190.0,
+                has_synced: true,
+                has_plain: true,
+            },
+            LrcCandidate {
+                id: 102,
+                track_name: "Demo".to_owned(),
+                artist_name: "Artist".to_owned(),
+                album_name: "LP".to_owned(),
+                duration: 190.0,
+                has_synced: true,
+                has_plain: true,
+            },
+        ];
+
+        let ep_lyrics = endpoint.clone();
+        let lyrics_dec = tokio::task::spawn_blocking(move || {
+            pick_best_lyrics_candidate(&candidates, "Demo", "Artist", 190.0, Some(&ep_lyrics))
+        })
+        .await
+        .unwrap();
+        assert_eq!(lyrics_dec.backend, "system1-remote");
+        assert_eq!(lyrics_dec.picked_id, Some(102));
+
+        let profile = tokio::task::spawn_blocking(move || {
+            evaluate_track_profile(
+                "Midnight Study",
+                "Chill Artist",
+                "Ambient",
+                "Lofi",
+                Some(88),
+                200.0,
+                Some(&endpoint),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(profile.backend, "system1-remote");
+        assert_eq!(profile.mood, "Chill");
+        assert!((profile.focus_fit - 2.75).abs() < 1e-4);
+
+        // EgressGuard blocks non-loopback HTTP cleartext cleanly with INV-17 local fallback
+        let fallback_profile = evaluate_track_profile(
+            "Midnight Study",
+            "Chill Artist",
+            "Ambient",
+            "Lofi",
+            Some(88),
+            200.0,
+            Some("http://169.254.169.254/latest/meta-data"),
+        );
+        assert_eq!(fallback_profile.backend, "system1-calibrated");
+
+        srv.abort();
     }
 }

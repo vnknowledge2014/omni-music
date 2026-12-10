@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DESKTOP_ONLY_COMMANDS, DESKTOP_ONLY_FALLBACK, isDesktopOnly } from '../lib/hostCapabilities'
+import { GAP_OPERATIONS } from '../lib/gapOperations'
 
 /**
  * The frontend and the Rust HTTP allowlist are edited in different languages,
@@ -79,19 +80,24 @@ describe('web/desktop command parity', () => {
     expect(contradictory, 'these are reachable from the browser after all').toEqual([])
   })
 
-  it('partitions all registered Tauri commands cleanly into HTTP-exposed (93) + desktop-only (39) = 132', () => {
+  it('registers only gap_execute in Tauri generate_handler! and partitions HTTP-exposed (93) + desktop-only (42) via GAP_OPERATIONS', () => {
     const exposed = exposedCommands()
     const registered = registeredTauriCommands()
 
-    expect(DESKTOP_ONLY_COMMANDS.length).toBe(39)
+    expect([...registered]).toEqual(['gap_execute'])
+    expect(DESKTOP_ONLY_COMMANDS.length).toBe(42)
     expect(isDesktopOnly('gap_execute')).toBe(true)
+    expect(isDesktopOnly('get_federation_status')).toBe(true)
+    expect(isDesktopOnly('set_federation_inbound_enabled')).toBe(true)
+    expect(isDesktopOnly('rotate_federation_peer_token')).toBe(true)
     expect(DESKTOP_ONLY_FALLBACK).toBe('This feature is only available in the desktop app')
 
-    const nonExistentDesktopOnly = DESKTOP_ONLY_COMMANDS.filter((c) => !registered.has(c))
-    expect(nonExistentDesktopOnly, 'desktop-only list contains unregistered commands').toEqual([])
+    const missingDesktopInGap = DESKTOP_ONLY_COMMANDS.filter(
+      (c) => c !== 'gap_execute' && !GAP_OPERATIONS[c],
+    )
+    expect(missingDesktopInGap, 'desktop-only list contains unknown GAP operations').toEqual([])
 
-    const unclassified = [...registered].filter((c) => !exposed.has(c) && !isDesktopOnly(c))
-    expect(unclassified, 'every registered Tauri command must be HTTP-exposed or desktop-only').toEqual([])
-    expect(exposed.size + DESKTOP_ONLY_COMMANDS.length).toBe(registered.size)
+    const missingExposedInGap = [...exposed].filter((c) => !GAP_OPERATIONS[c])
+    expect(missingExposedInGap, 'exposed HTTP commands must all exist in GAP_OPERATIONS').toEqual([])
   })
 })

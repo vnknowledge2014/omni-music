@@ -4,11 +4,14 @@ set -e
 BUNDLE_PATH="src-tauri/target/release/bundle/macos/Omni Music.app"
 DEST_PATH="/Applications/Omni Music.app"
 
-# Handle optional --build flag
+# Handle optional --build and --no-open flags
 BUILD=0
+NO_OPEN="${OMNI_NO_OPEN:-0}"
 for arg in "$@"; do
   if [ "$arg" = "--build" ] || [ "$arg" = "-b" ]; then
     BUILD=1
+  elif [ "$arg" = "--no-open" ]; then
+    NO_OPEN=1
   fi
 done
 
@@ -81,7 +84,15 @@ fi
 xattr -rc "$DEST_PATH" 2>/dev/null || true
 codesign --force --deep --sign - "$DEST_PATH"
 
-# Open it
-echo "Opening app..."
-open "$DEST_PATH"
+# Avoid launching the GUI app with ephemeral agent-sandbox proxy env vars that die on shell exit.
+EPHEMERAL_PROXY_CA="${SSL_CERT_FILE:-}${CURL_CA_BUNDLE:-}${REQUESTS_CA_BUNDLE:-}"
+if [ "$NO_OPEN" = "1" ]; then
+  echo "Installed at '$DEST_PATH' (skipped auto-open due to --no-open / OMNI_NO_OPEN=1)."
+elif [[ "$EPHEMERAL_PROXY_CA" == *"proxy_cert_"* ]]; then
+  echo "Installed at '$DEST_PATH' (skipped auto-open because an ephemeral proxy_cert_* shell proxy is active)."
+  echo "Launch '$DEST_PATH' from Finder, Spotlight, or Dock so it does not inherit dead proxy env vars."
+else
+  echo "Opening app..."
+  open "$DEST_PATH"
+fi
 echo "Done!"

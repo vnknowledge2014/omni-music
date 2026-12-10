@@ -239,18 +239,63 @@ def main():
                 spawned_proc.kill()
 
 
+def gql_call(query: str, variables: dict | None = None, token: str | None = None, op_name: str | None = None, is_mutation: bool = False):
+    headers = {
+        "Accept": "application/graphql-response+json, application/json",
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if is_mutation:
+        headers["Idempotency-Key"] = str(uuid.uuid4())
+    url = f"{HTTP_BASE}/graphql" + (f"?op={op_name}" if op_name else "")
+    return requests.post(
+        url,
+        headers=headers,
+        json={"query": query, "variables": variables or {}, **({"operationName": op_name} if op_name else {})},
+        timeout=5,
+    )
+
+
+def gql_error_codes(resp) -> set[str]:
+    try:
+        j = resp.json()
+        errs = j.get("errors") or []
+        return {
+            ((e or {}).get("extensions") or {}).get("code", "")
+            for e in errs
+            if isinstance(e, dict)
+        } - {""}
+    except Exception:
+        return set()
+
+
+def gql_error_code(resp) -> str:
+    codes = gql_error_codes(resp)
+    for preferred in ("GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"):
+        if preferred in codes:
+            return preferred
+    try:
+        j = resp.json()
+        errs = j.get("errors") or []
+        if errs:
+            return ((errs[0] or {}).get("extensions") or {}).get("code", "")
+    except Exception:
+        pass
+    return ""
+
+
 def run_battery(legacy_token):
     # Snapshot playback state for non-destructive teardown
     initial_snapshot = None
     try:
-        r_snap = requests.post(
-            f"{HTTP_BASE}/api/command/get_playback_state",
-            headers={"Authorization": f"Bearer {legacy_token}"},
-            json={},
-            timeout=5,
+        r_snap = gql_call(
+            "query get_playback_state { res: getPlaybackState { device_id device_name position_seconds duration_seconds is_playing volume shuffle repeat_mode updated_at updated_at_ms track { id title artist album duration cover_url file_path source_type video_id } queue { id title artist album duration cover_url file_path source_type video_id } } }",
+            token=legacy_token,
+            op_name="get_playback_state",
         )
         if r_snap.status_code == 200:
-            initial_snapshot = r_snap.json()
+            initial_snapshot = (r_snap.json().get("data") or {}).get("res")
     except Exception as e:
         print(f"[*] Warning: could not snapshot playback state: {e}")
 
@@ -265,22 +310,35 @@ def run_battery(legacy_token):
     r = requests.post(f"{HTTP_BASE}/api/pairing/start", json={"permission_level": "read"}, timeout=5)
     assert r.status_code == 401, f"Expected 401 for unauth pairing/start, got {r.status_code}"
 
-    r = requests.post(f"{HTTP_BASE}/api/command/get_tracks", json={}, timeout=5)
-    assert r.status_code == 401, f"Expected 401 for unauth get_tracks, got {r.status_code}"
+    r = gql_call("query get_tracks { res: getTracks { id title } }", op_name="get_tracks")
+    assert r.status_code == 401, f"Expected 401 for unauth getTracks, got {r.status_code}"
 
-    r = requests.post(
-        f"{HTTP_BASE}/api/command/get_tracks",
-        headers={"Authorization": "Bearer totally_bogus_token"},
-        json={},
-        timeout=5,
+    r = gql_call(
+        "query get_tracks { res: getTracks { id title } }",
+        token="totally_bogus_token",
+        op_name="get_tracks",
     )
     assert r.status_code == 401, f"Expected 401 for bogus bearer token, got {r.status_code}"
     print("[PASS] 2. Unauthenticated and invalid token requests rejected with 401")
 
-    # 3. Verify removed endpoint /api/pairing/session returns 404 unconditionally
+    # 3. Verify removed endpoints (/api/pairing/session, /api/command/*, /api/events, /api/ag-ui/chat) return 404 JSON
     r = requests.get(f"{HTTP_BASE}/api/pairing/session?code=DEFINITELY_INVALID_CODE_999", timeout=5)
     assert r.status_code == 404, f"Expected 404 for removed /api/pairing/session, got {r.status_code}"
-    print("[PASS] 3. Removed session endpoint /api/pairing/session returns 404")
+    for method, dead_path in (
+        ("POST", "/api/command/get_tracks"),
+        ("GET", "/api/events"),
+        ("POST", "/api/ag-ui/chat"),
+    ):
+        r_dead = requests.request(
+            method,
+            f"{HTTP_BASE}{dead_path}",
+            headers={"Authorization": f"Bearer {legacy_token}"},
+            json={} if method == "POST" else None,
+            timeout=5,
+        )
+        assert r_dead.status_code == 404, f"Expected 404 for {method} {dead_path}, got {r_dead.status_code}"
+        assert "application/json" in r_dead.headers.get("Content-Type", "").lower()
+    print("[PASS] 3. Removed endpoints return 404 JSON (no SPA fallback)")
 
     # 4. PAKE Cryptographic Stress: Bad proof injection rejection
     r = requests.post(
@@ -392,133 +450,132 @@ def run_battery(legacy_token):
         print("[PASS] 6c. Desktop master token enforcement: Paired write token rejected from pairing/start (403)")
 
         # 7. Test read-level caller permissions
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/get_tracks",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={},
-            timeout=5,
-        )
-        assert r.status_code == 200, f"get_tracks failed: {r.status_code}"
+        r = gql_call("query get_tracks { res: getTracks { id title } }", token=read_token, op_name="get_tracks")
+        assert r.status_code == 200 and not r.json().get("errors"), f"getTracks failed: {r.status_code} {r.text}"
 
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/get_favorite_tracks",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={},
-            timeout=5,
-        )
-        assert r.status_code == 200, f"get_favorite_tracks failed: {r.status_code}"
+        r = gql_call("query get_favorite_tracks { res: getFavoriteTracks { id title } }", token=read_token, op_name="get_favorite_tracks")
+        assert r.status_code == 200 and not r.json().get("errors"), f"getFavoriteTracks failed: {r.status_code} {r.text}"
 
-        # Playback command must be rejected with 403 (use non-audible shuffle_toggle, never play!)
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/send_remote_command",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={"command": "shuffle_toggle"},
-            timeout=5,
+        # Playback command must be rejected (use non-audible shuffle_toggle, never play!)
+        r = gql_call(
+            "mutation send_remote_command($command: String!) { res: sendRemoteCommand(command: $command) { ok } }",
+            {"command": "shuffle_toggle"},
+            token=read_token,
+            op_name="send_remote_command",
+            is_mutation=True,
         )
-        assert r.status_code == 403, f"Expected 403 for read caller on playback command, got {r.status_code}"
-        assert "requires 'playback' permission, have 'read'" in r.json().get("error", "")
+        assert r.status_code in (400, 403), f"Expected 403/400 for read caller on playback command, got {r.status_code}: {r.text}"
+        assert bool(gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"})
 
-        # Write commands must be rejected with 403
-        for write_cmd in ["toggle_favorite", "create_playlist", "delete_playlist", "undo_last_agent_action"]:
-            r = requests.post(
-                f"{HTTP_BASE}/api/command/{write_cmd}",
-                headers={"Authorization": f"Bearer {read_token}"},
-                json={"trackId": "dummy", "name": "dummy", "id": "dummy"},
-                timeout=5,
-            )
-            assert r.status_code == 403, f"Expected 403 for read caller on '{write_cmd}', got {r.status_code}: {r.text}"
-            assert "requires 'write' permission, have 'read'" in r.json().get("error", "")
+        # Write commands must be rejected
+        write_probes = [
+            ("toggle_favorite", "mutation toggle_favorite($trackId: ID) { res: toggleFavorite(trackId: $trackId) }", {"trackId": "dummy"}),
+            ("create_playlist", "mutation create_playlist($name: String) { res: createPlaylist(name: $name) { id name } }", {"name": "dummy"}),
+            ("delete_playlist", "mutation delete_playlist($id: ID) { res: deletePlaylist(id: $id) }", {"id": "dummy"}),
+            ("undo_last_agent_action", "mutation undo_last_agent_action { res: undoLastAgentAction { message } }", {}),
+        ]
+        for write_cmd, q, v in write_probes:
+            r = gql_call(q, v, token=read_token, op_name=write_cmd, is_mutation=True)
+            assert r.status_code in (400, 403), f"Expected 403/400 for read caller on '{write_cmd}', got {r.status_code}: {r.text}"
+            assert bool(gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"})
 
-        # Unexposed command must be rejected with 403
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/delete_track_permanently",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={},
-            timeout=5,
+        # Desktop-only/unexposed command must be rejected over HTTP
+        r = gql_call(
+            "mutation scan_folder { res: scanFolder }",
+            token=read_token,
+            op_name="scan_folder",
+            is_mutation=True,
         )
-        assert r.status_code == 403
-        assert "is not exposed over HTTP" in r.json().get("error", "")
-        print("[PASS] 7. Read-level permission boundaries enforced across read, playback, write, unexposed")
+        assert r.status_code in (400, 403) and bool(
+            gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD", "GAP_VALIDATION_ERROR"}
+        )
+        print("[PASS] 7. Read-level permission boundaries enforced across read, playback, write, desktop-only")
 
         # 8. Test parameter spoofing defense
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/toggle_favorite",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={"trackId": "dummy", "_caller_permission": "write"},
-            timeout=5,
+        r = gql_call(
+            "mutation toggle_favorite($trackId: ID) { res: toggleFavorite(trackId: $trackId) }",
+            {"trackId": "dummy", "_caller_permission": "write"},
+            token=read_token,
+            op_name="toggle_favorite",
+            is_mutation=True,
         )
-        assert r.status_code == 403, f"Spoofing attempt bypassed gating! Status: {r.status_code}"
-        assert "requires 'write' permission, have 'read'" in r.json().get("error", "")
+        assert r.status_code in (400, 403), f"Spoofing attempt bypassed gating! Status: {r.status_code}"
+        assert bool(gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"})
         print("[PASS] 8. Parameter spoofing (_caller_permission injection) safely neutralized")
 
         # 9. Test playback-level caller permissions (non-audible shuffle_toggle)
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/get_tracks",
-            headers={"Authorization": f"Bearer {play_token}"},
-            json={},
-            timeout=5,
-        )
-        assert r.status_code == 200, f"get_tracks failed for playback: {r.status_code}"
+        r = gql_call("query get_tracks { res: getTracks { id title } }", token=play_token, op_name="get_tracks")
+        assert r.status_code == 200 and not r.json().get("errors"), f"getTracks failed for playback: {r.status_code}"
 
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/send_remote_command",
-            headers={"Authorization": f"Bearer {play_token}"},
-            json={"command": "shuffle_toggle"},
-            timeout=5,
+        r = gql_call(
+            "mutation send_remote_command($command: String!) { res: sendRemoteCommand(command: $command) { ok } }",
+            {"command": "shuffle_toggle"},
+            token=play_token,
+            op_name="send_remote_command",
+            is_mutation=True,
         )
-        assert r.status_code == 200, f"send_remote_command failed for playback: {r.status_code} {r.text}"
+        assert r.status_code == 200 and not r.json().get("errors"), f"sendRemoteCommand failed for playback: {r.status_code} {r.text}"
         toggled_shuffle = True
 
-        # Write commands must be rejected with 403
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/toggle_favorite",
-            headers={"Authorization": f"Bearer {play_token}"},
-            json={"trackId": "dummy"},
-            timeout=5,
+        # Write commands must be rejected
+        r = gql_call(
+            "mutation toggle_favorite($trackId: ID) { res: toggleFavorite(trackId: $trackId) }",
+            {"trackId": "dummy"},
+            token=play_token,
+            op_name="toggle_favorite",
+            is_mutation=True,
         )
-        assert r.status_code == 403, f"Expected 403 for playback caller on write command, got {r.status_code}"
-        assert "requires 'write' permission, have 'playback'" in r.json().get("error", "")
+        assert r.status_code in (400, 403), f"Expected 403/400 for playback caller on write command, got {r.status_code}"
+        assert bool(gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"})
 
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/create_playlist",
-            headers={"Authorization": f"Bearer {play_token}"},
-            json={"name": "test"},
-            timeout=5,
+        r = gql_call(
+            "mutation create_playlist($name: String) { res: createPlaylist(name: $name) { id name } }",
+            {"name": "test"},
+            token=play_token,
+            op_name="create_playlist",
+            is_mutation=True,
         )
-        assert r.status_code == 403, f"Expected 403 for playback caller on create_playlist, got {r.status_code}"
-        assert "requires 'write' permission, have 'playback'" in r.json().get("error", "")
+        assert r.status_code in (400, 403), f"Expected 403/400 for playback caller on createPlaylist, got {r.status_code}"
+        assert bool(gql_error_codes(r) & {"GAP_FORBIDDEN", "GAP_UNKNOWN_FIELD"})
         print("[PASS] 9. Playback-level permission boundaries enforced (playback permitted, write forbidden)")
 
     finally:
         # 1. Restore playback state without ever triggering audible play
         print("[*] Restoring playback state...")
         try:
+            pub_q = "mutation publish_playback_state($snapshot: sync_PlaybackSnapshotInput) { res: publishPlaybackState(snapshot: $snapshot) { ok } }"
+            rem_q = "mutation send_remote_command($command: String!) { res: sendRemoteCommand(command: $command) { ok } }"
             if toggled_shuffle:
-                requests.post(
-                    f"{HTTP_BASE}/api/command/send_remote_command",
-                    headers={"Authorization": f"Bearer {legacy_token}"},
-                    json={"command": "shuffle_toggle"},
-                    timeout=5,
+                gql_call(
+                    rem_q,
+                    {"command": "shuffle_toggle"},
+                    token=legacy_token,
+                    op_name="send_remote_command",
+                    is_mutation=True,
                 )
             if initial_snapshot:
-                requests.post(
-                    f"{HTTP_BASE}/api/command/publish_playback_state",
-                    headers={"Authorization": f"Bearer {legacy_token}"},
-                    json={"snapshot": initial_snapshot},
-                    timeout=5,
+                snap = dict(initial_snapshot)
+                if isinstance(snap.get("track"), dict) and snap["track"].get("duration") is not None:
+                    snap["track"] = {**snap["track"], "duration": str(snap["track"]["duration"])}
+                gql_call(
+                    pub_q,
+                    {"snapshot": snap},
+                    token=legacy_token,
+                    op_name="publish_playback_state",
+                    is_mutation=True,
                 )
                 if not initial_snapshot.get("is_playing", False):
-                    requests.post(
-                        f"{HTTP_BASE}/api/command/send_remote_command",
-                        headers={"Authorization": f"Bearer {legacy_token}"},
-                        json={"command": "pause"},
-                        timeout=5,
+                    gql_call(
+                        rem_q,
+                        {"command": "pause"},
+                        token=legacy_token,
+                        op_name="send_remote_command",
+                        is_mutation=True,
                     )
             else:
-                requests.post(
-                    f"{HTTP_BASE}/api/command/publish_playback_state",
-                    headers={"Authorization": f"Bearer {legacy_token}"},
-                    json={
+                gql_call(
+                    pub_q,
+                    {
                         "snapshot": {
                             "device_id": "restored-idle",
                             "device_name": "Idle",
@@ -531,24 +588,28 @@ def run_battery(legacy_token):
                             "repeat_mode": "none",
                         }
                     },
-                    timeout=5,
+                    token=legacy_token,
+                    op_name="publish_playback_state",
+                    is_mutation=True,
                 )
-                requests.post(
-                    f"{HTTP_BASE}/api/command/send_remote_command",
-                    headers={"Authorization": f"Bearer {legacy_token}"},
-                    json={"command": "pause"},
-                    timeout=5,
+                gql_call(
+                    rem_q,
+                    {"command": "pause"},
+                    token=legacy_token,
+                    op_name="send_remote_command",
+                    is_mutation=True,
                 )
         except Exception as e:
             print(f"[*] Warning: error restoring playback state: {e}")
 
         # 2. Clean ONLY our ephemeral test chat session (never omni-a2a-default-session)
         try:
-            requests.post(
-                f"{HTTP_BASE}/api/command/delete_chat_session",
-                headers={"Authorization": f"Bearer {legacy_token}"},
-                json={"sessionId": EPHEMERAL_SESSION_ID},
-                timeout=5,
+            gql_call(
+                "mutation delete_chat_session($sessionId: ID) { res: deleteChatSession(sessionId: $sessionId) { ok sessionId } }",
+                {"sessionId": EPHEMERAL_SESSION_ID},
+                token=legacy_token,
+                op_name="delete_chat_session",
+                is_mutation=True,
             )
         except Exception:
             pass
@@ -557,13 +618,14 @@ def run_battery(legacy_token):
         print("[*] Cleaning up test paired devices...")
         for dev_id in created_device_ids:
             try:
-                rev = requests.post(
-                    f"{HTTP_BASE}/api/command/revoke_paired_device_cmd",
-                    headers={"Authorization": f"Bearer {legacy_token}"},
-                    json={"id": dev_id},
-                    timeout=5,
+                rev = gql_call(
+                    "mutation revoke_paired_device_cmd($id: ID!) { res: revokePairedDeviceCmd(id: $id) { ok id } }",
+                    {"id": dev_id},
+                    token=legacy_token,
+                    op_name="revoke_paired_device_cmd",
+                    is_mutation=True,
                 )
-                print(f"[*] Revocation for {dev_id[:8]}: status {rev.status_code}")
+                print(f"[*] Revocation for {dev_id[:8]}: status {rev.status_code} body={rev.text[:160]}")
             except Exception as e:
                 print(f"[!] Error revoking {dev_id}: {e}")
 
@@ -586,11 +648,10 @@ def run_battery(legacy_token):
 
     # 11. Verify token invalidation after revocation
     if read_token:
-        r = requests.post(
-            f"{HTTP_BASE}/api/command/get_tracks",
-            headers={"Authorization": f"Bearer {read_token}"},
-            json={},
-            timeout=5,
+        r = gql_call(
+            "query get_tracks { res: getTracks { id title } }",
+            token=read_token,
+            op_name="get_tracks",
         )
         assert r.status_code == 401, f"Expected 401 for revoked token, got {r.status_code}"
         print("[PASS] 11. Revoked token immediately invalidated (returned 401)")

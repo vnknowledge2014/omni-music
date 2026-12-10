@@ -75,53 +75,88 @@ function createWindowAndDocStub(initialVisibility: 'visible' | 'hidden' = 'visib
   }
 }
 
-describe('shared SSE leader coordination and background suspension', () => {
+interface MockStreamConn {
+  url: string
+  closed: boolean
+  emitNext(resPayload: Record<string, unknown>): void
+  closeStream(): void
+}
+
+async function flushAsyncFrames() {
+  for (let i = 0; i < 6; i++) {
+    await Promise.resolve()
+  }
+}
+
+describe('shared GAP subscription stream leader coordination and background suspension', () => {
   const originalWindow = globalThis.window
   const originalDocument = globalThis.document
   const originalFetch = globalThis.fetch
-  const originalEventSource = globalThis.EventSource
   const originalBroadcastChannel = globalThis.BroadcastChannel
 
-  let createdSources: Array<{
-    url: string
-    readyState: number
-    onopen: ((e?: Event) => void) | null
-    onmessage: ((e: MessageEvent) => void) | null
-    onerror: ((e?: Event) => void) | null
-    close: ReturnType<typeof vi.fn>
-  }> = []
+  let createdStreams: MockStreamConn[] = []
 
   beforeEach(() => {
     vi.useFakeTimers()
     localStorage.clear()
-    createdSources = []
+    createdStreams = []
 
     installBroadcastChannelMock()
 
-    class MockEventSource {
-      static readonly CONNECTING = 0
-      static readonly OPEN = 1
-      static readonly CLOSED = 2
-
-      url: string
-      readyState = 1
-      onopen: ((e?: Event) => void) | null = null
-      onmessage: ((e: MessageEvent) => void) | null = null
-      onerror: ((e?: Event) => void) | null = null
-      close = vi.fn(() => {
-        this.readyState = 2
-      })
-
-      constructor(url: string) {
-        this.url = url
-        createdSources.push(this)
-      }
-    }
-
-    vi.stubGlobal('EventSource', MockEventSource)
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => new Response(JSON.stringify({ permission: 'write', is_guest: false }), { status: 200 })),
+      vi.fn((url: string, init?: RequestInit) => {
+        const u = String(url)
+        if (!u.includes('/graphql/stream')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ data: { res: { permission: 'write', is_guest: false } } }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          )
+        }
+        const encoder = new TextEncoder()
+        let ctrlRef: ReadableStreamDefaultController<Uint8Array> | null = null
+        let closed = false
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            ctrlRef = controller
+          },
+          cancel() {
+            closed = true
+          },
+        })
+        const conn: MockStreamConn = {
+          url: u,
+          get closed() {
+            return closed || Boolean(init?.signal?.aborted)
+          },
+          emitNext(resPayload: Record<string, unknown>) {
+            if (!ctrlRef || closed) return
+            const frame = `event: next\ndata: ${JSON.stringify({ data: { res: resPayload } })}\n\n`
+            ctrlRef.enqueue(encoder.encode(frame))
+          },
+          closeStream() {
+            if (closed) return
+            closed = true
+            try {
+              ctrlRef?.close()
+            } catch {
+              /* ignore */
+            }
+          },
+        }
+        init?.signal?.addEventListener('abort', () => {
+          conn.closeStream()
+        })
+        createdStreams.push(conn)
+        return Promise.resolve(
+          new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+        )
+      }),
     )
   })
 
@@ -131,12 +166,11 @@ describe('shared SSE leader coordination and background suspension', () => {
     if (originalWindow !== undefined) globalThis.window = originalWindow
     if (originalDocument !== undefined) globalThis.document = originalDocument
     if (originalFetch !== undefined) globalThis.fetch = originalFetch
-    if (originalEventSource !== undefined) globalThis.EventSource = originalEventSource
     if (originalBroadcastChannel !== undefined) globalThis.BroadcastChannel = originalBroadcastChannel
     localStorage.clear()
   })
 
-  it('elects one SSE leader across tabs, relays events over BroadcastChannel, and fails over cleanly', async () => {
+  it('elects one GAP subscription leader across tabs, relays events over BroadcastChannel, and fails over cleanly', async () => {
     const envA = createWindowAndDocStub('visible')
     vi.stubGlobal('window', envA.winStub)
     vi.stubGlobal('document', envA.docStub)
@@ -146,8 +180,10 @@ describe('shared SSE leader coordination and background suspension', () => {
 
     const tabAEvents: unknown[] = []
     const unlistenA = await tabA.subscribe('room-state', (e) => tabAEvents.push(e.payload))
-    expect(createdSources).toHaveLength(1)
+    expect(createdStreams).toHaveLength(1)
+    expect(createdStreams[0].url).toContain('/graphql/stream')
     expect(tabA.hasActiveSseConnection()).toBe(true)
+    await flushAsyncFrames()
 
     // Switch global context to Tab B (separate module instance = separate tab state)
     const envB = createWindowAndDocStub('visible')
@@ -159,15 +195,16 @@ describe('shared SSE leader coordination and background suspension', () => {
     const tabBEvents: unknown[] = []
     const unlistenB = await tabB.subscribe('room-state', (e) => tabBEvents.push(e.payload))
 
-    // Tab B MUST NOT open a second HTTP/1.1 EventSource while Tab A leads.
-    expect(createdSources).toHaveLength(1)
+    // Tab B MUST NOT open a second HTTP/1.1 /graphql/stream request while Tab A leads.
+    expect(createdStreams).toHaveLength(1)
     expect(tabB.hasActiveSseConnection()).toBe(false)
 
-    // Server event arrives on Tab A's EventSource -> both Tab A and follower Tab B receive it.
-    createdSources[0].onopen?.()
-    createdSources[0].onmessage?.({
-      data: JSON.stringify({ event: 'room-state', payload: { roomId: 'room-1', seq: 7 } }),
-    } as MessageEvent)
+    // Server event arrives on Tab A's GAP subscription stream -> both Tab A and follower Tab B receive it.
+    createdStreams[0].emitNext({
+      event: 'room-state',
+      payload_json: JSON.stringify({ roomId: 'room-1', seq: 7 }),
+    })
+    await flushAsyncFrames()
 
     expect(tabAEvents).toEqual([{ roomId: 'room-1', seq: 7 }])
     expect(tabBEvents).toEqual([{ roomId: 'room-1', seq: 7 }])
@@ -175,9 +212,10 @@ describe('shared SSE leader coordination and background suspension', () => {
     // Tab A closes (`pagehide`) -> resigns lease and posts leader-bye -> Tab B promotes!
     envA.winStub.dispatchEvent(new Event('pagehide'))
     expect(tabA.hasActiveSseConnection()).toBe(false)
+    expect(createdStreams[0].closed).toBe(true)
 
     await vi.advanceTimersByTimeAsync(100)
-    expect(createdSources).toHaveLength(2)
+    expect(createdStreams).toHaveLength(2)
     expect(tabB.hasActiveSseConnection()).toBe(true)
 
     unlistenA()
@@ -186,7 +224,7 @@ describe('shared SSE leader coordination and background suspension', () => {
     tabB.__resetTransport()
   })
 
-  it('never opens SSE while hidden at boot, suspends idle hidden tabs, and emits sse-resync on wake', async () => {
+  it('never opens subscription streams while hidden at boot, suspends idle hidden tabs, and emits sse-resync on wake', async () => {
     const env = createWindowAndDocStub('hidden')
     vi.stubGlobal('window', env.winStub)
     vi.stubGlobal('document', env.docStub)
@@ -199,26 +237,28 @@ describe('shared SSE leader coordination and background suspension', () => {
     const unlistenState = await backend.subscribe('room-state', () => {})
     const unlistenResync = await backend.subscribe('sse-resync', (e) => resyncs.push(e.payload))
 
-    // Hidden tab (e.g. opened in background Space) must consume 0 SSE sockets.
-    expect(createdSources).toHaveLength(0)
+    // Hidden tab (e.g. opened in background Space) must consume 0 subscription streams.
+    expect(createdStreams).toHaveLength(0)
     expect(backend.hasActiveSseConnection()).toBe(false)
 
-    // Switching to the tab opens SSE and requests immediate resync.
+    // Switching to the tab opens /graphql/stream and requests immediate resync.
     env.setVisibility('visible')
-    expect(createdSources).toHaveLength(1)
+    expect(createdStreams).toHaveLength(1)
     expect(backend.hasActiveSseConnection()).toBe(true)
     expect(resyncs.length).toBeGreaterThanOrEqual(1)
+    await flushAsyncFrames()
 
-    // Hiding again without playback keepalive closes SSE after 1s grace period.
+    // Hiding again without playback keepalive closes stream after 1s grace period.
     env.setVisibility('hidden')
     expect(backend.hasActiveSseConnection()).toBe(true)
     await vi.advanceTimersByTimeAsync(1100)
     expect(backend.hasActiveSseConnection()).toBe(false)
+    expect(createdStreams[0].closed).toBe(true)
 
-    // Waking back up re-establishes SSE and fires sse-resync again.
+    // Waking back up re-establishes /graphql/stream and fires sse-resync again.
     resyncs.length = 0
     env.setVisibility('visible')
-    expect(createdSources).toHaveLength(2)
+    expect(createdStreams).toHaveLength(2)
     expect(backend.hasActiveSseConnection()).toBe(true)
     expect(resyncs).toContainEqual({ reason: 'visible' })
 
@@ -227,7 +267,7 @@ describe('shared SSE leader coordination and background suspension', () => {
     backend.__resetTransport()
   })
 
-  it('retains SSE for background audio playback unless frozen or superseded by a visible tab', async () => {
+  it('retains subscription streams for background audio playback unless frozen or superseded by a visible tab', async () => {
     const envBg = createWindowAndDocStub('visible')
     vi.stubGlobal('window', envBg.winStub)
     vi.stubGlobal('document', envBg.docStub)
@@ -236,15 +276,16 @@ describe('shared SSE leader coordination and background suspension', () => {
     const tabBg = await import('../lib/backend')
     tabBg.setAuthToken('audio-token')
     const unlistenBg = await tabBg.subscribe('room-state', () => {})
-    expect(createdSources).toHaveLength(1)
+    expect(createdStreams).toHaveLength(1)
+    await flushAsyncFrames()
 
-    // Playing audio keeps SSE alive even when the tab goes hidden.
+    // Playing audio keeps subscription stream alive even when the tab goes hidden.
     tabBg.setSseBackgroundKeepAlive('web-audio-1', true)
     envBg.setVisibility('hidden')
     await vi.advanceTimersByTimeAsync(2000)
     expect(tabBg.hasActiveSseConnection()).toBe(true)
 
-    // A visible foreground tab opens -> supersedes the hidden-playing leader so only 1 socket stays open.
+    // A visible foreground tab opens -> supersedes the hidden-playing leader so only 1 stream stays open.
     const envFg = createWindowAndDocStub('visible')
     vi.stubGlobal('window', envFg.winStub)
     vi.stubGlobal('document', envFg.docStub)
@@ -252,11 +293,11 @@ describe('shared SSE leader coordination and background suspension', () => {
     const tabFg = await import('../lib/backend')
     const unlistenFg = await tabFg.subscribe('room-state', () => {})
 
-    expect(createdSources).toHaveLength(2)
+    expect(createdStreams).toHaveLength(2)
     expect(tabFg.hasActiveSseConnection()).toBe(true)
     expect(tabBg.hasActiveSseConnection()).toBe(false)
 
-    // Freeze event on foreground tab immediately drops its EventSource with 0ms delay.
+    // Freeze event on foreground tab immediately drops its /graphql/stream with 0ms delay.
     envFg.docStub.dispatchEvent(new Event('freeze'))
     expect(tabFg.hasActiveSseConnection()).toBe(false)
 

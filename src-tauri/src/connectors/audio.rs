@@ -18,7 +18,7 @@ use crate::audio_engine::{AudioChannel, AudioEngine};
 use crate::connectors::{
     OmniRuntimeHandles, arg_f32_vec, arg_str, arg_u64, caller_meta_and_sanitize, default_limits,
     ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden, ngc_from_domain_err, ngc_internal,
-    ngc_invalid, ok_json_scalar_stream, ok_object_stream, op_desc, prost_struct_to_map, req_f64,
+    ngc_invalid, ok_object_stream, ok_single_object_stream, op_desc, prost_struct_to_map, req_f64,
     req_str, strip_branch,
 };
 
@@ -30,9 +30,28 @@ type EqPreset {
     is_custom: Boolean!
 }
 
+type CachedTrackEq {
+    track_id: ID!
+    bands: [Float!]!
+}
+
+type AudioPlayResult {
+    file_path: String!
+    local_track_id: ID!
+}
+
+type ShazamMatchResult {
+    title: String!
+    artist: String!
+    album: String!
+    cover_url: String!
+    shazam_url: String!
+    isrc: String!
+}
+
 type Query {
     getEqPresets: [EqPreset!]!
-    getCachedTrackEq(trackId: ID, track_id: ID): JSON
+    getCachedTrackEq(trackId: ID, track_id: ID): CachedTrackEq
 }
 
 type Mutation {
@@ -40,7 +59,7 @@ type Mutation {
     deleteEqPreset(id: ID): Boolean!
     cacheTrackEq(trackId: ID, track_id: ID, bands: [Float!], gains: [Float!], presetName: String, preset_name: String, source: String): Boolean!
     audioStop(channel: String): Boolean!
-    audioPlay(filePath: String, file_path: String, crossfadeDuration: Float, crossfade_duration: Float, startOffset: Float, start_offset: Float, channel: String, playGen: Int, play_gen: Int): JSON
+    audioPlay(filePath: String, file_path: String, crossfadeDuration: Float, crossfade_duration: Float, startOffset: Float, start_offset: Float, channel: String, playGen: Int, play_gen: Int): AudioPlayResult
     audioPause(channel: String): Boolean!
     audioResume(channel: String): Boolean!
     audioSeek(seconds: Float, channel: String): Boolean!
@@ -48,7 +67,7 @@ type Mutation {
     audioSetEqBand(index: Int, gain: Float): Boolean!
     audioSwitchSource(filePath: String, file_path: String, offsetSeconds: Float, offset_seconds: Float, streamVideoId: String, stream_video_id: String, channel: String): Boolean!
     fingerprintStream(videoId: ID, video_id: ID): Boolean!
-    shazamRecognize: JSON
+    shazamRecognize: ShazamMatchResult
     shazamStop: Boolean!
 }
 "#;
@@ -83,9 +102,9 @@ impl Connector for AudioConnector {
                 ex("获取均衡器预设列表", "{ getEqPresets { id name gains } }"),
             ], "", false, vec!["id"]),
             op_desc("getCachedTrackEq", ProtoOpKind::Query, SideEffectHint::SeNone, "Get cached 10-band EQ profile for a specific track.", vec![
-                ex("get cached track eq curve", "{ getCachedTrackEq(trackId: \"t1\") }"),
-                ex("lấy eq đã lưu của bài hát", "{ getCachedTrackEq(trackId: \"t1\") }"),
-                ex("获取歌曲缓存的均衡器参数", "{ getCachedTrackEq(trackId: \"t1\") }"),
+                ex("get cached track eq curve", "{ getCachedTrackEq(trackId: \"t1\") { track_id bands } }"),
+                ex("lấy eq đã lưu của bài hát", "{ getCachedTrackEq(trackId: \"t1\") { track_id bands } }"),
+                ex("获取歌曲缓存的均衡器参数", "{ getCachedTrackEq(trackId: \"t1\") { track_id bands } }"),
             ], "", false, vec![]),
             op_desc("saveEqPreset", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Save a named 10-band EQ preset.", vec![
                 ex("save custom eq preset", "mutation { saveEqPreset(name: \"Bass\", gains: [4,3,2,0,0,0,0,0,0,0]) }"),
@@ -108,9 +127,9 @@ impl Connector for AudioConnector {
                 ex("停止音频播放", "mutation { audioStop(channel: \"personal\") }"),
             ], "", true, vec![]),
             op_desc("audioPlay", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only start audio playback on personal or room channel.", vec![
-                ex("play local or youtube track audio engine", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) }"),
-                ex("phát nhạc trực tiếp trên audio engine máy tính", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) }"),
-                ex("在桌面音频引擎播放曲目", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) }"),
+                ex("play local or youtube track audio engine", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) { file_path local_track_id } }"),
+                ex("phát nhạc trực tiếp trên audio engine máy tính", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) { file_path local_track_id } }"),
+                ex("在桌面音频引擎播放曲目", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) { file_path local_track_id } }"),
             ], "", true, vec![]),
             op_desc("audioPause", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only pause audio channel.", vec![
                 ex("pause desktop audio", "mutation { audioPause }"),
@@ -148,9 +167,9 @@ impl Connector for AudioConnector {
                 ex("音频指纹匹配在线视频", "mutation { fingerprintStream(videoId: \"vid1\") }"),
             ], "", true, vec![]),
             op_desc("shazamRecognize", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only capture microphone/system audio to recognize song via Shazam.", vec![
-                ex("shazam recognize playing song microphone", "mutation { shazamRecognize }"),
-                ex("nhận diện tìm tên bài hát đang nghe shazam", "mutation { shazamRecognize }"),
-                ex("听歌识曲识别当前音乐", "mutation { shazamRecognize }"),
+                ex("shazam recognize playing song microphone", "mutation { shazamRecognize { title artist album cover_url shazam_url isrc } }"),
+                ex("nhận diện tìm tên bài hát đang nghe shazam", "mutation { shazamRecognize { title artist album cover_url shazam_url isrc } }"),
+                ex("听歌识曲识别当前音乐", "mutation { shazamRecognize { title artist album cover_url shazam_url isrc } }"),
             ], "", true, vec![]),
             op_desc("shazamStop", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only cancel ongoing Shazam song recognition.", vec![
                 ex("stop cancel shazam recognition", "mutation { shazamStop }"),
@@ -169,6 +188,7 @@ impl Connector for AudioConnector {
                 spec_hash: "audio-v1".to_owned(),
                 capabilities: Some(Capabilities {
                     dry_run: true,
+                    idempotency: true,
                     ..Capabilities::default()
                 }),
                 limits: Some(default_limits()),
@@ -215,7 +235,13 @@ impl Connector for AudioConnector {
                         crate::db::get_cached_track_eq(conn, &track_id).map_err(|e| e.to_string())
                     })
                     .map_err(ngc_internal)?;
-                ok_json_scalar_stream("getCachedTrackEq", json!(bands))
+                let row = bands.map(|b| {
+                    json!({
+                        "track_id": track_id,
+                        "bands": b,
+                    })
+                });
+                ok_single_object_stream(row)
             }
             other => Err(ngc_invalid(format!("unknown audio query: {other}"))),
         }
@@ -376,7 +402,11 @@ impl Connector for AudioConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
-                mutate_ok(json!(upgraded), "")
+                let val = upgraded
+                    .map(|u| serde_json::to_value(u).map_err(|e| ngc_internal(e.to_string())))
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                mutate_ok(val, "")
             }
             "audioPause" => {
                 if !caller.is_desktop_ipc {
@@ -546,7 +576,11 @@ impl Connector for AudioConnector {
                 let res = crate::shazam::shazam_recognize(app.clone())
                     .await
                     .map_err(ngc_from_domain_err)?;
-                mutate_ok(json!(res), "")
+                let val = res
+                    .map(|r| serde_json::to_value(r).map_err(|e| ngc_internal(e.to_string())))
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                mutate_ok(val, "")
             }
             "shazamStop" => {
                 if !caller.is_desktop_ipc {

@@ -2394,6 +2394,22 @@ export class RoomSyncService {
         this.setMemberToken(res.room.meta.id, res.member_token)
       }
 
+      // Mutations do not execute cross-branch @join fields; if the room has an
+      // active trackId without a hydrated track object, resolve it via room_get.
+      if (
+        res.room?.playback &&
+        !res.room.playback.track &&
+        ((res.room.playback as any).trackId || (res.room.playback as any).track_id)
+      ) {
+        const hydrated = await this.getRoom(roomId).catch(() => null)
+        if (gen !== this.roomActionGen) {
+          return res
+        }
+        if (hydrated?.playback?.track) {
+          res.room = hydrated
+        }
+      }
+
       this.activeMemberDeviceId = selfId
       this.currentRoom = res.room
       this.pendingJoinRoomId = null

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { buildGapRequest, extractGapEnvelopeError } from '../../src/lib/gapClient';
 
 let daemonPort = 38788;
 let DAEMON_BASE = `http://127.0.0.1:${daemonPort}`;
@@ -60,21 +61,42 @@ async function apiCall(
   cmd: string,
   body: Record<string, unknown> = {},
 ): Promise<{ status: number; ok: boolean; data: any }> {
-  const res = await fetch(`${DAEMON_BASE}/api/command/${cmd}`, {
+  const gapReq = buildGapRequest(cmd, body);
+  const res = await fetch(`${DAEMON_BASE}/graphql?op=${encodeURIComponent(cmd)}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${tok}`,
+      ...(gapReq.idempotencyKey ? { 'Idempotency-Key': gapReq.idempotencyKey } : {}),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      query: gapReq.query,
+      operationName: gapReq.operationName,
+      variables: gapReq.variables,
+    }),
   });
   const text = await res.text();
-  let data: any = null;
+  let parsed: any = null;
   try {
-    data = text ? JSON.parse(text) : null;
+    parsed = text ? JSON.parse(text) : null;
   } catch {
-    data = text;
+    return { status: res.status, ok: false, data: text };
   }
+  const gapErr = extractGapEnvelopeError(parsed, res.ok ? 400 : res.status);
+  if (
+    gapErr &&
+    (!parsed?.data || parsed.data.res === undefined || parsed.data.res === null)
+  ) {
+    return {
+      status: res.ok ? gapErr.status : res.status,
+      ok: false,
+      data: { error: gapErr.message, errors: parsed?.errors },
+    };
+  }
+  const data =
+    parsed && typeof parsed === 'object' && 'data' in parsed
+      ? gapReq.normalizeResult(parsed.data?.res)
+      : parsed;
   return { status: res.status, ok: res.ok, data };
 }
 
@@ -245,14 +267,14 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         const url = req.url();
         const post = req.postData() ?? '';
         if (
-          url.includes('/api/command/room_join') ||
-          (url.includes('/graphql') && (url.includes('op=room_join') || post.includes('roomJoin') || post.includes('room_join')))
+          url.includes('/graphql') &&
+          (url.includes('op=room_join') || post.includes('roomJoin') || post.includes('room_join'))
         ) {
           roomJoinCalls++;
         }
         if (
-          url.includes('/api/command/room_leave') ||
-          (url.includes('/graphql') && (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave')))
+          url.includes('/graphql') &&
+          (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave'))
         ) {
           roomLeaveCalls++;
         }
@@ -267,10 +289,9 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         page.waitForResponse(
           (res) =>
             res.status() === 200 &&
-            (res.url().includes('/api/command/room_join') ||
-              (res.url().includes('/graphql') &&
-                (res.url().includes('op=room_join') ||
-                  (res.request().postData() ?? '').includes('roomJoin')))),
+            res.url().includes('/graphql') &&
+            (res.url().includes('op=room_join') ||
+              (res.request().postData() ?? '').includes('roomJoin')),
           { timeout: 25_000 },
         ),
         page.waitForEvent('console', {
@@ -391,8 +412,8 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         const url = req.url();
         const post = req.postData() ?? '';
         if (
-          url.includes('/api/command/room_leave') ||
-          (url.includes('/graphql') && (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave')))
+          url.includes('/graphql') &&
+          (url.includes('op=room_leave') || post.includes('roomLeave') || post.includes('room_leave'))
         ) {
           roomLeaveCalls++;
         }
@@ -406,10 +427,9 @@ test.describe('Live Isolated Daemon (:38788): Shared Room Invite Link Autoplay P
         page.waitForResponse(
           (res) =>
             res.status() === 200 &&
-            (res.url().includes('/api/command/room_join') ||
-              (res.url().includes('/graphql') &&
-                (res.url().includes('op=room_join') ||
-                  (res.request().postData() ?? '').includes('roomJoin')))),
+            res.url().includes('/graphql') &&
+            (res.url().includes('op=room_join') ||
+              (res.request().postData() ?? '').includes('roomJoin')),
           { timeout: 25_000 },
         ),
         page.waitForEvent('console', {

@@ -35,7 +35,7 @@ async function simulateNonSecureLanContext(page: Page) {
 }
 
 async function installMockLanApi(page: Page, opts: MockOptions) {
-  await page.route('**/api/events**', async (route) => {
+  await page.route('**/graphql/stream**', async (route) => {
     if (!opts.isServerUp()) {
       await route.abort('failed')
       return
@@ -168,18 +168,6 @@ async function installMockLanApi(page: Page, opts: MockOptions) {
     const cmd = String(reqUrl.searchParams.get('op') || body.operationName || '').trim()
     const args = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, any>
     await handleLanCommand(route, cmd, args, true)
-  })
-
-  await page.route('**/api/command/**', async (route) => {
-    const url = route.request().url()
-    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
-    let args: Record<string, any> = {}
-    try {
-      args = route.request().postDataJSON() || {}
-    } catch {
-      args = {}
-    }
-    await handleLanCommand(route, cmd, args, false)
   })
 }
 

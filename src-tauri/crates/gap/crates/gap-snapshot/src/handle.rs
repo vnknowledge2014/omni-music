@@ -1,15 +1,20 @@
 //! Wait-free `SnapshotHandle` over `ArcSwap` and delta-sharing `SnapshotBuilder` (`RUN-003`, `RUN-004`, `ARC-005`, `INV-01`, `INV-02`, `INV-16`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use gap_core::clock::Timestamp;
-use gap_core::ids::{BranchUid, ProposalId};
-use gap_core::snapshot::{CapabilityGroup, OperationDescriptor, SNAPSHOT_FORMAT_VERSION, Snapshot};
+use gap_core::ids::{BranchUid, OperationId, ProposalId};
+use gap_core::joingraph::JoinGraph;
+use gap_core::snapshot::{
+    BranchDescriptor, CapabilityGroup, OperationDescriptor, SNAPSHOT_FORMAT_VERSION, Snapshot,
+};
+use gap_core::traits::ElementSearch;
 use thiserror::Error;
 
-use crate::compose::Composition;
+use crate::compose::{Composition, strip_inactive_join_fields, strip_inactive_join_fields_raw};
+use crate::index::{BoundedElementIndex, ElementIndexBuildConfig, PeerOriginMetadata};
 
 /// Error returned when [`SnapshotHandle::publish`] rejects a candidate [`Snapshot`] (`RUN-003`, `RUN-004`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -115,13 +120,38 @@ fn make_capability_group(branch_uid: BranchUid, op: &OperationDescriptor) -> Arc
 
 /// Incremental [`Snapshot`] builder that reuses unchanged [`Arc`] descriptors and `gap_core::snapshot::OrdMap`
 /// B-tree nodes from a parent [`Snapshot`] (`ARC-005`).
-#[derive(Debug)]
 pub struct SnapshotBuilder<'a> {
     current: &'a Snapshot,
     composition: Composition,
     built_at: Timestamp,
     builder: String,
     proposal_id: Option<ProposalId>,
+    joins_override: Option<JoinGraph>,
+    index_override: Option<Arc<dyn ElementSearch>>,
+    auto_index_config: Option<ElementIndexBuildConfig>,
+    peer_origins: BTreeMap<OperationId, PeerOriginMetadata>,
+    precomputed_embeddings: Option<BTreeMap<String, Vec<f32>>>,
+}
+
+impl std::fmt::Debug for SnapshotBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotBuilder")
+            .field("current_generation", &self.current.generation)
+            .field("built_at", &self.built_at)
+            .field("builder", &self.builder)
+            .field("proposal_id", &self.proposal_id)
+            .field("has_joins_override", &self.joins_override.is_some())
+            .field("has_index_override", &self.index_override.is_some())
+            .field("has_auto_index", &self.auto_index_config.is_some())
+            .field(
+                "precomputed_embeddings_len",
+                &self
+                    .precomputed_embeddings
+                    .as_ref()
+                    .map_or(0, BTreeMap::len),
+            )
+            .finish()
+    }
 }
 
 impl<'a> SnapshotBuilder<'a> {
@@ -134,6 +164,11 @@ impl<'a> SnapshotBuilder<'a> {
             built_at: Timestamp::UNIX_EPOCH,
             builder: "gap-snapshot".to_owned(),
             proposal_id: None,
+            joins_override: None,
+            index_override: None,
+            auto_index_config: None,
+            peer_origins: BTreeMap::new(),
+            precomputed_embeddings: None,
         }
     }
 
@@ -155,6 +190,61 @@ impl<'a> SnapshotBuilder<'a> {
     #[must_use]
     pub fn proposal_id(mut self, proposal_id: Option<ProposalId>) -> Self {
         self.proposal_id = proposal_id;
+        self
+    }
+
+    /// Attaches an active-only [`JoinGraph`] (`INV-06`), filtering out any non-`Active` edges
+    /// and stripping inactive `@join` fields from the resulting [`Snapshot::schema`].
+    #[must_use]
+    pub fn with_joins(mut self, joins: JoinGraph) -> Self {
+        let active_only = JoinGraph::from_active_only(joins.all_edges().iter().cloned());
+        self.joins_override = Some(active_only);
+        self
+    }
+
+    /// Attaches an explicit [`ElementSearch`] discovery index (`FED-004`).
+    #[must_use]
+    pub fn with_index(mut self, index: Arc<dyn ElementSearch>) -> Self {
+        self.index_override = Some(index);
+        self
+    }
+
+    /// Automatically constructs a bounded ML-free [`BoundedElementIndex`] over the composed
+    /// branches during [`Self::build`] (`FED-004`, `INV-05`, `ARC-002`).
+    #[must_use]
+    pub fn with_auto_index(mut self, config: ElementIndexBuildConfig) -> Self {
+        self.auto_index_config = Some(config);
+        self.precomputed_embeddings = None;
+        self
+    }
+
+    /// Automatically constructs a [`BoundedElementIndex`] preserving federated [`PeerOriginMetadata`].
+    #[must_use]
+    pub fn with_auto_index_and_origins(
+        mut self,
+        config: ElementIndexBuildConfig,
+        peer_origins: BTreeMap<OperationId, PeerOriginMetadata>,
+    ) -> Self {
+        self.auto_index_config = Some(config);
+        self.peer_origins = peer_origins;
+        self.precomputed_embeddings = None;
+        self
+    }
+
+    /// Automatically constructs a [`BoundedElementIndex`] preserving federated
+    /// [`PeerOriginMetadata`] and attaching precomputed dense vectors keyed by canonical
+    /// `element_id` (`"op:<op_id>"`) without invoking any ML crate in `gap-snapshot`
+    /// (`FED-004`, `ARC-002`, `RTE-002`, `RTE-008`).
+    #[must_use]
+    pub fn with_auto_index_origins_and_embeddings(
+        mut self,
+        config: ElementIndexBuildConfig,
+        peer_origins: BTreeMap<OperationId, PeerOriginMetadata>,
+        precomputed_embeddings: BTreeMap<String, Vec<f32>>,
+    ) -> Self {
+        self.auto_index_config = Some(config);
+        self.peer_origins = peer_origins;
+        self.precomputed_embeddings = Some(precomputed_embeddings);
         self
     }
 
@@ -229,6 +319,49 @@ impl<'a> SnapshotBuilder<'a> {
         }
 
         next.schema = Arc::new(self.composition.schema.into_inner());
+        if let Some(active_joins) = self.joins_override {
+            next.joins = Arc::new(active_joins);
+        }
+        match strip_inactive_join_fields(&next.schema, &next.joins) {
+            Ok(stripped) => {
+                next.schema = Arc::new(stripped.into_inner());
+            }
+            Err(_) => {
+                let schema_mut = Arc::make_mut(&mut next.schema);
+                strip_inactive_join_fields_raw(schema_mut, &next.joins);
+            }
+        }
+        if let Some(idx) = self.index_override {
+            next.index = idx;
+        } else if let Some(cfg) = self.auto_index_config {
+            let branches_vec: Vec<Arc<BranchDescriptor>> =
+                next.branches.values().cloned().collect();
+            match BoundedElementIndex::build_from_branches_with_embeddings(
+                &branches_vec,
+                cfg.clone(),
+                &self.peer_origins,
+                self.precomputed_embeddings.as_ref(),
+            ) {
+                Ok(built) => {
+                    next.index = Arc::new(built);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "precomputed embedding index build failed; falling back to BM25-only index"
+                    );
+                    let mut lexical_cfg = cfg;
+                    lexical_cfg.index_config.embedding_model_id = None;
+                    if let Ok(built) = BoundedElementIndex::build_from_branches(
+                        &branches_vec,
+                        lexical_cfg,
+                        &self.peer_origins,
+                    ) {
+                        next.index = Arc::new(built);
+                    }
+                }
+            }
+        }
         if self.current.ownership.as_ref() != &self.composition.ownership {
             next.ownership = Arc::new(self.composition.ownership);
         }

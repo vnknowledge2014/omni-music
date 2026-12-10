@@ -240,29 +240,19 @@ describe('BackendError', () => {
   })
 })
 
-describe('SSE onerror 401 auth probe', () => {
-  it('probes get_auth_info on SSE error and fires AUTH_FAILED_EVENT when token was rotated (401)', async () => {
-    const origEventSource = g.EventSource
+describe('GAP subscription stream 401 auth failure', () => {
+  it('fires AUTH_FAILED_EVENT when /graphql/stream rejects an expired/rotated token (401)', async () => {
+    const origFetch = g.fetch
     const hadWindow = 'window' in g
     const origWindow = g.window
     const mockWindow = origWindow ?? new EventTarget()
     g.window = mockWindow
-    let createdInstance: any = null
+    const streamUrls: string[] = []
 
-    class MockEventSource {
-      url: string
-      onopen: (() => void) | null = null
-      onmessage: ((ev: any) => void) | null = null
-      onerror: (() => void) | null = null
-      close = vi.fn()
-      constructor(url: string) {
-        this.url = url
-        createdInstance = this
-      }
-    }
-
-    g.EventSource = MockEventSource
-    g.fetch = vi.fn().mockResolvedValue({ status: 401, ok: false })
+    g.fetch = vi.fn(async (url: string) => {
+      streamUrls.push(String(url))
+      return { status: 401, ok: false, text: async () => 'Unauthorized' }
+    })
 
     let authFailedFired = false
     const onAuthFailed = () => {
@@ -273,10 +263,53 @@ describe('SSE onerror 401 auth probe', () => {
     try {
       setAuthToken('stale-guest-token')
       const unlisten = await subscribe('room-state', () => {})
-      expect(createdInstance).not.toBeNull()
-
-      createdInstance.onerror?.()
       await new Promise((r) => setTimeout(r, 20))
+
+      expect(streamUrls.some((u) => u.includes('/graphql/stream'))).toBe(true)
+      expect(authFailedFired).toBe(true)
+      expect(localStorage.getItem('omni_server_token')).toBeNull()
+      unlisten()
+    } finally {
+      mockWindow.removeEventListener(AUTH_FAILED_EVENT, onAuthFailed)
+      localStorage.removeItem('omni_server_token')
+      g.fetch = origFetch
+      if (hadWindow) g.window = origWindow
+      else delete g.window
+    }
+  })
+
+  it('probes get_auth_info when /graphql/stream drops and fires AUTH_FAILED_EVENT on 401', async () => {
+    const origFetch = g.fetch
+    const hadWindow = 'window' in g
+    const origWindow = g.window
+    const mockWindow = origWindow ?? new EventTarget()
+    g.window = mockWindow
+
+    g.fetch = vi.fn(async (url: string) => {
+      if (String(url).includes('/graphql/stream')) {
+        return {
+          status: 200,
+          ok: true,
+          body: new ReadableStream({
+            start(controller) {
+              controller.error(new Error('stream dropped'))
+            },
+          }),
+        }
+      }
+      return { status: 401, ok: false }
+    })
+
+    let authFailedFired = false
+    const onAuthFailed = () => {
+      authFailedFired = true
+    }
+    mockWindow.addEventListener(AUTH_FAILED_EVENT, onAuthFailed)
+
+    try {
+      setAuthToken('stale-guest-token')
+      const unlisten = await subscribe('room-state', () => {})
+      await new Promise((r) => setTimeout(r, 30))
 
       expect(authFailedFired).toBe(true)
       expect(localStorage.getItem('omni_server_token')).toBeNull()
@@ -284,7 +317,7 @@ describe('SSE onerror 401 auth probe', () => {
     } finally {
       mockWindow.removeEventListener(AUTH_FAILED_EVENT, onAuthFailed)
       localStorage.removeItem('omni_server_token')
-      g.EventSource = origEventSource
+      g.fetch = origFetch
       if (hadWindow) g.window = origWindow
       else delete g.window
     }

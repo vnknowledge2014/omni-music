@@ -245,7 +245,8 @@ impl OmniMcpVisibility {
 
 impl McpVisibility for OmniMcpVisibility {
     fn visible(&self, ctx: &RequestContext, element: ElementRef<'_>) -> bool {
-        let authz_ctx = AuthzContext::from_request(ctx, 0, 0);
+        let risk_score = crate::gap_gateway::caller_ctx::caller_ctx_from_request(ctx).taint_risk_score;
+        let authz_ctx = AuthzContext::from_request(ctx, 0, risk_score);
         let evaluator = OmniVisibility::new(
             Arc::clone(&self.policy),
             Arc::clone(&ctx.snapshot),
@@ -404,7 +405,13 @@ pub fn classification_for_operation(op_id: &str, field_name: &str) -> &'static s
         | "getSystemOneStatus"
         | "get_system_one_status"
         | "setSystemOneEnabled"
-        | "set_system_one_enabled" => "host:desktop",
+        | "set_system_one_enabled"
+        | "getFederationStatus"
+        | "get_federation_status"
+        | "setFederationInboundEnabled"
+        | "set_federation_inbound_enabled"
+        | "rotateFederationPeerToken"
+        | "rotate_federation_peer_token" => "host:desktop",
         _ => "normal",
     }
 }

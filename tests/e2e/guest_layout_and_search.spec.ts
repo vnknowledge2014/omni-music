@@ -158,7 +158,7 @@ async function setupGuestMockApi(
     })
   })
 
-  await page.route('**/api/events**', async (route) => {
+  await page.route('**/graphql/stream**', async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'text/event-stream',
@@ -352,18 +352,6 @@ async function setupGuestMockApi(
     const cmd = String(reqUrl.searchParams.get('op') || body.operationName || '').trim()
     const args = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, any>
     await handleGuestCommand(route, cmd, args, true)
-  })
-
-  await page.route('**/api/command/**', async (route) => {
-    const url = route.request().url()
-    const cmd = decodeURIComponent(url.split('/api/command/')[1]?.split('?')[0] || '')
-    let args: Record<string, any> = {}
-    try {
-      args = route.request().postDataJSON() || {}
-    } catch {
-      args = {}
-    }
-    await handleGuestCommand(route, cmd, args, false)
   })
 }
 

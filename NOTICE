@@ -17,8 +17,14 @@ This software includes and bundles third-party software components:
    License: SIL Open Font License, Version 1.1 (OFL-1.1)
    Website: https://rsms.me/inter/
 
-3. Graph Agent Protocol (GAP)
+3. Graph Agent Protocol (GAP) v1.2.6 (commit 8081f24206)
    Location: src-tauri/crates/gap/
    Copyright (c) 2026 Duy Đức Nguyễn (Infinite Agent Labs) and GAP Contributors
    License: Apache License, Version 2.0 (Apache-2.0)
    Website: https://github.com/vnknowledge2014/GraphProtocol
+   Vendored Crates (22 Apache-2.0 crates; excludes store-surreal/surrealdb):
+     - crates/: gap-balance, gap-core, gap-exec, gap-index, gap-ingest,
+       gap-models, gap-net, gap-ngc-sdk, gap-plan, gap-proto, gap-ql,
+       gap-route, gap-s1, gap-sec, gap-server, gap-snapshot, gap-store,
+       gap-testkit, gap-transport
+     - adapters/: gap-a2a, gap-agui, gap-mcp

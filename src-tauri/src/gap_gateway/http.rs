@@ -1,10 +1,9 @@
 //! GAP HTTP/SSE transport gateway for Omni Music (`GraphQL-over-HTTP`, `graphql-sse`,
 //! `MCP`, `AG-UI`, `A2A`, `/healthz`, `/readyz`, `/metrics`).
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -13,10 +12,11 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, header};
 use futures_util::StreamExt;
 use gap_a2a::{
-    A2aArtifact, A2aFacade, A2aFacadeConfig, A2aMessage, A2aPart, A2aRole, A2aStreamEvent, A2aTask,
-    A2aTaskBackend, A2aTaskState, A2aTaskStatus, InMemoryA2aBackend, InboundSendRequest,
+    A2A_PROTOCOL_VERSION, A2aFacade, A2aFacadeConfig, AgentInterface, AgentProtocolBinding,
     SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER,
 };
+#[cfg(test)]
+use gap_a2a::{AgentCard, build_agent_card, sign_agent_card_mldsa65};
 use gap_agui::{AgUiConfig, AgUiEvent, AgUiFacade, RunOutcome};
 use gap_core::clock::{Clock, SystemClock};
 use gap_core::context::{AttrValue, RequestContext};
@@ -29,7 +29,9 @@ use gap_exec::mutate::PendingApproval;
 use gap_mcp::inbound::{
     McpFacade, TaskBackend as McpTaskBackend, TaskDecision as McpTaskDecision,
 };
-use gap_sec::json::JsonValue as GapJsonValue;
+#[cfg(test)]
+use gap_sec::crypto::MlDsa65SigningKey;
+use gap_sec::vault::Redactor;
 use gap_store::TaskStore;
 use gap_transport::gateway::{
     check_post_content_type, read_body_bounded, resolve_request_id, resolve_trace_context,
@@ -38,7 +40,7 @@ use gap_transport::metrics::{RouteLabel, TransportMetrics};
 use gap_transport::modules::{path_matches_prefix, status_for_error};
 use gap_transport::operation::{
     CONTENT_TYPE_APPLICATION_JSON, CONTENT_TYPE_EVENT_STREAM, NegotiatedMedia, negotiate_accept,
-    parse_post_json_body, serialize_errors_envelope,
+    parse_post_json_body, serialize_errors_envelope_with_redactor,
 };
 use gap_transport::sse::{SseStreamHandle, build_sse_response, format_sse_complete, format_sse_next};
 use gap_transport::{AdmissionGuard, DEFAULT_MAX_JSON_DEPTH, PipelineError};
@@ -47,10 +49,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::connectors::OmniRuntimeHandles;
+use crate::gap_gateway::a2a_backend::OmniA2aTaskBackend;
 use crate::gap_gateway::caller_ctx::{
     OmniCallerCtx, sanitize_graphql_inputs, sanitize_json_args_c1_c2, scope_caller_ctx,
 };
 use crate::gap_gateway::engine::{OMNI_MAX_HOPS, OMNI_NODE_ID, OmniGapEngine};
+use crate::gap_gateway::peer_inbound::OmniPeerGateway;
 use crate::gap_gateway::visibility::{OmniMcpVisibility, omni_mcp_facade_config};
 
 /// Maximum incoming GAP HTTP request payload (`1 MiB` for `/graphql`).
@@ -330,220 +334,6 @@ impl McpTaskBackend for OmniMcpTaskBackend {
     }
 }
 
-// ── A2aFacade TaskBackend ────────────────────────────────────────────
-
-fn serde_to_gap_json(v: &JsonValue) -> GapJsonValue {
-    match v {
-        JsonValue::Null => GapJsonValue::Null,
-        JsonValue::Bool(b) => GapJsonValue::Bool(*b),
-        JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                GapJsonValue::Int(i)
-            } else if let Some(f) = n.as_f64().filter(|x| x.is_finite()) {
-                GapJsonValue::Float(f)
-            } else {
-                GapJsonValue::String(n.to_string())
-            }
-        }
-        JsonValue::String(s) => GapJsonValue::String(s.clone()),
-        JsonValue::Array(arr) => GapJsonValue::Array(arr.iter().map(serde_to_gap_json).collect()),
-        JsonValue::Object(obj) => {
-            let mut map = BTreeMap::new();
-            for (k, val) in obj {
-                map.insert(k.clone(), serde_to_gap_json(val));
-            }
-            GapJsonValue::Object(map)
-        }
-    }
-}
-
-fn gap_json_to_serde(v: &GapJsonValue) -> JsonValue {
-    match v {
-        GapJsonValue::Null => JsonValue::Null,
-        GapJsonValue::Bool(b) => JsonValue::Bool(*b),
-        GapJsonValue::Int(i) => JsonValue::from(*i),
-        GapJsonValue::Float(f) => JsonValue::from(*f),
-        GapJsonValue::String(s) => JsonValue::String(s.clone()),
-        GapJsonValue::Array(arr) => JsonValue::Array(arr.iter().map(gap_json_to_serde).collect()),
-        GapJsonValue::Object(obj) => {
-            let mut map = JsonMap::new();
-            for (k, val) in obj {
-                map.insert(k.clone(), gap_json_to_serde(val));
-            }
-            JsonValue::Object(map)
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct OmniA2aTaskBackend {
-    engine: Arc<OmniGapEngine>,
-    clock: Arc<dyn Clock>,
-    next_id: AtomicU64,
-    inner: InMemoryA2aBackend,
-}
-
-impl OmniA2aTaskBackend {
-    #[must_use]
-    pub fn new(engine: Arc<OmniGapEngine>, clock: Arc<dyn Clock>) -> Self {
-        let inner = InMemoryA2aBackend::new(Arc::clone(&clock));
-        Self {
-            engine,
-            clock,
-            next_id: AtomicU64::new(1),
-            inner,
-        }
-    }
-}
-
-impl A2aTaskBackend for OmniA2aTaskBackend {
-    fn submit_gapql<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        gapql: String,
-        variables: Option<GapJsonValue>,
-        req: &'a InboundSendRequest,
-    ) -> BoxFuture<'a, GapResult<A2aTask>> {
-        Box::pin(async move {
-            let seq = self.next_id.fetch_add(1, Ordering::AcqRel);
-            let task_id = format!("omni-a2a-{seq}");
-            let context_id = req
-                .message
-                .context_id
-                .clone()
-                .unwrap_or_else(|| format!("omni-a2a-ctx-{seq}"));
-
-            let vars_map = match variables.as_ref().map(gap_json_to_serde) {
-                Some(JsonValue::Object(m)) => m,
-                _ => JsonMap::new(),
-            };
-
-            let gql_req = GraphqlRequest {
-                query: Some(gapql),
-                operation_name: None,
-                variables: vars_map,
-                extensions: JsonMap::new(),
-            };
-            let mut exec_ctx = ctx.clone();
-            exec_ctx.hop = req.trace.hop;
-            exec_ctx.trace.path = req.trace.path.clone();
-            let gql_resp = self.engine.execute(&exec_ctx, gql_req).await;
-
-            let is_approval = gql_resp
-                .errors
-                .iter()
-                .any(|e| e.code() == ErrorCode::ApprovalRequired);
-            let has_errors = !gql_resp.errors.is_empty();
-            let state = if is_approval {
-                A2aTaskState::InputRequired
-            } else if has_errors && gql_resp.data.is_none() {
-                A2aTaskState::Failed
-            } else {
-                A2aTaskState::Completed
-            };
-
-            let resp_val = serde_json::to_value(&gql_resp).unwrap_or_else(|_| json!({}));
-            let gap_data = serde_to_gap_json(&resp_val);
-            let out_part = A2aPart::Data {
-                data: gap_data,
-                media_type: "application/json".to_owned(),
-                metadata: BTreeMap::new(),
-            };
-
-            let status = A2aTaskStatus {
-                state,
-                message: Some(A2aMessage {
-                    message_id: format!("msg-{}", ctx.request_id),
-                    context_id: Some(context_id.clone()),
-                    task_id: Some(task_id.clone()),
-                    role: A2aRole::Agent,
-                    parts: vec![out_part.clone()],
-                    metadata: BTreeMap::new(),
-                    extensions: Vec::new(),
-                    reference_task_ids: Vec::new(),
-                }),
-                timestamp: Some(self.clock.now_timestamp()),
-            };
-
-            let mut metadata = BTreeMap::new();
-            req.trace.insert_into(&mut metadata);
-            let artifacts = if state == A2aTaskState::Completed {
-                vec![A2aArtifact {
-                    artifact_id: format!("art-{task_id}-1"),
-                    name: Some("gapql-result".to_owned()),
-                    description: None,
-                    parts: vec![out_part],
-                    metadata: BTreeMap::new(),
-                    extensions: Vec::new(),
-                }]
-            } else {
-                Vec::new()
-            };
-
-            let task = A2aTask {
-                id: task_id,
-                context_id,
-                status,
-                artifacts,
-                history: vec![req.message.clone()],
-                metadata,
-            };
-            self.inner.insert_task(&ctx.tenant_scope(), task.clone())?;
-            Ok(task)
-        })
-    }
-
-    fn resume_task<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        task_id: &'a str,
-        req: &'a InboundSendRequest,
-    ) -> BoxFuture<'a, GapResult<A2aTask>> {
-        self.inner.resume_task(ctx, task_id, req)
-    }
-
-    fn get_task<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        task_id: &'a str,
-    ) -> BoxFuture<'a, GapResult<Option<A2aTask>>> {
-        self.inner.get_task(ctx, task_id)
-    }
-
-    fn list_tasks<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        context_id: Option<&'a str>,
-        limit: usize,
-    ) -> BoxFuture<'a, GapResult<Vec<A2aTask>>> {
-        self.inner.list_tasks(ctx, context_id, limit)
-    }
-
-    fn cancel_task<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        task_id: &'a str,
-    ) -> BoxFuture<'a, GapResult<A2aTask>> {
-        self.inner.cancel_task(ctx, task_id)
-    }
-
-    fn subscribe_task<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        task_id: &'a str,
-    ) -> BoxFuture<'a, GapResult<Vec<A2aStreamEvent>>> {
-        self.inner.subscribe_task(ctx, task_id)
-    }
-
-    fn record_task<'a>(
-        &'a self,
-        ctx: &'a RequestContext,
-        task: A2aTask,
-    ) -> BoxFuture<'a, GapResult<()>> {
-        self.inner.record_task(ctx, task)
-    }
-}
-
 // ── Shared GAP HTTP Gateway Container ────────────────────────────────
 
 pub struct GapHttpGateway {
@@ -553,6 +343,9 @@ pub struct GapHttpGateway {
     pub mcp: Arc<McpFacade>,
     pub agui: Arc<AgUiFacade>,
     pub a2a: Arc<A2aFacade<OmniA2aTaskBackend, OmniGapEngine>>,
+    pub peer: Arc<OmniPeerGateway>,
+    pub redactor: Arc<Redactor>,
+    pub a2a_card_config: gap_a2a::AgentCardConfig,
     pub draining: Arc<AtomicBool>,
     pub clock: Arc<dyn Clock>,
 }
@@ -628,6 +421,7 @@ impl GapHttpGateway {
     ) -> Result<Self, String> {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let metrics = Arc::new(TransportMetrics::new());
+        engine.set_runtime_handles(Arc::downgrade(&handles));
 
         let allowed_origins = resolve_mcp_allowed_origins(port, lan, lan_ip, extra_origins);
         let mcp_tasks = Arc::new(OmniMcpTaskBackend::new(Arc::clone(&engine)));
@@ -639,8 +433,10 @@ impl GapHttpGateway {
             .build()
             .map_err(|e| format!("Failed to construct McpFacade: {e}"))?;
 
+        let redactor = engine.redactor();
         let agui = AgUiFacade::new(Arc::clone(&engine) as Arc<dyn GraphqlEngine>)
             .with_discovery(Arc::clone(&engine) as Arc<dyn gap_core::traits::DiscoveryService>)
+            .with_secret_redactor(Arc::clone(&redactor))
             .with_config(AgUiConfig {
                 spotlight: true,
                 spotlight_t1: false,
@@ -649,6 +445,7 @@ impl GapHttpGateway {
 
         let a2a_backend = Arc::new(OmniA2aTaskBackend::new(
             Arc::clone(&engine),
+            Arc::clone(&handles),
             Arc::clone(&clock),
         ));
         let default_a2a = A2aFacadeConfig::default();
@@ -656,10 +453,29 @@ impl GapHttpGateway {
         a2a_card.name = "Omni Music AI Librarian".to_owned();
         a2a_card.description =
             "Omni Music local-first Graph Agent Protocol gateway and AI Librarian".to_owned();
+        a2a_card.supported_interfaces = vec![
+            AgentInterface {
+                url: format!("http://127.0.0.1:{port}"),
+                protocol_binding: AgentProtocolBinding::HttpJson,
+                protocol_version: A2A_PROTOCOL_VERSION.to_owned(),
+                tenant: None,
+            },
+            AgentInterface {
+                url: format!("http://127.0.0.1:{port}/a2a"),
+                protocol_binding: AgentProtocolBinding::JsonRpc,
+                protocol_version: A2A_PROTOCOL_VERSION.to_owned(),
+                tenant: None,
+            },
+        ];
+        let a2a_card_config = a2a_card.clone();
         let a2a_cfg = A2aFacadeConfig {
             node_id: OMNI_NODE_ID.to_owned(),
             max_hops: OMNI_MAX_HOPS,
             card: a2a_card,
+            card_signing: Some((
+                "omni-music-ed25519-1".to_owned(),
+                engine.stores().approval_signing_key.clone(),
+            )),
             ..default_a2a
         };
         let a2a = A2aFacade::new(
@@ -668,6 +484,13 @@ impl GapHttpGateway {
             Arc::clone(&engine),
             Arc::clone(&clock),
         );
+        let peer = Arc::new(OmniPeerGateway::new(
+            Arc::clone(&engine),
+            Arc::clone(&handles),
+            Arc::clone(&clock),
+            handles.is_federation_inbound_enabled(),
+            handles.federation_peer_token().as_deref(),
+        ));
 
         Ok(Self {
             engine,
@@ -676,9 +499,27 @@ impl GapHttpGateway {
             mcp: Arc::new(mcp),
             agui: Arc::new(agui),
             a2a: Arc::new(a2a),
+            peer,
+            redactor,
+            a2a_card_config,
             draining: Arc::new(AtomicBool::new(false)),
             clock,
         })
+    }
+
+    /// Builds an [`AgentCard`] from the pinned snapshot and attaches a FIPS 204 `ML-DSA-65` JWS
+    /// signature (`ADR-041`, `SEC-113`) for PQC card verification readiness.
+    #[cfg(test)]
+    pub fn build_pqc_signed_agent_card(
+        &self,
+        kid: &str,
+        pqc_key: &MlDsa65SigningKey,
+    ) -> GapResult<AgentCard> {
+        let snap = self.engine.pin_snapshot();
+        let mut card = build_agent_card(&snap, &self.a2a_card_config, None)?;
+        let sig = sign_agent_card_mldsa65(&card, kid, pqc_key)?;
+        card.signatures.push(sig);
+        Ok(card)
     }
 
     #[must_use]
@@ -723,11 +564,16 @@ impl GapHttpGateway {
             Arc::clone(&self.a2a) as Arc<dyn HttpModule>
         };
 
-        let is_agent_module = target.module_name() == "mcp" || target.module_name() == "a2a";
+        let is_agent_module = matches!(target.module_name(), "mcp" | "gap-a2a" | "a2a");
         let mut ctx = self.engine.build_request_context(&caller, is_agent_module);
         ctx.trace = trace;
         if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, req.headers()) {
-            let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::BAD_REQUEST,
+                err,
+                &request_id,
+                Some(&*self.redactor),
+            );
             self.metrics
                 .observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
             return resp;
@@ -745,7 +591,7 @@ impl GapHttpGateway {
             Err((code, err)) => {
                 let status =
                     StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
-                let resp = build_gap_error_http(status, err, &request_id);
+                let resp = build_gap_error_http(status, err, &request_id, Some(&*self.redactor));
                 self.metrics
                     .observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
                 return resp;
@@ -757,13 +603,37 @@ impl GapHttpGateway {
                 if let Err(err) =
                     sanitize_json_args_c1_c2(&caller, is_agent_module, json_body.clone())
                 {
-                    let resp = build_gap_error_http(StatusCode::FORBIDDEN, err, &request_id);
+                    let resp = build_gap_error_http(
+                        StatusCode::FORBIDDEN,
+                        err,
+                        &request_id,
+                        Some(&*self.redactor),
+                    );
                     self.metrics.observe_request(
                         RouteLabel::Module,
                         resp.status().as_u16(),
                         started.elapsed(),
                     );
                     return resp;
+                }
+
+                if target.module_name() == "ag-ui"
+                    && parts.method == axum::http::Method::POST
+                    && (path == "/ag-ui" || path == "/ag-ui/")
+                    && should_route_agui_to_librarian_chat(&json_body)
+                {
+                    return execute_ag_ui_chat_sse(
+                        Arc::clone(&self.engine),
+                        Arc::clone(&self.handles),
+                        Arc::clone(&self.metrics),
+                        Arc::clone(&self.redactor),
+                        caller,
+                        &parts.headers,
+                        json_body,
+                        chat_limiter,
+                        started,
+                    )
+                    .await;
                 }
 
                 if caller.permission != "write" {
@@ -791,17 +661,31 @@ impl GapHttpGateway {
                             } else {
                                 (None, None)
                             }
-                        } else if target.module_name() == "a2a" {
-                            let is_send = parts.uri.path().contains("message:send")
+                        } else if matches!(target.module_name(), "gap-a2a" | "a2a") {
+                            let path_is_send = parts.uri.path().contains("message:send")
                                 || parts.uri.path().contains("message:stream")
-                                || json_body.get("method").and_then(JsonValue::as_str).is_some_and(
-                                    |m| m == "message/send" || m == "message/stream" || m == "SendMessage",
-                                );
+                                || parts.uri.path().contains("message%3Asend")
+                                || parts.uri.path().contains("message%3Astream");
+                            let method_is_send = |obj: &JsonValue| {
+                                obj.get("method")
+                                    .and_then(JsonValue::as_str)
+                                    .is_some_and(|m| {
+                                        matches!(
+                                            m,
+                                            "message/send"
+                                                | "message/stream"
+                                                | "SendMessage"
+                                                | "SendStreamingMessage"
+                                        )
+                                    })
+                            };
+                            let is_send = path_is_send
+                                || method_is_send(&json_body)
+                                || json_body
+                                    .as_array()
+                                    .is_some_and(|items| items.iter().any(method_is_send));
                             if is_send {
-                                (
-                                    std::str::from_utf8(&body_bytes).ok().map(str::to_owned),
-                                    None,
-                                )
+                                (Some("agentChat".to_owned()), None)
                             } else {
                                 (None, None)
                             }
@@ -874,7 +758,7 @@ impl GapHttpGateway {
             }
             Err(err) => {
                 let status = http_status_for_gap_error(err.code());
-                build_gap_error_http(status, err, &request_id)
+                build_gap_error_http(status, err, &request_id, Some(&*self.redactor))
             }
         };
         self.metrics
@@ -889,8 +773,9 @@ fn build_gap_errors_http(
     status: StatusCode,
     errors: Vec<GapError>,
     request_id: &str,
+    redactor: Option<&Redactor>,
 ) -> Response<Body> {
-    let body = serialize_errors_envelope(errors, request_id);
+    let body = serialize_errors_envelope_with_redactor(errors, request_id, redactor);
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
@@ -903,8 +788,13 @@ fn build_gap_errors_http(
     resp
 }
 
-fn build_gap_error_http(status: StatusCode, error: GapError, request_id: &str) -> Response<Body> {
-    build_gap_errors_http(status, vec![error], request_id)
+fn build_gap_error_http(
+    status: StatusCode,
+    error: GapError,
+    request_id: &str,
+    redactor: Option<&Redactor>,
+) -> Response<Body> {
+    build_gap_errors_http(status, vec![error], request_id, redactor)
 }
 
 pub fn check_graphql_or_chat_rate_limit(
@@ -936,6 +826,7 @@ pub fn check_graphql_or_chat_rate_limit(
                     ),
                 ),
                 "",
+                None,
             ));
         }
         return None;
@@ -966,6 +857,7 @@ pub fn check_graphql_or_chat_rate_limit(
                     ),
                 ),
                 "",
+                None,
             ));
         }
     }
@@ -1088,10 +980,12 @@ fn status_for_graphql_response(resp: &GraphqlResponse, media: NegotiatedMedia) -
             return StatusCode::FORBIDDEN;
         }
         if media == NegotiatedMedia::GraphqlResponseJson
-            && resp
-                .errors
-                .iter()
-                .all(|e| matches!(e.code(), ErrorCode::ParseError | ErrorCode::ValidationError))
+            && resp.errors.iter().all(|e| {
+                matches!(
+                    e.code(),
+                    ErrorCode::ParseError | ErrorCode::ValidationError | ErrorCode::UnknownField
+                )
+            })
         {
             return StatusCode::BAD_REQUEST;
         }
@@ -1117,7 +1011,12 @@ pub async fn handle_graphql_http(
     let media = match negotiate_accept(&headers, RouteLabel::Graphql) {
         Ok(m) => m,
         Err(err) => {
-            let resp = build_gap_error_http(StatusCode::NOT_ACCEPTABLE, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::NOT_ACCEPTABLE,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
@@ -1126,7 +1025,12 @@ pub async fn handle_graphql_http(
     };
 
     if let Err(err) = check_post_content_type(&headers) {
-        let resp = build_gap_error_http(StatusCode::UNSUPPORTED_MEDIA_TYPE, err, &request_id);
+        let resp = build_gap_error_http(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            err,
+            &request_id,
+            Some(&*gateway.redactor),
+        );
         gateway
             .metrics
             .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
@@ -1136,14 +1040,24 @@ pub async fn handle_graphql_http(
     let bytes = match read_body_bounded(body, MAX_GRAPHQL_BODY_BYTES).await {
         Ok(b) => b,
         Err((413, err)) => {
-            let resp = build_gap_error_http(StatusCode::PAYLOAD_TOO_LARGE, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
             return resp;
         }
         Err((_, err)) => {
-            let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::BAD_REQUEST,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
@@ -1154,14 +1068,20 @@ pub async fn handle_graphql_http(
     let parsed = match parse_post_json_body(&bytes, DEFAULT_MAX_JSON_DEPTH) {
         Ok(p) => p,
         Err(PipelineError::GraphqlRequest { status, errors }) => {
-            let resp = build_gap_errors_http(status, errors, &request_id);
+            let resp = build_gap_errors_http(
+                status,
+                errors,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
             return resp;
         }
         Err(PipelineError::Transport { status, error, .. }) => {
-            let resp = build_gap_error_http(status, error, &request_id);
+            let resp =
+                build_gap_error_http(status, error, &request_id, Some(&*gateway.redactor));
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
@@ -1169,10 +1089,17 @@ pub async fn handle_graphql_http(
         }
     };
 
+    let resolved_apq_preview = if parsed.query.is_none() {
+        gateway.engine.resolve_apq_query(parsed.extensions.as_ref())
+    } else {
+        None
+    };
+    let effective_query_preview = parsed.query.as_deref().or(resolved_apq_preview.as_deref());
+
     let sanitized_vars = match sanitize_graphql_inputs(
         &caller,
         false,
-        parsed.query.as_deref().unwrap_or(""),
+        effective_query_preview.unwrap_or(""),
         parsed
             .variables
             .as_ref()
@@ -1180,7 +1107,12 @@ pub async fn handle_graphql_http(
     ) {
         Ok(v) => Some(v),
         Err(err) => {
-            let resp = build_gap_error_http(StatusCode::FORBIDDEN, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::FORBIDDEN,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway
                 .metrics
                 .observe_request(RouteLabel::Graphql, resp.status().as_u16(), started.elapsed());
@@ -1189,7 +1121,7 @@ pub async fn handle_graphql_http(
     };
 
     if let Some(rl_resp) = check_graphql_or_chat_rate_limit(
-        parsed.query.as_deref(),
+        effective_query_preview,
         sanitized_vars.as_ref(),
         &caller,
         caller.client_ip,
@@ -1205,9 +1137,14 @@ pub async fn handle_graphql_http(
     let mut ctx = gateway.engine.build_request_context(&caller, false);
     ctx.trace = trace;
     if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, &headers) {
-        let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+        let resp = build_gap_error_http(
+            StatusCode::BAD_REQUEST,
+            err,
+            &request_id,
+            Some(&*gateway.redactor),
+        );
         gateway.metrics.observe_request(
-            RouteLabel::GraphqlStream,
+            RouteLabel::Graphql,
             resp.status().as_u16(),
             started.elapsed(),
         );
@@ -1224,11 +1161,21 @@ pub async fn handle_graphql_http(
         }
     }
 
+    let mut extensions = parsed.extensions.unwrap_or_default();
+    if header_truthy(&headers, "x-gap-execution-receipt") {
+        let gap_ext = extensions
+            .entry("gap".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = gap_ext.as_object_mut() {
+            obj.insert("executionReceipt".to_owned(), JsonValue::Bool(true));
+        }
+    }
+
     let gql_req = GraphqlRequest {
         query: parsed.query,
         operation_name: parsed.operation_name,
         variables: sanitized_vars.unwrap_or_default(),
-        extensions: parsed.extensions.unwrap_or_default(),
+        extensions,
     };
 
     let resp = scope_caller_ctx(caller, gateway.engine.execute(&ctx, gql_req)).await;
@@ -1268,7 +1215,12 @@ pub async fn handle_graphql_stream_http(
     let trace = resolve_trace_context(&headers);
 
     if let Err(err) = check_post_content_type(&headers) {
-        let resp = build_gap_error_http(StatusCode::UNSUPPORTED_MEDIA_TYPE, err, &request_id);
+        let resp = build_gap_error_http(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            err,
+            &request_id,
+            Some(&*gateway.redactor),
+        );
         gateway.metrics.observe_request(
             RouteLabel::GraphqlStream,
             resp.status().as_u16(),
@@ -1280,7 +1232,12 @@ pub async fn handle_graphql_stream_http(
     let bytes = match read_body_bounded(body, MAX_GRAPHQL_BODY_BYTES).await {
         Ok(b) => b,
         Err((413, err)) => {
-            let resp = build_gap_error_http(StatusCode::PAYLOAD_TOO_LARGE, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway.metrics.observe_request(
                 RouteLabel::GraphqlStream,
                 resp.status().as_u16(),
@@ -1289,7 +1246,12 @@ pub async fn handle_graphql_stream_http(
             return resp;
         }
         Err((_, err)) => {
-            let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::BAD_REQUEST,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway.metrics.observe_request(
                 RouteLabel::GraphqlStream,
                 resp.status().as_u16(),
@@ -1302,7 +1264,12 @@ pub async fn handle_graphql_stream_http(
     let parsed = match parse_post_json_body(&bytes, DEFAULT_MAX_JSON_DEPTH) {
         Ok(p) => p,
         Err(PipelineError::GraphqlRequest { status, errors }) => {
-            let resp = build_gap_errors_http(status, errors, &request_id);
+            let resp = build_gap_errors_http(
+                status,
+                errors,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway.metrics.observe_request(
                 RouteLabel::GraphqlStream,
                 resp.status().as_u16(),
@@ -1311,7 +1278,8 @@ pub async fn handle_graphql_stream_http(
             return resp;
         }
         Err(PipelineError::Transport { status, error, .. }) => {
-            let resp = build_gap_error_http(status, error, &request_id);
+            let resp =
+                build_gap_error_http(status, error, &request_id, Some(&*gateway.redactor));
             gateway.metrics.observe_request(
                 RouteLabel::GraphqlStream,
                 resp.status().as_u16(),
@@ -1321,10 +1289,17 @@ pub async fn handle_graphql_stream_http(
         }
     };
 
+    let resolved_apq_preview = if parsed.query.is_none() {
+        gateway.engine.resolve_apq_query(parsed.extensions.as_ref())
+    } else {
+        None
+    };
+    let effective_query_preview = parsed.query.as_deref().or(resolved_apq_preview.as_deref());
+
     let sanitized_vars = match sanitize_graphql_inputs(
         &caller,
         false,
-        parsed.query.as_deref().unwrap_or(""),
+        effective_query_preview.unwrap_or(""),
         parsed
             .variables
             .as_ref()
@@ -1332,7 +1307,12 @@ pub async fn handle_graphql_stream_http(
     ) {
         Ok(v) => Some(v),
         Err(err) => {
-            let resp = build_gap_error_http(StatusCode::FORBIDDEN, err, &request_id);
+            let resp = build_gap_error_http(
+                StatusCode::FORBIDDEN,
+                err,
+                &request_id,
+                Some(&*gateway.redactor),
+            );
             gateway.metrics.observe_request(
                 RouteLabel::GraphqlStream,
                 resp.status().as_u16(),
@@ -1343,7 +1323,7 @@ pub async fn handle_graphql_stream_http(
     };
 
     if let Some(rl_resp) = check_graphql_or_chat_rate_limit(
-        parsed.query.as_deref(),
+        effective_query_preview,
         sanitized_vars.as_ref(),
         &caller,
         caller.client_ip,
@@ -1361,7 +1341,12 @@ pub async fn handle_graphql_stream_http(
     let mut ctx = gateway.engine.build_request_context(&caller, false);
     ctx.trace = trace;
     if let Err(err) = apply_inbound_peer_hop_headers(&mut ctx, &headers) {
-        let resp = build_gap_error_http(StatusCode::BAD_REQUEST, err, &request_id);
+        let resp = build_gap_error_http(
+            StatusCode::BAD_REQUEST,
+            err,
+            &request_id,
+            Some(&*gateway.redactor),
+        );
         gateway.metrics.observe_request(
             RouteLabel::GraphqlStream,
             resp.status().as_u16(),
@@ -1380,14 +1365,27 @@ pub async fn handle_graphql_stream_http(
         }
     }
 
+    let mut extensions = parsed.extensions.unwrap_or_default();
+    if header_truthy(&headers, "x-gap-execution-receipt") {
+        let gap_ext = extensions
+            .entry("gap".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = gap_ext.as_object_mut() {
+            obj.insert("executionReceipt".to_owned(), JsonValue::Bool(true));
+        }
+    }
+
     let gql_req = GraphqlRequest {
         query: parsed.query,
         operation_name: parsed.operation_name,
         variables: sanitized_vars.unwrap_or_default(),
-        extensions: parsed.extensions.unwrap_or_default(),
+        extensions,
     };
 
     let (tx, rx) = mpsc::channel::<Bytes>(32);
+    // Flush an initial SSE comment chunk immediately so WebKit/NSURLSession releases response headers
+    // before the first Subscription event arrives.
+    let _ = tx.try_send(Bytes::from_static(b": ok\n\n"));
     let cancel = CancellationToken::new();
     let cancel_child = cancel.clone();
     let engine = Arc::clone(&gateway.engine);
@@ -1397,9 +1395,17 @@ pub async fn handle_graphql_stream_http(
         let _sse_guard = metrics.track_sse_producer();
         let fut = scope_caller_ctx(caller, async move {
             let mut stream = engine.execute_stream(&ctx, gql_req);
+            let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(1));
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            keepalive.tick().await;
             loop {
                 tokio::select! {
                     () = cancel_child.cancelled() => break,
+                    _ = keepalive.tick() => {
+                        if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                            return;
+                        }
+                    }
                     next = stream.next() => {
                         let Some(resp) = next else { break; };
                         let frame_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
@@ -1428,7 +1434,7 @@ pub async fn handle_graphql_stream_http(
     resp
 }
 
-// ── Live Streaming AG-UI Chat (`POST /api/ag-ui/chat`) ───────────────
+// ── Live Streaming AG-UI Chat (`POST /ag-ui`) ────────────────────────
 
 struct AgUiSseStream {
     rx: mpsc::Receiver<AgUiEvent>,
@@ -1449,21 +1455,129 @@ impl tokio_stream::Stream for AgUiSseStream {
     }
 }
 
-pub async fn handle_ag_ui_chat_http(
-    gateway: Arc<GapHttpGateway>,
+fn extract_agui_message_text(content: &JsonValue) -> Option<String> {
+    match content {
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        JsonValue::Array(parts) => {
+            let mut combined = String::new();
+            for part in parts {
+                let text = part
+                    .as_str()
+                    .or_else(|| part.get("text").and_then(JsonValue::as_str));
+                if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(t);
+                }
+            }
+            if combined.is_empty() {
+                None
+            } else {
+                Some(combined)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_agui_user_prompt(body: &JsonValue) -> Option<String> {
+    body.get("prompt")
+        .or_else(|| body.get("message"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            body.get("messages").and_then(JsonValue::as_array).and_then(|arr| {
+                arr.iter().rev().find_map(|m| {
+                    let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("");
+                    if role == "user" {
+                        m.get("content").and_then(extract_agui_message_text)
+                    } else {
+                        None
+                    }
+                })
+            })
+        })
+}
+
+fn should_route_agui_to_librarian_chat(body: &JsonValue) -> bool {
+    let has_gapql = body
+        .get("forwardedProps")
+        .or_else(|| body.get("forwarded_props"))
+        .and_then(|fp| fp.get("gapql"))
+        .is_some_and(|v| !v.is_null());
+    let has_resume = body
+        .get("resume")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_gapql || has_resume {
+        return false;
+    }
+
+    let has_prompt_or_message = body
+        .get("prompt")
+        .or_else(|| body.get("message"))
+        .is_some_and(|v| !v.is_null());
+    has_prompt_or_message || extract_agui_user_prompt(body).is_some()
+}
+
+pub(crate) fn resolve_agui_chat_caller(
+    mut caller: OmniCallerCtx,
+    body: &JsonValue,
+    redactor: &Redactor,
+) -> Result<(OmniCallerCtx, Option<String>), GapError> {
+    let raw_dev = caller.paired_device_id.clone().or_else(|| {
+        body.get("deviceId")
+            .or_else(|| body.get("device_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let resolved_dev = crate::db::resolve_chat_caller_device(
+        raw_dev.as_deref(),
+        Some(&caller.permission),
+    )
+    .map_err(|msg| {
+        GapError::new(
+            ErrorCode::Forbidden,
+            redactor.redact_error_message(&crate::secrets::redact_secret_text(&msg)),
+        )
+    })?
+    .to_owned();
+    if !caller.is_desktop_ipc
+        && caller.paired_device_id.is_none()
+        && !resolved_dev.is_empty()
+        && !resolved_dev.eq_ignore_ascii_case("desktop")
+        && resolved_dev != "anonymous"
+    {
+        caller.paired_device_id = Some(resolved_dev);
+    }
+    Ok((caller, raw_dev))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_ag_ui_chat_sse(
+    engine: Arc<OmniGapEngine>,
+    handles: Arc<OmniRuntimeHandles>,
+    metrics: Arc<TransportMetrics>,
+    redactor: Arc<Redactor>,
     caller: OmniCallerCtx,
-    headers: HeaderMap,
+    headers: &HeaderMap,
     body: JsonValue,
     chat_limiter: &Mutex<crate::pairing::IpRateLimiter>,
+    started: Instant,
 ) -> Response<Body> {
-    let started = Instant::now();
-    let _in_flight = gateway.metrics.track_in_flight();
-
-    // C1 & C2 check: non-desktop HTTP callers (even write-tier paired/admin_web)
-    // may not override apiBaseUrl/apiKey or impersonate "desktop".
-    if let Err(err) = sanitize_json_args_c1_c2(&caller, false, body.clone()) {
-        return build_gap_error_http(StatusCode::FORBIDDEN, err, &resolve_request_id(&headers));
-    }
+    let request_id = resolve_request_id(headers);
 
     if caller.permission != "write" {
         static LAST_AGUI_CHAT_SWEEP: std::sync::OnceLock<Mutex<Instant>> =
@@ -1471,7 +1585,7 @@ pub async fn handle_ag_ui_chat_http(
         if let Err(retry_after) =
             check_ip_limiter_local(chat_limiter, &LAST_AGUI_CHAT_SWEEP, caller.client_ip)
         {
-            return build_gap_error_http(
+            let resp = build_gap_error_http(
                 StatusCode::TOO_MANY_REQUESTS,
                 GapError::new(
                     ErrorCode::RateLimited,
@@ -1480,39 +1594,28 @@ pub async fn handle_ag_ui_chat_http(
                         retry_after.as_secs()
                     ),
                 ),
-                &resolve_request_id(&headers),
+                &request_id,
+                Some(&*redactor),
             );
+            metrics.observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
+            return resp;
         }
     }
 
-    let prompt = body
-        .get("prompt")
-        .or_else(|| body.get("message"))
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            body.get("messages").and_then(JsonValue::as_array).and_then(|arr| {
-                arr.iter().rev().find_map(|m| {
-                    let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("");
-                    if role == "user" {
-                        m.get("content").and_then(JsonValue::as_str).map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-            })
-        })
-        .unwrap_or_default();
+    let prompt = extract_agui_user_prompt(&body).unwrap_or_default();
 
     if prompt.trim().is_empty() {
-        return build_gap_error_http(
+        let resp = build_gap_error_http(
             StatusCode::BAD_REQUEST,
             GapError::new(
                 ErrorCode::ValidationError,
                 "Empty prompt: provide a non-empty 'prompt' or 'message' field.",
             ),
-            &resolve_request_id(&headers),
+            &request_id,
+            Some(&*redactor),
         );
+        metrics.observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
+        return resp;
     }
 
     let session_id = body
@@ -1563,18 +1666,23 @@ pub async fn handle_ag_ui_chat_http(
         .unwrap_or("")
         .to_owned();
 
-    let device_id = caller.paired_device_id.clone().or_else(|| {
-        body.get("deviceId")
-            .or_else(|| body.get("device_id"))
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    });
+    let (caller, device_id) = match resolve_agui_chat_caller(caller, &body, &redactor) {
+        Ok(res) => res,
+        Err(err) => {
+            let resp = build_gap_error_http(
+                StatusCode::FORBIDDEN,
+                err,
+                &request_id,
+                Some(&*redactor),
+            );
+            metrics.observe_request(RouteLabel::Module, resp.status().as_u16(), started.elapsed());
+            return resp;
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<AgUiEvent>(64);
-    let handles = Arc::clone(&gateway.handles);
-    let engine = Arc::clone(&gateway.engine);
-    let metrics = Arc::clone(&gateway.metrics);
+    let metrics_task = Arc::clone(&metrics);
+    let redactor_task = Arc::clone(&redactor);
     let thread_id_for_err = if session_id.trim().is_empty() {
         "omni-a2a-default-session".to_owned()
     } else {
@@ -1582,7 +1690,7 @@ pub async fn handle_ag_ui_chat_http(
     };
 
     tokio::spawn(async move {
-        let _sse_guard = metrics.track_sse_producer();
+        let _sse_guard = metrics_task.track_sse_producer();
         let input = crate::agent::AgentChatInput {
             session_id,
             prompt,
@@ -1597,10 +1705,12 @@ pub async fn handle_ag_ui_chat_http(
             crate::agent::agent_chat_with_gap(handles, engine, input, Some(tx.clone())).await
         {
             let now_ms = SystemClock.unix_millis().max(0) as u64;
+            let scrubbed_err =
+                crate::secrets::redact_secret_text(&redactor_task.redact_error_message(&err));
             let _ = tx
                 .send(AgUiEvent::run_error(
-                    err.clone(),
-                    if err.starts_with("403") {
+                    scrubbed_err.clone(),
+                    if scrubbed_err.starts_with("403") {
                         "GAP_FORBIDDEN"
                     } else {
                         "AGENT_ERROR"
@@ -1630,9 +1740,10 @@ pub async fn handle_ag_ui_chat_http(
     );
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp_headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    gateway
-        .metrics
-        .observe_request(RouteLabel::Module, 200, started.elapsed());
+    if let Ok(v) = HeaderValue::from_str(&request_id) {
+        resp_headers.insert("x-request-id", v);
+    }
+    metrics.observe_request(RouteLabel::Module, 200, started.elapsed());
     resp
 }
 
@@ -1671,6 +1782,7 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "status": "ready",
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
+                "federationInbound": gateway.peer.is_inbound_enabled(),
             }),
         )
     } else {
@@ -1709,4 +1821,12 @@ pub async fn handle_metrics_http(gateway: Arc<GapHttpGateway>) -> Response<Body>
         .metrics
         .observe_request(RouteLabel::Metrics, 200, started.elapsed());
     resp
+}
+
+fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1")
 }

@@ -1,24 +1,23 @@
-//! Shared SSRF-guarded HTTP/1.1 transport abstraction for System-1 decision providers
-//! (`ADR-028`, `RTE-049`, `INV-15`).
+//! Shared `gap-net`-backed SSRF-guarded HTTP transport abstraction for System-1 decision providers
+//! (`ADR-028`, `ADR-033`, `RTE-049`, `INV-15`).
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gap_core::error::{ErrorCode, GapError, GapResult};
+use gap_net::{GapNetError, HttpClient, HttpRequest as NetHttpRequest};
 use gap_route::GroupOption;
 use gap_route::{SINK_OPTION_KEY, SINK_OPTION_TEXT, sanitize_default};
+use gap_sec::egress::EgressPolicy;
+use http::header::{ACCEPT, CONTENT_TYPE};
 
 use crate::candle::json::{JsonValue, escape_json_str, parse_json};
 use crate::providers::types::{DecisionAnswer, DecisionBatchResponse, DecisionQuestion};
 use crate::sidecar::egress::{
-    DefaultSidecarEgressGuard, EgressGuardHook, ParsedEndpoint, resolve_and_validate,
+    EgressGuardHook, GapSecEgressHook, ParsedEndpoint, resolve_and_validate,
 };
-use crate::sidecar::protocol::read_http_response;
 
 /// Decoded HTTP response frame returned by [`DecisionHttpTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +61,7 @@ impl TcpHttpDecisionTransport {
         Self {
             connect_timeout: crate::sidecar::DEFAULT_SIDECAR_CONNECT_TIMEOUT,
             max_response_bytes: crate::sidecar::DEFAULT_MAX_RESPONSE_BYTES,
-            egress_guard: DefaultSidecarEgressGuard::strict().into_hook(),
+            egress_guard: GapSecEgressHook::strict().into_hook(),
         }
     }
 
@@ -70,7 +69,7 @@ impl TcpHttpDecisionTransport {
     #[must_use]
     pub fn loopback() -> Self {
         Self {
-            egress_guard: DefaultSidecarEgressGuard::loopback_allowed().into_hook(),
+            egress_guard: GapSecEgressHook::loopback_allowed().into_hook(),
             ..Self::strict()
         }
     }
@@ -99,30 +98,19 @@ impl DecisionHttpTransport for TcpHttpDecisionTransport {
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
         let effective_total = timeout.max(Duration::from_millis(1));
-        let started = Instant::now();
-        let addrs = resolve_and_validate(&parsed, self.egress_guard.as_ref())?;
-        let connect_budget = self
-            .connect_timeout
-            .min(effective_total)
-            .max(Duration::from_millis(1));
-        let mut stream = connect_first(&addrs, connect_budget)?;
+        let mut pinned = resolve_and_validate(&parsed, self.egress_guard.as_ref())?;
+        pinned.path_and_query = raw_path.to_owned();
 
-        let remaining = effective_total.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                "decision request timeout exhausted during connect",
-            ));
-        }
-        let _ = stream.set_write_timeout(Some(remaining));
-        let _ = stream.set_read_timeout(Some(remaining));
-
-        let path = raw_path;
-        let mut req_buf = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            parsed.host_header(),
-            json_body.len()
-        );
+        let target_url = format!("http://{}{raw_path}", pinned.host_header);
+        let mut req = NetHttpRequest::post(target_url, json_body.as_bytes().to_vec())
+            .with_header(
+                CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            )
+            .with_header(ACCEPT, http::HeaderValue::from_static("application/json"))
+            .with_timeout(effective_total)
+            .with_max_response_bytes(self.max_response_bytes)
+            .with_max_redirects(0);
         for (name, val) in extra_headers {
             // Reject CR/LF header injection (`INV-15`).
             if name.contains(['\r', '\n']) || val.contains(['\r', '\n']) {
@@ -131,45 +119,44 @@ impl DecisionHttpTransport for TcpHttpDecisionTransport {
                     format!("header `{name}` contains forbidden newline control characters"),
                 ));
             }
-            let _ = write!(req_buf, "{name}: {val}\r\n");
+            req = req.with_header_str(name, val).map_err(|_| {
+                GapError::new(
+                    ErrorCode::ValidationError,
+                    format!("header `{name}` contains invalid HTTP header syntax"),
+                )
+            })?;
         }
-        req_buf.push_str("\r\n");
-        req_buf.push_str(json_body);
 
-        stream.write_all(req_buf.as_bytes()).map_err(|err| {
+        let client = HttpClient::new(EgressPolicy::default())
+            .with_timeout(effective_total)
+            .with_max_response_bytes(self.max_response_bytes)
+            .with_max_redirects(0);
+        let resp = client
+            .send_pinned_blocking(&pinned, req)
+            .map_err(|err| match err {
+                GapNetError::BodyTooLarge { max_bytes } => GapError::new(
+                    ErrorCode::DiscoveryDegraded,
+                    format!("decision provider response_too_large: exceeds {max_bytes} bytes"),
+                ),
+                other => GapError::new(
+                    ErrorCode::DiscoveryDegraded,
+                    gap_sec::vault::Redactor::new().redact_error_message(&format!(
+                        "decision provider HTTP request failed: {other}"
+                    )),
+                ),
+            })?;
+
+        let body = String::from_utf8(resp.body.to_vec()).map_err(|_| {
             GapError::new(
                 ErrorCode::DiscoveryDegraded,
-                format!("decision provider HTTP write error: {err}"),
+                "decision provider HTTP response body is not valid UTF-8",
             )
         })?;
-        stream.flush().map_err(|err| {
-            GapError::new(
-                ErrorCode::DiscoveryDegraded,
-                format!("decision provider HTTP flush error: {err}"),
-            )
-        })?;
-
-        let frame = read_http_response(&mut stream, self.max_response_bytes)?;
         Ok(DecisionHttpResponse {
-            status_code: frame.status_code,
-            body: frame.body,
+            status_code: resp.status.as_u16(),
+            body,
         })
     }
-}
-
-fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> GapResult<TcpStream> {
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    let detail = last_err.map_or_else(|| "no addresses".to_owned(), |e| e.to_string());
-    Err(GapError::new(
-        ErrorCode::DiscoveryDegraded,
-        format!("failed to connect to decision provider: {detail}"),
-    ))
 }
 
 /// Builds a sanitized single-route `choice` question map compatible with Laya, Jev, and Gemini Decision 1.
@@ -450,20 +437,22 @@ pub(crate) fn dispatch_decision_batch(
     );
     let resp = transport.post_json(params.post_url, params.headers, &body, params.timeout)?;
     if !(200..300).contains(&resp.status_code) {
-        // Never include outbound auth headers in errors (`INV-15`).
+        // Never include outbound auth headers or echoed secrets in errors (`SEC-041`, `INV-15`).
+        let scrubbed = gap_sec::vault::Redactor::new().redact_error_message(&resp.body);
         return Err(GapError::new(
             ErrorCode::DiscoveryDegraded,
             format!(
-                "{} returned HTTP {}: {}",
-                params.provider_label, resp.status_code, resp.body
+                "{} returned HTTP {}: {scrubbed}",
+                params.provider_label, resp.status_code
             ),
         ));
     }
     let val = parse_json(&resp.body).map_err(|err| {
-        GapError::new(
-            ErrorCode::DiscoveryDegraded,
-            format!("invalid {} response JSON: {err}", params.provider_label),
-        )
+        let scrubbed = gap_sec::vault::Redactor::new().redact_error_message(&format!(
+            "invalid {} response JSON: {err}",
+            params.provider_label
+        ));
+        GapError::new(ErrorCode::DiscoveryDegraded, scrubbed)
     })?;
     let answers_val = val
         .get("answers")

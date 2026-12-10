@@ -111,6 +111,8 @@ pub struct ExecutableDirectives {
     pub dry_run: bool,
     /// Field-level `@format(as: ...)` selections keyed by response key (`alias` or `name`).
     pub field_formats: BTreeMap<String, OutputFormat>,
+    /// Field-level `@format(as: ...)` selections keyed by response key path (`["events"]`, `["order", "items"]`, `GQL-073`).
+    pub field_format_paths: BTreeMap<Vec<String>, OutputFormat>,
     /// `true` if any field requested `@format(as: COLUMNAR)`.
     pub uses_columnar_format: bool,
 }
@@ -604,15 +606,24 @@ pub fn check_executable_incremental_directives(
     Ok(())
 }
 
-fn resolve_u64_arg(val: &Value, coerced_variables: &JsonMap) -> Option<u64> {
+fn resolve_u64_arg(val: &Value, coerced_variables: &JsonMap) -> GapResult<Option<u64>> {
     let raw = match val {
         Value::Int(i) => i.try_to_i32().ok().map(i64::from),
         Value::Variable(var) => coerced_variables
             .get(var.as_str())
             .and_then(JsonValue::as_i64),
         _ => None,
-    }?;
-    u64::try_from(raw.max(0)).ok()
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw < 0 {
+        return Err(GapError::new(
+            ErrorCode::ValidationError,
+            format!("@budget argument must be non-negative, got {raw}"),
+        ));
+    }
+    Ok(u64::try_from(raw).ok())
 }
 
 fn resolve_bool_arg(val: &Value, coerced_variables: &JsonMap) -> Option<bool> {
@@ -630,11 +641,14 @@ fn collect_field_formats(
     selections: &[apollo_compiler::executable::Selection],
     coerced_variables: &JsonMap,
     visited_fragments: &mut HashSet<Name>,
+    path: &mut Vec<String>,
     out: &mut ExecutableDirectives,
 ) {
     for sel in selections {
         match sel {
             apollo_compiler::executable::Selection::Field(field) => {
+                let key = field.response_key().as_str().to_owned();
+                path.push(key.clone());
                 if let Some(fmt_dir) = field.directives.get("format") {
                     let mut fmt = OutputFormat::Json;
                     if let Some(as_arg) = fmt_dir.arguments.iter().find(|a| a.name.as_str() == "as")
@@ -657,16 +671,18 @@ fn collect_field_formats(
                     if fmt == OutputFormat::Columnar {
                         out.uses_columnar_format = true;
                     }
-                    out.field_formats
-                        .insert(field.response_key().as_str().to_owned(), fmt);
+                    out.field_formats.insert(key, fmt);
+                    out.field_format_paths.insert(path.clone(), fmt);
                 }
                 collect_field_formats(
                     doc,
                     &field.selection_set.selections,
                     coerced_variables,
                     visited_fragments,
+                    path,
                     out,
                 );
+                path.pop();
             }
             apollo_compiler::executable::Selection::InlineFragment(inline) => {
                 collect_field_formats(
@@ -674,6 +690,7 @@ fn collect_field_formats(
                     &inline.selection_set.selections,
                     coerced_variables,
                     visited_fragments,
+                    path,
                     out,
                 );
             }
@@ -686,6 +703,7 @@ fn collect_field_formats(
                         &frag.selection_set.selections,
                         coerced_variables,
                         visited_fragments,
+                        path,
                         out,
                     );
                 }
@@ -711,10 +729,12 @@ pub fn extract_executable_directives(
         let mut b = OperationBudgetDirective::default();
         for arg in &budget_dir.arguments {
             match arg.name.as_str() {
-                "ms" => b.ms = resolve_u64_arg(&arg.value, &validated.coerced_variables),
-                "tokens" => b.tokens = resolve_u64_arg(&arg.value, &validated.coerced_variables),
+                "ms" => b.ms = resolve_u64_arg(&arg.value, &validated.coerced_variables)?,
+                "tokens" => {
+                    b.tokens = resolve_u64_arg(&arg.value, &validated.coerced_variables)?;
+                }
                 "costUnits" => {
-                    b.cost_units = resolve_u64_arg(&arg.value, &validated.coerced_variables);
+                    b.cost_units = resolve_u64_arg(&arg.value, &validated.coerced_variables)?;
                 }
                 "failFast" => {
                     if let Some(ff) = resolve_bool_arg(&arg.value, &validated.coerced_variables) {
@@ -730,11 +750,13 @@ pub fn extract_executable_directives(
     out.dry_run = op.directives.has("dryRun");
 
     let mut visited_fragments = HashSet::new();
+    let mut format_path = Vec::new();
     collect_field_formats(
         &validated.document,
         &op.selection_set.selections,
         &validated.coerced_variables,
         &mut visited_fragments,
+        &mut format_path,
         &mut out,
     );
 
@@ -1081,5 +1103,47 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::UnsupportedFeature);
             assert!(err.locations.is_some());
         }
+    }
+
+    // spec: GQL-002, GQL-041
+    #[test]
+    fn negative_budget_arguments_rejected_with_validation_error() {
+        let schema = crate::schema::with_gap_builtins(
+            "type Item { id: ID! } type Query { items: [Item!]! }",
+        )
+        .expect("schema");
+
+        // Literal negative @budget argument must fail with GAP_VALIDATION_ERROR.
+        for q in [
+            "query NegMs @budget(ms: -10) { items { id } }",
+            "query NegTok @budget(tokens: -1) { items { id } }",
+            "query NegCost @budget(costUnits: -5) { items { id } }",
+        ] {
+            let validated = validate_query(&schema, q).expect("syntactically valid query");
+            let err = extract_executable_directives(&validated)
+                .expect_err("negative @budget argument must be rejected");
+            assert_eq!(err.code(), ErrorCode::ValidationError, "query={q}");
+        }
+
+        // Variable negative @budget argument must fail with GAP_VALIDATION_ERROR.
+        let vars = json!({ "c": -25 });
+        let validated_var = validate_document(
+            &schema,
+            "query NegVar($c: Int!) @budget(costUnits: $c) { items { id } }",
+            Some("NegVar"),
+            vars.as_object().unwrap(),
+        )
+        .expect("syntactically valid query");
+        let err = extract_executable_directives(&validated_var)
+            .expect_err("negative variable @budget must be rejected");
+        assert_eq!(err.code(), ErrorCode::ValidationError);
+
+        assert_eq!(
+            crate::cost::extract_operation_budget_cost_units(
+                validated_var.operation().unwrap(),
+                validated_var.coerced_variables.as_ref()
+            ),
+            None
+        );
     }
 }

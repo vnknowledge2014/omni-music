@@ -1,29 +1,8 @@
-<script module lang="ts">
-  import DOMPurify from 'dompurify'
-  import { sanitizeImageUrl } from '../security'
-
-  DOMPurify.addHook('afterSanitizeAttributes', (node: any) => {
-    if (node.tagName === 'IMG') {
-      const safe = sanitizeImageUrl(node.getAttribute('src') || '')
-      if (!safe) {
-        node.remove()
-        return
-      }
-      node.setAttribute('src', safe)
-      node.setAttribute('loading', 'lazy')
-      node.setAttribute('referrerpolicy', 'no-referrer')
-    }
-    if (node.tagName === 'A' && node.hasAttribute('href')) {
-      node.setAttribute('rel', 'noopener noreferrer')
-    }
-  })
-</script>
-
 <script lang="ts">
   import { deviceId, isGuestMode } from '../deviceSync'
   import { safeRandomUuid } from '../uuid'
   import { roomSync } from '../roomSync.svelte'
-  import { call, subscribe, isTauri, authToken, AUTH_TOKEN_CHANGED_EVENT } from '../backend'
+  import { call, subscribe, streamAgUiChat, isTauri, authToken, AUTH_TOKEN_CHANGED_EVENT } from '../backend'
   import { audioState, mapRustTrack, type Track } from '../audio.svelte.ts';
   import { createBrokenImageTracker, hideBrokenImages } from '../brokenImages.svelte.ts';
   import { authState } from '../authState.svelte';
@@ -39,6 +18,7 @@
   import { Sparkles, Info, Activity, Wand2, RefreshCw, Send, Plus, History, Trash2, Zap, X, Music } from '@lucide/svelte';
   import { i18n } from '../i18n/index.svelte.ts';
   import { marked } from 'marked';
+  import { sanitizeMarkdownHtml } from '../security';
   import { onDestroy, onMount, tick } from 'svelte';
   import { safeLocalGet, safeLocalRemove, safeLocalSet } from '../storage';
 
@@ -50,11 +30,9 @@
   const covers = createBrokenImageTracker();
 
   function sanitizedMarkdown(content: string): string {
+    if (!content) return '';
     const raw = marked.parse(content, { breaks: true, gfm: true }) as string;
-    return DOMPurify.sanitize(raw, {
-      ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'code', 'pre', 'ul', 'ol', 'li', 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'blockquote', 'span', 'del', 'hr', 'img'],
-      ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'src', 'alt', 'width', 'height', 'loading', 'referrerpolicy'],
-    });
+    return sanitizeMarkdownHtml(raw);
   }
 
   function parseMessageSource(metadataJson?: string): 'system_one' | 'llm' {
@@ -556,23 +534,67 @@
 
     try {
       const devId = chatDeviceId();
-      const result: string = await call('agent_chat', {
-        deviceId: devId,
-        device_id: devId,
-        sessionId: sessionId,
-        prompt: msg,
-        contextJson: contextPayload,
-        agentModel: model,
-        apiBaseUrl: apiBaseUrl,
-        apiKey: apiKey
-      });
-      const resolvedSource: 'system_one' | 'llm' = pendingTurnSource ?? 'llm';
+      let result = '';
+      let streamSource: 'llm' | 'system_one' | undefined;
+      if (isTauri()) {
+        result = await call<string>('agent_chat', {
+          deviceId: devId,
+          device_id: devId,
+          sessionId: sessionId,
+          prompt: msg,
+          contextJson: contextPayload,
+          agentModel: model,
+          apiBaseUrl: apiBaseUrl,
+          apiKey: apiKey
+        });
+      } else {
+        let liveMsgIdx: number | null = null;
+        const streamed = await streamAgUiChat(
+          {
+            sessionId,
+            deviceId: devId,
+            prompt: msg,
+            contextJson: contextPayload,
+          },
+          {
+            onToolStart: (toolName) => {
+              activeToolName = toolName;
+            },
+            onToolDone: () => {
+              activeToolName = null;
+            },
+            onMetaSource: (src) => {
+              pendingTurnSource = src;
+              if (liveMsgIdx !== null && chatMessages[liveMsgIdx]?.role === 'agent') {
+                chatMessages[liveMsgIdx].source = src;
+              }
+            },
+            onTextDelta: (_delta, accumulated) => {
+              const src = pendingTurnSource ?? 'llm';
+              if (liveMsgIdx === null) {
+                liveMsgIdx = chatMessages.length;
+                chatMessages = [...chatMessages, { role: 'agent', content: accumulated, source: src }];
+              } else if (chatMessages[liveMsgIdx]?.role === 'agent') {
+                chatMessages[liveMsgIdx] = { role: 'agent', content: accumulated, source: src };
+              }
+              tick().then(() => {
+                if (chatMessagesEl) {
+                  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+                }
+              });
+            },
+          },
+        );
+        result = streamed.text;
+        streamSource = streamed.source;
+      }
+      const resolvedSource: 'system_one' | 'llm' = pendingTurnSource ?? streamSource ?? 'llm';
       pendingTurnSource = null;
       const lastIdx = chatMessages.length - 1;
       const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
       if (lastMsg && lastMsg.role === 'agent' && lastMsg.content === result) {
         chatMessages[lastIdx].source = resolvedSource;
-      } else {
+      } else if (result) {
         chatMessages = [...chatMessages, { role: 'agent', content: result, source: resolvedSource }];
       }
     } catch (e: any) {

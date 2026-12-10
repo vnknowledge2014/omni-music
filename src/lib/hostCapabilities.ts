@@ -68,6 +68,10 @@ export const DESKTOP_ONLY_COMMANDS = [
   // Local System-1 Laya daemon (desktop-only)
   'get_system_one_status',
   'set_system_one_enabled',
+  // GAP Supergraph Child-Node Federation controls (host:desktop only)
+  'get_federation_status',
+  'set_federation_inbound_enabled',
+  'rotate_federation_peer_token',
   // Unified Graph Agent Protocol (GAP-QL) desktop IPC gateway
   'gap_execute',
 ] as const

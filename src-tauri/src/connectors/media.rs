@@ -1,4 +1,4 @@
-//! `media` GAP Connector (`TrustTier::T2`, spotlighted, 12 operations).
+//! `media` GAP Connector (`TrustTier::T2`, spotlighted, 13 operations including `downloadProgress` subscription).
 //!
 //! All T2 external/network operations are spotlighted cleanly through GAP policy (`omni_music.cedar`
 //! Rule 3 + Rule 11). `downloadYoutube` integrates with durable `TaskEngine` / `SqliteTaskStore`
@@ -20,9 +20,10 @@ use gap_exec::tasks::{
 };
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_proto::ngc::v1::{
-    CancelTaskRequest, DescribeRequest, DescribeResponse, GetTaskRequest, MutateRequest,
+    CancelTaskRequest, DescribeRequest, DescribeResponse, Event, GetTaskRequest, MutateRequest,
     MutateResponse, OpKind as ProtoOpKind, Protocol, QueryRequest, QueryResponse, SideEffectHint,
-    StartTaskRequest, TaskState as ProtoTaskState, TaskStatus as ProtoTaskStatus, WatchTaskRequest,
+    StartTaskRequest, SubscribeRequest, TaskState as ProtoTaskState, TaskStatus as ProtoTaskStatus,
+    WatchTaskRequest,
 };
 use gap_store::tasks::{TaskEventRecord, TaskRecord, TaskStatus as StoreTaskStatus, TaskTransitionRequest};
 use serde_json::{Value, json};
@@ -31,9 +32,9 @@ use tokio::sync::broadcast;
 
 use crate::connectors::{
     CallerMeta, OmniRuntimeHandles, arg_bool, arg_f64, arg_str, arg_u32, arg_val,
-    caller_meta_and_sanitize, describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
-    ngc_from_domain_err, ngc_internal, ngc_invalid, ok_json_scalar_stream, ok_object_stream,
-    op_desc, prost_struct_to_map, req_str, strip_branch,
+    broadcast_events_stream, caller_meta_and_sanitize, describe_ok_with_subs, ex, mutate_dry_run_ok,
+    mutate_ok, ngc_forbidden, ngc_from_domain_err, ngc_internal, ngc_invalid, now_unix_ms,
+    ok_object_stream, ok_single_object_stream, op_desc, prost_struct_to_map, req_str, strip_branch,
 };
 use crate::gap_gateway::omni_tenant_id;
 
@@ -56,10 +57,117 @@ type StreamTrack {
     thumbnail_url: String!
 }
 
+type YouTubeMixTrack {
+    id: ID!
+    title: String!
+    artist: String!
+    album: String!
+    duration: Int!
+    cover_url: String!
+    file_path: String!
+    is_favorite: Boolean!
+    play_count: Int!
+    genre: String
+    source_type: String!
+    video_id: String
+    year: Int
+}
+
+type LyricsResult {
+    id: Int
+    name: String
+    trackName: String
+    artistName: String
+    albumName: String
+    duration: Float
+    instrumental: Boolean
+    syncedLyrics: String
+    plainLyrics: String
+    source: String
+}
+
+type WebSearchResult {
+    query: String!
+    results: [String!]!
+}
+
+type ImageSearchResult {
+    query: String!
+    urls: [String!]!
+}
+
+type HeadphoneEqResult {
+    found: Boolean!
+    headphone: String
+    gains: [Float!]!
+}
+
+type InsertStreamTrackResult {
+    id: ID!
+    video_id: ID!
+}
+
+type MediaDownloadResult {
+    taskId: ID!
+    message: String!
+}
+
+type AlignLyricsResult {
+    lrc: String!
+}
+
+type PrefetchStreamResult {
+    ok: Boolean!
+    videoId: ID!
+}
+
+input StreamTrackInput {
+    video_id: ID
+    videoId: ID
+    title: String
+    artist: String
+    duration: Int
+    thumbnail_url: String
+    thumbnailUrl: String
+}
+
+type MediaEventPayload {
+    phase: String
+    percent: Float
+    title: String
+    error: String
+    url: String
+    successCount: Int
+    successTracks: [String!]
+    errors: [String!]
+    targetPlaylist: String
+    agentSessionId: ID
+    taskId: ID
+    event: String
+    detail: String
+    video_id: ID
+    stream_video_id: ID
+    local_track_id: ID
+    local_file_path: String
+    offset_seconds: Float
+}
+
+type MediaEvent {
+    event: String!
+    phase: String
+    percent: Float
+    title: String
+    error: String
+    taskId: ID
+    payload: MediaEventPayload!
+    payload_json: String!
+    timestamp_ms: Float!
+}
+
 type Query {
     searchYoutube(query: String!, limit: Int): [YouTubeSearchResult!]!
     streamYoutubeSearch(query: String!, limit: Int): [StreamTrack!]!
-    youtubeMix(videoId: ID, video_id: ID, limit: Int): [JSON!]!
+    youtubeMix(videoId: ID, video_id: ID, limit: Int): [YouTubeMixTrack!]!
     fetchLyrics(
         title: String!,
         artist: String!,
@@ -68,15 +176,15 @@ type Query {
         track_id: ID,
         filePath: String,
         file_path: String
-    ): JSON
-    webSearch(query: String!): JSON!
-    imageSearch(query: String!): JSON!
-    searchHeadphoneEq(query: String!): JSON!
+    ): LyricsResult
+    webSearch(query: String!): WebSearchResult!
+    imageSearch(query: String!): ImageSearchResult!
+    searchHeadphoneEq(query: String!): HeadphoneEqResult!
 }
 
 type Mutation {
     insertStreamTrack(
-        track: JSON,
+        track: StreamTrackInput,
         videoId: ID,
         video_id: ID,
         title: String,
@@ -84,7 +192,7 @@ type Mutation {
         duration: Int,
         thumbnailUrl: String,
         thumbnail_url: String
-    ): JSON!
+    ): InsertStreamTrackResult!
 
     downloadYoutube(
         url: String!,
@@ -104,7 +212,7 @@ type Mutation {
         audio_quality: String,
         autoFixMetadata: Boolean,
         auto_fix_metadata: Boolean
-    ): JSON!
+    ): MediaDownloadResult!
 
     convertStreamToDownload(
         trackId: ID,
@@ -115,19 +223,23 @@ type Mutation {
         api_key: String,
         apiBaseUrl: String,
         api_base_url: String
-    ): JSON!
+    ): MediaDownloadResult!
 
     alignLyricsWithAi(
         audioPath: String,
         audio_path: String,
         plainLyrics: String,
         plain_lyrics: String
-    ): JSON!
+    ): AlignLyricsResult!
 
     prefetchStream(
         videoId: ID,
         video_id: ID
-    ): JSON!
+    ): PrefetchStreamResult!
+}
+
+type Subscription {
+    downloadProgress: MediaEvent!
 }
 "#;
 
@@ -247,16 +359,21 @@ impl MediaConnector {
     fn parse_stream_track(
         args: &serde_json::Map<String, Value>,
     ) -> Result<crate::streamer::StreamTrack, gap_core::error::NgcErrorInfo> {
-        if let Some(track_val) = arg_val(args, &["track"]) {
-            return serde_json::from_value::<crate::streamer::StreamTrack>(track_val.clone())
-                .map_err(|e| ngc_invalid(format!("invalid StreamTrack object: {e}")));
-        }
-        let video_id = req_str(args, &["videoId", "video_id"])?;
-        let title = arg_str(args, &["title"]).unwrap_or_else(|| video_id.clone());
-        let artist = arg_str(args, &["artist"]).unwrap_or_else(|| "Unknown Artist".to_owned());
-        let duration = arg_u32(args, &["duration"]).unwrap_or(0);
-        let thumbnail_url =
-            arg_str(args, &["thumbnailUrl", "thumbnail_url"]).unwrap_or_default();
+        let map = if let Some(track_val) = arg_val(args, &["track"]) {
+            if let Ok(exact) = serde_json::from_value::<crate::streamer::StreamTrack>(track_val.clone()) {
+                return Ok(exact);
+            }
+            track_val
+                .as_object()
+                .ok_or_else(|| ngc_invalid("invalid StreamTrack object: expected object"))?
+        } else {
+            args
+        };
+        let video_id = req_str(map, &["video_id", "videoId"])?;
+        let title = arg_str(map, &["title"]).unwrap_or_else(|| video_id.clone());
+        let artist = arg_str(map, &["artist"]).unwrap_or_else(|| "Unknown Artist".to_owned());
+        let duration = arg_u32(map, &["duration"]).unwrap_or(0);
+        let thumbnail_url = arg_str(map, &["thumbnail_url", "thumbnailUrl"]).unwrap_or_default();
         Ok(crate::streamer::StreamTrack {
             video_id,
             title,
@@ -281,6 +398,8 @@ impl MediaConnector {
                 message: json!({ "url": url }),
                 expect_artifacts: Vec::new(),
             },
+            bindings: Vec::new(),
+            compensate_operation: None,
             resumable: false,
             idempotency_key: None,
             connector_replay_safe: false,
@@ -289,7 +408,10 @@ impl MediaConnector {
             context_id: None,
             goal: Some(format!("Download media from {url}")),
             strategy: TaskStrategy::Single,
+            saga: false,
             principal_id: "desktop".to_owned(),
+            principal: None,
+            idempotency_key: None,
             hop_count: 0,
             trace_path: vec!["media".to_owned()],
             spec_steps: vec![step_spec],
@@ -299,9 +421,15 @@ impl MediaConnector {
                 result: None,
                 error: None,
                 remote_task_id: None,
+                skipped_on_missing: false,
+                runtime_record: None,
             }],
+            completed_step_order: Vec::new(),
             artifacts: Vec::new(),
             pending_approval: None,
+            pending_approval_step_id: None,
+            pending_approval_detail: None,
+            approval_record: None,
             created_at: now,
             deadline_at: None,
             error: None,
@@ -567,66 +695,78 @@ impl Connector for MediaConnector {
                 ex("桌面端搜索YouTube在线流媒体", "query { streamYoutubeSearch(query: \"jazz\") { video_id title } }"),
             ], "", false, vec!["video_id"]),
             op_desc("youtubeMix", ProtoOpKind::Query, SideEffectHint::SeNone, "Fetch related YouTube mix radio recommendations for a video ID.", vec![
-                ex("Get YouTube mix recommendations", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\", limit: 10) }"),
-                ex("Lấy danh sách gợi ý nhạc tương tự từ YouTube Mix", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") }"),
-                ex("获取YouTube电台混音推荐", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") }"),
-            ], "", false, vec![]),
+                ex("Get YouTube mix recommendations", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\", limit: 10) { id title artist duration video_id } }"),
+                ex("Lấy danh sách gợi ý nhạc tương tự từ YouTube Mix", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") { id title artist } }"),
+                ex("获取YouTube电台混音推荐", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") { id title artist } }"),
+            ], "", false, vec!["id"]),
             op_desc("fetchLyrics", ProtoOpKind::Query, SideEffectHint::SeNone, "Fetch synced or plain lyrics from local cache, tags, or LRCLIB.", vec![
-                ex("Fetch lyrics for a track", "query { fetchLyrics(title: \"Yellow\", artist: \"Coldplay\") }"),
-                ex("Tìm lời bài hát theo tên bài và ca sĩ", "query { fetchLyrics(title: \"Nơi Này Có Anh\", artist: \"Sơn Tùng M-TP\") }"),
-                ex("获取歌曲歌词与同步时间轴", "query { fetchLyrics(title: \"晴天\", artist: \"周杰伦\") }"),
+                ex("Fetch lyrics for a track", "query { fetchLyrics(title: \"Yellow\", artist: \"Coldplay\") { trackName artistName syncedLyrics plainLyrics source } }"),
+                ex("Tìm lời bài hát theo tên bài và ca sĩ", "query { fetchLyrics(title: \"Nơi Này Có Anh\", artist: \"Sơn Tùng M-TP\") { syncedLyrics plainLyrics source } }"),
+                ex("获取歌曲歌词与同步时间轴", "query { fetchLyrics(title: \"晴天\", artist: \"周杰伦\") { syncedLyrics plainLyrics source } }"),
             ], "", false, vec![]),
             op_desc("webSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: spotlighted T2 web search (DuckDuckGo -> Wikipedia -> Obscura).", vec![
-                ex("Search the web for music facts or lyrics", "query { webSearch(query: \"Coldplay Parachutes release year\") }"),
-                ex("Tìm kiếm thông tin âm nhạc trên web", "query { webSearch(query: \"ý nghĩa bài hát Lạc Trôi\") }"),
-                ex("搜索互联网获取音乐资料", "query { webSearch(query: \"City Pop history\") }"),
+                ex("Search the web for music facts or lyrics", "query { webSearch(query: \"Coldplay Parachutes release year\") { query results } }"),
+                ex("Tìm kiếm thông tin âm nhạc trên web", "query { webSearch(query: \"ý nghĩa bài hát Lạc Trôi\") { query results } }"),
+                ex("搜索互联网获取音乐资料", "query { webSearch(query: \"City Pop history\") { query results } }"),
             ], "", false, vec![]),
             op_desc("imageSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: spotlighted T2 album artwork & cover search (iTunes + DuckDuckGo -> Wikipedia -> Obscura fallback).", vec![
-                ex("Find high-res album artwork URL", "query { imageSearch(query: \"Random Access Memories Daft Punk\") }"),
-                ex("Tìm ảnh bìa album chất lượng cao", "query { imageSearch(query: \"Sơn Tùng Sky Tour\") }"),
-                ex("搜索高分辨率专辑封面图片", "query { imageSearch(query: \"范特西 周杰伦\") }"),
+                ex("Find high-res album artwork URL", "query { imageSearch(query: \"Random Access Memories Daft Punk\") { query urls } }"),
+                ex("Tìm ảnh bìa album chất lượng cao", "query { imageSearch(query: \"Sơn Tùng Sky Tour\") { query urls } }"),
+                ex("搜索高分辨率专辑封面图片", "query { imageSearch(query: \"范特西 周杰伦\") { query urls } }"),
             ], "", false, vec![]),
             op_desc("searchHeadphoneEq", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: look up 10-band AutoEQ headphone frequency compensation profile.", vec![
-                ex("Find AutoEQ preset for Sony WH-1000XM5", "query { searchHeadphoneEq(query: \"Sony WH-1000XM5\") }"),
-                ex("Tìm cấu hình EQ chuẩn AutoEQ cho tai nghe", "query { searchHeadphoneEq(query: \"HD 600\") }"),
-                ex("查询耳机型号对应的AutoEQ均衡器配置", "query { searchHeadphoneEq(query: \"AirPods Pro 2\") }"),
+                ex("Find AutoEQ preset for Sony WH-1000XM5", "query { searchHeadphoneEq(query: \"Sony WH-1000XM5\") { found headphone gains } }"),
+                ex("Tìm cấu hình EQ chuẩn AutoEQ cho tai nghe", "query { searchHeadphoneEq(query: \"HD 600\") { found headphone gains } }"),
+                ex("查询耳机型号对应的AutoEQ均衡器配置", "query { searchHeadphoneEq(query: \"AirPods Pro 2\") { found headphone gains } }"),
             ], "", false, vec![]),
             op_desc("insertStreamTrack", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Persist a YouTube stream track into the local library index.", vec![
-                ex("Insert YouTube stream track into library", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\", artist: \"Artist\") }"),
-                ex("Lưu bài hát phát trực tuyến vào thư viện", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") }"),
-                ex("将YouTube流媒体曲目写入本地曲库", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") }"),
+                ex("Insert YouTube stream track into library", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\", artist: \"Artist\") { id video_id } }"),
+                ex("Lưu bài hát phát trực tuyến vào thư viện", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") { id video_id } }"),
+                ex("将YouTube流媒体曲目写入本地曲库", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") { id video_id } }"),
             ], "", true, vec!["videoId"]),
             op_desc("downloadYoutube", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Download YouTube audio/playlist as tagged MP3 via TaskEngine and SSE progress.", vec![
-                ex("Download a YouTube track as MP3", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") }"),
-                ex("Tải nhạc MP3 từ đường dẫn YouTube", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") }"),
-                ex("从YouTube链接下载MP3音乐并自动补全标签", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") }"),
+                ex("Download a YouTube track as MP3", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") { taskId message } }"),
+                ex("Tải nhạc MP3 từ đường dẫn YouTube", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") { taskId message } }"),
+                ex("从YouTube链接下载MP3音乐并自动补全标签", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") { taskId message } }"),
             ], "", true, vec!["url"]),
             op_desc("convertStreamToDownload", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Desktop-only convert cached YouTube stream track to permanent offline MP3.", vec![
-                ex("Download offline copy of streaming track", "mutation { convertStreamToDownload(trackId: \"t1\") }"),
-                ex("Tải bản nhạc ngoại tuyến từ bài đang stream", "mutation { convertStreamToDownload(trackId: \"t1\") }"),
-                ex("将在线流媒体歌曲转换为本地离线MP3", "mutation { convertStreamToDownload(trackId: \"t1\") }"),
+                ex("Download offline copy of streaming track", "mutation { convertStreamToDownload(trackId: \"t1\") { taskId message } }"),
+                ex("Tải bản nhạc ngoại tuyến từ bài đang stream", "mutation { convertStreamToDownload(trackId: \"t1\") { taskId message } }"),
+                ex("将在线流媒体歌曲转换为本地离线MP3", "mutation { convertStreamToDownload(trackId: \"t1\") { taskId message } }"),
             ], "", true, vec!["trackId"]),
             op_desc("alignLyricsWithAi", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Desktop-only forced lyrics timing alignment via Python stable-ts Whisper.", vec![
-                ex("Align plain lyrics timestamps with Whisper", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") }"),
-                ex("Đồng bộ thời gian lời bài hát bằng AI Whisper", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") }"),
-                ex("使用AI语音对齐生成精准滚动歌词", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") }"),
+                ex("Align plain lyrics timestamps with Whisper", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") { lrc } }"),
+                ex("Đồng bộ thời gian lời bài hát bằng AI Whisper", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") { lrc } }"),
+                ex("使用AI语音对齐生成精准滚动歌词", "mutation { alignLyricsWithAi(audioPath: \"song.mp3\", plainLyrics: \"line 1\") { lrc } }"),
             ], "", true, vec!["audioPath"]),
             op_desc("prefetchStream", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Desktop-only background prefetch of YouTube stream URL.", vec![
-                ex("Prefetch upcoming YouTube stream URL", "mutation { prefetchStream(videoId: \"abc123def45\") }"),
-                ex("Tải trước đường dẫn phát YouTube", "mutation { prefetchStream(videoId: \"abc123def45\") }"),
-                ex("预加载YouTube音频流地址", "mutation { prefetchStream(videoId: \"abc123def45\") }"),
+                ex("Prefetch upcoming YouTube stream URL", "mutation { prefetchStream(videoId: \"abc123def45\") { ok videoId } }"),
+                ex("Tải trước đường dẫn phát YouTube", "mutation { prefetchStream(videoId: \"abc123def45\") { ok videoId } }"),
+                ex("预加载YouTube音频流地址", "mutation { prefetchStream(videoId: \"abc123def45\") { ok videoId } }"),
             ], "", true, vec!["videoId"]),
+            op_desc("downloadProgress", ProtoOpKind::Subscription, SideEffectHint::SeNone, "Stream real-time YouTube download progress, completion, error, and metadata update events.", vec![
+                ex("Subscribe to live download progress events", "subscription { downloadProgress { event phase percent title error taskId payload { phase percent title error } payload_json timestamp_ms } }"),
+                ex("Theo dõi tiến độ tải nhạc theo thời gian thực", "subscription { downloadProgress { event phase percent title error timestamp_ms } }"),
+                ex("实时订阅下载进度与完成事件", "subscription { downloadProgress { event phase percent title error timestamp_ms } }"),
+            ], "", false, vec![]),
         ];
 
-        describe_ok(
+        describe_ok_with_subs(
             "omni-music-media",
             Protocol::Custom,
             "media-v1",
             SDL,
             operations,
-            vec!["YouTubeSearchResult", "StreamTrack", "Lyrics"],
+            vec![
+                "YouTubeSearchResult",
+                "StreamTrack",
+                "YouTubeMixTrack",
+                "LyricsResult",
+                "MediaEvent",
+            ],
             "Spotlighted T2 external YouTube, Web, Lyrics, AutoEQ & download tasks",
             false,
+            true,
             true,
         )
     }
@@ -728,7 +868,7 @@ impl Connector for MediaConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
-                ok_json_scalar_stream("fetchLyrics", res.unwrap_or(Value::Null))
+                ok_single_object_stream(res)
             }
             "webSearch" => {
                 let query = req_str(&args, &["query"])?;
@@ -740,13 +880,10 @@ impl Connector for MediaConnector {
                 .map_err(|e| ngc_internal(format!("join error: {e}")))?
                 .unwrap_or_default();
 
-                ok_json_scalar_stream(
-                    "webSearch",
-                    json!({
-                        "query": query,
-                        "results": hits
-                    }),
-                )
+                ok_single_object_stream(Some(json!({
+                    "query": query,
+                    "results": hits
+                })))
             }
             "imageSearch" => {
                 let query = req_str(&args, &["query"])?;
@@ -788,13 +925,10 @@ impl Connector for MediaConnector {
                 .await
                 .map_err(|e| ngc_internal(format!("join error: {e}")))?;
 
-                ok_json_scalar_stream(
-                    "imageSearch",
-                    json!({
-                        "query": query,
-                        "urls": urls
-                    }),
-                )
+                ok_single_object_stream(Some(json!({
+                    "query": query,
+                    "urls": urls
+                })))
             }
             "searchHeadphoneEq" => {
                 let query = req_str(&args, &["query"])?;
@@ -824,7 +958,7 @@ impl Connector for MediaConnector {
                 .map_err(|e| ngc_internal(format!("join error: {e}")))?
                 .map_err(ngc_from_domain_err)?;
 
-                ok_json_scalar_stream("searchHeadphoneEq", payload)
+                ok_single_object_stream(Some(payload))
             }
             other => Err(ngc_invalid(format!("unknown media query `{other}`"))),
         }
@@ -1028,6 +1162,104 @@ impl Connector for MediaConnector {
             Box::pin(async_stream_task_watch(snapshot, request.from_seq, rx));
         Ok(s)
     }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequest,
+        scope: CallScope,
+    ) -> NgcResult<BoxStream<Event>> {
+        let op = strip_branch(&request.operation, "media");
+        if op != "downloadProgress" && op != "download_progress" {
+            return Err(ngc_invalid(format!("unknown media subscription `{op}`")));
+        }
+
+        let mut args = prost_struct_to_map(request.arguments.as_ref());
+        let _meta = caller_meta_and_sanitize(&mut args)?;
+
+        let rx = self.handles.subscribe_events();
+        Ok(broadcast_events_stream(rx, scope.cancel, |ev_name, ev_payload| {
+            let is_media_ev = matches!(
+                ev_name,
+                "download_progress"
+                    | "download-progress"
+                    | "download-complete"
+                    | "download-error"
+                    | "agent-download-finished"
+                    | "metadata_fixed"
+                    | "gap_task_progress"
+                    | "stream-progress"
+                    | "stream-buffered"
+                    | "stream-upgrade-available"
+                    | "agent-download"
+                    | "agent-ai-sync-lyrics"
+            );
+            if !is_media_ev || crate::is_host_local_event(ev_name) {
+                return None;
+            }
+            let payload_json = ev_payload.to_string();
+            let inner_payload = ev_payload.get("payload").unwrap_or(&ev_payload);
+            let phase = inner_payload
+                .get("phase")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| match ev_name {
+                    "download-complete" | "agent-download-finished" => Some("done".to_owned()),
+                    "download-error" => Some("error".to_owned()),
+                    _ => None,
+                });
+            let percent = inner_payload.get("percent").cloned();
+            let title = inner_payload.get("title").and_then(Value::as_str);
+            let error = inner_payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let task_id = ev_payload
+                .get("taskId")
+                .or_else(|| ev_payload.get("task_id"))
+                .and_then(Value::as_str);
+            let outer_obj = ev_payload.as_object();
+            let detail = ev_payload.as_str().map(str::to_owned).or_else(|| {
+                outer_obj
+                    .and_then(|m| m.get("detail").and_then(Value::as_str))
+                    .map(str::to_owned)
+            });
+
+            let typed_payload = json!({
+                "phase": phase,
+                "percent": percent,
+                "title": title,
+                "error": error,
+                "url": outer_obj.and_then(|m| m.get("url")).and_then(Value::as_str),
+                "successCount": outer_obj.and_then(|m| m.get("successCount")).and_then(Value::as_i64),
+                "successTracks": outer_obj.and_then(|m| m.get("successTracks")).cloned(),
+                "errors": outer_obj.and_then(|m| m.get("errors")).cloned(),
+                "targetPlaylist": outer_obj.and_then(|m| m.get("targetPlaylist")).and_then(Value::as_str),
+                "agentSessionId": outer_obj
+                    .and_then(|m| m.get("agentSessionId").or_else(|| m.get("agent_session_id")))
+                    .and_then(Value::as_str),
+                "taskId": task_id,
+                "event": outer_obj.and_then(|m| m.get("event")).and_then(Value::as_str),
+                "detail": detail,
+                "video_id": outer_obj.and_then(|m| m.get("video_id").or_else(|| m.get("videoId"))).and_then(Value::as_str),
+                "stream_video_id": outer_obj.and_then(|m| m.get("stream_video_id")).and_then(Value::as_str),
+                "local_track_id": outer_obj.and_then(|m| m.get("local_track_id")).and_then(Value::as_str),
+                "local_file_path": outer_obj.and_then(|m| m.get("local_file_path")).and_then(Value::as_str),
+                "offset_seconds": outer_obj.and_then(|m| m.get("offset_seconds")).and_then(Value::as_f64),
+            });
+
+            Some(json!({
+                "event": ev_name,
+                "phase": phase,
+                "percent": percent,
+                "title": title,
+                "error": error,
+                "taskId": task_id,
+                "payload": typed_payload,
+                "payload_json": payload_json,
+                "timestamp_ms": now_unix_ms(),
+            }))
+        }))
+    }
 }
 
 fn is_terminal_proto_state(state: i32) -> bool {
@@ -1097,4 +1329,81 @@ fn async_stream_task_watch(
 #[allow(dead_code)]
 fn _trust_tier_assertion() -> TrustTier {
     TrustTier::T2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn media_subscribe_forwards_stream_progress_buffered_and_upgrade() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let handles = OmniRuntimeHandles::for_test(dir.path()).unwrap();
+        let conn = MediaConnector::new(Arc::clone(&handles));
+        let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+        let cancel = scope.cancel.clone();
+        let mut stream = conn
+            .subscribe(
+                SubscribeRequest {
+                    operation: "media.downloadProgress".to_owned(),
+                    ..Default::default()
+                },
+                scope,
+            )
+            .await
+            .unwrap();
+
+        handles.emit_event("fix-metadata-progress", json!({ "step": "done" }));
+        handles.emit_event(
+            "stream-progress",
+            json!({ "video_id": "yt123", "percent": 65.0, "phase": "downloading" }),
+        );
+        handles.emit_event("stream-buffered", json!({ "video_id": "yt123" }));
+        handles.emit_event(
+            "stream-upgrade-available",
+            json!({
+                "stream_video_id": "yt123",
+                "local_track_id": "loc1",
+                "local_file_path": "/tmp/a.mp3",
+                "offset_seconds": 12.5,
+            }),
+        );
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let m1 = prost_struct_to_map(ev1.payload.as_ref());
+        assert_eq!(m1.get("event").and_then(Value::as_str), Some("stream-progress"));
+        assert_eq!(m1.get("phase").and_then(Value::as_str), Some("downloading"));
+        assert_eq!(m1.get("percent").and_then(Value::as_f64), Some(65.0));
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let m2 = prost_struct_to_map(ev2.payload.as_ref());
+        assert_eq!(m2.get("event").and_then(Value::as_str), Some("stream-buffered"));
+
+        let ev3 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let m3 = prost_struct_to_map(ev3.payload.as_ref());
+        assert_eq!(
+            m3.get("event").and_then(Value::as_str),
+            Some("stream-upgrade-available")
+        );
+        let p3 = m3.get("payload").and_then(Value::as_object).unwrap();
+        assert_eq!(
+            p3.get("stream_video_id").and_then(Value::as_str),
+            Some("yt123")
+        );
+        cancel.cancel();
+    }
 }

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setupTauriMock } from './utils/mockTauri';
 import { acquireLiveHostLock } from './utils/liveHostLock';
+import { buildGapRequest, extractGapEnvelopeError } from '../../src/lib/gapClient';
 
 const HOST = process.env.OMNI_HOST || '127.0.0.1';
 const PORT = process.env.OMNI_PORT || '37711';
@@ -69,19 +70,43 @@ async function appIsRunning(): Promise<boolean> {
 }
 
 async function apiPost(tok: string, cmd: string, body: Record<string, unknown> = {}) {
-  const res = await fetch(`${BASE}/api/command/${cmd}`, {
+  const gapReq = buildGapRequest(cmd, body);
+  const res = await fetch(`${BASE}/graphql?op=${encodeURIComponent(cmd)}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-    body: JSON.stringify(body),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tok}`,
+      ...(gapReq.idempotencyKey ? { 'Idempotency-Key': gapReq.idempotencyKey } : {}),
+    },
+    body: JSON.stringify({
+      query: gapReq.query,
+      operationName: gapReq.operationName,
+      variables: gapReq.variables,
+    }),
   });
   const text = await res.text();
-  let json: any = null;
+  let parsed: any = null;
   try {
-    json = text ? JSON.parse(text) : null;
+    parsed = text ? JSON.parse(text) : null;
   } catch {
-    json = text;
+    return { status: res.status, ok: false, data: text };
   }
-  return { status: res.status, ok: res.ok, data: json };
+  const gapErr = extractGapEnvelopeError(parsed, res.ok ? 400 : res.status);
+  if (
+    gapErr &&
+    (!parsed?.data || parsed.data.res === undefined || parsed.data.res === null)
+  ) {
+    return {
+      status: res.ok ? gapErr.status : res.status,
+      ok: false,
+      data: { error: gapErr.message, errors: parsed?.errors },
+    };
+  }
+  const data =
+    parsed && typeof parsed === 'object' && 'data' in parsed
+      ? gapReq.normalizeResult(parsed.data?.res)
+      : parsed;
+  return { status: res.status, ok: res.ok, data };
 }
 
 test.describe('App Mode (Mocked Tauri): UI/UX SVG Icons, IME Safety, Mobile Café & Room Creation', () => {
