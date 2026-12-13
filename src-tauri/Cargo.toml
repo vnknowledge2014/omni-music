@@ -26,7 +26,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.6.3", features = [] }
 
 [dependencies]
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
 hmac = "0.12"
@@ -78,7 +78,7 @@ futures-util = "0.3.34"
 prost-types = "0.14.6"
 tracing = "0.1.44"
 
-# Vendored Graph Agent Protocol (GAP) v1.2.6 (commit 8081f24206) crates (Apache-2.0)
+# Vendored Graph Agent Protocol (GAP) v1.3.0 (commit 2b65265) crates (Apache-2.0)
 gap-core = { path = "crates/gap/crates/gap-core" }
 gap-proto = { path = "crates/gap/crates/gap-proto" }
 gap-ql = { path = "crates/gap/crates/gap-ql" }
@@ -93,10 +93,10 @@ gap-ngc-sdk = { path = "crates/gap/crates/gap-ngc-sdk" }
 gap-snapshot = { path = "crates/gap/crates/gap-snapshot" }
 gap-exec = { path = "crates/gap/crates/gap-exec" }
 gap-s1 = { path = "crates/gap/crates/gap-s1" }
-gap-transport = { path = "crates/gap/crates/gap-transport", default-features = false }
+gap-transport = { path = "crates/gap/crates/gap-transport", default-features = false, features = ["embed-ipc"] }
 gap-net = { path = "crates/gap/crates/gap-net" }
 gap-models = { path = "crates/gap/crates/gap-models" }
-gap-server = { path = "crates/gap/crates/gap-server", default-features = false, features = ["embed-minimal", "s1"] }
+gap-server = { path = "crates/gap/crates/gap-server", default-features = false, features = ["embed-minimal", "embed-ipc", "s1"] }
 gap-mcp = { path = "crates/gap/adapters/gap-mcp" }
 gap-agui = { path = "crates/gap/adapters/gap-agui" }
 gap-a2a = { path = "crates/gap/adapters/gap-a2a" }

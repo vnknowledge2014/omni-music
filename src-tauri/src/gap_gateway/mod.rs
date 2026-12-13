@@ -41,5 +41,5 @@ pub use schema_projector::{
 pub use stores::{APPROVAL_KEY_FILENAME, OmniGapStores};
 pub use visibility::{
     OMNI_AUTO_APPROVE_POLICIES, OMNI_CEDAR_POLICIES, OmniMcpVisibility, OmniVisibility,
-    classification_for_operation, omni_mcp_facade_config,
+    classification_for_operation, omni_cedar_schema, omni_mcp_facade_config,
 };

@@ -17,6 +17,17 @@ use crate::gap_gateway::caller_ctx::omni_tenant_id;
 /// Canonical compiled Cedar policy source bundled with Omni Music.
 pub const OMNI_CEDAR_POLICIES: &str = include_str!("../../policies/omni_music.cedar");
 
+/// Canonical Omni Music Cedar schema extending GAP's `DEFAULT_CEDAR_SCHEMA` with
+/// optional `OPS-056` transport provenance attributes (`transport_origin`, `transport_uid`,
+/// `transport_fingerprint`) on `Principal`.
+#[must_use]
+pub fn omni_cedar_schema() -> String {
+    gap_sec::authz::DEFAULT_CEDAR_SCHEMA.replace(
+        "scopes: Set<String>",
+        "scopes: Set<String>,\n    transport_origin?: String,\n    transport_uid?: Long,\n    transport_fingerprint?: String",
+    )
+}
+
 /// Auto-approve policy source allowing verified Human `"write"` callers to run low/medium-risk
 /// (`riskScore < 100`) mutations directly without blocking on `ApprovalGate`, and allowing
 /// Human `"playback"` / `"guest:room"` callers to insert room stream tracks (`media.insertStreamTrack`)

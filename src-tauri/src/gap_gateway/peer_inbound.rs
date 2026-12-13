@@ -27,6 +27,7 @@ use gap_core::snapshot::{
     BranchDescriptor, BranchStatus, FieldCoordinate, OpKind, OperationDescriptor, SideEffectLevel,
     Snapshot, TrustTier,
 };
+use gap_core::transport_mode::TransportOrigin;
 use gap_core::traits::BoxFuture;
 use gap_exec::mutate::{
     canonical_args_hash, verify_approval_proof, ApprovalReplayGuard, MutationExecutionRequest,
@@ -138,6 +139,10 @@ fn build_peer_request_context(
     if !ctx.idempotency_key.trim().is_empty() {
         req_ctx.idempotency_key = gap_core::ids::IdempotencyKey::new(&ctx.idempotency_key).ok();
     }
+    let peer_fp = ctx.peer.as_ref().and_then(|p| p.spiffe_id.as_deref());
+    req_ctx.principal = req_ctx
+        .principal
+        .with_transport_origin(TransportOrigin::HttpServer, None, peer_fp);
     req_ctx
 }
 
@@ -1655,14 +1660,17 @@ impl NgcPeerBackend for OmniPeerBackend {
                     was_replayed,
                     compensation_token,
                     ..
-                } => Ok(MutateResponse {
-                    result: Some(json_value_to_prost_struct(&result)),
-                    outcome: MutationOutcome::OutcomeApplied as i32,
-                    was_replayed,
-                    compensation_token: compensation_token.unwrap_or_default(),
-                    error: None,
-                    dry_run_report: None,
-                }),
+                } => {
+                    engine.invalidate_response_cache_branch(&bd.id);
+                    Ok(MutateResponse {
+                        result: Some(json_value_to_prost_struct(&result)),
+                        outcome: MutationOutcome::OutcomeApplied as i32,
+                        was_replayed,
+                        compensation_token: compensation_token.unwrap_or_default(),
+                        error: None,
+                        dry_run_report: None,
+                    })
+                }
                 MutationExecutionResult::DryRun { dry_run_report, .. } => Ok(MutateResponse {
                     result: None,
                     outcome: MutationOutcome::OutcomeDryRun as i32,

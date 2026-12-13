@@ -11,6 +11,7 @@ use gap_core::context::{AttrValue, Budget, Principal, PrincipalKind, RequestCont
 use gap_core::error::{ErrorCode, GapError, GapResult};
 use gap_core::ids::TenantId;
 use gap_core::snapshot::Snapshot;
+use gap_core::transport_mode::TransportOrigin;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use uuid::Uuid;
 
@@ -214,7 +215,12 @@ fn build_principal(
         "taint_risk_score".to_owned(),
         AttrValue::Int(ctx.taint_risk_score.max(0)),
     );
-    principal
+    let origin = if ctx.is_desktop_ipc {
+        TransportOrigin::InProcess
+    } else {
+        TransportOrigin::HttpServer
+    };
+    principal.with_transport_origin(origin, None, None)
 }
 
 fn desktop_scopes() -> BTreeSet<String> {

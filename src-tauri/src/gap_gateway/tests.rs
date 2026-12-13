@@ -35,8 +35,7 @@ use gap_proto::ngc::v1::{
 use gap_ql::Visibility as GapQlVisibility;
 use gap_s1::{DecisionAnswer, DecisionHttpTransport, DecisionQuestion};
 use gap_sec::authz::{
-    AuthzAction, AuthzContext, CompiledPolicySet, DEFAULT_CEDAR_SCHEMA, DecisionKind,
-    ResourceAttributes,
+    AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind, ResourceAttributes,
 };
 use gap_store::ScopeSpec;
 use gap_store::audit::{AuditChain, AuditLog, AuditVerifyReport};
@@ -48,8 +47,8 @@ use tokio::net::TcpListener;
 use crate::gap_gateway::{
     BranchRegistration, OMNI_CEDAR_POLICIES, OmniCallerCtx, OmniGapEngine, OmniGapStores,
     OmniMcpVisibility, OmniVisibility, ReqwestDecisionTransport, current_caller_ctx,
-    fold_vi_to_ascii, omni_laya_backend, omni_laya_config, omni_mcp_facade_config,
-    omni_tenant_id, project_mutation_result, sanitize_graphql_inputs,
+    fold_vi_to_ascii, omni_cedar_schema, omni_laya_backend, omni_laya_config,
+    omni_mcp_facade_config, omni_tenant_id, project_mutation_result, sanitize_graphql_inputs,
 };
 
 #[derive(Debug)]
@@ -603,7 +602,7 @@ fn test_stores_open_four_distinct_wal_files_and_persistent_ed25519_key() {
 #[test]
 fn test_cedar_rbac_single_tenant_scopes_and_all_five_principals() {
     let policy =
-        CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[OMNI_CEDAR_POLICIES]).expect("valid cedar");
+        CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES]).expect("valid cedar");
     let ip: IpAddr = "192.168.1.25".parse().unwrap();
 
     let desktop = OmniCallerCtx::desktop("127.0.0.1".parse().unwrap()).to_principal();
@@ -1431,7 +1430,7 @@ async fn test_omni_visibility_and_mcp_spotlighting_rules() {
         false,
     );
     let policy =
-        Arc::new(CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[OMNI_CEDAR_POLICIES]).unwrap());
+        Arc::new(CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES]).unwrap());
     let mcp_vis = Arc::new(OmniMcpVisibility::new(Arc::clone(&policy)));
 
     let snap = read_ctx.snapshot.as_ref();
@@ -1885,7 +1884,7 @@ async fn test_playback_and_guest_auto_approve_stream_insert_and_guest_task_denia
 
     // 2. High-risk human write (`riskScore >= 100`) must NOT auto-approve via OMNI_AUTO_APPROVE_POLICIES.
     let auto_policy = CompiledPolicySet::compile(
-        DEFAULT_CEDAR_SCHEMA,
+        &omni_cedar_schema(),
         &[crate::gap_gateway::OMNI_AUTO_APPROVE_POLICIES],
     )
     .expect("auto approve policies valid");
@@ -3821,4 +3820,476 @@ async fn test_track2_embedded_gateway_v2_routes_explicit_inprocess_and_decide() 
         .expect_err("guest engine.decide must be rejected by Cedar Action::Discover");
     assert_eq!(guest_err.code(), ErrorCode::Forbidden);
 }
+
+#[test]
+fn test_m16_transport_origin_stamping_and_cedar_host_desktop_forbid() {
+    use gap_core::context::AttrValue;
+    use gap_core::transport_mode::{ATTR_TRANSPORT_ORIGIN, TransportOrigin};
+
+    let desktop_p = OmniCallerCtx::desktop(loopback_ip()).to_principal();
+    assert_eq!(
+        desktop_p.attrs.get(ATTR_TRANSPORT_ORIGIN),
+        Some(&AttrValue::Text(TransportOrigin::InProcess.as_str().to_owned()))
+    );
+
+    let admin_p = OmniCallerCtx::admin_web(loopback_ip()).to_principal();
+    assert_eq!(
+        admin_p.attrs.get(ATTR_TRANSPORT_ORIGIN),
+        Some(&AttrValue::Text(TransportOrigin::HttpServer.as_str().to_owned()))
+    );
+
+    let guest_p = OmniCallerCtx::guest(loopback_ip()).to_principal();
+    assert_eq!(
+        guest_p.attrs.get(ATTR_TRANSPORT_ORIGIN),
+        Some(&AttrValue::Text(TransportOrigin::HttpServer.as_str().to_owned()))
+    );
+
+    let policy = CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES])
+        .expect("compile OMNI_CEDAR_POLICIES with omni_cedar_schema");
+    let mut host_res = ResourceAttributes::operation(
+        "library.scanFolder",
+        omni_tenant_id(),
+        "library",
+        TrustTier::T0,
+        SideEffectLevel::None,
+    );
+    host_res.classification = "host:desktop".to_owned();
+    let authz_ctx = AuthzContext::default();
+
+    // Legitimate desktop principal stamped `in_process` is permitted on `host:desktop`.
+    let in_proc_dec =
+        policy.evaluate_single(&desktop_p, AuthzAction::Execute, &host_res, &authz_ctx);
+    assert_eq!(in_proc_dec.decision, DecisionKind::Allow);
+
+    // Defense-in-depth Rule 16 (`forbid-host-desktop-over-network-origin`): even if a principal
+    // somehow held `host:desktop` scope, network HTTP and offline LAN PQC origins are forbidden.
+    let forged_http = desktop_p
+        .clone()
+        .with_transport_origin(TransportOrigin::HttpServer, None, None);
+    let http_dec =
+        policy.evaluate_single(&forged_http, AuthzAction::Execute, &host_res, &authz_ctx);
+    assert_eq!(http_dec.decision, DecisionKind::Deny);
+
+    let forged_lan = desktop_p.with_transport_origin(
+        TransportOrigin::OfflineLanPqc,
+        None,
+        Some("blake3:deadbeef"),
+    );
+    let lan_dec =
+        policy.evaluate_single(&forged_lan, AuthzAction::Execute, &host_res, &authz_ctx);
+    assert_eq!(lan_dec.decision, DecisionKind::Deny);
+}
+
+#[tokio::test]
+async fn test_m16_snapshot_cache_warm_hit_and_tamper_fail_closed() {
+    use gap_snapshot::cache::{
+        CachedSnapshotMetadata, SnapshotCacheLoadOutcome, SnapshotCacheMiss,
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Cold boot populates atomic BLAKE3 + MAC-signed SnapshotCache on disk.
+    let (engine1, _, _, _, _) = setup_engine_with_branches(&dir).await;
+    assert!(
+        !engine1.snapshot_cache_from_cache(),
+        "first boot must be a cold snapshot cache miss"
+    );
+    let snap1 = engine1.pin_snapshot();
+    let cache_key = CachedSnapshotMetadata::from_snapshot(&snap1).cache_key();
+    let entry_path = engine1.snapshot_cache().entry_path(&cache_key);
+    assert!(
+        entry_path.exists(),
+        "expected snapshot cache file at {}",
+        entry_path.display()
+    );
+    drop(engine1);
+
+    // 2. Second boot in same gap_dir hits warm SnapshotCache via deterministic stable_branch_uid.
+    let (engine2, _, _, _, _) = setup_engine_with_branches(&dir).await;
+    assert!(
+        engine2.snapshot_cache_from_cache(),
+        "second boot with unchanged branches must hit warm SnapshotCache (load_or_miss={:?})",
+        engine2.snapshot_cache().load_or_miss(&cache_key)
+    );
+
+    // 3. Flip a byte in the cached entry on disk -> must fail closed (not Hit, not NotFound).
+    let mut raw = std::fs::read(&entry_path).expect("read cached snapshot file");
+    assert!(!raw.is_empty());
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    std::fs::write(&entry_path, &raw).expect("write tampered snapshot cache file");
+
+    match engine2.snapshot_cache().load_or_miss(&cache_key) {
+        SnapshotCacheLoadOutcome::Hit(_) => {
+            panic!("tampered snapshot cache entry must fail closed and never return Hit");
+        }
+        SnapshotCacheLoadOutcome::Miss(miss) => {
+            assert!(
+                !matches!(miss, SnapshotCacheMiss::NotFound),
+                "tampered entry must produce integrity/signature/corruption miss, got {miss:?}"
+            );
+        }
+    }
+    drop(engine2);
+
+    // 4. Third boot after tamper cleanly falls back to live composition and repopulates a valid entry.
+    let (engine3, _, _, _, _) = setup_engine_with_branches(&dir).await;
+    assert!(
+        !engine3.snapshot_cache_from_cache(),
+        "tampered cache entry must fall back to live composition"
+    );
+    assert!(
+        matches!(
+            engine3.snapshot_cache().load_or_miss(&cache_key),
+            SnapshotCacheLoadOutcome::Hit(_)
+        ),
+        "live fallback must repopulate a valid verified snapshot cache entry"
+    );
+}
+
+#[tokio::test]
+async fn test_m16_response_cache_hit_isolation_t2_skip_and_mutation_invalidation() {
+    use gap_transport::ResponseCacheConfig;
+
+    let dir = TempDir::new().unwrap();
+    let (engine, library, _rooms, media, _librarian) = setup_engine_with_branches(&dir).await;
+
+    // 1. Disabled by default (RUN-097): no `responseCache` key in extensions.gap.
+    assert!(!engine.response_cache().is_enabled());
+    let desktop_caller = OmniCallerCtx::desktop(loopback_ip());
+    let desktop_ctx = engine.build_request_context(&desktop_caller, false);
+    let tracks_req = || GraphqlRequest {
+        query: Some("{ tracks { id title } }".to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+    let r_off = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r_off.errors.is_empty(), "errors: {:?}", r_off.errors);
+    assert!(
+        r_off
+            .extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .is_none(),
+        "disabled cache must omit extensions.gap.responseCache"
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Enable opt-in ResponseCache: 1st query misses, 2nd identical query hits without connector call.
+    engine
+        .set_response_cache_config(ResponseCacheConfig::enabled_default())
+        .expect("enable response cache");
+    assert!(engine.response_cache().is_enabled());
+
+    let r1 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r1.errors.is_empty(), "r1 errors: {:?}", r1.errors);
+    assert_eq!(
+        r1.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss")
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 2);
+
+    let r2 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r2.errors.is_empty(), "r2 errors: {:?}", r2.errors);
+    assert_eq!(
+        r2.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("hit")
+    );
+    assert_eq!(r2.data, r1.data);
+    assert_eq!(
+        library.query_calls.load(Ordering::SeqCst),
+        2,
+        "cache hit must not invoke downstream connector"
+    );
+
+    // 3. Principal & transport_origin isolation: admin_web (`http_server`) must miss desktop's cache entry.
+    let admin_caller = OmniCallerCtx::admin_web(loopback_ip());
+    let admin_ctx = engine.build_request_context(&admin_caller, false);
+    let r_admin = crate::gap_gateway::scope_caller_ctx(
+        admin_caller,
+        engine.execute(&admin_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r_admin.errors.is_empty(), "r_admin errors: {:?}", r_admin.errors);
+    assert_eq!(
+        r_admin
+            .extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss")
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 3);
+
+    // 4. T2 branch (`media`) must always bypass caching (`skip`) and call connector every time.
+    let yt_req = || GraphqlRequest {
+        query: Some(r#"{ searchYoutube(q: "jazz") { videoId title } }"#.to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+    let m1 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, yt_req()),
+    )
+    .await;
+    let m2 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, yt_req()),
+    )
+    .await;
+    assert!(m1.errors.is_empty(), "m1 errors: {:?}", m1.errors);
+    assert!(m2.errors.is_empty(), "m2 errors: {:?}", m2.errors);
+    assert_eq!(
+        m1.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("skip")
+    );
+    assert_eq!(
+        m2.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("skip")
+    );
+    assert_eq!(media.query_calls.load(Ordering::SeqCst), 2);
+
+    // 5. Mutation on `library` invalidates `library` cached entries (`RUN-099`).
+    let mut_req = GraphqlRequest {
+        query: Some(r#"mutation { createPlaylist(name: "M16") { id name trackCount } }"#.to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+    let mut_resp = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, mut_req),
+    )
+    .await;
+    assert!(mut_resp.errors.is_empty(), "mutation errors: {:?}", mut_resp.errors);
+
+    let r_after_mut = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller,
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(
+        r_after_mut.errors.is_empty(),
+        "r_after_mut errors: {:?}",
+        r_after_mut.errors
+    );
+    assert_eq!(
+        r_after_mut
+            .extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss"),
+        "post-mutation read on `library` must miss after branch invalidation"
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_m16_embed_ipc_local_uds_and_transport_controller() {
+    use gap_core::transport_mode::{
+        HttpServerModeConfig, LocalIpcModeConfig, OfflineLanModeConfig, TransportModesConfig,
+    };
+    use gap_server::local_ipc::LocalIpcClient;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let ipc_dir = tempfile::Builder::new()
+        .prefix("om")
+        .tempdir_in("/tmp")
+        .expect("create short /tmp dir for UDS sun_path");
+    let sock_path = ipc_dir.path().join("g.sock");
+
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    let st_on = engine
+        .enable_local_ipc(LocalIpcModeConfig {
+            enabled: true,
+            unix_socket: Some(sock_path.display().to_string()),
+            ..LocalIpcModeConfig::default()
+        })
+        .await
+        .expect("enable local_ipc UDS listener");
+    assert_eq!(st_on.active_mode_count, 1);
+    assert!(st_on.local_ipc.enabled);
+    assert!(
+        engine
+            .transport_modes_status()
+            .is_some_and(|s| s.local_ipc.enabled && s.active_mode_count == 1)
+    );
+
+    let mut client = LocalIpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect to local_ipc UDS socket");
+    let resp = client
+        .execute(&GraphqlRequest {
+            query: Some("{ getTracks { id } }".to_owned()),
+            operation_name: None,
+            variables: JsonMap::new(),
+            extensions: JsonMap::new(),
+        })
+        .await
+        .expect("execute GAP-QL query over local UDS");
+    assert!(resp.errors.is_empty(), "UDS GraphQL errors: {:?}", resp.errors);
+    assert!(resp.data.is_some(), "UDS response must include data");
+    drop(client);
+
+    let st_off = engine
+        .set_transport_modes(TransportModesConfig {
+            local_ipc: LocalIpcModeConfig {
+                enabled: false,
+                ..LocalIpcModeConfig::default()
+            },
+            offline_lan: OfflineLanModeConfig {
+                enabled: false,
+                ..OfflineLanModeConfig::default()
+            },
+            http_server: HttpServerModeConfig {
+                enabled: false,
+                ..HttpServerModeConfig::default()
+            },
+        })
+        .await
+        .expect("disable all transport modes");
+    assert_eq!(st_off.active_mode_count, 0);
+    assert!(!st_off.local_ipc.enabled);
+}
+
+#[test]
+fn test_m16_idempotency_3state_failed_retry_endpoint_uri_and_pqc_lan_tofu() {
+    use gap_core::clock::{Clock, Timestamp};
+    use gap_core::transport_mode::EndpointUri;
+    use gap_sec::pairing::{
+        HybridPeerKeypair, LanTrustStore, SasConfirmation, SasPairingRequest, derive_sas,
+    };
+    use gap_store::idempotency::{
+        DEFAULT_IDEMPOTENCY_TTL_MS, IdempotencyOutcome, IdempotencyStore, SqliteIdempotencyStore,
+        request_fingerprint,
+    };
+
+    // 1. 3-state CAS IdempotencyStore: Reserved -> InProgress -> Conflict -> mark_failed -> retry Reserved -> complete -> Replay.
+    let dir = TempDir::new().unwrap();
+    let store = SqliteIdempotencyStore::open_with_clock(
+        dir.path().join("idem_m16.db"),
+        Arc::new(SystemClock),
+    )
+    .expect("open SqliteIdempotencyStore");
+    let tenant = omni_tenant_id().scope();
+    let hash1 = request_fingerprint(br#"{"op":"library.createPlaylist","name":"M16"}"#);
+    let hash2 = request_fingerprint(br#"{"op":"library.createPlaylist","name":"Other"}"#);
+    let now_ms = SystemClock.now_timestamp().unix_millis();
+    let exp = Timestamp::from_unix_millis(now_ms + DEFAULT_IDEMPOTENCY_TTL_MS).expect("exp ts");
+
+    assert_eq!(
+        store
+            .check_or_reserve(&tenant, "m16-idem-key", hash1, exp)
+            .expect("initial reserve"),
+        IdempotencyOutcome::Reserved
+    );
+    assert_eq!(
+        store
+            .check_or_reserve(&tenant, "m16-idem-key", hash1, exp)
+            .expect("in-flight duplicate"),
+        IdempotencyOutcome::InProgress
+    );
+    assert_eq!(
+        store
+            .check_or_reserve(&tenant, "m16-idem-key", hash2, exp)
+            .expect("mismatched payload"),
+        IdempotencyOutcome::Conflict
+    );
+    store
+        .mark_failed(&tenant, "m16-idem-key", hash1, Some("err://transient"))
+        .expect("mark_failed");
+    assert_eq!(
+        store
+            .check_or_reserve(&tenant, "m16-idem-key", hash1, exp)
+            .expect("retry after mark_failed"),
+        IdempotencyOutcome::Reserved
+    );
+    store
+        .complete(&tenant, "m16-idem-key", hash1, Some("ok://playlist-1"))
+        .expect("complete");
+    assert_eq!(
+        store
+            .check_or_reserve(&tenant, "m16-idem-key", hash1, exp)
+            .expect("replay after complete"),
+        IdempotencyOutcome::Replay {
+            result_ref: Some("ok://playlist-1".to_owned()),
+        }
+    );
+
+    // 2. EndpointUri validation + INV-15 secret redaction.
+    assert!(EndpointUri::parse("unix:///tmp/omni.sock").is_ok());
+    assert!(EndpointUri::parse("lan+pqc://10.20.0.15:9444").is_ok());
+    assert!(EndpointUri::parse("unix:///tmp/../escape.sock").is_err());
+    let ssh_err = EndpointUri::parse("ssh://user:topsecretpw@host.local/path")
+        .expect_err("ssh URI with password must fail");
+    assert!(
+        !ssh_err.to_string().contains("topsecretpw"),
+        "EndpointUriError must never echo userinfo secret (INV-15): {ssh_err}"
+    );
+
+    // 3. Hybrid ML-DSA-65 + Ed25519 BLAKE3 SAS TOFU pairing pins peer at TrustTier::T2.
+    let local_kp = HybridPeerKeypair::from_seed([0x41; 32]).expect("local hybrid keypair");
+    let remote_kp = HybridPeerKeypair::from_seed([0x62; 32]).expect("remote hybrid keypair");
+    let local_pk = local_kp.public_key().expect("local pk");
+    let remote_pk = remote_kp.public_key().expect("remote pk");
+    let nonce = [0xAB_u8; 32];
+    let sas = derive_sas(&local_pk, &remote_pk, &nonce).expect("derive SAS");
+
+    let mut trust_store = LanTrustStore::new_in_memory();
+    let paired = trust_store
+        .pair_with_sas(
+            SasPairingRequest {
+                peer_id: "omni-edge-1",
+                endpoint: "lan+pqc://10.20.0.15:9444",
+                pinned_ip: None,
+                local_pk: &local_pk,
+                remote_pk: &remote_pk,
+                nonce: &nonce,
+                confirmation: SasConfirmation::Digits(sas.digits),
+            },
+            SystemClock.now_timestamp(),
+        )
+        .expect("TOFU SAS pairing");
+    assert_eq!(paired.trust_tier, TrustTier::T2);
+    assert!(paired.fingerprint.ct_eq(&remote_pk.fingerprint()));
+}
+
 

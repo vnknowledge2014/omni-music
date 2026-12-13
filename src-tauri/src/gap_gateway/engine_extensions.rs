@@ -1101,6 +1101,21 @@ pub(crate) async fn exec_gap_pipeline(
 
     let executor = PipelineExecutor::new(deps);
     let exec_res = executor.execute(&exec_ctx).await;
+    if validated
+        .operation()
+        .is_some_and(|op| op.operation_type == OperationType::Mutation)
+        && (!exec_res.completed_mutations.is_empty()
+            || exec_res
+                .steps
+                .iter()
+                .any(|s| s.status == PipelineStepStatus::Completed))
+    {
+        for prov in &exec_res.step_provenance {
+            if let Ok(bid) = gap_core::ids::BranchId::new(&prov.branch) {
+                engine.invalidate_response_cache_branch(&bid);
+            }
+        }
+    }
     Ok(format_pipeline_result(exec_res))
 }
 
@@ -2075,7 +2090,6 @@ mod track2_tests {
     use gap_core::traits::{GraphqlEngine, GraphqlRequest};
     use gap_sec::authz::{
         AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind, ResourceAttributes,
-        DEFAULT_CEDAR_SCHEMA,
     };
     use gap_sec::json::JsonValue as GapJsonValue;
     use serde_json::{json, Value as JsonValue};
@@ -2094,7 +2108,7 @@ mod track2_tests {
         OmniS1Backend, OmniS1BackendSpec, SystemOneProviderKind,
     };
     use crate::gap_gateway::stores::OmniGapStores;
-    use crate::gap_gateway::visibility::OMNI_CEDAR_POLICIES;
+    use crate::gap_gateway::visibility::{omni_cedar_schema, OMNI_CEDAR_POLICIES};
 
     fn loopback() -> IpAddr {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -2102,7 +2116,7 @@ mod track2_tests {
 
     #[test]
     fn track2_cedar_decide_permissions_allow_and_deny_guest() {
-        let policy = CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[OMNI_CEDAR_POLICIES])
+        let policy = CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES])
             .expect("compile OMNI_CEDAR_POLICIES");
         let res = ResourceAttributes::operation(
             "gap.decide",

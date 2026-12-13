@@ -17,6 +17,7 @@ use apollo_compiler::{ExecutableDocument, Name, Node, Schema};
 use arc_swap::ArcSwap;
 use futures_util::stream::{self, Stream, StreamExt};
 use gap_core::clock::Clock;
+use gap_core::config::Profile;
 use gap_core::context::{Principal, PrincipalKind, RequestContext};
 use gap_core::cursor::{CursorBinding, CursorKey};
 use gap_core::error::{ErrorCode, GapError, GapResult};
@@ -30,6 +31,7 @@ use gap_core::traits::{
     BoxFuture, DiscoveryOutcome, DiscoveryRequest, DiscoveryResolution, DiscoveryService,
     ElementKind, ElementSearch, Embedder, GraphqlEngine, GraphqlRequest, GraphqlResponse, SearchHit,
 };
+use gap_core::transport_mode::{LocalIpcModeConfig, TransportModesConfig};
 use gap_exec::connector_layer::{
     BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, ConnectorRegistryHandle, InProcess,
 };
@@ -46,7 +48,7 @@ use gap_exec::tasks::{
     GapqlStepRunner, SubmitTaskInput, TaskEngine, TaskEngineConfig, TaskFuture, TaskListFilter,
 };
 use gap_exec::traverse::{TraverseExecContext, execute_node_lookup, execute_traverse};
-use gap_exec::{ExecLayer, ExecRequest};
+use gap_exec::{CostSummary, ExecLayer, ExecRequest, ExecResponse, GapExtensions};
 use gap_index::{ElementDoc, HybridElementIndex, HybridIndexConfig};
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_ngc_sdk::core::ServerConfig;
@@ -74,15 +76,19 @@ use gap_route::{
     AbstentionReason, BaselineRouter, DecisionBackend, DiscoveryConfig, ResolveConstraints,
     RouteDiscoveryService, RoutingModel, S1AdapterConfig, S1RouterAdapter, SearchRequest,
 };
-use gap_sec::authn::crypto::blake3_hash;
+use gap_sec::authn::crypto::{blake3_hash, ct_eq};
 use gap_sec::authz::{
-    AuthzAction, AuthzContext, CompiledPolicySet, DEFAULT_CEDAR_SCHEMA, DecisionKind,
-    FieldClassification, FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy,
-    ResourceAttributes, TouchedFieldRef, TouchedPlanSurface, authorize_plan_surface,
+    AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind, FieldClassification,
+    FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy, ResourceAttributes,
+    TouchedFieldRef, TouchedPlanSurface, authorize_plan_surface,
 };
 use gap_sec::session_risk::{SessionRiskConfig, SessionRiskTracker};
 use gap_sec::vault::{Redactor, SecretString};
-use gap_snapshot::{BranchInput, SnapshotBuilder, SnapshotHandle, compose};
+use gap_snapshot::{
+    BranchInput, CachedSnapshotMetadata, SnapshotBuilder, SnapshotCache, SnapshotCacheConfig,
+    SnapshotCacheError, SnapshotCacheMiss, SnapshotCacheSignature, SnapshotCacheSigner,
+    SnapshotCacheVerifier, SnapshotHandle, compose,
+};
 use gap_store::tasks::{
     TaskQueryFilter, TaskRecord, TaskStatus, TaskStore, TaskTransitionRequest,
 };
@@ -90,7 +96,10 @@ use gap_store::{
     Caller as StoreCaller, ContextStore, EdgeId, EdgeResolution, EdgeType, NewEdge, NewNode, NodeId,
     NodeType, Provenance, ScopeSpec,
 };
-use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder};
+use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder, TransportModesStatusSnapshot};
+use gap_transport::m8_runtime::{AuthzOutcome, OperationDispatchKind};
+use gap_transport::operation::{canonical_variables_hash, compute_principal_visibility_hash, transport_origin_label};
+use gap_transport::{ResponseCache, ResponseCacheConfig, ResponseCacheEntryMeta, ResponseCacheKey};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +118,7 @@ use crate::gap_gateway::engine_extensions::{
     BuiltinPipelineRequest, OmniDelegatedStepClient, OmniPersistedOpStore, ReceiptAttachInput,
     attach_signed_execution_receipt, evaluate_operation_session_risk, exec_gap_decide,
     exec_gap_pipeline, exec_subscription_stream, is_non_gap_task_payload,
+    request_wants_execution_receipt,
 };
 use crate::gap_gateway::s1_transport::{OmniDecisionService, OmniS1Backend};
 use crate::gap_gateway::schema_projector::{
@@ -116,7 +126,8 @@ use crate::gap_gateway::schema_projector::{
 };
 use crate::gap_gateway::stores::OmniGapStores;
 use crate::gap_gateway::visibility::{
-    OMNI_AUTO_APPROVE_POLICIES, OMNI_CEDAR_POLICIES, OmniVisibility, classification_for_operation,
+    OMNI_AUTO_APPROVE_POLICIES, OMNI_CEDAR_POLICIES, OmniVisibility,
+    classification_for_operation, omni_cedar_schema,
 };
 
 /// Canonical logical node identifier for this Omni Music GAP hub (`INV-20`).
@@ -611,10 +622,96 @@ pub struct OmniGapEngine {
 
 pub type MediaCancelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+struct OmniSnapshotCacheMacHook {
+    key: [u8; 32],
+}
+
+impl OmniSnapshotCacheMacHook {
+    const ALGORITHM: &'static str = "blake3-keyed-256";
+    const KEY_ID: &'static str = "omni-approval-key-v1";
+
+    fn derive(secret_material: &[u8]) -> Self {
+        Self {
+            key: blake3::derive_key("omni.gap.snapshot_cache.sig.v1", secret_material),
+        }
+    }
+}
+
+impl std::fmt::Debug for OmniSnapshotCacheMacHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OmniSnapshotCacheMacHook")
+            .field("algorithm", &Self::ALGORITHM)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SnapshotCacheSigner for OmniSnapshotCacheMacHook {
+    fn sign(&self, payload: &[u8]) -> Result<SnapshotCacheSignature, SnapshotCacheError> {
+        let tag = blake3::keyed_hash(&self.key, payload);
+        Ok(SnapshotCacheSignature {
+            algorithm: Self::ALGORITHM.to_owned(),
+            key_id: Some(Self::KEY_ID.to_owned()),
+            bytes: tag.as_bytes().to_vec(),
+        })
+    }
+}
+
+impl SnapshotCacheVerifier for OmniSnapshotCacheMacHook {
+    fn verify(
+        &self,
+        payload: &[u8],
+        signature: &SnapshotCacheSignature,
+    ) -> Result<(), SnapshotCacheError> {
+        if signature.algorithm != Self::ALGORITHM
+            || signature.key_id.as_deref() != Some(Self::KEY_ID)
+        {
+            return Err(SnapshotCacheError::Miss(
+                SnapshotCacheMiss::InvalidSignature {
+                    reason: "unexpected omni snapshot cache signature algorithm or key_id"
+                        .to_owned(),
+                },
+            ));
+        }
+        let expected = blake3::keyed_hash(&self.key, payload);
+        if !ct_eq(expected.as_bytes(), &signature.bytes) {
+            return Err(SnapshotCacheError::Miss(
+                SnapshotCacheMiss::InvalidSignature {
+                    reason: "omni snapshot cache keyed MAC mismatch".to_owned(),
+                },
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn omni_query_operation_hash(
+    doc_hash: &[u8; 32],
+    plan: &Plan,
+    operation_name: Option<&str>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"omni.response_cache.op.v1\0");
+    hasher.update(doc_hash);
+    let plan_digest = gap_plan::plan_hash(plan);
+    hasher.update(plan_digest.as_bytes());
+    if let Some(op_name) = operation_name {
+        hasher.update(&[1]);
+        hasher.update(&(op_name.len() as u64).to_le_bytes());
+        hasher.update(op_name.as_bytes());
+    } else {
+        hasher.update(&[0]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub(crate) struct OmniGapEngineInner {
     pub stores: OmniGapStores,
     pub clock: Arc<dyn Clock>,
     pub snapshot: Arc<SnapshotHandle>,
+    pub snapshot_cache: Arc<SnapshotCache>,
+    pub snapshot_cache_from_cache: std::sync::atomic::AtomicBool,
+    pub response_cache: Arc<ArcSwap<ResponseCache>>,
     pub registry_handle: Arc<ConnectorRegistryHandle>,
     pub plan_cache: Arc<PlanCache>,
     pub policy: Arc<CompiledPolicySet>,
@@ -653,12 +750,13 @@ impl std::fmt::Debug for OmniGapEngine {
 impl OmniGapEngine {
     /// Initializes a new [`OmniGapEngine`] backed by `stores` and `OMNI_CEDAR_POLICIES`.
     pub fn new(stores: OmniGapStores, clock: Arc<dyn Clock>) -> GapResult<Self> {
+        let cedar_schema = omni_cedar_schema();
         let policy = Arc::new(CompiledPolicySet::compile(
-            DEFAULT_CEDAR_SCHEMA,
+            &cedar_schema,
             &[OMNI_CEDAR_POLICIES],
         )?);
         let auto_approve_policy = Arc::new(CompiledPolicySet::compile(
-            DEFAULT_CEDAR_SCHEMA,
+            &cedar_schema,
             &[OMNI_AUTO_APPROVE_POLICIES],
         )?);
 
@@ -725,10 +823,36 @@ impl OmniGapEngine {
             Duration::from_secs(10),
         ));
 
+        let cache_root = stores.gap_dir.join("snapshot_cache");
+        let cache_cfg = SnapshotCacheConfig::for_profile(&cache_root, Profile::Prod);
+        let mac_secret = stores
+            .approval_signing_key_hex()
+            .unwrap_or_else(|_| stores.gap_dir.to_string_lossy().into_owned());
+        let mac_hook = Arc::new(OmniSnapshotCacheMacHook::derive(mac_secret.as_bytes()));
+        let snapshot_cache = Arc::new(
+            SnapshotCache::with_config(cache_cfg)
+                .with_signer(Arc::clone(&mac_hook) as Arc<dyn SnapshotCacheSigner>)
+                .with_verifier(mac_hook as Arc<dyn SnapshotCacheVerifier>),
+        );
+        let snapshot_cache_from_cache = std::sync::atomic::AtomicBool::new(false);
+
+        let resp_cache_enabled = std::env::var("OMNI_GAP_RESPONSE_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        let resp_cache_cfg = if resp_cache_enabled {
+            ResponseCacheConfig::enabled_default()
+        } else {
+            ResponseCacheConfig::default()
+        };
+        let response_cache = Arc::new(ArcSwap::from_pointee(ResponseCache::new(resp_cache_cfg)));
+
         let inner = Arc::new(OmniGapEngineInner {
             stores,
             clock: Arc::clone(&clock),
             snapshot,
+            snapshot_cache,
+            snapshot_cache_from_cache,
+            response_cache,
             registry_handle,
             plan_cache,
             policy,
@@ -804,7 +928,7 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v1.2.6` [`EmbeddedGateway`] backed by
+    /// Lazily constructs and caches the zero-fork `GAP v1.3.0` [`EmbeddedGateway`] backed by
     /// `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
@@ -825,6 +949,8 @@ impl OmniGapEngine {
                     cfg.gateway.max_hops = OMNI_MAX_HOPS;
                     cfg.gateway.facade_spotlight = true;
                     cfg.gateway.graphql_field_suggestions = Some(false);
+                    cfg.gateway.response_cache.enabled =
+                        self.inner.response_cache.load().is_enabled();
                     cfg.auth.allow_anonymous = false;
                     cfg.security.policy_dir = policy_dir.display().to_string();
                     cfg.security.four_eyes_approval = false;
@@ -868,7 +994,7 @@ impl OmniGapEngine {
                         .with_env("OMNI_GAP_SIGNING_KEY_HEX", signing_key_hex)
                         .with_peer_inbound(false)
                         .with_a2a_base_url(a2a_base_url)
-                        .with_cedar_policy(OMNI_CEDAR_POLICIES)
+                        .with_cedar_policy_with_schema(&omni_cedar_schema(), OMNI_CEDAR_POLICIES)
                         .map_err(|err| {
                             GapError::new(
                                 ErrorCode::Internal,
@@ -940,6 +1066,38 @@ impl OmniGapEngine {
     /// [`Self::embedded_gateway`].
     pub async fn embedded_routes_explicit(&self) -> GapResult<axum::Router> {
         Ok(Box::pin(self.embedded_gateway()).await?.routes_explicit())
+    }
+
+    /// Hot-toggles local UDS/named-pipe/stdio IPC on the embedded GAP v1.3.0 [`TransportModeController`]
+    /// (`OPS-050`, `OPS-055`, `FED-020`).
+    pub async fn enable_local_ipc(
+        &self,
+        cfg: LocalIpcModeConfig,
+    ) -> GapResult<TransportModesStatusSnapshot> {
+        let gw = Box::pin(self.embedded_gateway()).await?;
+        gw.enable_local_ipc(cfg)
+            .await
+            .map_err(|err| GapError::new(ErrorCode::Internal, format!("enable_local_ipc failed: {err}")))
+    }
+
+    /// Hot-toggles all 0..3 GAP v1.3.0 transport modes atomically (`OPS-050`).
+    pub async fn set_transport_modes(
+        &self,
+        modes: TransportModesConfig,
+    ) -> GapResult<TransportModesStatusSnapshot> {
+        let gw = Box::pin(self.embedded_gateway()).await?;
+        gw.set_transport_modes(modes)
+            .await
+            .map_err(|err| GapError::new(ErrorCode::Internal, format!("set_transport_modes failed: {err}")))
+    }
+
+    /// Returns the live [`TransportModesStatusSnapshot`] if [`Self::embedded_gateway`] has been initialized.
+    #[must_use]
+    pub fn transport_modes_status(&self) -> Option<TransportModesStatusSnapshot> {
+        self.inner
+            .embedded
+            .get()
+            .map(|gw| gw.transport_controller().status())
     }
 
     /// Evaluates a bounded non-generative `GQL-025` decision batch via [`OmniDecisionService`],
@@ -1260,6 +1418,21 @@ impl OmniGapEngine {
             .registry_handle
             .swap(Arc::new(reg_builder.build()));
 
+        if !catalog.branches.is_empty() {
+            let live_meta = CachedSnapshotMetadata::from_snapshot(&next);
+            let cache_key = live_meta.cache_key();
+            let Ok(res) = self.inner.snapshot_cache.load_or_populate(&cache_key, |miss| {
+                tracing::debug!(
+                    reason = %miss,
+                    "omni snapshot cache miss; persisting compiled snapshot metadata"
+                );
+                Ok::<_, std::convert::Infallible>(live_meta.clone())
+            });
+            self.inner
+                .snapshot_cache_from_cache
+                .store(res.from_cache, std::sync::atomic::Ordering::Release);
+        }
+
         self.inner.snapshot.publish(next).map_err(|err| {
             GapError::new(
                 ErrorCode::Internal,
@@ -1272,6 +1445,47 @@ impl OmniGapEngine {
     #[must_use]
     pub fn pin_snapshot(&self) -> Arc<Snapshot> {
         self.inner.snapshot.pin()
+    }
+
+    /// Borrows the atomic BLAKE3-verified [`SnapshotCache`] (`OPS-054`).
+    #[must_use]
+    pub fn snapshot_cache(&self) -> &Arc<SnapshotCache> {
+        &self.inner.snapshot_cache
+    }
+
+    /// Returns `true` when the most recent non-empty snapshot catalog publication loaded from warm
+    /// [`SnapshotCache`] disk storage (`OPS-054`).
+    #[must_use]
+    pub fn snapshot_cache_from_cache(&self) -> bool {
+        self.inner
+            .snapshot_cache_from_cache
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the active opt-in Cedar-scoped [`ResponseCache`] (`RUN-097`).
+    #[must_use]
+    pub fn response_cache(&self) -> Arc<ResponseCache> {
+        self.inner.response_cache.load_full()
+    }
+
+    /// Atomically reconfigures the opt-in [`ResponseCache`] (`RUN-097`).
+    pub fn set_response_cache_config(&self, cfg: ResponseCacheConfig) -> GapResult<()> {
+        let next = ResponseCache::try_new(cfg).map_err(|err| {
+            GapError::new(
+                ErrorCode::ValidationError,
+                format!("invalid response cache configuration: {err}"),
+            )
+        })?;
+        self.inner.response_cache.store(Arc::new(next));
+        Ok(())
+    }
+
+    /// Invalidates all cached GraphQL query responses referencing `branch_id` under `omni-music` (`RUN-099`).
+    pub fn invalidate_response_cache_branch(&self, branch_id: &BranchId) {
+        let cache = self.inner.response_cache.load();
+        if cache.is_enabled() {
+            let _ = cache.invalidate_branch(&omni_tenant_id(), branch_id);
+        }
     }
 
     /// Borrows the underlying [`OmniGapStores`].
@@ -1427,14 +1641,27 @@ impl OmniGapEngine {
                 cloned
             })
             .collect();
+        let affected_branches: Vec<String> = resolved_steps
+            .iter()
+            .map(|s| s.target_branch.clone())
+            .collect();
         let runner = Arc::clone(&self.inner.saga_runner);
-        OMNI_CALLER_CTX
+        let outcome = OMNI_CALLER_CTX
             .scope(caller_ctx, async move {
                 runner
                     .run(saga_ctx, &resolved_steps, mutator.as_ref())
                     .await
             })
-            .await
+            .await;
+        if let Ok(bid) = BranchId::new(branch) {
+            self.invalidate_response_cache_branch(&bid);
+        }
+        for step_branch in &affected_branches {
+            if let Ok(bid) = BranchId::new(step_branch) {
+                self.invalidate_response_cache_branch(&bid);
+            }
+        }
+        outcome
     }
 
     /// Streams GraphQL execution frames for `/graphql/stream` and live `Subscription` operations.
@@ -1949,8 +2176,10 @@ impl OmniGapEngine {
                                         self.exec_query_with_joins(
                                             ctx,
                                             query_text,
+                                            req.operation_name.as_deref(),
                                             target_validated,
                                             &sanitized_vars,
+                                            &req.extensions,
                                             &authz_ctx,
                                         )
                                         .await
@@ -2072,12 +2301,15 @@ impl OmniGapEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_query_with_joins(
         &self,
         ctx: &RequestContext,
         query_text: &str,
+        operation_name: Option<&str>,
         validated: &ValidatedOperation,
         variables: &JsonMap<String, JsonValue>,
+        req_extensions: &JsonMap<String, JsonValue>,
         authz_ctx: &AuthzContext,
     ) -> GraphqlResponse {
         let generation = ctx.snapshot.generation;
@@ -2119,6 +2351,81 @@ impl OmniGapEngine {
                 .unwrap_or_else(|| GapError::new(ErrorCode::Forbidden, "access denied"));
             return error_graphql_response(generation, err);
         }
+
+        let resp_cache = self.inner.response_cache.load();
+        let cache_state = if resp_cache.is_enabled() {
+            let mut touched_branches = BTreeSet::new();
+            let mut branch_trust_tiers = Vec::new();
+            for tf in &surface.fields {
+                if let Ok(bid) = BranchId::new(&tf.resource.branch) {
+                    touched_branches.insert(bid);
+                }
+                branch_trust_tiers.push(tf.resource.trust);
+            }
+            let request_receipt = request_wants_execution_receipt(req_extensions);
+            let authz_outcome = AuthzOutcome {
+                report: Some(authz_report.clone()),
+                surface_fields: Vec::new(),
+                authz_context: authz_ctx.clone(),
+                policy: Some(Arc::clone(&self.inner.policy)),
+                dispatch_kind: OperationDispatchKind::StandardQuery,
+            };
+            let cache_key = ResponseCacheKey {
+                tenant: ctx.tenant.clone(),
+                snapshot_gen: generation,
+                policy_version: authz_report.policy_version_u64,
+                principal_visibility_hash: compute_principal_visibility_hash(
+                    &ctx.principal,
+                    authz_ctx,
+                    &authz_outcome,
+                ),
+                operation_hash: omni_query_operation_hash(&doc_hash, &cached.plan, operation_name),
+                canonical_variables_hash: canonical_variables_hash(variables),
+                transport_origin: transport_origin_label(&ctx.principal, false, false),
+            };
+            let pre_epochs = resp_cache.capture_branch_epochs(&ctx.tenant, touched_branches.iter());
+            let eligible = !request_receipt
+                && !authz_ctx.tainted_dataflow
+                && !branch_trust_tiers.contains(&TrustTier::T2);
+            if eligible {
+                if let Some(hit) = resp_cache.get(&cache_key) {
+                    let mut exts = JsonMap::new();
+                    exts.insert(
+                        "gap".to_owned(),
+                        json!({
+                            "generation": hit.extensions.generation,
+                            "cost": {
+                                "planned": hit.extensions.cost.planned,
+                                "actual": hit.extensions.cost.actual,
+                            },
+                            "partial": false,
+                            "planCache": cached.status.as_str(),
+                            "responseCache": "hit",
+                        }),
+                    );
+                    return GraphqlResponse {
+                        data: hit.data,
+                        errors: Vec::new(),
+                        extensions: exts,
+                    };
+                }
+            }
+            Some((
+                cache_key,
+                pre_epochs,
+                ResponseCacheEntryMeta {
+                    op_kind: OpKind::Query,
+                    branches: touched_branches,
+                    branch_trust_tiers,
+                    tainted: authz_ctx.tainted_dataflow,
+                    request_receipt,
+                    byte_len: None,
+                },
+                eligible,
+            ))
+        } else {
+            None
+        };
 
         // 2. Partition cross-branch @join fields out of LHS PlanNodes while preserving required LHS join keys,
         //    and prune root fetches denied with `NullWithError` before calling connectors.
@@ -2209,19 +2516,51 @@ impl OmniGapEngine {
             .collect();
         errors.extend(denied_errors);
 
+        let partial = !errors.is_empty() || exec_resp.extensions.partial;
+        let cost = CostSummary {
+            planned: exec_resp.extensions.cost.planned,
+            actual: exec_resp.extensions.cost.actual,
+        };
+        let mut gap_ext = json!({
+            "generation": exec_resp.extensions.generation,
+            "cost": {
+                "planned": cost.planned,
+                "actual": cost.actual,
+            },
+            "partial": partial,
+            "planCache": cached.status.as_str(),
+        });
+
+        if let Some((cache_key, pre_epochs, entry_meta, eligible)) = cache_state {
+            if let Some(obj) = gap_ext.as_object_mut() {
+                obj.insert(
+                    "responseCache".to_owned(),
+                    JsonValue::String(if eligible { "miss" } else { "skip" }.to_owned()),
+                );
+            }
+            if eligible && errors.is_empty() && !partial {
+                let cacheable = ExecResponse {
+                    data: Some(data.clone()),
+                    errors: Vec::new(),
+                    extensions: GapExtensions {
+                        generation: exec_resp.extensions.generation,
+                        cost,
+                        partial: false,
+                        receipt: None,
+                        provenance: Vec::new(),
+                    },
+                };
+                let _ = resp_cache.insert_if_cacheable(
+                    cache_key,
+                    &cacheable,
+                    &entry_meta,
+                    Some(&pre_epochs),
+                );
+            }
+        }
+
         let mut exts = JsonMap::new();
-        exts.insert(
-            "gap".to_owned(),
-            json!({
-                "generation": exec_resp.extensions.generation,
-                "cost": {
-                    "planned": exec_resp.extensions.cost.planned,
-                    "actual": exec_resp.extensions.cost.actual,
-                },
-                "partial": !errors.is_empty() || exec_resp.extensions.partial,
-                "planCache": cached.status.as_str(),
-            }),
-        );
+        exts.insert("gap".to_owned(), gap_ext);
 
         GraphqlResponse {
             data: Some(data),
@@ -2557,6 +2896,7 @@ impl OmniGapEngine {
                     was_replayed,
                     ..
                 }) => {
+                    self.invalidate_response_cache_branch(&branch_desc.id);
                     last_replayed |= was_replayed;
                     let projected = if let Some(ExtendedType::Object(mut_obj)) =
                         ctx.snapshot.schema.types.get(mut_root.as_str())
@@ -5169,7 +5509,7 @@ fn ensure_embedded_policy_files(policy_dir: &std::path::Path) -> GapResult<()> {
             ),
         )
     })?;
-    write_private_policy_file(&policy_dir.join("schema.cedarschema"), DEFAULT_CEDAR_SCHEMA)?;
+    write_private_policy_file(&policy_dir.join("schema.cedarschema"), &omni_cedar_schema())?;
     write_private_policy_file(
         &policy_dir.join("auto-approve.cedar"),
         OMNI_AUTO_APPROVE_POLICIES,

@@ -21,9 +21,10 @@ use gap_proto::ngc::v1::{
     CancelTaskRequest, GetTaskRequest, StartTaskRequest, TaskState, WatchTaskRequest,
 };
 use gap_sec::authz::{
-    AuthzAction, AuthzContext, CompiledPolicySet, DEFAULT_CEDAR_SCHEMA, DecisionKind,
+    AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind,
     ResourceAttributes,
 };
+use crate::gap_gateway::visibility::omni_cedar_schema;
 use gap_store::tasks::TaskStatus as StoreTaskStatus;
 use gap_store::types::{Caller as StoreCaller, Direction, TraverseQuery, TraverseStrategy};
 use gap_store::ContextStore;
@@ -371,7 +372,7 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
 async fn m3_exhaustive_rbac_matrix_146_x_6_and_approval_gate() {
     let (_dir, _handles, engine) = setup_test_engine().await;
     let snap = engine.pin_snapshot();
-    let policy = CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[OMNI_CEDAR_POLICIES])
+    let policy = CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES])
         .expect("compile Cedar");
     let tenant = omni_tenant_id();
 

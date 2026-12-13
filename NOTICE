@@ -17,7 +17,7 @@ This software includes and bundles third-party software components:
    License: SIL Open Font License, Version 1.1 (OFL-1.1)
    Website: https://rsms.me/inter/
 
-3. Graph Agent Protocol (GAP) v1.2.6 (commit 8081f24206)
+3. Graph Agent Protocol (GAP) v1.3.0 (Milestone M16, commit 2b65265)
    Location: src-tauri/crates/gap/
    Copyright (c) 2026 Duy Đức Nguyễn (Infinite Agent Labs) and GAP Contributors
    License: Apache License, Version 2.0 (Apache-2.0)

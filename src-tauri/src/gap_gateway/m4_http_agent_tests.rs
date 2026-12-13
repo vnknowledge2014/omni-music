@@ -438,14 +438,23 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         client.get(format!("{}/healthz", gw.base_url)).send().await.unwrap().status(),
         StatusCode::OK
     );
-    assert_eq!(
-        client.get(format!("{}/readyz", gw.base_url)).send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    let readyz_resp = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(readyz_resp.status(), StatusCode::OK);
+    let readyz_json: Value = readyz_resp.json().await.unwrap();
+    assert_eq!(readyz_json["gapVersion"], "1.3.0");
+    assert_eq!(readyz_json["embedIpc"], true);
+    assert!(readyz_json["snapshotCache"]["fromCache"].is_boolean());
+    assert_eq!(readyz_json["responseCacheEnabled"], false);
+
     let metrics_resp = client.get(format!("{}/metrics", gw.base_url)).send().await.unwrap();
     assert_eq!(metrics_resp.status(), StatusCode::OK);
     let metrics_body = metrics_resp.text().await.unwrap();
     assert!(metrics_body.contains("gap_"));
+    assert!(metrics_body.contains("gap_response_cache_total"));
 
     // 2. `/mcp` requires auth (`401`) and enforces LAN Origin + exposes 5 Meta-Tools
     let mcp_unauth = client
@@ -3110,4 +3119,86 @@ async fn v124_child_node_federation_ngc_peer_service_security_and_hops() {
         "expected GAP_LOOP_DETECTED, got: {loop_text}"
     );
 }
+
+#[tokio::test]
+async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
+    use gap_transport::ResponseCacheConfig;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // Default off on `/readyz`.
+    let readyz_off: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz_off["gapVersion"], "1.3.0");
+    assert_eq!(readyz_off["responseCacheEnabled"], false);
+
+    // Enable opt-in ResponseCache -> `/readyz` flips to true.
+    gw.engine
+        .set_response_cache_config(ResponseCacheConfig::enabled_default())
+        .expect("enable opt-in response cache");
+    let readyz_on: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz_on["responseCacheEnabled"], true);
+
+    // Two identical read queries -> 1st `miss`, 2nd `hit`.
+    let gql_body = json!({ "query": "{ getTracks { id } }" });
+    let r1: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Accept", "application/json")
+        .json(&gql_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["extensions"]["gap"]["responseCache"], "miss");
+
+    let r2: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Accept", "application/json")
+        .json(&gql_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["extensions"]["gap"]["responseCache"], "hit");
+    assert_eq!(r2["data"], r1["data"]);
+
+    // `/metrics` exports `gap_response_cache_total` with 1 hit and 1 miss.
+    let metrics_body = client
+        .get(format!("{}/metrics", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_body.contains(r#"gap_response_cache_total{result="hit"} 1"#),
+        "expected hit=1 in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains(r#"gap_response_cache_total{result="miss"} 1"#),
+        "expected miss=1 in /metrics:\n{metrics_body}"
+    );
+}
+
 

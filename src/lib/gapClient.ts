@@ -1,5 +1,5 @@
 /**
- * Isomorphic Browser/WebView Graph Agent Protocol (GAP v1.2.6) client (`CMP-029`, `GQL-025`).
+ * Isomorphic Browser/WebView Graph Agent Protocol (GAP v1.3.0) client (`CMP-029`, `GQL-025`).
  *
  * Designed specifically for dual-host WebView + insecure LAN HTTP environments:
  * - Zero `node:*` or `process.*` imports (works cleanly in Safari/WebKit, Chromium, Workers, Node).

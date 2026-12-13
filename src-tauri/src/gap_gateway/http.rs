@@ -43,7 +43,7 @@ use gap_transport::operation::{
     parse_post_json_body, serialize_errors_envelope_with_redactor,
 };
 use gap_transport::sse::{SseStreamHandle, build_sse_response, format_sse_complete, format_sse_next};
-use gap_transport::{AdmissionGuard, DEFAULT_MAX_JSON_DEPTH, PipelineError};
+use gap_transport::{AdmissionGuard, DEFAULT_MAX_JSON_DEPTH, PipelineError, ResponseCacheStatus};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1179,6 +1179,18 @@ pub async fn handle_graphql_http(
     };
 
     let resp = scope_caller_ctx(caller, gateway.engine.execute(&ctx, gql_req)).await;
+    if let Some(rc_state) = resp
+        .extensions
+        .get("gap")
+        .and_then(|g| g.get("responseCache"))
+        .and_then(JsonValue::as_str)
+    {
+        match rc_state {
+            "hit" => gateway.metrics.record_response_cache(ResponseCacheStatus::Hit),
+            "miss" => gateway.metrics.record_response_cache(ResponseCacheStatus::Miss),
+            _ => {}
+        }
+    }
     let status = status_for_graphql_response(&resp, media);
 
     let json_bytes = serde_json::to_vec(&resp)
@@ -1783,6 +1795,12 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
                 "federationInbound": gateway.peer.is_inbound_enabled(),
+                "gapVersion": "1.3.0",
+                "snapshotCache": {
+                    "fromCache": gateway.engine.snapshot_cache_from_cache(),
+                },
+                "responseCacheEnabled": gateway.engine.response_cache().is_enabled(),
+                "embedIpc": true,
             }),
         )
     } else {

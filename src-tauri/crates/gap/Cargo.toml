@@ -1,4 +1,4 @@
-# Vendored GAP (Graph Agent Protocol) v1.2.6 (commit 8081f24206) subset workspace for Omni Music.
+# Vendored GAP (Graph Agent Protocol) v1.3.0 (commit 2b65265) subset workspace for Omni Music.
 # Excludes bench/*, fuzz/, non-vendored adapters/crates, and store-surreal/surrealdb (BSL-1.1).
 
 [workspace]

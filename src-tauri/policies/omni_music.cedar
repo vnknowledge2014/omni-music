@@ -585,3 +585,26 @@ forbid (
     (principal.kind == "service" || principal.kind == "SERVICE")
         && resource.classification == "host:desktop"
 };
+
+// 16. Defense-in-depth OPS-056 transport provenance barrier: network HTTP and offline LAN PQC
+//     origins can never access host:desktop resources regardless of local scope/principal claims.
+@id("forbid-host-desktop-over-network-origin")
+forbid (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    resource.classification == "host:desktop"
+        && principal has transport_origin
+        && (
+            principal.transport_origin == "http_server"
+                || principal.transport_origin == "offline_lan_pqc"
+        )
+};
