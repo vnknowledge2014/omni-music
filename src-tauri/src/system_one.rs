@@ -187,12 +187,57 @@ fn token_jaccard(a: &[String], b: &[String]) -> f64 {
     (inter as f64) / (union as f64)
 }
 
+/// Evaluate a batch via an already-resolved `OmniS1Backend`, falling back to a legacy
+/// explicit `/v1/systemone` endpoint override when `backend` is `None`.
+fn evaluate_batch_via_backend_or_endpoint(
+    backend: Option<&crate::gap_gateway::s1_transport::OmniS1Backend>,
+    endpoint_opt: Option<&str>,
+    state: &Value,
+    questions: &BTreeMap<String, gap_s1::DecisionQuestion>,
+) -> Option<(gap_s1::DecisionBatchResponse, String)> {
+    if let Some(be) = backend {
+        let state_json = state.to_string();
+        if let Ok(batch) = be.evaluate_questions(&state_json, questions, Duration::from_millis(1200))
+        {
+            return Some((
+                batch,
+                format!("{}:{}", be.provider_label(), be.model_name()),
+            ));
+        }
+    }
+    if let Some(ep) = resolve_system_one_endpoint(endpoint_opt) {
+        if let Some(batch) = evaluate_remote_via_gap_s1(&ep, state, questions) {
+            return Some((batch, "system1-remote".to_string()));
+        }
+    }
+    None
+}
+
 /// Evaluate LRCLIB candidates in a single System-1 pass (`choice` + `noul`).
 pub fn pick_best_lyrics_candidate(
     candidates: &[LrcCandidate],
     local_title: &str,
     local_artist: &str,
     local_duration: f64,
+    endpoint_opt: Option<&str>,
+) -> LyricsSystemOneDecision {
+    pick_best_lyrics_candidate_with_backend(
+        candidates,
+        local_title,
+        local_artist,
+        local_duration,
+        None,
+        endpoint_opt,
+    )
+}
+
+/// Evaluate LRCLIB candidates using a pre-resolved [`OmniS1Backend`] (or legacy endpoint override).
+pub fn pick_best_lyrics_candidate_with_backend(
+    candidates: &[LrcCandidate],
+    local_title: &str,
+    local_artist: &str,
+    local_duration: f64,
+    backend: Option<&crate::gap_gateway::s1_transport::OmniS1Backend>,
     endpoint_opt: Option<&str>,
 ) -> LyricsSystemOneDecision {
     let start = Instant::now();
@@ -207,88 +252,88 @@ pub fn pick_best_lyrics_candidate(
         };
     }
 
-    if let Some(ep) = resolve_system_one_endpoint(endpoint_opt) {
-        let mut gap_questions = BTreeMap::new();
-        gap_questions.insert(
-            "best_candidate".to_string(),
-            gap_s1::DecisionQuestion::Choice {
-                instructions: "Select the candidate ID whose title, artist, version type, and duration best match the local track.".to_string(),
-                criteria: candidates
-                    .iter()
-                    .map(|c| {
-                        (
-                            c.id.to_string(),
-                            format!(
-                                "{} - {} ({}, {}s)",
-                                c.track_name,
-                                c.artist_name,
-                                c.album_name,
-                                c.duration.round()
-                            ),
-                        )
-                    })
-                    .collect(),
-            },
-        );
-        gap_questions.insert(
-            "has_valid_match".to_string(),
-            gap_s1::DecisionQuestion::Noul {
-                instructions: "Does at least one candidate genuinely match the local track (within acceptable duration and not a wrong remix/live/acoustic version)?".to_string(),
-            },
-        );
+    let mut gap_questions = BTreeMap::new();
+    gap_questions.insert(
+        "best_candidate".to_string(),
+        gap_s1::DecisionQuestion::Choice {
+            instructions: "Select the candidate ID whose title, artist, version type, and duration best match the local track.".to_string(),
+            criteria: candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.to_string(),
+                        format!(
+                            "{} - {} ({}, {}s)",
+                            c.track_name,
+                            c.artist_name,
+                            c.album_name,
+                            c.duration.round()
+                        ),
+                    )
+                })
+                .collect(),
+        },
+    );
+    gap_questions.insert(
+        "has_valid_match".to_string(),
+        gap_s1::DecisionQuestion::Noul {
+            instructions: "Does at least one candidate genuinely match the local track (within acceptable duration and not a wrong remix/live/acoustic version)?".to_string(),
+        },
+    );
 
-        let state = json!({
-            "local_track": {
-                "title": local_title,
-                "artist": local_artist,
-                "duration_sec": local_duration.round(),
-            },
-            "candidates": candidates.iter().map(|c| json!({
-                "id": c.id.to_string(),
-                "track_name": c.track_name,
-                "artist_name": c.artist_name,
-                "album_name": c.album_name,
-                "duration_sec": c.duration.round(),
-                "has_synced": c.has_synced,
-                "has_plain": c.has_plain,
-            })).collect::<Vec<_>>(),
-        });
+    let state = json!({
+        "local_track": {
+            "title": local_title,
+            "artist": local_artist,
+            "duration_sec": local_duration.round(),
+        },
+        "candidates": candidates.iter().map(|c| json!({
+            "id": c.id.to_string(),
+            "track_name": c.track_name,
+            "artist_name": c.artist_name,
+            "album_name": c.album_name,
+            "duration_sec": c.duration.round(),
+            "has_synced": c.has_synced,
+            "has_plain": c.has_plain,
+        })).collect::<Vec<_>>(),
+    });
 
-        if let Some(batch) = evaluate_remote_via_gap_s1(&ep, &state, &gap_questions) {
-            if let (
-                Some(gap_s1::DecisionAnswer::Choice {
-                    choice,
-                    confidence,
-                    probabilities,
-                }),
-                Some(gap_s1::DecisionAnswer::Noul { noul, .. }),
-            ) = (
-                batch.answers.get("best_candidate"),
-                batch.answers.get("has_valid_match"),
-            ) {
-                let prob_f64 = round4(f64::from(*noul));
-                let picked = if prob_f64 >= 0.5 {
-                    choice
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|id| candidates.iter().any(|c| c.id == *id))
-                } else {
-                    None
-                };
-                let probs_map: BTreeMap<String, f64> = probabilities
-                    .iter()
-                    .map(|(k, p)| (k.clone(), round4(f64::from(*p))))
-                    .collect();
-                return LyricsSystemOneDecision {
-                    picked_id: picked,
-                    choice_confidence: round4(f64::from(*confidence)),
-                    valid_match_probability: prob_f64,
-                    probabilities: probs_map,
-                    backend: "system1-remote".to_string(),
-                    latency_ms: start.elapsed().as_millis() as u64,
-                };
-            }
+    if let Some((batch, backend_label)) =
+        evaluate_batch_via_backend_or_endpoint(backend, endpoint_opt, &state, &gap_questions)
+    {
+        if let (
+            Some(gap_s1::DecisionAnswer::Choice {
+                choice,
+                confidence,
+                probabilities,
+            }),
+            Some(gap_s1::DecisionAnswer::Noul { noul, .. }),
+        ) = (
+            batch.answers.get("best_candidate"),
+            batch.answers.get("has_valid_match"),
+        ) {
+            let prob_f64 = round4(f64::from(*noul));
+            let picked = if prob_f64 >= 0.5 {
+                choice
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| candidates.iter().any(|c| c.id == *id))
+            } else {
+                None
+            };
+            let probs_map: BTreeMap<String, f64> = probabilities
+                .iter()
+                .map(|(k, p)| (k.clone(), round4(f64::from(*p))))
+                .collect();
+            return LyricsSystemOneDecision {
+                picked_id: picked,
+                choice_confidence: round4(f64::from(*confidence)),
+                valid_match_probability: prob_f64,
+                probabilities: probs_map,
+                backend: backend_label,
+                latency_ms: start.elapsed().as_millis() as u64,
+            };
         }
     }
 
@@ -435,6 +480,21 @@ pub fn evaluate_track_profile(
     genre: &str,
     bpm: Option<u32>,
     duration: f64,
+    endpoint_opt: Option<&str>,
+) -> TrackSystemOneProfile {
+    evaluate_track_profile_with_backend(title, artist, album, genre, bpm, duration, None, endpoint_opt)
+}
+
+/// Evaluate a track across 5 System-1 dimensions using an optional pre-resolved [`OmniS1Backend`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_track_profile_with_backend(
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    bpm: Option<u32>,
+    duration: f64,
+    backend: Option<&crate::gap_gateway::s1_transport::OmniS1Backend>,
     endpoint_opt: Option<&str>,
 ) -> TrackSystemOneProfile {
     let combined = format!("{} {} {} {}", title, artist, album, genre).to_lowercase();
@@ -638,8 +698,8 @@ pub fn evaluate_track_profile(
         -1.6
     };
 
-    // Optional remote `/v1/systemone` override via `gap-s1` + `EgressGuard` when daemon is active
-    if let Some(ep) = resolve_system_one_endpoint(endpoint_opt) {
+    // Optional unified `OmniS1Backend` or remote `/v1/systemone` override via `gap-s1`
+    if backend.is_some() || resolve_system_one_endpoint(endpoint_opt).is_some() {
         let mut questions = BTreeMap::new();
         questions.insert(
             "mood".to_string(),
@@ -706,7 +766,9 @@ pub fn evaluate_track_profile(
             "duration_sec": duration.round(),
         });
 
-        if let Some(batch) = evaluate_remote_via_gap_s1(&ep, &state, &questions) {
+        if let Some((batch, backend_label)) =
+            evaluate_batch_via_backend_or_endpoint(backend, endpoint_opt, &state, &questions)
+        {
             if let (
                 Some(gap_s1::DecisionAnswer::Choice {
                     choice: mood,
@@ -762,7 +824,7 @@ pub fn evaluate_track_profile(
                     suggestion_vi,
                     vibe_summary,
                     sentiment_vi,
-                    backend: "system1-remote".to_string(),
+                    backend: backend_label,
                 };
             }
         }
@@ -873,6 +935,154 @@ pub fn compute_smart_eq_profile(
     bpm: Option<u32>,
     endpoint_opt: Option<&str>,
 ) -> SystemOneEqProfile {
+    compute_smart_eq_profile_with_backend(title, artist, album, genre, bpm, None, endpoint_opt)
+}
+
+/// Compute a 10-band EQ curve using an optional pre-resolved [`OmniS1Backend`] (`Score` batch)
+/// with seamless local calibrated rubric fallback.
+pub fn compute_smart_eq_profile_with_backend(
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    bpm: Option<u32>,
+    backend: Option<&crate::gap_gateway::s1_transport::OmniS1Backend>,
+    endpoint_opt: Option<&str>,
+) -> SystemOneEqProfile {
+    let round1 = |v: f64| ((v.clamp(-6.0, 6.0)) * 10.0).round() / 10.0;
+    let synthesize_bands = |e_sub: f64, e_warm: f64, e_voc: f64, e_sib: f64, e_air: f64| -> [f64; 10] {
+        [
+            round1(e_sub * 1.6 + 0.4),                // 32 Hz (sub-bass)
+            round1(e_sub * 1.8 + e_warm * 0.4 + 0.5), // 64 Hz (punch bass)
+            round1(e_warm * 0.9 + e_sub * 0.4),       // 125 Hz (upper bass warmth)
+            round1(e_warm * 0.5 - 0.6),               // 250 Hz (de-mud cut)
+            round1(e_voc * 0.3 - 0.2),                // 500 Hz (lower mids)
+            round1(e_voc * 1.1 + 0.3),                // 1 kHz (vocal body)
+            round1(e_voc * 1.5 - e_sib * 0.2 + 0.4),  // 2 kHz (vocal presence)
+            round1(e_voc * 1.1 - e_sib * 0.6 + 0.2),  // 4 kHz (clarity vs sibilance)
+            round1(e_air * 1.1 - e_sib * 0.7 + 0.3),  // 8 kHz (brilliance / de-ess)
+            round1(e_air * 1.6 + 0.5),                // 16 kHz (high-shelf air)
+        ]
+    };
+
+    if backend.is_some() || resolve_system_one_endpoint(endpoint_opt).is_some() {
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "sub_bass".to_string(),
+            gap_s1::DecisionQuestion::Score {
+                instructions: "Rate ideal sub-bass emphasis (32-64Hz) for this track.".to_string(),
+                criteria: vec![
+                    "Heavy Cut".into(),
+                    "Gentle Cut".into(),
+                    "Neutral".into(),
+                    "Warm Boost".into(),
+                    "Strong Sub-Bass".into(),
+                ],
+            },
+        );
+        questions.insert(
+            "warmth".to_string(),
+            gap_s1::DecisionQuestion::Score {
+                instructions: "Rate upper-bass and low-mid warmth (125-250Hz) adjustment."
+                    .to_string(),
+                criteria: vec![
+                    "Strong Cut".into(),
+                    "De-mud Cut".into(),
+                    "Neutral".into(),
+                    "Warm".into(),
+                    "Rich Warmth".into(),
+                ],
+            },
+        );
+        questions.insert(
+            "vocal_presence".to_string(),
+            gap_s1::DecisionQuestion::Score {
+                instructions: "Rate midrange vocal presence (1-4kHz) ideal for this track."
+                    .to_string(),
+                criteria: vec![
+                    "Recessed".into(),
+                    "Soft".into(),
+                    "Balanced".into(),
+                    "Clear Vocal".into(),
+                    "Forward Vocal".into(),
+                ],
+            },
+        );
+        questions.insert(
+            "sibilance_control".to_string(),
+            gap_s1::DecisionQuestion::Score {
+                instructions: "Rate upper-mid sibilance energy (4-8kHz) needing taming."
+                    .to_string(),
+                criteria: vec![
+                    "Dark/Smooth".into(),
+                    "Gentle".into(),
+                    "Neutral".into(),
+                    "Bright".into(),
+                    "High Sibilance".into(),
+                ],
+            },
+        );
+        questions.insert(
+            "treble_air".to_string(),
+            gap_s1::DecisionQuestion::Score {
+                instructions: "Rate high-frequency treble air and sparkle (8-16kHz).".to_string(),
+                criteria: vec![
+                    "Attenuated".into(),
+                    "Smooth".into(),
+                    "Neutral".into(),
+                    "Crisp Air".into(),
+                    "Bright Sparkle".into(),
+                ],
+            },
+        );
+        let state = json!({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "genre": genre,
+            "bpm": bpm,
+        });
+        if let Some((batch, backend_label)) =
+            evaluate_batch_via_backend_or_endpoint(backend, endpoint_opt, &state, &questions)
+        {
+            if let (
+                Some(gap_s1::DecisionAnswer::Score { score: s_sub, confidence: c_sub, .. }),
+                Some(gap_s1::DecisionAnswer::Score { score: s_warm, confidence: c_warm, .. }),
+                Some(gap_s1::DecisionAnswer::Score { score: s_voc, confidence: c_voc, .. }),
+                Some(gap_s1::DecisionAnswer::Score { score: s_sib, .. }),
+                Some(gap_s1::DecisionAnswer::Score { score: s_air, confidence: c_air, .. }),
+            ) = (
+                batch.answers.get("sub_bass"),
+                batch.answers.get("warmth"),
+                batch.answers.get("vocal_presence"),
+                batch.answers.get("sibilance_control"),
+                batch.answers.get("treble_air"),
+            ) {
+                let bands = synthesize_bands(
+                    f64::from(*s_sub) - 2.0,
+                    f64::from(*s_warm) - 2.0,
+                    f64::from(*s_voc) - 2.0,
+                    f64::from(*s_sib) - 2.0,
+                    f64::from(*s_air) - 2.0,
+                );
+                let conf = round4(
+                    (f64::from(*c_sub) + f64::from(*c_warm) + f64::from(*c_voc) + f64::from(*c_air))
+                        / 4.0,
+                );
+                let reason = format!(
+                    "System-1 Auto-EQ cân chỉnh theo kỳ vọng âm học (Sub-bass {:+.1}dB, Vocal {:+.1}dB, Air {:+.1}dB), cắt nhẹ 250Hz để chống đục và kiểm soát sibilance.",
+                    bands[1], bands[6], bands[9]
+                );
+                return SystemOneEqProfile {
+                    bands,
+                    reason,
+                    confidence: conf,
+                    backend: backend_label,
+                };
+            }
+        }
+    }
+
     let combined = format!("{} {} {} {}", title, artist, album, genre).to_lowercase();
     let eff_bpm = bpm.unwrap_or(112);
 
@@ -937,8 +1147,6 @@ pub fn compute_smart_eq_profile(
         air_logits = vec![0.0, 0.2, 0.6, 1.5, 1.0];
     }
 
-    let _ = endpoint_opt; // Local calibrated rubric runs in <0.1ms and is always available
-
     let p_sub = softmax_with_temp(&sub_bass_logits, 0.8);
     let p_warm = softmax_with_temp(&warmth_logits, 0.8);
     let p_voc = softmax_with_temp(&vocal_logits, 0.8);
@@ -952,21 +1160,8 @@ pub fn compute_smart_eq_profile(
     let e_sib = expected_score(&p_sib) - 2.0;
     let e_air = expected_score(&p_air) - 2.0;
 
-    let round1 = |v: f64| ((v.clamp(-6.0, 6.0)) * 10.0).round() / 10.0;
-
     // Synthesize 10 bands: 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 Hz
-    let bands = [
-        round1(e_sub * 1.6 + 0.4),                // 32 Hz (sub-bass)
-        round1(e_sub * 1.8 + e_warm * 0.4 + 0.5), // 64 Hz (punch bass)
-        round1(e_warm * 0.9 + e_sub * 0.4),       // 125 Hz (upper bass warmth)
-        round1(e_warm * 0.5 - 0.6),               // 250 Hz (de-mud cut)
-        round1(e_voc * 0.3 - 0.2),                // 500 Hz (lower mids)
-        round1(e_voc * 1.1 + 0.3),                // 1 kHz (vocal body)
-        round1(e_voc * 1.5 - e_sib * 0.2 + 0.4),  // 2 kHz (vocal presence)
-        round1(e_voc * 1.1 - e_sib * 0.6 + 0.2),  // 4 kHz (clarity vs sibilance)
-        round1(e_air * 1.1 - e_sib * 0.7 + 0.3),  // 8 kHz (brilliance / de-ess)
-        round1(e_air * 1.6 + 0.5),                // 16 kHz (high-shelf air)
-    ];
+    let bands = synthesize_bands(e_sub, e_warm, e_voc, e_sib, e_air);
 
     let conf = round4(
         (shannon_confidence(&p_sub)
@@ -1021,9 +1216,156 @@ pub struct LayaIntentDecision {
     pub args: Value,
     pub reply: String,
     pub needs_llm: bool,
+    pub needs_llm_score: Option<f64>,
     pub is_injection_suspected: bool,
     pub backend: String,
 }
+
+/// Rerank pre-routed BM25 discovery candidates (`(element_id, synopsis)`) via a single
+/// `OmniS1Backend` `Score` batch (`c0..c11`) and return the top `top_k` `(orig_idx, score)` pairs.
+pub fn rerank_discovery_candidates_with_s1(
+    prompt: &str,
+    candidates: &[(String, String)],
+    backend: &crate::gap_gateway::s1_transport::OmniS1Backend,
+    top_k: usize,
+) -> Option<Vec<(usize, f64)>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut questions = BTreeMap::new();
+    let mut count = 0usize;
+    for (idx, (element_id, synopsis)) in candidates.iter().take(12).enumerate() {
+        questions.insert(
+            format!("c{idx}"),
+            gap_s1::DecisionQuestion::Score {
+                instructions: format!(
+                    "Relevance of GAP operation `{}` ({}) for the user request.",
+                    element_id, synopsis
+                ),
+                criteria: vec![
+                    "Irrelevant".into(),
+                    "Weak".into(),
+                    "Possible".into(),
+                    "Relevant".into(),
+                    "Exact Match".into(),
+                ],
+            },
+        );
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let state_json = json!({ "prompt": prompt }).to_string();
+    let batch = backend
+        .evaluate_questions(&state_json, &questions, Duration::from_millis(1200))
+        .ok()?;
+
+    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(count);
+    for idx in 0..count {
+        if let Some(gap_s1::DecisionAnswer::Score { score, .. }) =
+            batch.answers.get(&format!("c{idx}"))
+        {
+            scored.push((idx, f64::from(*score)));
+        }
+    }
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(top_k.clamp(1, 5));
+    Some(scored)
+}
+
+/// Decide whether an escalated prompt can be safely served by an optional fast-tier LLM
+/// (concise single/lightweight operations or brief chat without complex/multi-step/web needs).
+pub fn should_route_to_fast_llm(
+    prompt: &str,
+    intent_route: &AgentIntentRoute,
+    s1_decision: Option<&LayaIntentDecision>,
+    is_quarantined: bool,
+    has_active_fast_model: bool,
+) -> bool {
+    if !has_active_fast_model || is_quarantined || intent_route.is_injection_suspected {
+        return false;
+    }
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return false;
+    }
+    if s1_decision
+        .and_then(|d| d.needs_llm_score)
+        .is_some_and(|s| s >= 0.85)
+    {
+        return false;
+    }
+
+    let folded = fold_vi_to_ascii(&trimmed.to_lowercase());
+    let complex_keywords = [
+        "tao playlist",
+        "create playlist",
+        "playlist",
+        "tao phong",
+        "create room",
+        "join",
+        "tham gia",
+        "recommend",
+        "goi y",
+        "tim tren",
+        "youtube",
+        "download",
+        "tai nhac",
+        "tai bai",
+        "tai ve",
+        "dich",
+        "translate",
+        "auto eq",
+        "auto-eq",
+        "phan tich",
+        "analyze",
+        "giai thich",
+        "explain",
+        "nhieu buoc",
+        "multi-step",
+        "xoa",
+        "delete",
+        "remove",
+        "doi model",
+        "tai sao",
+        "why",
+        "so sanh",
+        "compare",
+    ];
+    if complex_keywords.iter().any(|kw| folded.contains(kw)) {
+        return false;
+    }
+
+    if matches!(
+        intent_route.primary_intent.as_str(),
+        "playback" | "queue" | "library_search" | "lyrics" | "device_settings"
+    ) {
+        return true;
+    }
+    trimmed.chars().count() <= 60
+}
+
+/// Valid UI tab IDs matching `src/App.svelte`'s `agent-navigate` listener.
+const VALID_NAV_TABS: &[&str] = &[
+    "home",
+    "search",
+    "playlists",
+    "rooms",
+    "albums",
+    "artists",
+    "favorites",
+    "eq",
+    "download",
+    "settings",
+    "lyrics",
+    "queue",
+    "library",
+    "shazam",
+];
 
 /// Route a user prompt using the unified `gap-s1` multi-provider backend (`Ollama`,
 /// `Gemini Decision 1`, `Jev`, or `@receptron/laya`).
@@ -1083,6 +1425,29 @@ pub fn query_gap_s1_for_intent(
                     .to_string(),
         },
     );
+    questions.insert(
+        "navigate_tab".to_string(),
+        gap_s1::DecisionQuestion::Choice {
+            instructions: "If the user ONLY asks to open or navigate to a specific app screen/tab (without changing settings or creating/joining a named room), pick that tab ID; otherwise choose 'none'.".to_string(),
+            criteria: vec![
+                ("none".to_string(), "Not purely navigating to an app screen/tab".to_string()),
+                ("rooms".to_string(), "Open Listening Rooms list/page (not creating/joining a specific room)".to_string()),
+                ("home".to_string(), "Open Home screen".to_string()),
+                ("library".to_string(), "Open All Tracks / Music Library view".to_string()),
+                ("search".to_string(), "Open Search view".to_string()),
+                ("playlists".to_string(), "Open Playlists view".to_string()),
+                ("favorites".to_string(), "Open Favorites / Liked Songs view".to_string()),
+                ("albums".to_string(), "Open Albums view".to_string()),
+                ("artists".to_string(), "Open Artists view".to_string()),
+                ("lyrics".to_string(), "Open Lyrics view (not translating/syncing)".to_string()),
+                ("eq".to_string(), "Open Equalizer view".to_string()),
+                ("queue".to_string(), "Open Playback Queue view".to_string()),
+                ("download".to_string(), "Open Downloads view".to_string()),
+                ("shazam".to_string(), "Open Shazam song recognition view".to_string()),
+                ("settings".to_string(), "Open Settings screen (without changing specific config)".to_string()),
+            ],
+        },
+    );
 
     let state_text = match context {
         Some(ctx) if !ctx.is_null() => json!({
@@ -1109,14 +1474,31 @@ pub fn query_gap_s1_for_intent(
         return None;
     }
 
-    let needs_llm = matches!(
-        batch.answers.get("needs_llm"),
-        Some(gap_s1::DecisionAnswer::Noul { noul, .. }) if *noul >= 0.75
-    );
+    let needs_llm_score = match batch.answers.get("needs_llm") {
+        Some(gap_s1::DecisionAnswer::Noul { noul, .. }) => Some(round4(f64::from(*noul))),
+        _ => None,
+    };
+    let needs_llm = needs_llm_score.is_some_and(|s| s >= 0.75);
+
+    let s1_nav_tab = match batch.answers.get("navigate_tab") {
+        Some(gap_s1::DecisionAnswer::Choice {
+            choice: tab_choice,
+            confidence: tab_conf,
+            ..
+        }) => {
+            let trimmed = tab_choice.trim();
+            if trimmed != "none" && VALID_NAV_TABS.contains(&trimmed) && *tab_conf >= 0.70 {
+                Some((trimmed, *tab_conf))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
 
     let injection_route = route_agent_intent(prompt, None);
     let (tool, args, reply, mapped_needs_llm) =
-        map_intent_to_tool_and_args(prompt, &primary_intent)?;
+        map_intent_to_tool_and_args_with_s1(prompt, &primary_intent, s1_nav_tab, context)?;
 
     let backend_tag = format!(
         "{}:{}-{}ms",
@@ -1131,18 +1513,110 @@ pub fn query_gap_s1_for_intent(
         args,
         reply,
         needs_llm: needs_llm || mapped_needs_llm,
+        needs_llm_score,
         is_injection_suspected: injection_route.is_injection_suspected,
         backend: backend_tag,
     })
 }
 
-/// Map a Laya intent to a concrete tool name + arguments + a natural reply.
-/// Returns `needs_llm = true` when the request is ambiguous or destructive.
+#[cfg_attr(not(test), allow(dead_code))]
 fn map_intent_to_tool_and_args(
     prompt: &str,
     intent: &str,
 ) -> Option<(String, Value, String, bool)> {
+    map_intent_to_tool_and_args_with_s1(prompt, intent, None, None)
+}
+
+/// Map a Laya/S1 intent + optional batch navigation classification + current player context
+/// to a concrete fast-path tool name + arguments + natural reply.
+/// Returns `needs_llm = true` when the request is ambiguous, mutates config, or needs reasoning.
+fn map_intent_to_tool_and_args_with_s1(
+    prompt: &str,
+    intent: &str,
+    s1_nav_tab: Option<(&str, f32)>,
+    context: Option<&Value>,
+) -> Option<(String, Value, String, bool)> {
     let lower = prompt.trim().to_lowercase();
+    let folded = fold_vi_to_ascii(&lower);
+
+    // Cross-intent safe fast-paths checked before `"playback"` substring rules so e.g.
+    // `"hẹn giờ tắt nhạc 30 phút"` sets a sleep timer instead of immediately stopping playback.
+    if let Some(minutes) = extract_sleep_timer_minutes(&folded) {
+        let reply = if minutes == 0 {
+            "Đã huỷ hẹn giờ tắt nhạc.".to_string()
+        } else {
+            format!("Đã hẹn giờ tắt nhạc sau {} phút.", minutes)
+        };
+        return Some((
+            "sleep_timer".into(),
+            json!({"minutes": minutes}),
+            reply,
+            false,
+        ));
+    }
+
+    if is_list_rooms_prompt(&folded) {
+        return Some((
+            "list_rooms".into(),
+            json!({}),
+            "Đang lấy danh sách phòng nghe nhạc...".into(),
+            false,
+        ));
+    }
+
+    if is_toggle_favorite_current_track(&folded) {
+        if let Some((track_id, title)) = extract_current_track_from_context(context) {
+            let reply = if title.is_empty() {
+                "Đã cập nhật trạng thái yêu thích cho bài hát đang phát.".to_string()
+            } else {
+                format!("Đã cập nhật trạng thái yêu thích cho \"{}\".", title)
+            };
+            return Some((
+                "toggle_favorite".into(),
+                json!({ "track_id": track_id, "title": title }),
+                reply,
+                false,
+            ));
+        }
+        return Some((
+            "toggle_favorite".into(),
+            json!({}),
+            prompt.into(),
+            true,
+        ));
+    }
+
+    if !matches!(intent, "playlist" | "audio_eq") || !folded.contains("tao playlist") {
+        if let Some((space, autoplay)) = extract_ai_space(&folded) {
+            let label = match space {
+                "focus" => "Focus (Tập trung)",
+                "workout" => "Workout (Tập luyện)",
+                "relax" => "Relax (Thư giãn)",
+                _ => "Daily Mix",
+            };
+            let reply = if autoplay {
+                format!("Đang mở và phát không gian {}.", label)
+            } else {
+                format!("Đây là danh sách nhạc gợi ý trong {}.", label)
+            };
+            return Some((
+                "open_space".into(),
+                json!({ "space": space, "autoplay": autoplay }),
+                reply,
+                false,
+            ));
+        }
+    }
+
+    if let Some(tab) = resolve_safe_navigate_tab(&folded, prompt, s1_nav_tab) {
+        return Some((
+            "navigate_ui".into(),
+            json!({ "tab": tab }),
+            navigate_tab_reply(tab),
+            false,
+        ));
+    }
+
     match intent {
         "playback" => {
             // 1. Volume commands (check before play-query extraction).
@@ -1404,11 +1878,26 @@ fn map_intent_to_tool_and_args(
                 true,
             ))
         }
+        "audio_eq" => {
+            if let Some((preset, is_reset)) = extract_eq_preset_fast(&folded) {
+                let (action, reply) = if is_reset {
+                    ("reset_eq", "Đã đặt lại bộ chỉnh âm EQ về mặc định.".to_string())
+                } else {
+                    ("apply_preset", format!("Đã áp dụng cấu hình EQ \"{}\".", preset))
+                };
+                return Some((
+                    "playback_control".into(),
+                    json!({ "action": action, "query": preset }),
+                    reply,
+                    false,
+                ));
+            }
+            Some(("audio_eq".into(), json!({}), prompt.into(), true))
+        }
         // Destructive / configuration intents stay on the LLM path.
-        "playlist" | "audio_eq" | "device_settings" | "web_discovery" => {
+        "playlist" | "device_settings" | "web_discovery" => {
             let tool = match intent {
                 "playlist" => "playlist_manage",
-                "audio_eq" => "audio_eq",
                 "device_settings" => "navigate_ui",
                 "web_discovery" => "web_search",
                 _ => "web_search",
@@ -1417,6 +1906,294 @@ fn map_intent_to_tool_and_args(
         }
         _ => None,
     }
+}
+
+fn resolve_safe_navigate_tab(
+    folded: &str,
+    raw_prompt: &str,
+    s1_nav_tab: Option<(&str, f32)>,
+) -> Option<&'static str> {
+    if has_non_navigation_action_keywords(folded) {
+        return None;
+    }
+    if let Some(tab) = extract_navigate_tab(folded, raw_prompt) {
+        return Some(tab);
+    }
+    if let Some((tab, conf)) = s1_nav_tab {
+        if conf >= 0.80 {
+            return VALID_NAV_TABS.iter().copied().find(|&t| t == tab);
+        }
+    }
+    None
+}
+
+fn has_non_navigation_action_keywords(folded: &str) -> bool {
+    let exact_terms = [
+        "doi", "chinh", "cap nhat", "xoa", "tao", "them", "dich", "huong dan",
+        "ket noi", "mat khau", "tham gia", "sua", "nhap", "change", "set",
+        "enable", "disable", "delete", "create", "add", "download", "translate",
+        "why", "how", "join", "leave", "password", "model", "lan", "qr",
+        "preset", "band", "sleep", "sync", "can chinh", "phan tich",
+    ];
+    let cleaned = folded
+        .replace("bo chinh am", " ")
+        .replace("hang doi", " ")
+        .replace("danh sach doi", " ")
+        .replace("download page", " ");
+    if exact_terms.iter().any(|kw| is_word_boundary_match_lower(&cleaned, kw)) {
+        return true;
+    }
+    let phrase_terms = [
+        "thay doi", "tai sao", "doi ten", "bat che do", "tat che do", "bat lan",
+        "tat lan", "bat khach", "tat khach", "api key", "hen gio", "tai nhac ve",
+        "tai bai", "roi phong", "xem danh sach phong", "co ten", "ten la",
+        "turn on", "turn off", "switch on", "switch off", "auto eq", "auto-eq",
+    ];
+    if phrase_terms.iter().any(|p| folded.contains(p)) {
+        return true;
+    }
+    // Opening a specific named room (`vào phòng Acoustic`, `open room VIP`) needs LLM resolution.
+    if is_word_boundary_match_lower(folded, "phong")
+        && !folded.contains("phong nghe")
+        && !folded.contains("phong nhac")
+    {
+        return true;
+    }
+    false
+}
+
+fn has_navigation_trigger(folded: &str, raw_prompt: &str) -> bool {
+    let triggers = [
+        "dua toi den", "dua minh den", "cho toi den", "cho minh den", "dan toi den",
+        "chuyen sang", "chuyen den", "chuyen qua", "chuyen toi", "di den", "di toi",
+        "qua trang", "qua tab", "qua giao dien", "sang trang", "sang tab",
+        "vao trang", "vao muc", "vao giao dien", "vao phong nghe", "vao cai dat",
+        "vao eq", "ve trang", "quay ve", "xem trang", "xem giao dien",
+        "go to ", "goto ", "open ", "navigate ", "take me to ", "bring me to ",
+        "switch to ", "show tab", "show page", "show screen",
+    ];
+    if triggers.iter().any(|t| folded.contains(t)) {
+        return true;
+    }
+    if is_word_boundary_match_lower(folded, "mo") {
+        // Require `mo` to target UI/page words rather than song playback (`mở bài hát`).
+        if !folded.contains("mo bai") && !folded.contains("mo nhac") {
+            return true;
+        }
+    }
+    let zh_triggers = ["打开", "进入", "前往", "切换到"];
+    zh_triggers.iter().any(|t| raw_prompt.contains(t))
+}
+
+fn extract_navigate_tab(folded: &str, raw_prompt: &str) -> Option<&'static str> {
+    if !has_navigation_trigger(folded, raw_prompt) {
+        return None;
+    }
+    const TAB_ALIASES: &[(&str, &[&str])] = &[
+        ("rooms", &["phong nghe", "listening room", "rooms", "听歌房"]),
+        ("settings", &["cai dat", "thiet lap", "settings", "preferences", "设置"]),
+        ("eq", &["bo chinh am", "equalizer", "eq", "均衡器"]),
+        ("lyrics", &["loi bai hat", "loi bai nay", "lyrics", "歌词"]),
+        ("favorites", &["yeu thich", "bai yeu thich", "favorites", "liked songs", "收藏"]),
+        ("playlists", &["danh sach phat", "playlist", "playlists", "歌单"]),
+        ("queue", &["hang doi", "danh sach doi", "queue", "up next", "播放队列"]),
+        ("library", &["tat ca bai hat", "thu vien", "library", "all tracks", "音乐库"]),
+        ("albums", &["album", "albums", "专辑"]),
+        ("artists", &["nghe si", "ca si", "artists", "歌手"]),
+        ("download", &["tai nhac", "trang tai", "downloads", "download page", "下载"]),
+        ("shazam", &["shazam", "nhan dien nhac", "听歌识曲"]),
+        ("search", &["tim kiem", "search", "搜索"]),
+        ("home", &["trang chu", "home", "首页"]),
+    ];
+    for (tab, aliases) in TAB_ALIASES {
+        for alias in *aliases {
+            let matched = if alias.is_ascii() {
+                is_word_boundary_match_lower(folded, alias)
+            } else {
+                raw_prompt.contains(alias)
+            };
+            if matched {
+                return Some(tab);
+            }
+        }
+    }
+    None
+}
+
+fn navigate_tab_reply(tab: &str) -> String {
+    let label = match tab {
+        "rooms" => "Phòng nghe nhạc",
+        "settings" => "Cài đặt",
+        "eq" => "Bộ chỉnh âm (EQ)",
+        "lyrics" => "Lời bài hát",
+        "favorites" => "Yêu thích",
+        "playlists" => "Danh sách phát",
+        "queue" => "Hàng đợi phát",
+        "library" => "Tất cả bài hát",
+        "albums" => "Album",
+        "artists" => "Nghệ sĩ",
+        "download" => "Tải nhạc",
+        "shazam" => "Nhận diện bài hát (Shazam)",
+        "search" => "Tìm kiếm",
+        "home" => "Trang chủ",
+        other => other,
+    };
+    format!("Đã chuyển sang giao diện {}.", label)
+}
+
+fn extract_sleep_timer_minutes(folded: &str) -> Option<u32> {
+    let cancel_phrases = [
+        "huy hen gio",
+        "tat hen gio",
+        "bo hen gio",
+        "xoa hen gio",
+        "cancel sleep timer",
+        "turn off sleep timer",
+        "stop sleep timer",
+        "disable sleep timer",
+    ];
+    if cancel_phrases.iter().any(|p| folded.contains(p)) {
+        return Some(0);
+    }
+    let set_cues = [
+        "hen gio",
+        "sleep timer",
+        "tat nhac sau",
+        "dung nhac sau",
+        "ngung nhac sau",
+        "stop music in",
+        "turn off music in",
+    ];
+    if !set_cues.iter().any(|c| folded.contains(c)) {
+        return None;
+    }
+    let re = Regex::new(r"(\d+(?:\.\d+)?)\s*(gio|tieng|hr|hrs|hour|hours|h|phut|min|mins|minute|minutes|m)?\b").ok()?;
+    let caps = re.captures(folded)?;
+    let num: f64 = caps.get(1)?.as_str().parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("phut");
+    let mins = if matches!(unit, "gio" | "tieng" | "hr" | "hrs" | "hour" | "hours" | "h") {
+        (num * 60.0).round()
+    } else {
+        num.round()
+    };
+    Some((mins as u32).clamp(1, 600))
+}
+
+fn extract_ai_space(folded: &str) -> Option<(&'static str, bool)> {
+    let blocked = [
+        "xoa", "tao", "them", "delete", "create", "add", "edit", "sua", "doi ten",
+    ];
+    if blocked.iter().any(|b| is_word_boundary_match_lower(folded, b)) {
+        return None;
+    }
+    const SPACES: &[(&str, &[&str])] = &[
+        ("focus", &["nhac tap trung", "khong gian tap trung", "focus space", "khong gian focus"]),
+        ("workout", &["nhac tap gym", "nhac tap luyen", "workout space", "khong gian workout", "khong gian tap luyen"]),
+        ("relax", &["nhac thu gian", "khong gian thu gian", "relax space", "khong gian relax"]),
+        ("daily_mix", &["daily mix", "goi y hom nay", "goi y am nhac hom nay"]),
+    ];
+    let matched_space = SPACES.iter().find_map(|(space, phrases)| {
+        phrases.iter().any(|p| folded.contains(p)).then_some(*space)
+    })?;
+    let play_verbs = ["phat", "nghe", "mo", "bat", "choi", "play", "listen"];
+    let autoplay = play_verbs.iter().any(|v| is_word_boundary_match_lower(folded, v));
+    Some((matched_space, autoplay))
+}
+
+fn extract_eq_preset_fast(folded: &str) -> Option<(String, bool)> {
+    let has_eq_word = is_word_boundary_match_lower(folded, "eq")
+        || folded.contains("equalizer")
+        || folded.contains("bo chinh am")
+        || is_word_boundary_match_lower(folded, "preset");
+    if !has_eq_word {
+        return None;
+    }
+    let complex_eq = [
+        "tai sao", "la gi", "suggest", "goi y", "tu dong", "auto eq", "auto-eq",
+        "phan tich", "tai nghe", "headphone", "db", "tang", "giam",
+    ];
+    if complex_eq.iter().any(|w| is_word_boundary_match_lower(folded, w) || folded.contains(w)) {
+        return None;
+    }
+    let reset_phrases = ["reset eq", "dat lai eq", "mac dinh eq", "eq mac dinh", "tat eq", "eq flat", "reset equalizer"];
+    if reset_phrases.iter().any(|p| folded.contains(p)) {
+        return Some(("Flat".to_string(), true));
+    }
+    const PRESETS: &[(&str, &[&str])] = &[
+        ("Bass Booster", &["bass booster", "bass boost"]),
+        ("Treble Booster", &["treble booster", "treble boost"]),
+        ("Vocal Clarity", &["vocal clarity", "vocal"]),
+        ("Late Night", &["late night"]),
+        ("R&B / Soul", &["r&b / soul", "r&b", "rnb"]),
+        ("Hip-Hop", &["hip-hop", "hip hop"]),
+        ("Acoustic", &["acoustic"]),
+        ("Balanced", &["balanced"]),
+        ("Classical", &["classical"]),
+        ("Electronic", &["electronic"]),
+        ("Jazz", &["jazz"]),
+        ("Pop", &["pop"]),
+        ("Rock", &["rock"]),
+        ("Flat", &["flat"]),
+    ];
+    for (canonical, aliases) in PRESETS {
+        if aliases.iter().any(|a| is_word_boundary_match_lower(folded, a) || folded.contains(a)) {
+            return Some(((*canonical).to_string(), false));
+        }
+    }
+    None
+}
+
+fn is_toggle_favorite_current_track(folded: &str) -> bool {
+    let phrases = [
+        "thich bai nay",
+        "bo thich bai nay",
+        "them bai nay vao yeu thich",
+        "luu bai nay vao yeu thich",
+        "tha tim bai nay",
+        "like this song",
+        "like current track",
+        "unlike this song",
+        "favorite this song",
+        "favorite this track",
+        "unfavorite this song",
+    ];
+    phrases.iter().any(|p| folded.contains(p))
+}
+
+fn extract_current_track_from_context(context: Option<&Value>) -> Option<(String, String)> {
+    let ctx = context?;
+    let candidates = [Some(ctx), ctx.get("currentTrack"), ctx.get("track")];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(id) = candidate.get("id").and_then(Value::as_str).map(str::trim) {
+            if !id.is_empty() {
+                let title = candidate
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                return Some((id.to_string(), title));
+            }
+        }
+    }
+    None
+}
+
+fn is_list_rooms_prompt(folded: &str) -> bool {
+    let phrases = [
+        "xem danh sach phong",
+        "danh sach phong nghe",
+        "co phong nghe nao",
+        "phong nghe nao dang mo",
+        "phong nao dang hoat dong",
+        "list rooms",
+        "active rooms",
+        "show rooms list",
+    ];
+    phrases.iter().any(|p| folded.contains(p))
 }
 
 fn extract_volume_number(s: &str) -> Option<(f64, String, bool)> {
@@ -2529,6 +3306,338 @@ mod tests {
             Some("http://169.254.169.254/latest/meta-data"),
         );
         assert_eq!(fallback_profile.backend, "system1-calibrated");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_s1_fast_path_navigation_sleep_timer_favorites_spaces_eq_rooms() {
+        use axum::{Json, Router, routing::post};
+
+        // 1. UI Navigation fast-path across VI/EN tabs without touching mutating settings.
+        let (tool, args, reply, needs_llm) =
+            map_intent_to_tool_and_args("đưa tôi đến giao diện phòng nghe", "device_settings")
+                .unwrap();
+        assert_eq!(tool, "navigate_ui");
+        assert_eq!(args["tab"], "rooms");
+        assert!(!needs_llm);
+        assert!(reply.contains("Phòng nghe nhạc"));
+
+        for (prompt, exp_tab) in [
+            ("mở cài đặt", "settings"),
+            ("mở bộ chỉnh âm", "eq"),
+            ("mở hàng đợi", "queue"),
+            ("go to download page", "download"),
+            ("go to lyrics", "lyrics"),
+            ("chuyển sang tất cả bài hát", "library"),
+            ("về trang chủ", "home"),
+            ("mở danh sách yêu thích", "favorites"),
+            ("mở playlist của tôi", "playlists"),
+        ] {
+            let (t, a, _r, nl) = map_intent_to_tool_and_args(prompt, "device_settings").unwrap();
+            assert_eq!(t, "navigate_ui", "prompt={prompt}");
+            assert_eq!(a["tab"], exp_tab, "prompt={prompt}");
+            assert!(!nl, "prompt={prompt} must hit fast-path");
+        }
+
+        // Mutating / config / named-room / translation requests MUST stay on LLM (`needs_llm == true`).
+        for complex in [
+            "vào cài đặt đổi model sang gemma",
+            "vào bộ chỉnh âm chỉnh bass tăng 5db",
+            "bật chế độ LAN cho máy khác",
+            "tạo phòng nghe mới tên Chill",
+            "dịch lời bài hát này sang tiếng Việt",
+            "vào phòng Acoustic mật khẩu 123",
+        ] {
+            let (_t, _a, _r, nl) = map_intent_to_tool_and_args(complex, "device_settings").unwrap();
+            assert!(nl, "complex prompt must escalate to LLM: {complex}");
+        }
+
+        // 2. Sleep timer (`30m`, `1h -> 60m`, cancel -> `0`).
+        let (t, a, _, nl) =
+            map_intent_to_tool_and_args("hẹn giờ tắt nhạc 30 phút", "playback").unwrap();
+        assert_eq!(t, "sleep_timer");
+        assert_eq!(a["minutes"], 30);
+        assert!(!nl);
+
+        let (t, a, _, nl) =
+            map_intent_to_tool_and_args("tắt nhạc sau 1 giờ", "device_settings").unwrap();
+        assert_eq!(t, "sleep_timer");
+        assert_eq!(a["minutes"], 60);
+        assert!(!nl);
+
+        let (t, a, _, nl) =
+            map_intent_to_tool_and_args("huỷ hẹn giờ tắt nhạc", "device_settings").unwrap();
+        assert_eq!(t, "sleep_timer");
+        assert_eq!(a["minutes"], 0);
+        assert!(!nl);
+
+        // 3. Toggle favorite for current track ONLY when context provides current track ID.
+        let ctx = json!({ "id": "trk-1", "title": "Blue in Green" });
+        let (t, a, _, nl) = map_intent_to_tool_and_args_with_s1(
+            "thích bài này",
+            "library_search",
+            None,
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(t, "toggle_favorite");
+        assert_eq!(a["track_id"], "trk-1");
+        assert!(!nl);
+
+        let (_t, _a, _, nl_no_ctx) =
+            map_intent_to_tool_and_args_with_s1("thích bài này", "library_search", None, None)
+                .unwrap();
+        assert!(nl_no_ctx);
+
+        // 4. AI Spaces + Built-in EQ preset + List rooms.
+        let (t, a, _, nl) = map_intent_to_tool_and_args("mở nhạc tập trung", "playback").unwrap();
+        assert_eq!(t, "open_space");
+        assert_eq!(a["space"], "focus");
+        assert_eq!(a["autoplay"], true);
+        assert!(!nl);
+
+        let (t, a, _, nl) = map_intent_to_tool_and_args("bật EQ Bass Boost", "audio_eq").unwrap();
+        assert_eq!(t, "playback_control");
+        assert_eq!(a["action"], "apply_preset");
+        assert_eq!(a["query"], "Bass Booster");
+        assert!(!nl);
+
+        let (t, a, _, nl) = map_intent_to_tool_and_args("reset EQ", "audio_eq").unwrap();
+        assert_eq!(t, "playback_control");
+        assert_eq!(a["action"], "reset_eq");
+        assert!(!nl);
+
+        let (t, _, _, nl) =
+            map_intent_to_tool_and_args("xem danh sách phòng nghe", "web_discovery").unwrap();
+        assert_eq!(t, "list_rooms");
+        assert!(!nl);
+
+        // 5. Batch `gap-s1` Choice (`navigate_tab`) handles paraphrased Vietnamese cleanly.
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|| async move {
+                Json(json!({
+                    "model": "laya:322m-multilingual-bf16",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "device_settings",
+                            "probabilities": {"device_settings": 0.92, "playback": 0.08},
+                            "confidence": 0.92
+                        },
+                        "needs_llm": { "type": "noul", "noul": 0.12 },
+                        "navigate_tab": {
+                            "type": "choice",
+                            "choice": "rooms",
+                            "probabilities": {"rooms": 0.94, "none": 0.06},
+                            "confidence": 0.94
+                        }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let be = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+        let res = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("cho mình qua chỗ nghe chung cái", None, &be)
+        })
+        .await
+        .unwrap()
+        .expect("batch S1 navigation decision");
+        assert_eq!(res.tool, "navigate_ui");
+        assert_eq!(res.args["tab"], "rooms");
+        assert!(!res.needs_llm);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_unified_s1_backend_track_eq_lyrics_rerank_and_fast_tier_routing() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let qmap = body["questions"].as_object().cloned().unwrap_or_default();
+                if qmap.contains_key("sub_bass") {
+                    return Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "sub_bass": { "type": "score", "score": 3.8, "confidence": 0.92 },
+                            "warmth": { "type": "score", "score": 1.2, "confidence": 0.85 },
+                            "vocal_presence": { "type": "score", "score": 2.9, "confidence": 0.90 },
+                            "sibilance_control": { "type": "score", "score": 1.5, "confidence": 0.88 },
+                            "treble_air": { "type": "score", "score": 3.4, "confidence": 0.91 }
+                        }
+                    }));
+                }
+                if qmap.contains_key("best_candidate") {
+                    return Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "best_candidate": {
+                                "type": "choice",
+                                "choice": "202",
+                                "probabilities": { "101": 0.08, "202": 0.92 },
+                                "confidence": 0.92
+                            },
+                            "has_valid_match": { "type": "noul", "noul": 0.96 }
+                        }
+                    }));
+                }
+                if qmap.contains_key("focus_fit") {
+                    return Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "mood": {
+                                "type": "choice",
+                                "choice": "Dreamy",
+                                "probabilities": { "Dreamy": 0.88, "Chill": 0.12 },
+                                "confidence": 0.88
+                            },
+                            "focus_fit": { "type": "score", "score": 2.9, "confidence": 0.90 },
+                            "workout_energy": { "type": "score", "score": 0.6, "confidence": 0.85 },
+                            "relax_calmness": { "type": "score", "score": 2.5, "confidence": 0.87 },
+                            "is_instrumental": { "type": "noul", "noul": 0.91 }
+                        }
+                    }));
+                }
+                Json(json!({
+                    "model": "laya:322m-multilingual-bf16",
+                    "answers": {
+                        "c0": { "type": "score", "score": 1.0, "confidence": 0.8 },
+                        "c1": { "type": "score", "score": 4.0, "confidence": 0.95 },
+                        "c2": { "type": "score", "score": 2.5, "confidence": 0.85 }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let be = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+
+        let (track_prof, eq_prof, lyric_dec, reranked) = tokio::task::spawn_blocking(move || {
+            let tp = evaluate_track_profile_with_backend(
+                "Nocturne",
+                "Chopin",
+                "Solo Piano",
+                "Classical",
+                Some(80),
+                240.0,
+                Some(&be),
+                None,
+            );
+            let eq = compute_smart_eq_profile_with_backend(
+                "Nocturne",
+                "Chopin",
+                "Solo Piano",
+                "Classical",
+                Some(80),
+                Some(&be),
+                None,
+            );
+            let cands = vec![
+                LrcCandidate {
+                    id: 101,
+                    track_name: "Wrong".into(),
+                    artist_name: "Other".into(),
+                    album_name: "".into(),
+                    duration: 180.0,
+                    has_synced: false,
+                    has_plain: true,
+                },
+                LrcCandidate {
+                    id: 202,
+                    track_name: "Nocturne".into(),
+                    artist_name: "Chopin".into(),
+                    album_name: "Solo Piano".into(),
+                    duration: 240.0,
+                    has_synced: true,
+                    has_plain: true,
+                },
+            ];
+            let lyr = pick_best_lyrics_candidate_with_backend(
+                &cands,
+                "Nocturne",
+                "Chopin",
+                240.0,
+                Some(&be),
+                None,
+            );
+            let ops = vec![
+                ("rooms.roomDelete".into(), "Delete room".into()),
+                ("library.searchTracks".into(), "Search tracks in library".into()),
+                ("library.getPlaylists".into(), "Get playlists".into()),
+            ];
+            let rr = rerank_discovery_candidates_with_s1("tìm nhạc Jazz", &ops, &be, 2);
+            (tp, eq, lyr, rr)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(track_prof.backend, "ollama:laya:322m-multilingual-bf16");
+        assert_eq!(track_prof.mood, "Dreamy");
+        assert!(track_prof.focus_fit > 2.5);
+        assert_eq!(eq_prof.backend, "ollama:laya:322m-multilingual-bf16");
+        assert!(eq_prof.bands.iter().all(|&b| (-6.0..=6.0).contains(&b)));
+        assert_eq!(lyric_dec.picked_id, Some(202));
+        assert_eq!(lyric_dec.backend, "ollama:laya:322m-multilingual-bf16");
+        assert_eq!(reranked.unwrap(), vec![(1, 4.0), (2, 2.5)]);
+
+        let q_route = route_agent_intent("thêm bài này vào queue", None);
+        assert!(should_route_to_fast_llm("thêm bài này vào queue", &q_route, None, false, true));
+        assert!(!should_route_to_fast_llm("thêm bài này vào queue", &q_route, None, false, false));
+        assert!(!should_route_to_fast_llm("thêm bài này vào queue", &q_route, None, true, true));
+
+        let chat_route = route_agent_intent("chào bạn nhé", None);
+        assert!(should_route_to_fast_llm("chào bạn nhé", &chat_route, None, false, true));
+
+        let complex_prompt = "tạo playlist nhạc chill 5 bài rồi phân tích EQ cho từng bài";
+        let pl_route = route_agent_intent(complex_prompt, None);
+        assert!(!should_route_to_fast_llm(complex_prompt, &pl_route, None, false, true));
+
+        let long_prompt = "a".repeat(165);
+        assert!(!should_route_to_fast_llm(&long_prompt, &q_route, None, false, true));
+
+        let high_noul = LayaIntentDecision {
+            primary_intent: "playback".into(),
+            confidence: 0.9,
+            tool: "playback_control".into(),
+            args: json!({}),
+            reply: String::new(),
+            needs_llm: true,
+            needs_llm_score: Some(0.92),
+            is_injection_suspected: false,
+            backend: "test".into(),
+        };
+        assert!(!should_route_to_fast_llm("giảm bass chút", &q_route, Some(&high_noul), false, true));
 
         srv.abort();
     }

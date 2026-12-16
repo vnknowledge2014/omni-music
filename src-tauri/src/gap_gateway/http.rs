@@ -1795,12 +1795,14 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
                 "federationInbound": gateway.peer.is_inbound_enabled(),
-                "gapVersion": "1.3.0",
+                "gapVersion": "1.4.0",
                 "snapshotCache": {
                     "fromCache": gateway.engine.snapshot_cache_from_cache(),
                 },
                 "responseCacheEnabled": gateway.engine.response_cache().is_enabled(),
+                "preParseResponseCache": true,
                 "embedIpc": true,
+                "gapbIpc": true,
             }),
         )
     } else {

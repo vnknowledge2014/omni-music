@@ -49,32 +49,26 @@ pub(crate) async fn analyze_track_with_ctx(
     video_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
-    let (model, api_base_url, sys1_url) = if let Some(app_h) = app {
+    let (model, api_base_url, use_s1, legacy_s1_url) = if let Some(app_h) = app {
         let m = crate::app_settings::resolve_model(app_h, &model);
         let u = crate::app_settings::resolve_base_url(app_h, &api_base_url);
         let settings = crate::app_settings::load(app_h);
-        let s1 = if settings.use_system_one {
-            Some(crate::app_settings::resolve_system_one_url(
-                app_h,
-                settings.system_one_url.as_deref(),
-            ))
+        let legacy = if settings.use_system_one {
+            settings.system_one_url.as_deref().map(str::to_owned)
         } else {
             None
         };
-        (m, u, s1)
+        (m, u, settings.use_system_one, legacy)
     } else {
         let m = crate::app_settings::resolve_model_in_dir(app_data_dir, &model);
         let u = crate::app_settings::resolve_base_url_in_dir(app_data_dir, &api_base_url);
         let settings = crate::app_settings::load_in_dir(app_data_dir);
-        let s1 = if settings.use_system_one {
-            Some(crate::app_settings::resolve_system_one_url_in_dir(
-                app_data_dir,
-                settings.system_one_url.as_deref(),
-            ))
+        let legacy = if settings.use_system_one {
+            settings.system_one_url.as_deref().map(str::to_owned)
         } else {
             None
         };
-        (m, u, s1)
+        (m, u, settings.use_system_one, legacy)
     };
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
 
@@ -94,15 +88,26 @@ pub(crate) async fn analyze_track_with_ctx(
 
     let title_for_s1 = title.clone();
     let artist_for_s1 = artist.clone();
+    let s1_dir = app_data_dir.to_path_buf();
     let sys1_profile = tokio::task::spawn_blocking(move || {
-        crate::system_one::evaluate_track_profile(
+        let active_s1 = if use_s1 {
+            crate::app_settings::get_or_init_active_s1_backend(&s1_dir)
+        } else {
+            None
+        };
+        crate::system_one::evaluate_track_profile_with_backend(
             &title_for_s1,
             &artist_for_s1,
             "",
             "",
             detected_bpm,
             210.0,
-            sys1_url.as_deref(),
+            active_s1.as_deref(),
+            if active_s1.is_none() && use_s1 {
+                legacy_s1_url.as_deref()
+            } else {
+                None
+            },
         )
     })
     .await
@@ -221,17 +226,19 @@ pub(crate) async fn analyze_eq_with_ctx(
     track_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let api_key = crate::secrets::resolve_api_key(&api_key);
-    let (model, api_base_url, sys1_url) = if let Some(app_h) = app {
+    let (model, api_base_url, use_s1) = if let Some(app_h) = app {
+        let settings = crate::app_settings::load(app_h);
         (
             crate::app_settings::resolve_model(app_h, &model),
             crate::app_settings::resolve_base_url(app_h, &api_base_url),
-            crate::app_settings::load(app_h).system_one_url,
+            settings.use_system_one,
         )
     } else {
+        let settings = crate::app_settings::load_in_dir(app_data_dir);
         (
             crate::app_settings::resolve_model_in_dir(app_data_dir, &model),
             crate::app_settings::resolve_base_url_in_dir(app_data_dir, &api_base_url),
-            crate::app_settings::load_in_dir(app_data_dir).system_one_url,
+            settings.use_system_one,
         )
     };
     let client = LlmClient::from_model_string(&model, &api_key, &api_base_url);
@@ -241,15 +248,21 @@ pub(crate) async fn analyze_eq_with_ctx(
         let artist = artist.clone();
         let album = album.clone();
         let genre = genre.clone();
-        let sys1_url = sys1_url.clone();
+        let s1_dir = app_data_dir.to_path_buf();
         move || {
-            crate::system_one::compute_smart_eq_profile(
+            let active_s1 = if use_s1 {
+                crate::app_settings::get_or_init_active_s1_backend(&s1_dir)
+            } else {
+                None
+            };
+            crate::system_one::compute_smart_eq_profile_with_backend(
                 &title,
                 &artist,
                 &album,
                 &genre,
                 None,
-                sys1_url.as_deref(),
+                active_s1.as_deref(),
+                None,
             )
         }
     })

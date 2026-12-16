@@ -125,11 +125,15 @@
   // "model 'llama3' not found" on the web.
   let agentModel = $state(DEFAULT_AGENT_MODEL)
   let apiBaseUrl = $state(DEFAULT_API_BASE_URL)
+  let fastAgentModel = $state('')
+  let gapResponseCacheEnabled = $state(false)
+  let gapResponseCacheSaving = $state(false)
   let settingsLoaded = $state(false)
   let settingsStatus = $state('')
 
   let lastSavedModel = $state('')
   let lastSavedBaseUrl = $state('')
+  let lastSavedFastModel = $state('')
   let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
   onDestroy(() => {
@@ -148,6 +152,8 @@
       const s = (await call('get_agent_settings')) as {
         agent_model: string
         api_base_url: string
+        fast_agent_model?: string | null
+        gap_response_cache_enabled?: boolean
         use_system_one: boolean
         system_one_url: string | null
         system_one_provider?: string
@@ -155,6 +161,8 @@
       }
       agentModel = s.agent_model || DEFAULT_AGENT_MODEL
       apiBaseUrl = s.api_base_url || DEFAULT_API_BASE_URL
+      fastAgentModel = (s.fast_agent_model ?? '').trim()
+      gapResponseCacheEnabled = s.gap_response_cache_enabled ?? false
       useSystemOne = s.use_system_one ?? false
       if (s.system_one_provider && isKnownSystemOneProvider(s.system_one_provider)) {
         systemOneProvider = s.system_one_provider
@@ -167,6 +175,7 @@
       }
       lastSavedModel = agentModel
       lastSavedBaseUrl = apiBaseUrl
+      lastSavedFastModel = fastAgentModel
       // One-time migration from the localStorage era (write-capable clients only).
       const legacyModel = localStorage.getItem('agentModel')
       const legacyUrl = localStorage.getItem('apiBaseUrl')
@@ -202,21 +211,53 @@
     if (!settingsLoaded || !authState.canWrite) return
     const modelToSave = agentModel.trim()
     const urlToSave = normalizeAgentApiBaseUrl(modelToSave, apiBaseUrl)
+    const fastModelToSave = fastAgentModel.trim()
     if (!modelToSave || !urlToSave) return
     if (urlToSave !== apiBaseUrl) {
       apiBaseUrl = urlToSave
     }
-    if (modelToSave === lastSavedModel && urlToSave === lastSavedBaseUrl) return
+    if (
+      modelToSave === lastSavedModel &&
+      urlToSave === lastSavedBaseUrl &&
+      fastModelToSave === lastSavedFastModel
+    ) return
 
     try {
-      await call('set_agent_settings', { agentModel: modelToSave, apiBaseUrl: urlToSave })
+      await call('set_agent_settings', {
+        agentModel: modelToSave,
+        apiBaseUrl: urlToSave,
+        fastAgentModel: fastModelToSave,
+      })
       lastSavedModel = modelToSave
       lastSavedBaseUrl = urlToSave
+      lastSavedFastModel = fastModelToSave
       settingsStatus = i18n.t('settings.status_saved')
     } catch (e) {
       settingsStatus = i18n.t('settings.status_save_failed', { error: e })
     }
     setTimeout(() => { settingsStatus = '' }, 4000)
+  }
+
+  async function toggleGapResponseCache() {
+    if (!authState.canWrite) return
+    const target = gapResponseCacheEnabled
+    gapResponseCacheSaving = true
+    try {
+      const updated = (await call('set_agent_settings', {
+        gapResponseCacheEnabled: target,
+      })) as { gap_response_cache_enabled?: boolean }
+      gapResponseCacheEnabled = updated?.gap_response_cache_enabled ?? target
+      toasts.success(
+        gapResponseCacheEnabled
+          ? i18n.t('settings.gap_response_cache_enabled')
+          : i18n.t('settings.gap_response_cache_disabled'),
+      )
+    } catch (e) {
+      gapResponseCacheEnabled = !target
+      toasts.error(String(e))
+    } finally {
+      gapResponseCacheSaving = false
+    }
   }
 
   function scheduleSaveAgentSettings() {
@@ -1111,12 +1152,17 @@
     window.open(fallbackUrl, '_blank', 'noopener,noreferrer')
   }
   $effect(() => {
-    // track both
+    // track model, URL, and optional fast-tier model
     const curModel = agentModel
     const curUrl = apiBaseUrl
+    const curFastModel = fastAgentModel
 
     if (!settingsLoaded || !authState.canWrite) return
-    if (curModel === lastSavedModel && curUrl === lastSavedBaseUrl) return
+    if (
+      curModel === lastSavedModel &&
+      curUrl === lastSavedBaseUrl &&
+      curFastModel === lastSavedFastModel
+    ) return
 
     scheduleSaveAgentSettings()
   })
@@ -1519,6 +1565,26 @@
       <div class="divider"></div>
       <div class="setting-item">
         <div class="setting-info">
+          <span class="setting-label">{i18n.t('settings.fast_model_label')}</span>
+          <span class="description">{i18n.t('settings.fast_model_desc')}</span>
+        </div>
+        <div class="setting-action">
+          <input
+            type="text"
+            list="models-list"
+            data-testid="fast-agent-model-input"
+            bind:value={fastAgentModel}
+            onblur={flushAgentSettings}
+            disabled={!authState.canWrite}
+            placeholder={i18n.t('settings.fast_model_placeholder')}
+            aria-label={i18n.t('settings.fast_model_label')}
+            class="model-input"
+          />
+        </div>
+      </div>
+      <div class="divider"></div>
+      <div class="setting-item">
+        <div class="setting-info">
           <span class="setting-label">{i18n.t('settings.api_base_url_label')}</span>
           <span class="description">{i18n.t('settings.api_base_url_desc')}</span>
         </div>
@@ -1780,6 +1846,27 @@
           </div>
         </div>
       {/if}
+      <div class="divider"></div>
+      <div class="setting-item">
+        <div class="setting-info">
+          <span class="setting-label">{i18n.t('settings.gap_response_cache_label')}</span>
+          <span class="description">{i18n.t('settings.gap_response_cache_desc')}</span>
+        </div>
+        <div class="setting-action">
+          <label class="toggle-switch" aria-label={i18n.t('settings.gap_response_cache_label')}>
+            <input
+              type="checkbox"
+              role="switch"
+              data-testid="gap-response-cache-toggle"
+              aria-label={i18n.t('settings.gap_response_cache_label')}
+              bind:checked={gapResponseCacheEnabled}
+              onchange={toggleGapResponseCache}
+              disabled={!authState.canWrite || gapResponseCacheSaving}
+            />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
       <div class="divider"></div>
       <div class="setting-item">
         <div class="setting-info">

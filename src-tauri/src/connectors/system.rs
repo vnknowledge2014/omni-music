@@ -41,6 +41,8 @@ type AgentSettings {
     system_one_provider: String!
     system_one_model: String
     use_system_one: Boolean!
+    fast_agent_model: String
+    gap_response_cache_enabled: Boolean!
     guest_access_enabled: Boolean!
     federation_inbound_enabled: Boolean!
 }
@@ -138,7 +140,11 @@ type Mutation {
         agentModel: String,
         agent_model: String,
         apiBaseUrl: String,
-        api_base_url: String
+        api_base_url: String,
+        fastAgentModel: String,
+        fast_agent_model: String,
+        gapResponseCacheEnabled: Boolean,
+        gap_response_cache_enabled: Boolean
     ): AgentSettings!
 
     revokePairedDeviceCmd(id: ID!): SystemAck!
@@ -451,6 +457,13 @@ impl Connector for SystemConnector {
                     crate::app_settings::load_in_dir(&self.handles.app_data_dir())
                 };
                 settings.federation_inbound_enabled = self.resolve_federation_inbound(&settings);
+                settings.gap_response_cache_enabled = self
+                    .handles
+                    .gap_engine()
+                    .map(|e| e.response_cache().is_enabled())
+                    .unwrap_or_else(|| {
+                        crate::app_settings::resolve_gap_response_cache_enabled(&settings)
+                    });
                 let val = serde_json::to_value(settings)
                     .map_err(|e| ngc_invalid(format!("serialize error: {e}")))?;
                 ok_single_object_stream(Some(val))
@@ -532,11 +545,18 @@ impl Connector for SystemConnector {
             "setAgentSettings" => {
                 let agent_model = arg_str(&args, &["agentModel", "agent_model"]);
                 let api_base_url = arg_str(&args, &["apiBaseUrl", "api_base_url"]);
+                let fast_agent_model = arg_str(&args, &["fastAgentModel", "fast_agent_model"]);
+                let gap_response_cache_enabled = arg_bool(
+                    &args,
+                    &["gapResponseCacheEnabled", "gap_response_cache_enabled"],
+                );
                 if request.dry_run {
                     return mutate_dry_run_ok(json!({
                         "wouldUpdateAgentSettings": {
                             "agentModel": agent_model,
-                            "apiBaseUrl": api_base_url
+                            "apiBaseUrl": api_base_url,
+                            "fastAgentModel": fast_agent_model,
+                            "gapResponseCacheEnabled": gap_response_cache_enabled,
                         }
                     }));
                 }
@@ -545,16 +565,37 @@ impl Connector for SystemConnector {
                         app.clone(),
                         agent_model,
                         api_base_url,
+                        fast_agent_model,
+                        gap_response_cache_enabled,
                     )
                 } else {
                     crate::app_settings::set_agent_settings_in_dir(
                         &self.handles.app_data_dir(),
                         agent_model,
                         api_base_url,
+                        fast_agent_model,
+                        gap_response_cache_enabled,
                     )
                 }
                 .map_err(ngc_from_domain_err)?;
+                if let Some(cache_enabled) = gap_response_cache_enabled {
+                    if let Some(eng) = self.handles.gap_engine() {
+                        let cfg = if cache_enabled {
+                            gap_transport::ResponseCacheConfig::enabled_default()
+                        } else {
+                            gap_transport::ResponseCacheConfig::default()
+                        };
+                        let _ = eng.set_response_cache_config(cfg);
+                    }
+                }
                 updated.federation_inbound_enabled = self.resolve_federation_inbound(&updated);
+                updated.gap_response_cache_enabled = self
+                    .handles
+                    .gap_engine()
+                    .map(|e| e.response_cache().is_enabled())
+                    .unwrap_or_else(|| {
+                        crate::app_settings::resolve_gap_response_cache_enabled(&updated)
+                    });
                 mutate_ok(
                     serde_json::to_value(updated).map_err(|e| ngc_invalid(e.to_string()))?,
                     "",

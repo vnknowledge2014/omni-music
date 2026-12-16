@@ -69,6 +69,8 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<String>,
 }
 
 /// Wrap third-party content so the model can tell data from instructions.
@@ -3770,7 +3772,7 @@ mod tests {
 
     #[test]
     fn test_chat_request_serialization() {
-        // OpenAI-compatible ChatRequest omits `options` and sends top-level `temperature`
+        // OpenAI-compatible ChatRequest omits `options`/`keep_alive` and sends top-level `temperature`
         let openai_req = ChatRequest {
             model: "gpt-4o-mini".to_string(),
             messages: vec![],
@@ -3778,12 +3780,14 @@ mod tests {
             stream: false,
             temperature: Some(0.1),
             options: None,
+            keep_alive: None,
         };
         let openai_json = serde_json::to_value(&openai_req).unwrap();
         assert!(openai_json.get("options").is_none());
+        assert!(openai_json.get("keep_alive").is_none());
         assert_eq!(openai_json.get("temperature").and_then(|v| v.as_f64()), Some(0.1));
 
-        // Native Ollama ChatRequest omits top-level `temperature` and sends `options.temperature`
+        // Native Ollama ChatRequest omits top-level `temperature` and sends `options.temperature` + `keep_alive`
         let ollama_req = ChatRequest {
             model: "qwen2.5:7b".to_string(),
             messages: vec![],
@@ -3791,9 +3795,11 @@ mod tests {
             stream: false,
             temperature: None,
             options: Some(json!({ "temperature": 0.1 })),
+            keep_alive: Some("10m".to_string()),
         };
         let ollama_json = serde_json::to_value(&ollama_req).unwrap();
         assert!(ollama_json.get("temperature").is_none());
+        assert_eq!(ollama_json.get("keep_alive").and_then(|v| v.as_str()), Some("10m"));
         assert_eq!(
             ollama_json
                 .get("options")

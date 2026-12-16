@@ -386,13 +386,15 @@ pub fn ai_pick_lyrics(
         return Ok(Some(candidates[0].id));
     }
 
-    // Fast Path: System-1 Decision Model (`@receptron/laya` / `openjev` / calibrated estimator)
+    // Fast Path: System-1 Decision Model (`OmniS1Backend` / calibrated estimator)
     // Evaluates all candidates in a single forward pass with calibrated probabilities and entropy confidence.
-    let sys1 = crate::system_one::pick_best_lyrics_candidate(
+    let active_s1 = crate::app_settings::cached_active_s1_backend();
+    let sys1 = crate::system_one::pick_best_lyrics_candidate_with_backend(
         candidates,
         local_title,
         local_artist,
         local_duration,
+        active_s1.as_deref(),
         None,
     );
     if sys1.valid_match_probability >= 0.68 && sys1.choice_confidence >= 0.35 {
@@ -1008,11 +1010,13 @@ pub(crate) async fn fetch_lyrics_with_opt_app(
                     let sys1_title = clean_title.clone();
                     let sys1_artist = clean_artist.to_string();
                     let best_id = tokio::task::spawn_blocking(move || {
-                        crate::system_one::pick_best_lyrics_candidate(
+                        let active_s1 = crate::app_settings::cached_active_s1_backend();
+                        crate::system_one::pick_best_lyrics_candidate_with_backend(
                             &sys1_candidates,
                             &sys1_title,
                             &sys1_artist,
                             dur,
+                            active_s1.as_deref(),
                             None,
                         )
                         .picked_id

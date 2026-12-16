@@ -588,6 +588,7 @@ const HOST_LOCAL_EVENTS = new Set([
   'os-media-prev',
   'fix-metadata-progress',
   'agent-confirm-destructive',
+  'agent-chat-delta',
   'shazam-agent-result',
   'sse-resync',
   'sse-lagged',
@@ -1355,6 +1356,7 @@ function closeSse() {
 export interface AgUiStreamCallbacks {
   onToolStart?: (toolName: string) => void
   onToolDone?: () => void
+  onTextReset?: () => void
   onTextDelta?: (delta: string, accumulated: string) => void
   onMetaSource?: (source: 'llm' | 'system_one') => void
 }
@@ -1378,6 +1380,7 @@ export async function streamAgUiChat(
     let text = ''
     let source: 'llm' | 'system_one' = 'llm'
     let runError: string | null = null
+    let sawToolSinceText = false
 
     try {
       for await (const ev of client.streamAgUi(input, { signal })) {
@@ -1390,6 +1393,9 @@ export async function streamAgUiChat(
         }
         switch (ev.type) {
           case 'TOOL_CALL_START':
+            if (text.length > 0) {
+              sawToolSinceText = true
+            }
             if (typeof ev.toolCallName === 'string' && ev.toolCallName) {
               callbacks.onToolStart?.(ev.toolCallName)
             }
@@ -1398,7 +1404,19 @@ export async function streamAgUiChat(
           case 'TOOL_CALL_RESULT':
             callbacks.onToolDone?.()
             break
+          case 'TEXT_MESSAGE_START':
+            if (sawToolSinceText) {
+              text = ''
+              sawToolSinceText = false
+              callbacks.onTextReset?.()
+            }
+            break
           case 'TEXT_MESSAGE_CONTENT':
+            if (sawToolSinceText) {
+              text = ''
+              sawToolSinceText = false
+              callbacks.onTextReset?.()
+            }
             if (typeof ev.delta === 'string' && ev.delta.length > 0) {
               text += ev.delta
               callbacks.onTextDelta?.(ev.delta, text)
@@ -1449,7 +1467,7 @@ export async function streamAgUiChat(
       throw err
     }
 
-    if (runError && !text) {
+    if (runError && (!text || sawToolSinceText)) {
       throw new Error(runError)
     }
     return { text, source }

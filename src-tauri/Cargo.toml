@@ -74,11 +74,12 @@ tokio-util = { version = "0.7", features = ["io"] }
 apollo-compiler = "1.33.1"
 arc-swap = "1.9.3"
 blake3 = "1.8.7"
+bytes = "1.12.2"
 futures-util = "0.3.34"
 prost-types = "0.14.6"
 tracing = "0.1.44"
 
-# Vendored Graph Agent Protocol (GAP) v1.3.0 (commit 2b65265) crates (Apache-2.0)
+# Vendored Graph Agent Protocol (GAP) v1.4.0 (Milestone M17, commit 78d355d) crates (Apache-2.0)
 gap-core = { path = "crates/gap/crates/gap-core" }
 gap-proto = { path = "crates/gap/crates/gap-proto" }
 gap-ql = { path = "crates/gap/crates/gap-ql" }

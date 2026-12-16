@@ -4292,4 +4292,581 @@ fn test_m16_idempotency_3state_failed_retry_endpoint_uri_and_pqc_lan_tofu() {
     assert!(paired.fingerprint.ct_eq(&remote_pk.fingerprint()));
 }
 
+#[tokio::test]
+async fn test_m17_pre_parse_response_cache_fast_path_isolation_and_invalidation() {
+    use gap_transport::ResponseCacheConfig;
+
+    let dir = TempDir::new().unwrap();
+    let (engine, library, _rooms, _media, _librarian) = setup_engine_with_branches(&dir).await;
+    engine
+        .set_response_cache_config(ResponseCacheConfig::enabled_default())
+        .expect("enable response cache");
+
+    let tracks_req = || GraphqlRequest {
+        query: Some("{ tracks { id title } }".to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+
+    // 1. Cold query misses and populates both plan + response fast-path caches.
+    let desktop_caller = OmniCallerCtx::desktop(loopback_ip());
+    let desktop_ctx = engine.build_request_context(&desktop_caller, false);
+    let r1 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r1.errors.is_empty(), "r1 errors: {:?}", r1.errors);
+    assert_eq!(
+        r1.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss")
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Identical query on same principal hits RUN-108 pre-parse fast-path (`planCache: "bypass"`).
+    let r2 = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r2.errors.is_empty(), "r2 errors: {:?}", r2.errors);
+    assert_eq!(r2.data, r1.data);
+    assert_eq!(
+        r2.extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("hit")
+    );
+    assert_eq!(
+        r2.extensions
+            .get("gap")
+            .and_then(|g| g.get("fastPath"))
+            .and_then(JsonValue::as_str),
+        Some("pre_parse")
+    );
+    assert_eq!(
+        r2.extensions
+            .get("gap")
+            .and_then(|g| g.get("planCache"))
+            .and_then(JsonValue::as_str),
+        Some("bypass")
+    );
+    assert_eq!(
+        library.query_calls.load(Ordering::SeqCst),
+        1,
+        "pre-parse fast-path hit must bypass downstream connector"
+    );
+
+    // 3. Different principal/origin (`admin_web`) is isolated by visibility/origin hash -> misses.
+    let admin_caller = OmniCallerCtx::admin_web(loopback_ip());
+    let admin_ctx = engine.build_request_context(&admin_caller, false);
+    let r_admin = crate::gap_gateway::scope_caller_ctx(
+        admin_caller,
+        engine.execute(&admin_ctx, tracks_req()),
+    )
+    .await;
+    assert!(r_admin.errors.is_empty(), "r_admin errors: {:?}", r_admin.errors);
+    assert_eq!(
+        r_admin
+            .extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss")
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Branch mutation invalidates cached fast-path entries for `library`.
+    let mut_req = GraphqlRequest {
+        query: Some(r#"mutation { createPlaylist(name: "M17") { id name trackCount } }"#.to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+    let mut_resp = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller.clone(),
+        engine.execute(&desktop_ctx, mut_req),
+    )
+    .await;
+    assert!(mut_resp.errors.is_empty(), "mutation errors: {:?}", mut_resp.errors);
+
+    let r_after_mut = crate::gap_gateway::scope_caller_ctx(
+        desktop_caller,
+        engine.execute(&desktop_ctx, tracks_req()),
+    )
+    .await;
+    assert!(
+        r_after_mut.errors.is_empty(),
+        "r_after_mut errors: {:?}",
+        r_after_mut.errors
+    );
+    assert_eq!(
+        r_after_mut
+            .extensions
+            .get("gap")
+            .and_then(|g| g.get("responseCache"))
+            .and_then(JsonValue::as_str),
+        Some("miss")
+    );
+    assert_eq!(library.query_calls.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_m17_gapb_v1_binary_ipc_pipelined_and_batch_over_uds() {
+    use gap_core::transport_mode::{
+        HttpServerModeConfig, LocalIpcModeConfig, OfflineLanModeConfig, TransportModesConfig,
+    };
+    use gap_server::local_ipc::LocalIpcClient;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().unwrap();
+    let ipc_dir = tempfile::Builder::new()
+        .prefix("om")
+        .tempdir_in("/tmp")
+        .expect("create short /tmp dir for UDS sun_path");
+    let sock_path = ipc_dir.path().join("m17.sock");
+
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    engine
+        .enable_local_ipc(LocalIpcModeConfig {
+            enabled: true,
+            unix_socket: Some(sock_path.display().to_string()),
+            ..LocalIpcModeConfig::default()
+        })
+        .await
+        .expect("enable local_ipc UDS listener");
+
+    let mut client = LocalIpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect LocalIpcClient to UDS");
+
+    let req = GraphqlRequest {
+        query: Some("{ getTracks { id } }".to_owned()),
+        operation_name: None,
+        variables: JsonMap::new(),
+        extensions: JsonMap::new(),
+    };
+
+    // 1. Single GAPB binary execution.
+    let single = client
+        .execute_binary_with_headers(&req, Vec::new(), None)
+        .await
+        .expect("GAPB binary execute");
+    assert!(single.errors.is_empty(), "single errors: {:?}", single.errors);
+    assert!(single.data.is_some());
+
+    // 2. Concurrent pipelined GAPB binary execution (x3).
+    let piped = client
+        .execute_binary_pipelined(vec![
+            (req.clone(), Vec::new()),
+            (req.clone(), Vec::new()),
+            (req.clone(), Vec::new()),
+        ])
+        .await
+        .expect("GAPB binary pipelined");
+    assert_eq!(piped.len(), 3);
+    for (idx, resp) in piped.iter().enumerate() {
+        assert!(resp.errors.is_empty(), "pipelined[{idx}] errors: {:?}", resp.errors);
+    }
+
+    // 3. Batch GAPB binary execution (x2).
+    let batched = client
+        .execute_binary_batch(vec![(req.clone(), Vec::new()), (req, Vec::new())])
+        .await
+        .expect("GAPB binary batch");
+    assert_eq!(batched.len(), 2);
+    for (idx, resp) in batched.iter().enumerate() {
+        assert!(resp.errors.is_empty(), "batched[{idx}] errors: {:?}", resp.errors);
+    }
+
+    drop(client);
+    let st_off = engine
+        .set_transport_modes(TransportModesConfig {
+            local_ipc: LocalIpcModeConfig {
+                enabled: false,
+                ..LocalIpcModeConfig::default()
+            },
+            offline_lan: OfflineLanModeConfig {
+                enabled: false,
+                ..OfflineLanModeConfig::default()
+            },
+            http_server: HttpServerModeConfig {
+                enabled: false,
+                ..HttpServerModeConfig::default()
+            },
+        })
+        .await
+        .expect("disable all transport modes");
+    assert_eq!(st_off.active_mode_count, 0);
+}
+
+#[test]
+fn test_m17_lmax_rings_and_diamond_audit_sequencer_chain() {
+    use gap_core::clock::Clock;
+    use gap_core::ring::{
+        MpscRing, SequenceBarrier, SequenceCursor, SpmcBroadcastRing, SpscRing, WaitStrategy,
+    };
+    use gap_store::audit::{
+        AuditEntry, AuditSequencerConfig, NonBlockingAuditSequencer,
+    };
+
+    // 1. SPSC wait-free ring push/pop/drain.
+    let (mut prod, mut cons) = SpscRing::<u64>::with_capacity(8)
+        .expect("spsc ring")
+        .split();
+    for v in 1..=5_u64 {
+        prod.try_push(v).expect("spsc push");
+    }
+    assert_eq!(cons.try_pop(), Some(1));
+    let mut drained = Vec::new();
+    assert_eq!(cons.drain_batch(&mut drained, 8), 4);
+    assert_eq!(drained, vec![2, 3, 4, 5]);
+
+    // 2. MPSC ring push/drain_batch.
+    let mpsc = MpscRing::<u64>::with_capacity(16).expect("mpsc ring");
+    for v in 10..14_u64 {
+        mpsc.try_push(v).expect("mpsc push");
+    }
+    let mut mpsc_out = Vec::new();
+    assert_eq!(mpsc.drain_batch(&mut mpsc_out, 16), 4);
+    assert_eq!(mpsc_out, vec![10, 11, 12, 13]);
+
+    // 3. SPMC broadcast ring publish/subscribe.
+    let spmc = Arc::new(SpmcBroadcastRing::<u64>::with_capacity(8).expect("spmc ring"));
+    let mut sub = spmc.subscribe();
+    let seq_num = spmc.publish(Arc::new(42));
+    assert_eq!(seq_num, 0);
+    assert_eq!(spmc.published_count(), 1);
+    let recvd = sub.try_recv().expect("no lag").expect("item present");
+    assert_eq!(*recvd, 42);
+
+    // 4. SequenceCursor + SequenceBarrier minimum sequence tracking.
+    let cursor = SequenceCursor::new(0);
+    let barrier = SequenceBarrier::new(vec![cursor.clone()]);
+    cursor.advance_to(3);
+    assert_eq!(barrier.minimum_sequence(), 3);
+
+    // 5. Diamond NonBlockingAuditSequencer async + sync receipt + verified BLAKE3 chain.
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AuditSequencerConfig::file(dir.path().join("m17_audit.db"));
+    cfg.wait_strategy = WaitStrategy::Adaptive;
+    let sequencer = NonBlockingAuditSequencer::open(cfg).expect("open audit sequencer");
+
+    let chain = AuditChain::Tenant(omni_tenant_id().scope());
+    let make_entry = |action: &str| AuditEntry {
+        ts: SystemClock.now_timestamp(),
+        actor_chain: vec!["user:desktop".to_owned()],
+        action: action.to_owned(),
+        resource: "library.tracks".to_owned(),
+        decision: "ALLOW".to_owned(),
+        details_json: r#"{"m17":true}"#.to_owned(),
+    };
+
+    let p1 = sequencer
+        .append_standard_async(
+            &chain,
+            &make_entry("execute.query"),
+            "req-m17-1",
+            "a".repeat(64),
+            "urn:gap:receipt:m17-1",
+            None,
+        )
+        .expect("enqueue async read 1");
+    let p2 = sequencer
+        .append_standard_async(
+            &chain,
+            &make_entry("execute.query"),
+            "req-m17-2",
+            "b".repeat(64),
+            "urn:gap:receipt:m17-2",
+            None,
+        )
+        .expect("enqueue async read 2");
+    assert_eq!(p1.completion.wait().expect("commit async 1").seq, 1);
+    assert_eq!(p2.completion.wait().expect("commit async 2").seq, 2);
+
+    let r3 = sequencer
+        .append_sync_read_receipt_blocking(&chain, &make_entry("execute.sync_receipt"))
+        .expect("sync read receipt");
+    assert_eq!(r3.seq, 3);
+
+    sequencer.flush().expect("flush sequencer");
+    assert!(sequencer.committed_cursor().get() >= 3);
+    assert!(sequencer.committed_batches() >= 1);
+    match sequencer.verify_chain(&chain, None).expect("verify chain") {
+        AuditVerifyReport::Intact { head_seq, .. } => assert_eq!(head_seq, 3),
+        other => panic!("expected AuditVerifyReport::Intact, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_m17_disruptor_subscription_hub_and_micro_batch_coalescer() {
+    use apollo_compiler::Schema;
+    use futures_util::future::{BoxFuture, join_all};
+    use gap_core::ids::{BranchUid, GroupId, TenantId};
+    use gap_core::ring::WaitStrategy;
+    use gap_core::runtime_profile::MicroBatchConfig;
+    use gap_core::snapshot::{
+        BranchDescriptor, BranchLimits, BranchStatus, Capabilities as SnapCapabilities, CostHint,
+        Endpoint, FieldCoordinate, FieldOwnership, OpKind, OperationDescriptor as SnapOpDescriptor,
+        SideEffect, Snapshot,
+    };
+    use gap_exec::subscribe::{
+        AllowAllEventAuthorizer, BranchSubscriptionItem, BranchSubscriptionSpec,
+        DisruptorSubscriptionHub,
+    };
+    use gap_exec::{MicroBatchCoalescer, MicroBatchExecutor, MicroBatchKey, selection_hash_for};
+    use gap_proto::ngc::v1::{Selection, SelectionField};
+    use gap_sec::vault::Redactor;
+
+    // 1. SPMC DisruptorSubscriptionHub isolates lagged slow subscriber without blocking fast subscriber.
+    let sdl = r#"
+type PlaybackTick { trackId: String! seq: Int! }
+type Query { ping: String! }
+type Subscription { playbackTicks: PlaybackTick! }
+"#;
+    let schema = Schema::parse_and_validate(sdl, "m17_sub.graphql")
+        .expect("valid SDL")
+        .into_inner();
+    let branch_uid = BranchUid::parse("018bcfe5-6c01-7010-8101-010101010311").unwrap();
+    let op = Arc::new(SnapOpDescriptor {
+        id: OperationId::new("rooms.playbackTicks").unwrap(),
+        group: GroupId::new("0123456789abcdef0123456789abcdef").unwrap(),
+        kind: OpKind::Subscription,
+        side_effect: SideEffect {
+            level: SideEffectLevel::None,
+            verified: true,
+            requires_approval: false,
+        },
+        idempotent: true,
+        cost: CostHint::default(),
+        desc_hash: [0_u8; 32],
+        sdl: Arc::from("playbackTicks: PlaybackTick!"),
+        examples: Vec::new(),
+    });
+    let branch = Arc::new(BranchDescriptor {
+        uid: branch_uid,
+        id: BranchId::new("rooms").unwrap(),
+        protocol: Protocol::Custom,
+        trust: TrustTier::T0,
+        endpoint: Endpoint {
+            uri: "inproc://rooms".to_owned(),
+            transport: "inproc".to_owned(),
+        },
+        spec_hash: [1_u8; 32],
+        pinned_desc_hash: [2_u8; 32],
+        capabilities: SnapCapabilities {
+            subscriptions: true,
+            ..SnapCapabilities::default()
+        },
+        limits: BranchLimits::default(),
+        synopsis: "rooms".to_owned(),
+        operations: vec![op],
+        status: BranchStatus::Active,
+        node_categories: Vec::new(),
+        edge_predicates: Vec::new(),
+        subgraph_query: false,
+    });
+    let mut snap = Snapshot::empty(11);
+    snap.schema = Arc::new(schema);
+    snap.branches.insert(branch_uid, branch);
+    snap.ownership = Arc::new(FieldOwnership::new(BTreeMap::from([(
+        FieldCoordinate::new("Subscription", "playbackTicks"),
+        branch_uid,
+    )])));
+    let snap = Arc::new(snap);
+
+    let spec = BranchSubscriptionSpec {
+        branch_uid,
+        operation: "playbackTicks".to_owned(),
+        response_key: "playbackTicks".to_owned(),
+        return_type: Some("PlaybackTick".to_owned()),
+        arguments: None,
+        selection: None,
+        has_pii_scope: false,
+        resume_token: String::new(),
+        snapshot_generation: snap.generation,
+        request_id: "req-m17-sub".to_owned(),
+    };
+    let hub = DisruptorSubscriptionHub::with_capacity(4, snap, spec, Arc::new(Redactor::new()))
+        .expect("hub capacity 4");
+    let mut fast = hub
+        .subscribe(Arc::new(AllowAllEventAuthorizer), false)
+        .expect("fast sub");
+    let mut slow = hub
+        .subscribe(Arc::new(AllowAllEventAuthorizer), false)
+        .expect("slow sub");
+
+    let mut fast_count = 0usize;
+    for idx in 0..8_u64 {
+        hub.publish_event(
+            json!({ "trackId": format!("trk-{idx}"), "seq": idx }),
+            format!("ev-{idx}"),
+            format!("tok-{idx}"),
+        );
+        if (idx + 1) % 4 == 0 {
+            let batch = fast.try_recv_batch(8);
+            assert_eq!(batch.len(), 4);
+            for item in batch {
+                assert!(matches!(item, BranchSubscriptionItem::Next(_)));
+                fast_count += 1;
+            }
+        }
+    }
+    assert_eq!(fast_count, 8);
+
+    let slow_items = slow.try_recv_batch(16);
+    assert!(
+        matches!(
+            slow_items.first(),
+            Some(BranchSubscriptionItem::Error(err)) if err.extensions.code == ErrorCode::Overloaded
+        ),
+        "slow subscriber must observe GAP_OVERLOADED lag notification, got {slow_items:?}"
+    );
+
+    // 2. MicroBatchCoalescer collapses 8 calls across 2 tenants into 2 isolated batches of 4.
+    struct RecordingBatchExec {
+        batches: Mutex<Vec<(MicroBatchKey, usize)>>,
+    }
+    impl MicroBatchExecutor for RecordingBatchExec {
+        fn execute_batch<'a>(
+            &'a self,
+            key: &'a MicroBatchKey,
+            args: Vec<Option<prost_types::Struct>>,
+        ) -> BoxFuture<'a, Result<Vec<Result<JsonValue, gap_core::error::GapError>>, gap_core::error::GapError>> {
+            Box::pin(async move {
+                self.batches.lock().unwrap().push((key.clone(), args.len()));
+                Ok(vec![Ok(json!({ "tenant": key.tenant.as_str() })); args.len()])
+            })
+        }
+    }
+
+    let exec = Arc::new(RecordingBatchExec {
+        batches: Mutex::new(Vec::new()),
+    });
+    let coalescer = Arc::new(
+        MicroBatchCoalescer::new(
+            MicroBatchConfig {
+                enabled: true,
+                window_us: 15_000,
+                max_batch: 16,
+                ring_capacity: 32,
+                wait_strategy: WaitStrategy::Adaptive,
+            },
+            Arc::clone(&exec) as Arc<dyn MicroBatchExecutor>,
+        )
+        .expect("micro-batch coalescer"),
+    );
+
+    let sel_hash = selection_hash_for(Some(&Selection {
+        fields: vec![SelectionField {
+            name: "id".to_owned(),
+            alias: String::new(),
+            args: None,
+            children: None,
+        }],
+    }));
+    let mut handles = Vec::with_capacity(8);
+    for tenant_str in ["omni-music", "other-tenant"] {
+        let tenant = TenantId::new(tenant_str).unwrap();
+        for idx in 0..4_usize {
+            let c = Arc::clone(&coalescer);
+            let key = MicroBatchKey {
+                tenant: tenant.clone(),
+                snapshot_gen: 1,
+                branch_uid,
+                operation: "library.tracksByIds".to_owned(),
+                selection_hash: sel_hash,
+            };
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "id".to_owned(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue(format!("t-{idx}"))),
+                },
+            );
+            let st = prost_types::Struct { fields };
+            let exp_tenant = tenant_str.to_owned();
+            handles.push(tokio::spawn(async move {
+                let res = c.submit(key, Some(st)).await.expect("coalesced call");
+                assert_eq!(res["tenant"], json!(exp_tenant));
+            }));
+        }
+    }
+    for h in join_all(handles).await {
+        h.expect("task clean");
+    }
+
+    let batches = exec.batches.lock().unwrap();
+    assert_eq!(batches.len(), 2, "must partition cleanly across 2 tenants: {:?}", *batches);
+    assert!(batches.iter().all(|(_, len)| *len == 4));
+    let metrics = coalescer.metrics();
+    assert_eq!(metrics.submitted, 8);
+    assert_eq!(metrics.dispatched_batches, 2);
+    assert_eq!(metrics.coalesced_calls_saved, 6);
+}
+
+#[tokio::test]
+async fn test_m17_gapb_wire_framing_and_tcp_listener_options() {
+    use bytes::Bytes;
+    use gap_net::listener::{TcpListenerOptions, bind_tcp_listener};
+    use gap_proto::wire::{
+        DEFAULT_MAX_FRAME_BYTES, GAPB_MAGIC, GapWireFrame, GapWireHeader, GapWireRequest,
+        decode_frame, encode_frame, gap_wire_frame::Payload, is_gapb_magic,
+    };
+
+    assert!(is_gapb_magic(&GAPB_MAGIC));
+    assert!(!is_gapb_magic(b"POST"));
+
+    let frame = GapWireFrame {
+        payload: Some(Payload::Request(GapWireRequest {
+            stream_id: 7,
+            query: "{ getTracks { id } }".to_owned(),
+            operation_name: String::new(),
+            variables_json: Bytes::new(),
+            extensions_json: Bytes::new(),
+            idempotency_key: "idem-m17".to_owned(),
+            headers: vec![GapWireHeader {
+                key: "accept".to_owned(),
+                value: "application/json".to_owned(),
+            }],
+            media_type: "application/graphql-response+json".to_owned(),
+        })),
+    };
+
+    let encoded = encode_frame(&frame, DEFAULT_MAX_FRAME_BYTES).expect("encode GAPB frame");
+    assert!(is_gapb_magic(&encoded));
+    let (decoded, consumed) = decode_frame(&encoded, DEFAULT_MAX_FRAME_BYTES).expect("decode GAPB frame");
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(decoded, frame);
+
+    // Fail-closed on truncated frame and undersized max_frame_bytes limit.
+    assert!(decode_frame(&encoded[..encoded.len() / 2], DEFAULT_MAX_FRAME_BYTES).is_err());
+    assert!(encode_frame(&frame, 4).is_err());
+
+    // OPS-060 TCP listener options bind cleanly on ephemeral port.
+    let listener = bind_tcp_listener(
+        "127.0.0.1:0".parse().unwrap(),
+        TcpListenerOptions::default(),
+    )
+    .expect("bind M17 TCP listener");
+    assert!(listener.local_addr().unwrap().port() > 0);
+}
+
+
 

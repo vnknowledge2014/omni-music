@@ -445,8 +445,10 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(readyz_resp.status(), StatusCode::OK);
     let readyz_json: Value = readyz_resp.json().await.unwrap();
-    assert_eq!(readyz_json["gapVersion"], "1.3.0");
+    assert_eq!(readyz_json["gapVersion"], "1.4.0");
     assert_eq!(readyz_json["embedIpc"], true);
+    assert_eq!(readyz_json["gapbIpc"], true);
+    assert_eq!(readyz_json["preParseResponseCache"], true);
     assert!(readyz_json["snapshotCache"]["fromCache"].is_boolean());
     assert_eq!(readyz_json["responseCacheEnabled"], false);
 
@@ -3136,7 +3138,9 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz_off["gapVersion"], "1.3.0");
+    assert_eq!(readyz_off["gapVersion"], "1.4.0");
+    assert_eq!(readyz_off["gapbIpc"], true);
+    assert_eq!(readyz_off["preParseResponseCache"], true);
     assert_eq!(readyz_off["responseCacheEnabled"], false);
 
     // Enable opt-in ResponseCache -> `/readyz` flips to true.
@@ -3180,6 +3184,8 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .await
         .unwrap();
     assert_eq!(r2["extensions"]["gap"]["responseCache"], "hit");
+    assert_eq!(r2["extensions"]["gap"]["fastPath"], "pre_parse");
+    assert_eq!(r2["extensions"]["gap"]["planCache"], "bypass");
     assert_eq!(r2["data"], r1["data"]);
 
     // `/metrics` exports `gap_response_cache_total` with 1 hit and 1 miss.
@@ -3199,6 +3205,773 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         metrics_body.contains(r#"gap_response_cache_total{result="miss"} 1"#),
         "expected miss=1 in /metrics:\n{metrics_body}"
     );
+}
+
+#[tokio::test]
+async fn m4_system_one_fast_path_navigation_and_rooms_list_without_llm() {
+    use axum::{Json, Router, routing::post};
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let mut events_rx = gw.handles.events_tx.subscribe();
+
+    // Mock System-1 `/v1/systemone` classifier returning `intent + navigate_tab` (`needs_llm = 0.05`).
+    let s1_calls = Arc::new(AtomicUsize::new(0));
+    let s1_calls_srv = Arc::clone(&s1_calls);
+    let s1_app = Router::new().route(
+        "/v1/systemone",
+        post(move |Json(body): Json<Value>| {
+            let s1_calls_inner = Arc::clone(&s1_calls_srv);
+            async move {
+                s1_calls_inner.fetch_add(1, Ordering::SeqCst);
+                let st = body.get("state").map(|v| v.to_string()).unwrap_or_default();
+                if st.contains("danh sách phòng") {
+                    Json(json!({
+                        "model": "jev-test",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "device_settings",
+                                "probabilities": {"device_settings": 0.93, "playback": 0.07},
+                                "confidence": 0.93
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.1 },
+                            "navigate_tab": {
+                                "type": "choice",
+                                "choice": "none",
+                                "probabilities": {"none": 0.90, "rooms": 0.10},
+                                "confidence": 0.90
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "jev-test",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "device_settings",
+                                "probabilities": {"device_settings": 0.95, "playback": 0.05},
+                                "confidence": 0.95
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.05 },
+                            "navigate_tab": {
+                                "type": "choice",
+                                "choice": "rooms",
+                                "probabilities": {"rooms": 0.96, "none": 0.04},
+                                "confidence": 0.96
+                            }
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+    let s1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_addr = s1_listener.local_addr().unwrap();
+    let s1_srv = tokio::spawn(async move {
+        let _ = axum::serve(s1_listener, s1_app).await;
+    });
+
+    // Deliberately point LLM URL to an unreachable local port so test proves 0 LLM calls happen.
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/unreachable-llm",
+            "api_base_url": "http://127.0.0.1:1",
+            "lan_access": true,
+            "use_system_one": true,
+            "system_one_provider": "jev_custom",
+            "system_one_url": format!("http://{s1_addr}/v1/systemone"),
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = crate::app_settings::refresh_active_s1_backend_in_dir(
+        &gw.handles.app_data_dir(),
+        Some(&gw.engine),
+    );
+
+    let client = reqwest::Client::new();
+    let nav_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "s1-nav-session",
+            "runId": "s1-nav-run",
+            "prompt": "đưa tôi đến giao diện phòng nghe"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_resp.status(), StatusCode::OK);
+    let nav_sse = nav_resp.text().await.unwrap();
+    assert!(
+        nav_sse.contains("Phòng nghe nhạc"),
+        "expected natural Vietnamese nav confirmation in SSE, got:\n{nav_sse}"
+    );
+    assert!(
+        !nav_sse.contains("wouldEmit") && !nav_sse.contains("agent-navigate\"}"),
+        "fast-path must never leak raw JSON object to user:\n{nav_sse}"
+    );
+    assert!(nav_sse.contains(r#""source":"system_one""#));
+
+    let mut saw_nav_event = false;
+    while let Ok((ev_name, payload)) = events_rx.try_recv() {
+        if ev_name == "agent-navigate" && payload["tab"] == "rooms" {
+            saw_nav_event = true;
+        }
+    }
+    assert!(saw_nav_event, "System-1 navigate_ui fast-path must emit `agent-navigate` event");
+
+    let rooms_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "s1-rooms-session",
+            "runId": "s1-rooms-run",
+            "prompt": "xem danh sách phòng nghe"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rooms_resp.status(), StatusCode::OK);
+    let rooms_sse = rooms_resp.text().await.unwrap();
+    assert!(
+        rooms_sse.contains("chưa có phòng nghe nhạc") || rooms_sse.contains("phòng nghe nhạc hiện có"),
+        "expected formatted rooms summary in SSE:\n{rooms_sse}"
+    );
+    assert_eq!(s1_calls.load(Ordering::SeqCst), 2);
+    s1_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_llm_openai_sse_and_ollama_ndjson_token_streaming() {
+    use axum::{Router, body::Body, http::header, response::Response, routing::post};
+    use futures_util::stream;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    gw.handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-stream-1", "So What", "Miles Davis", "/tmp/sw.mp3");
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. OpenAI SSE streaming mock server (Turn 1: streamed delta.tool_calls; Turn 2: streamed delta.content chunks).
+    let sse_turns = Arc::new(AtomicUsize::new(0));
+    let sse_turns_srv = Arc::clone(&sse_turns);
+    let sse_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let turns_inner = Arc::clone(&sse_turns_srv);
+            async move {
+                assert_eq!(body["stream"], json!(true), "agent loop must request stream=true");
+                let turn = turns_inner.fetch_add(1, Ordering::SeqCst);
+                let chunks: Vec<Result<bytes::Bytes, std::convert::Infallible>> = if turn == 0 {
+                    vec![
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_s_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "gap_query",
+                                                "arguments": "{\"query\": \"{ getTracks { id "
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })
+                        ))),
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "function": {
+                                                "arguments": "title artist } }\"}"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })
+                        ))),
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })
+                        ))),
+                        Ok(bytes::Bytes::from("data: [DONE]\n\n")),
+                    ]
+                } else {
+                    vec![
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"index": 0, "delta": {"content": "Bài hát: "}}]})
+                        ))),
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"index": 0, "delta": {"content": "So What"}}]})
+                        ))),
+                        Ok(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"index": 0, "delta": {"content": " — Miles Davis."}}]})
+                        ))),
+                        Ok(bytes::Bytes::from("data: [DONE]\n\n")),
+                    ]
+                };
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .unwrap()
+            }
+        }),
+    );
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    let sse_srv = tokio::spawn(async move {
+        let _ = axum::serve(sse_listener, sse_app).await;
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/stream-test",
+            "api_base_url": format!("http://{sse_addr}"),
+            "lan_access": true,
+            "use_system_one": false,
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut events_rx = gw.handles.events_tx.subscribe();
+    let client = reqwest::Client::new();
+    let sse_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "stream-s1",
+            "runId": "stream-r1",
+            "prompt": "Find tracks"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = sse_resp.text().await.unwrap();
+    assert_eq!(
+        sse_body.matches("\"type\":\"TEXT_MESSAGE_CONTENT\"").count(),
+        3,
+        "expected 3 streamed TEXT_MESSAGE_CONTENT deltas, got:\n{sse_body}"
+    );
+    assert!(sse_body.contains("Bài hát: "));
+    assert!(sse_body.contains("So What"));
+    assert!(sse_body.contains("Miles Davis."));
+
+    let mut desktop_delta_phases = Vec::new();
+    while let Ok((ev_name, payload)) = events_rx.try_recv() {
+        if ev_name == "agent-chat-delta" {
+            desktop_delta_phases.push(payload["phase"].as_str().unwrap_or("").to_owned());
+        }
+    }
+    assert_eq!(
+        desktop_delta_phases,
+        vec!["start", "delta", "delta", "delta", "end"],
+        "desktop WebView must receive live agent-chat-delta events"
+    );
+
+    // Confirm `"agent-chat-delta"` is blocked from LAN SSE subscriptions (host-local isolation).
+    assert!(crate::is_host_local_event("agent-chat-delta"));
+    sse_srv.abort();
+
+    // 2. Local Ollama `/api/chat` NDJSON streaming mock server.
+    let ndjson_app = Router::new().route(
+        "/api/chat",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(body["stream"], json!(true));
+            let lines: Vec<Result<bytes::Bytes, std::convert::Infallible>> = vec![
+                Ok(bytes::Bytes::from("{\"message\":{\"role\":\"assistant\",\"content\":\"Xin \"},\"done\":false}\n")),
+                Ok(bytes::Bytes::from("{\"message\":{\"role\":\"assistant\",\"content\":\"chào \"},\"done\":false}\n")),
+                Ok(bytes::Bytes::from("{\"message\":{\"role\":\"assistant\",\"content\":\"bạn!\"},\"done\":false}\n")),
+                Ok(bytes::Bytes::from("{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n")),
+            ];
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .body(Body::from_stream(stream::iter(lines)))
+                .unwrap()
+        }),
+    );
+    let nd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nd_addr = nd_listener.local_addr().unwrap();
+    let nd_srv = tokio::spawn(async move {
+        let _ = axum::serve(nd_listener, ndjson_app).await;
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "ollama/gemma4:test",
+            "api_base_url": format!("http://{nd_addr}"),
+            "lan_access": true,
+            "use_system_one": false,
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let nd_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "ndjson-s1",
+            "runId": "ndjson-r1",
+            "prompt": "Chào"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nd_resp.status(), StatusCode::OK);
+    let nd_sse = nd_resp.text().await.unwrap();
+    assert_eq!(
+        nd_sse.matches("\"type\":\"TEXT_MESSAGE_CONTENT\"").count(),
+        3,
+        "expected 3 Ollama NDJSON TEXT_MESSAGE_CONTENT deltas, got:\n{nd_sse}"
+    );
+    assert!(nd_sse.contains("Xin ") && nd_sse.contains("chào ") && nd_sse.contains("bạn!"));
+    nd_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_p1_s1_discovery_rerank_and_prompt_cache_ordering() {
+    use axum::{Json, Router, routing::post};
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    gw.handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-p1-1", "Autumn Leaves", "Bill Evans", "/tmp/al.mp3");
+            db::create_chat_session_scoped(conn, "p1-rerank-s1", "desktop")
+                .map_err(|e| e.to_string())?;
+            db::save_chat_message_scoped(
+                conn,
+                "p1-rerank-s1",
+                "user",
+                "bài trước là gì",
+                None,
+                "desktop",
+            )
+            .map_err(|e| e.to_string())?;
+            db::save_chat_message_scoped(
+                conn,
+                "p1-rerank-s1",
+                "agent",
+                "Đó là So What.",
+                None,
+                "desktop",
+            )
+            .map_err(|e| e.to_string())?;
+            db::add_agent_memory(conn, "preference", "Người dùng thích nhạc Jazz buổi tối")
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Mock S1 handling intent + discovery rerank (`c0..c11` boosting `library.searchTracks`)
+    let s1_app = Router::new().route(
+        "/v1/systemone",
+        post(|Json(body): Json<Value>| async move {
+            let qmap = body["questions"].as_object().cloned().unwrap_or_default();
+            if qmap.contains_key("intent") {
+                return Json(json!({
+                    "model": "jev-rerank",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "web_discovery",
+                            "probabilities": { "web_discovery": 0.91, "library_search": 0.09 },
+                            "confidence": 0.91
+                        },
+                        "needs_llm": { "type": "noul", "noul": 0.92 },
+                        "navigate_tab": {
+                            "type": "choice",
+                            "choice": "none",
+                            "probabilities": { "none": 0.95, "rooms": 0.05 },
+                            "confidence": 0.95
+                        }
+                    }
+                }));
+            }
+            if qmap.contains_key("route") {
+                return Json(json!({
+                    "model": "jev-rerank",
+                    "answers": {
+                        "route": {
+                            "type": "choice",
+                            "choice": "opt_0",
+                            "probabilities": { "opt_0": 0.9, "opt_1": 0.1 },
+                            "confidence": 0.9
+                        }
+                    }
+                }));
+            }
+            let mut ans = serde_json::Map::new();
+            for k in qmap.keys() {
+                // Promote `c2` above `c1` and `c0` so we verify S1 actually reorders BM25 ranks.
+                let score = match k.as_str() {
+                    "c2" => 4.0,
+                    "c1" => 3.0,
+                    _ => 1.0,
+                };
+                ans.insert(k.clone(), json!({ "type": "score", "score": score, "confidence": 0.9 }));
+            }
+            Json(json!({ "model": "jev-rerank", "answers": ans }))
+        }),
+    );
+    let s1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_addr = s1_listener.local_addr().unwrap();
+    let s1_srv = tokio::spawn(async move {
+        let _ = axum::serve(s1_listener, s1_app).await;
+    });
+
+    let captured_sys = Arc::new(Mutex::new(String::new()));
+    let cap_sys_srv = Arc::clone(&captured_sys);
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let cap = Arc::clone(&cap_sys_srv);
+            async move {
+                if let Some(sys) = body["messages"][0]["content"].as_str() {
+                    *cap.lock().unwrap() = sys.to_owned();
+                }
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Đã kiểm tra xong." }
+                    }]
+                }))
+            }
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/p1-test",
+            "api_base_url": format!("http://{llm_addr}"),
+            "lan_access": true,
+            "use_system_one": true,
+            "system_one_provider": "jev_custom",
+            "system_one_url": format!("http://{s1_addr}/v1/systemone"),
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = crate::app_settings::refresh_active_s1_backend_in_dir(
+        &gw.handles.app_data_dir(),
+        Some(&gw.engine),
+    );
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "p1-rerank-s1",
+            "runId": "p1-rerank-run",
+            "prompt": "gợi ý giúp mình vài bản Jazz nhẹ trong kho",
+            "contextJson": json!({ "id": "trk-p1-1", "title": "Autumn Leaves", "isPlaying": true }).to_string()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse = resp.text().await.unwrap();
+
+    // Verify S1 rerank ran and promoted lower-BM25 `c2` ahead of higher-BM25 `c1`
+    assert!(
+        sse.contains("+s1_rerank"),
+        "expected `+s1_rerank` router in STATE_SNAPSHOT, got:\n{sse}"
+    );
+    let mut ranked_scores: Vec<f64> = Vec::new();
+    for line in sse.lines() {
+        if let Some(raw) = line.strip_prefix("data: ") {
+            if let Ok(ev) = serde_json::from_str::<Value>(raw) {
+                if ev["type"] == "STATE_SNAPSHOT" {
+                    if let Some(arr) = ev["snapshot"]["relevantSchema"]["candidates"].as_array() {
+                        ranked_scores = arr
+                            .iter()
+                            .filter_map(|c| c["score"].as_f64())
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+    assert!(ranked_scores.len() >= 3, "expected >=3 candidates, got {ranked_scores:?}");
+    assert!(
+        ranked_scores[0] <= ranked_scores[1],
+        "expected S1 rerank to promote original c2 (score={}) ahead of c1 (score={}): {ranked_scores:?}",
+        ranked_scores[0],
+        ranked_scores[1]
+    );
+
+    // Verify prompt-cache prefix ordering: static/memories before volatile App Context & schema
+    let sys_prompt = captured_sys.lock().unwrap().clone();
+    let pos_harness = sys_prompt.find("[ACTIVE HARNESS MODULE").expect("harness module");
+    let pos_mem = sys_prompt.find("Related Long-term Memories:").expect("long-term memories");
+    let pos_schema = sys_prompt
+        .find("[GAP_RELEVANT_SCHEMA —")
+        .expect("relevant schema block");
+    let pos_ctx = sys_prompt.find("App Context (Current Track/State):").expect("app context");
+    assert!(
+        pos_harness < pos_mem && pos_mem < pos_schema && pos_schema < pos_ctx,
+        "unexpected ordering: harness={pos_harness}, mem={pos_mem}, schema={pos_schema}, ctx={pos_ctx}"
+    );
+
+    s1_srv.abort();
+    llm_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_p2_response_cache_settings_toggle_and_two_tier_fast_strong_llm_routing() {
+    use axum::{Router, body::Body, http::header, response::Response, routing::post};
+    use futures_util::stream;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    gw.handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "trk-p2-1", "Kind of Blue", "Miles Davis", "/tmp/kob.mp3");
+            Ok(())
+        })
+        .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Default `getAgentSettings` shows `gap_response_cache_enabled = false`, `fast_agent_model = null`
+    let g0: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({ "query": "{ getAgentSettings { agent_model fast_agent_model gap_response_cache_enabled } }" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g0["data"]["getAgentSettings"]["gap_response_cache_enabled"], false);
+    assert!(g0["data"]["getAgentSettings"]["fast_agent_model"].is_null());
+
+    // 2. Toggle `gapResponseCacheEnabled = true` and `fastAgentModel` live via GAP-QL
+    let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_models_srv = Arc::clone(&seen_models);
+    let fail_fast_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_fast_srv = Arc::clone(&fail_fast_once);
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let models_log = Arc::clone(&seen_models_srv);
+            let fail_flag = Arc::clone(&fail_fast_srv);
+            async move {
+                let m = body["model"].as_str().unwrap_or("").to_owned();
+                models_log.lock().unwrap().push(m.clone());
+                if m == "fast-tier-model" && fail_flag.load(Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(503)
+                        .body(Body::from("fast tier overloaded"))
+                        .unwrap();
+                }
+                let text = if m == "fast-tier-model" {
+                    "Fast OK"
+                } else {
+                    "Strong OK"
+                };
+                let chunks: Vec<Result<bytes::Bytes, std::convert::Infallible>> = vec![
+                    Ok(bytes::Bytes::from(format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"index":0,"delta":{"content":text}}]})
+                    ))),
+                    Ok(bytes::Bytes::from("data: [DONE]\n\n")),
+                ];
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .unwrap()
+            }
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/initial",
+            "api_base_url": format!("http://{llm_addr}"),
+            "lan_access": true,
+            "use_system_one": false,
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let upd: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Idempotency-Key", "p2-set-agent-settings-enable")
+        .json(&json!({
+            "query": "mutation($m: String, $fm: String, $rc: Boolean) { setAgentSettings(agentModel: $m, fastAgentModel: $fm, gapResponseCacheEnabled: $rc) { agent_model api_base_url fast_agent_model gap_response_cache_enabled } }",
+            "variables": {
+                "m": "openai/strong-tier-model",
+                "fm": "openai/fast-tier-model",
+                "rc": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(upd["errors"].as_array().is_none_or(|e| e.is_empty()), "upd errors: {upd}");
+    assert_eq!(upd["data"]["setAgentSettings"]["gap_response_cache_enabled"], true);
+    assert_eq!(upd["data"]["setAgentSettings"]["fast_agent_model"], "openai/fast-tier-model");
+
+    // Verify `/readyz` reflects live toggle and `getTracks` hits RUN-108 cache on 2nd call
+    let rz: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rz["responseCacheEnabled"], true);
+
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{}/graphql", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .json(&json!({ "query": "query { getTracks { id title } }" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let metrics_text = client
+        .get(format!("{}/metrics", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains(r#"gap_response_cache_total{result="hit"} 1"#));
+
+    // 3. Two-tier routing:
+    // A) Short prompt routes to `fast-tier-model`
+    let fast_sse = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({ "threadId": "p2-t1", "runId": "p2-r1", "prompt": "chào bạn" }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(fast_sse.contains("Fast OK") && fast_sse.contains(r#""model_tier":"fast""#));
+
+    // B) Complex prompt skips fast tier and routes directly to `strong-tier-model`
+    let strong_sse = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "p2-t2",
+            "runId": "p2-r2",
+            "prompt": "tạo playlist nhạc chill và phân tích EQ"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(strong_sse.contains("Strong OK") && strong_sse.contains(r#""model_tier":"strong""#));
+
+    // C) Fast-tier transient error seamlessly falls back to `strong-tier-model`
+    fail_fast_once.store(true, Ordering::SeqCst);
+    let fb_sse = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({ "threadId": "p2-t3", "runId": "p2-r3", "prompt": "xin chào" }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(fb_sse.contains("Strong OK") && fb_sse.contains(r#""model_tier":"strong""#));
+
+    assert_eq!(
+        *seen_models.lock().unwrap(),
+        vec![
+            "fast-tier-model".to_string(),
+            "strong-tier-model".to_string(),
+            "fast-tier-model".to_string(),
+            "strong-tier-model".to_string(),
+        ]
+    );
+
+    // 4. Clearing `fastAgentModel` and disabling cache persists cleanly
+    let cleared: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .header("Idempotency-Key", "p2-set-agent-settings-clear")
+        .json(&json!({
+            "query": "mutation { setAgentSettings(fastAgentModel: \"\", gapResponseCacheEnabled: false) { fast_agent_model gap_response_cache_enabled } }"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared["errors"].as_array().is_none_or(|e| e.is_empty()), "cleared errors: {cleared}");
+    assert!(cleared["data"]["setAgentSettings"]["fast_agent_model"].is_null());
+    assert_eq!(cleared["data"]["setAgentSettings"]["gap_response_cache_enabled"], false);
+
+    llm_srv.abort();
 }
 
 

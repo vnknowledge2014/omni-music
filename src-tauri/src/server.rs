@@ -1655,7 +1655,10 @@ pub fn start(
             };
             rt.block_on(async move {
                 let addr = bind_addr(lan, port);
-                match tokio::net::TcpListener::bind(addr).await {
+                match gap_net::listener::bind_tcp_listener(
+                    addr,
+                    gap_net::listener::TcpListenerOptions::default(),
+                ) {
                     Ok(listener) => {
                         if lan {
                             log::warn!(

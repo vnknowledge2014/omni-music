@@ -107,7 +107,7 @@ const ROOM_REQUEST_VOTE_SELECTION = '{ ok upvotes }'
 const ROOM_REPORT_SELECTION = '{ ok report_id report_count }'
 const AUTH_INFO_SELECTION = '{ permission is_guest }'
 const AGENT_SETTINGS_SELECTION =
-  '{ agent_model api_base_url lan_access system_one_url system_one_provider system_one_model use_system_one guest_access_enabled federation_inbound_enabled }'
+  '{ agent_model api_base_url lan_access system_one_url system_one_provider system_one_model use_system_one fast_agent_model gap_response_cache_enabled guest_access_enabled federation_inbound_enabled }'
 const SERVER_INFO_SELECTION =
   '{ port token url lan lanEnabled lanPending lanIp guestEnabled guestToken guestLanUrl lanUrl federation_inbound_enabled ngc_http_path ngc_grpc_path }'
 const PAIRED_DEVICES_SELECTION =
@@ -1592,6 +1592,8 @@ const OPS_LIST: readonly GapOperationDef[] = [
     args: [
       a('agentModel', 'String', camelAliases('agentModel')),
       a('apiBaseUrl', 'String', camelAliases('apiBaseUrl')),
+      a('fastAgentModel', 'String', camelAliases('fastAgentModel')),
+      a('gapResponseCacheEnabled', 'Boolean', camelAliases('gapResponseCacheEnabled')),
     ],
     selection: AGENT_SETTINGS_SELECTION,
   },

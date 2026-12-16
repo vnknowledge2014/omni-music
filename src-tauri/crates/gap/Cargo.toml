@@ -1,4 +1,4 @@
-# Vendored GAP (Graph Agent Protocol) v1.3.0 (commit 2b65265) subset workspace for Omni Music.
+# Vendored GAP (Graph Agent Protocol) v1.4.0 (Milestone M17, commit 78d355d) subset workspace for Omni Music.
 # Excludes bench/*, fuzz/, non-vendored adapters/crates, and store-surreal/surrealdb (BSL-1.1).
 
 [workspace]
@@ -48,7 +48,7 @@ gap-server = { path = "crates/gap-server", version = "0.1.0" }
 gap-snapshot = { path = "crates/gap-snapshot", version = "0.1.0" }
 gap-store = { path = "crates/gap-store", version = "0.1.0" }
 gap-testkit = { path = "crates/gap-testkit", version = "0.1.0" }
-gap-transport = { path = "crates/gap-transport", version = "0.1.0" }
+gap-transport = { path = "crates/gap-transport", version = "0.1.0", default-features = false }
 
 # Third-party dependencies required by the 22 vendored GAP crates
 anyhow = "1.0.105"
@@ -60,7 +60,7 @@ bytes = "1.12.2"
 criterion = { version = "0.8.2", default-features = false }
 crossbeam-utils = "0.8.23"
 fips203 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-kem-768", "ml-kem-1024"] }
-fips204 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-dsa-65", "ml-dsa-87"] }
+fips204 = { version = "0.5.1", default-features = false, features = ["default-rng", "ml-dsa-65", "ml-dsa-87"] }
 futures-util = "0.3.34"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -88,10 +88,11 @@ rusqlite = "0.43.0"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 schemars = "1.2.3"
-serde = "1.0.229"
-serde_json = "1.0.156"
+serde = "1.0.230"
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 shuttle = "0.9.8"
+socket2 = { version = "0.6.5", features = ["all"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54"

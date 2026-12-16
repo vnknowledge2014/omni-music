@@ -65,6 +65,14 @@ pub struct AgentSettings {
     /// Enable the fast System-1 decision engine (`gap-s1`) for routing and UI intent control.
     #[serde(default = "default_use_system_one")]
     pub use_system_one: bool,
+    /// Optional fast-tier LLM model (`ollama/...` or `openai/...`) used for concise,
+    /// low-risk prompts when opted in by the user.
+    #[serde(default)]
+    pub fast_agent_model: Option<String>,
+    /// Enable opt-in GAP M17 `RUN-108` Pre-Parse `ResponseCache` fast-path for repeated clean
+    /// T0 read queries (disabled by default; `OMNI_GAP_RESPONSE_CACHE=1/0` overrides at boot).
+    #[serde(default)]
+    pub gap_response_cache_enabled: bool,
     /// Allow café guests to join rooms and browse catalog via guest token.
     #[serde(default = "default_guest_access_enabled")]
     pub guest_access_enabled: bool,
@@ -101,6 +109,8 @@ impl Default for AgentSettings {
             system_one_provider: default_system_one_provider(),
             system_one_model: None,
             use_system_one: false,
+            fast_agent_model: None,
+            gap_response_cache_enabled: false,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
         }
@@ -348,6 +358,7 @@ pub(crate) fn resolve_base_url_in_dir(dir: &std::path::Path, supplied: &str) -> 
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_system_one_url_in_dir(
     dir: &std::path::Path,
     supplied: Option<&str>,
@@ -485,12 +496,26 @@ pub(crate) fn rotate_federation_peer_token_in_dir(dir: &Path) -> Result<String, 
     Ok(token)
 }
 
-pub(crate) fn set_agent_settings_in_dir(
-    dir: &std::path::Path,
+/// Resolve whether GAP M17 `RUN-108` ResponseCache should be enabled at startup, respecting
+/// `OMNI_GAP_RESPONSE_CACHE` (`1`/`true` or `0`/`false`) over `settings.gap_response_cache_enabled`.
+pub(crate) fn resolve_gap_response_cache_enabled(settings: &AgentSettings) -> bool {
+    if let Ok(raw) = std::env::var("OMNI_GAP_RESPONSE_CACHE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => return true,
+            "0" | "false" => return false,
+            _ => {}
+        }
+    }
+    settings.gap_response_cache_enabled
+}
+
+fn apply_agent_settings_fields(
+    current: &mut AgentSettings,
     agent_model: Option<String>,
     api_base_url: Option<String>,
-) -> Result<AgentSettings, String> {
-    let mut current = load_in_dir(dir);
+    fast_agent_model: Option<String>,
+    gap_response_cache_enabled: Option<bool>,
+) {
     if let Some(m) = agent_model {
         if !m.trim().is_empty() {
             current.agent_model = m.trim().to_string();
@@ -501,6 +526,34 @@ pub(crate) fn set_agent_settings_in_dir(
             current.api_base_url = u.trim().trim_end_matches('/').to_string();
         }
     }
+    if let Some(fm) = fast_agent_model {
+        let trimmed = fm.trim();
+        current.fast_agent_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(cache_enabled) = gap_response_cache_enabled {
+        current.gap_response_cache_enabled = cache_enabled;
+    }
+}
+
+pub(crate) fn set_agent_settings_in_dir(
+    dir: &std::path::Path,
+    agent_model: Option<String>,
+    api_base_url: Option<String>,
+    fast_agent_model: Option<String>,
+    gap_response_cache_enabled: Option<bool>,
+) -> Result<AgentSettings, String> {
+    let mut current = load_in_dir(dir);
+    apply_agent_settings_fields(
+        &mut current,
+        agent_model,
+        api_base_url,
+        fast_agent_model,
+        gap_response_cache_enabled,
+    );
     save_in_dir(dir, &current)?;
     Ok(current)
 }
@@ -794,6 +847,14 @@ pub(crate) fn refresh_active_s1_backend_in_dir(
     backend
 }
 
+/// Return the currently cached active System-1 backend without performing disk I/O.
+pub(crate) fn cached_active_s1_backend() -> Option<Arc<OmniS1Backend>> {
+    active_s1_cache()
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|entry| entry.backend.clone()))
+}
+
 pub(crate) fn get_or_init_active_s1_backend(dir: &Path) -> Option<Arc<OmniS1Backend>> {
     if !load_in_dir(dir).use_system_one {
         return None;
@@ -1036,18 +1097,17 @@ pub fn set_agent_settings(
     app: AppHandle,
     agent_model: Option<String>,
     api_base_url: Option<String>,
+    fast_agent_model: Option<String>,
+    gap_response_cache_enabled: Option<bool>,
 ) -> Result<AgentSettings, String> {
     let mut current = load(&app);
-    if let Some(m) = agent_model {
-        if !m.trim().is_empty() {
-            current.agent_model = m.trim().to_string();
-        }
-    }
-    if let Some(u) = api_base_url {
-        if !u.trim().is_empty() {
-            current.api_base_url = u.trim().trim_end_matches('/').to_string();
-        }
-    }
+    apply_agent_settings_fields(
+        &mut current,
+        agent_model,
+        api_base_url,
+        fast_agent_model,
+        gap_response_cache_enabled,
+    );
 
     let path = settings_path(&app)?;
     let body = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
@@ -1073,6 +1133,11 @@ mod tests {
             "Guest access should be enabled by default"
         );
         assert!(!d.use_system_one, "System-1 must be opt-in by default");
+        assert_eq!(d.fast_agent_model, None);
+        assert!(
+            !d.gap_response_cache_enabled,
+            "GAP ResponseCache must be opt-in by default"
+        );
         assert!(
             !d.federation_inbound_enabled,
             "Inbound federation must be fail-closed by default"
@@ -1092,6 +1157,8 @@ mod tests {
             system_one_provider: "ollama".into(),
             system_one_model: Some("laya:322m-multilingual-bf16".into()),
             use_system_one: false,
+            fast_agent_model: Some("ollama/gemma4:e4b".into()),
+            gap_response_cache_enabled: true,
             guest_access_enabled: false,
             federation_inbound_enabled: true,
         };
@@ -1104,6 +1171,8 @@ mod tests {
         assert_eq!(back.system_one_provider, "ollama");
         assert_eq!(back.system_one_model.as_deref(), Some("laya:322m-multilingual-bf16"));
         assert!(!back.use_system_one);
+        assert_eq!(back.fast_agent_model.as_deref(), Some("ollama/gemma4:e4b"));
+        assert!(back.gap_response_cache_enabled);
         assert!(!back.guest_access_enabled);
         assert!(back.federation_inbound_enabled);
     }
@@ -1120,6 +1189,8 @@ mod tests {
         assert_eq!(parsed.agent_model, "ollama/gemma");
         assert_eq!(parsed.api_base_url, "https://example.invalid");
         assert!(!parsed.lan_access);
+        assert_eq!(parsed.fast_agent_model, None);
+        assert!(!parsed.gap_response_cache_enabled);
         assert!(parsed.guest_access_enabled);
         assert!(!parsed.federation_inbound_enabled);
     }
@@ -1145,6 +1216,8 @@ mod tests {
             system_one_provider: "auto".into(),
             system_one_model: None,
             use_system_one: true,
+            fast_agent_model: None,
+            gap_response_cache_enabled: false,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
         };

@@ -209,6 +209,7 @@ pub fn is_host_local_event(event: &str) -> bool {
             | "room-audio-duration"
             | "room-audio-error"
             | "agent-confirm-destructive"
+            | "agent-chat-delta"
             | "fix-metadata-progress"
     ) || event.starts_with("os-media-")
 }
@@ -629,6 +630,11 @@ pub fn run() {
             .map_err(|e| format!("Failed to initialize OmniGapEngine: {e}"))?;
 
             let app_settings_loaded = app_settings::load(app.handle());
+            if app_settings::resolve_gap_response_cache_enabled(&app_settings_loaded) {
+                let _ = gap_engine.set_response_cache_config(
+                    gap_transport::ResponseCacheConfig::enabled_default(),
+                );
+            }
             let initial_federation_enabled =
                 app_settings::resolve_federation_inbound_enabled(&app_settings_loaded);
             runtime_handles.set_federation_inbound_enabled(initial_federation_enabled);
@@ -753,6 +759,7 @@ mod host_local_event_tests {
         assert!(is_host_local_event("os-media-next"));
         assert!(is_host_local_event("os-media-prev"));
         assert!(is_host_local_event("agent-confirm-destructive"));
+        assert!(is_host_local_event("agent-chat-delta"));
         assert!(is_host_local_event("fix-metadata-progress"));
     }
 

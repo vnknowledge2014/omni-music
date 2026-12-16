@@ -33,6 +33,7 @@ import {
   rotateFederationPeerToken,
   setAuthToken,
   setFederationInboundEnabled,
+  streamAgUiChat,
 } from '../lib/backend'
 
 const g = globalThis as any
@@ -748,5 +749,80 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
     })
     expect(streamReq.query).toContain('media_StreamTrackInput')
     expect((streamReq.variables.track as any).video_id).toBe('yt-123')
+  })
+
+  it('streamAgUiChat emits live deltas and resets pre-tool chatter on multi-turn runs', async () => {
+    setAuthToken('stream-test-tok')
+    const encoder = new TextEncoder()
+    g.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"type":"RUN_STARTED","threadId":"s-2","runId":"r-2"}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_START","messageId":"pre-1","role":"assistant"}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"pre-1","delta":"De toi kiem..."}\n\n' +
+                  'data: {"type":"TOOL_CALL_START","toolCallId":"tc-1","toolCallName":"gap_query"}\n\n' +
+                  'data: {"type":"TOOL_CALL_END","toolCallId":"tc-1"}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_START","messageId":"fin-1","role":"assistant"}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"fin-1","delta":"Xong "}\n\n' +
+                  'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"fin-1","delta":"roi!"}\n\n' +
+                  'data: {"type":"RUN_FINISHED","threadId":"s-2","runId":"r-2","outcome":{"type":"success"}}\n\n',
+              ),
+            )
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    )
+
+    let resets = 0
+    const chunks: string[] = []
+    const res = await streamAgUiChat(
+      { sessionId: 's-2', deviceId: 'web-1', prompt: 'Mo phong nghe' },
+      {
+        onTextReset: () => {
+          resets += 1
+        },
+        onTextDelta: (_d, acc) => {
+          chunks.push(acc)
+        },
+      },
+    )
+    expect(resets).toBe(1)
+    expect(chunks).toEqual(['De toi kiem...', 'Xong ', 'Xong roi!'])
+    expect(res.text).toBe('Xong roi!')
+  })
+
+  it('set_agent_settings and get_agent_settings support fastAgentModel and gapResponseCacheEnabled', () => {
+    const getReq = buildGapRequest('get_agent_settings')
+    expect(getReq.query).toContain('fast_agent_model')
+    expect(getReq.query).toContain('gap_response_cache_enabled')
+
+    const setReq = buildGapRequest('set_agent_settings', {
+      agentModel: 'ollama/gemma4:31b-cloud',
+      apiBaseUrl: 'https://ollama.com',
+      fastAgentModel: 'ollama/qwen3:1.7b',
+      gapResponseCacheEnabled: true,
+    })
+    expect(setReq.query).toContain('$fastAgentModel: String')
+    expect(setReq.query).toContain('$gapResponseCacheEnabled: Boolean')
+    expect(setReq.variables).toEqual({
+      agentModel: 'ollama/gemma4:31b-cloud',
+      apiBaseUrl: 'https://ollama.com',
+      fastAgentModel: 'ollama/qwen3:1.7b',
+      gapResponseCacheEnabled: true,
+    })
+
+    const clearReq = buildGapRequest('set_agent_settings', {
+      fastAgentModel: '',
+      gapResponseCacheEnabled: false,
+    })
+    expect(clearReq.variables).toEqual({
+      fastAgentModel: '',
+      gapResponseCacheEnabled: false,
+    })
   })
 })

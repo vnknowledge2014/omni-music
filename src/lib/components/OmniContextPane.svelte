@@ -83,6 +83,29 @@
   let showSessionList = $state(false);
   let isLocalTurnInFlight = false;
   let pendingTurnSource: 'system_one' | 'llm' | null = null;
+  let liveStreamMsgIdx: number | null = null;
+
+  function applyLiveStreamContent(content: string, src: 'system_one' | 'llm') {
+    if (liveStreamMsgIdx === null) {
+      liveStreamMsgIdx = chatMessages.length;
+      chatMessages = [...chatMessages, { role: 'agent', content, source: src }];
+    } else if (chatMessages[liveStreamMsgIdx]?.role === 'agent') {
+      chatMessages[liveStreamMsgIdx] = { role: 'agent', content, source: src };
+    }
+    tick().then(() => {
+      if (chatMessagesEl) {
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+    });
+  }
+
+  function resetLiveStreamBubble() {
+    if (liveStreamMsgIdx !== null) {
+      const dropIdx = liveStreamMsgIdx;
+      liveStreamMsgIdx = null;
+      chatMessages = chatMessages.filter((_, idx) => idx !== dropIdx);
+    }
+  }
   let pendingCommandTimer: ReturnType<typeof setTimeout> | null = null;
   let sessionId = $state('');
   let paneWidth = $state(360);
@@ -368,6 +391,32 @@
       }
     });
 
+    const unlistenChatDelta = safeSubscribe<{
+      session_id?: string;
+      phase: 'start' | 'delta' | 'reset' | 'end';
+      delta?: string;
+      content?: string;
+      source?: 'llm' | 'system_one';
+    }>('agent-chat-delta', (event) => {
+      if (!isTauri() || !isLocalTurnInFlight) return;
+      const p = event.payload;
+      if (!p || !p.session_id || p.session_id !== sessionId) return;
+      const src = pendingTurnSource ?? p.source ?? 'llm';
+      if (p.phase === 'start') {
+        activeToolName = null;
+      } else if (p.phase === 'delta' && typeof p.delta === 'string' && p.delta.length > 0) {
+        const prev =
+          liveStreamMsgIdx !== null && chatMessages[liveStreamMsgIdx]?.role === 'agent'
+            ? chatMessages[liveStreamMsgIdx].content
+            : '';
+        applyLiveStreamContent(prev + p.delta, src);
+      } else if (p.phase === 'reset') {
+        resetLiveStreamBubble();
+      } else if (p.phase === 'end' && typeof p.content === 'string') {
+        applyLiveStreamContent(p.content, src);
+      }
+    });
+
     // Mirror external CLI chat turns directly in the Agent UI Chat pane (ignoring omni-a2a-* sessions)
     let externalTurnChain = Promise.resolve();
     const unlistenExternalTurn = safeSubscribe<{
@@ -476,6 +525,7 @@
       window.removeEventListener('omni-agent-system-response', handleSystemResponse);
       unlistenTurnMeta.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
       unlistenToolStatus.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
+      unlistenChatDelta.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
       unlistenExternalTurn.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
     };
   });
@@ -492,6 +542,7 @@
     activeToolName = null;
     isLocalTurnInFlight = true;
     pendingTurnSource = null;
+    liveStreamMsgIdx = null;
     
     const model = /* resolved by the backend from shared settings */ '';
     const apiBaseUrl = /* resolved by the backend from shared settings */ '';
@@ -548,7 +599,6 @@
           apiKey: apiKey
         });
       } else {
-        let liveMsgIdx: number | null = null;
         const streamed = await streamAgUiChat(
           {
             sessionId,
@@ -565,23 +615,15 @@
             },
             onMetaSource: (src) => {
               pendingTurnSource = src;
-              if (liveMsgIdx !== null && chatMessages[liveMsgIdx]?.role === 'agent') {
-                chatMessages[liveMsgIdx].source = src;
+              if (liveStreamMsgIdx !== null && chatMessages[liveStreamMsgIdx]?.role === 'agent') {
+                chatMessages[liveStreamMsgIdx].source = src;
               }
             },
+            onTextReset: () => {
+              resetLiveStreamBubble();
+            },
             onTextDelta: (_delta, accumulated) => {
-              const src = pendingTurnSource ?? 'llm';
-              if (liveMsgIdx === null) {
-                liveMsgIdx = chatMessages.length;
-                chatMessages = [...chatMessages, { role: 'agent', content: accumulated, source: src }];
-              } else if (chatMessages[liveMsgIdx]?.role === 'agent') {
-                chatMessages[liveMsgIdx] = { role: 'agent', content: accumulated, source: src };
-              }
-              tick().then(() => {
-                if (chatMessagesEl) {
-                  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-                }
-              });
+              applyLiveStreamContent(accumulated, pendingTurnSource ?? 'llm');
             },
           },
         );
@@ -590,17 +632,27 @@
       }
       const resolvedSource: 'system_one' | 'llm' = pendingTurnSource ?? streamSource ?? 'llm';
       pendingTurnSource = null;
-      const lastIdx = chatMessages.length - 1;
-      const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
-      if (lastMsg && lastMsg.role === 'agent' && lastMsg.content === result) {
-        chatMessages[lastIdx].source = resolvedSource;
-      } else if (result) {
-        chatMessages = [...chatMessages, { role: 'agent', content: result, source: resolvedSource }];
+      if (liveStreamMsgIdx !== null && chatMessages[liveStreamMsgIdx]?.role === 'agent') {
+        if (result) {
+          chatMessages[liveStreamMsgIdx] = { role: 'agent', content: result, source: resolvedSource };
+        } else {
+          chatMessages[liveStreamMsgIdx].source = resolvedSource;
+        }
+      } else {
+        const lastIdx = chatMessages.length - 1;
+        const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
+        if (lastMsg && lastMsg.role === 'agent' && lastMsg.content === result) {
+          chatMessages[lastIdx].source = resolvedSource;
+        } else if (result) {
+          chatMessages = [...chatMessages, { role: 'agent', content: result, source: resolvedSource }];
+        }
       }
     } catch (e: any) {
       pendingTurnSource = null;
+      resetLiveStreamBubble();
       chatMessages = [...chatMessages, { role: 'agent', content: i18n.t('omni_context.chat_error', { error: e.toString() }), source: 'llm' }];
     } finally {
+      liveStreamMsgIdx = null;
       isLocalTurnInFlight = false;
       activeToolName = null;
       isChatting = false;

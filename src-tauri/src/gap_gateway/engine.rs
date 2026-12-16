@@ -15,9 +15,10 @@ use apollo_compiler::schema::{ExtendedType, Type};
 use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Name, Node, Schema};
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use gap_core::clock::Clock;
-use gap_core::config::Profile;
+use gap_core::config::{OperationMode, Profile};
 use gap_core::context::{Principal, PrincipalKind, RequestContext};
 use gap_core::cursor::{CursorBinding, CursorKey};
 use gap_core::error::{ErrorCode, GapError, GapResult};
@@ -82,7 +83,9 @@ use gap_sec::authz::{
     FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy, ResourceAttributes,
     TouchedFieldRef, TouchedPlanSurface, authorize_plan_surface,
 };
-use gap_sec::session_risk::{SessionRiskConfig, SessionRiskTracker};
+use gap_sec::session_risk::{
+    ActionRiskContribution, RULE_OF_TWO_HIGH_RISK_SCORE, SessionRiskConfig, SessionRiskTracker,
+};
 use gap_sec::vault::{Redactor, SecretString};
 use gap_snapshot::{
     BranchInput, CachedSnapshotMetadata, SnapshotBuilder, SnapshotCache, SnapshotCacheConfig,
@@ -98,7 +101,11 @@ use gap_store::{
 };
 use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder, TransportModesStatusSnapshot};
 use gap_transport::m8_runtime::{AuthzOutcome, OperationDispatchKind};
-use gap_transport::operation::{canonical_variables_hash, compute_principal_visibility_hash, transport_origin_label};
+use gap_transport::operation::{
+    canonical_variables_hash, compute_pre_execution_visibility_hash,
+    compute_principal_visibility_hash, transport_origin_label,
+};
+use gap_transport::response_cache::PreParseFastPathKey;
 use gap_transport::{ResponseCache, ResponseCacheConfig, ResponseCacheEntryMeta, ResponseCacheKey};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokio::time::Instant as TokioInstant;
@@ -116,8 +123,8 @@ use crate::gap_gateway::embeddings::{
 };
 use crate::gap_gateway::engine_extensions::{
     BuiltinPipelineRequest, OmniDelegatedStepClient, OmniPersistedOpStore, ReceiptAttachInput,
-    attach_signed_execution_receipt, evaluate_operation_session_risk, exec_gap_decide,
-    exec_gap_pipeline, exec_subscription_stream, is_non_gap_task_payload,
+    attach_signed_execution_receipt, derive_session_context_id, evaluate_operation_session_risk,
+    exec_gap_decide, exec_gap_pipeline, exec_subscription_stream, is_non_gap_task_payload,
     request_wants_execution_receipt,
 };
 use crate::gap_gateway::s1_transport::{OmniDecisionService, OmniS1Backend};
@@ -928,8 +935,8 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v1.3.0` [`EmbeddedGateway`] backed by
-    /// `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
+    /// Lazily constructs and caches the zero-fork `GAP v1.4.0` (`Milestone M17`) [`EmbeddedGateway`]
+    /// backed by `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
         self.inner
@@ -945,12 +952,14 @@ impl OmniGapEngine {
                         profile: gap_core::config::Profile::Prod,
                         ..Default::default()
                     };
+                    cfg.server.runtime = gap_core::config::RuntimeProfileConfig::default();
                     cfg.gateway.default_tenant = omni_tenant_id();
                     cfg.gateway.max_hops = OMNI_MAX_HOPS;
                     cfg.gateway.facade_spotlight = true;
                     cfg.gateway.graphql_field_suggestions = Some(false);
                     cfg.gateway.response_cache.enabled =
                         self.inner.response_cache.load().is_enabled();
+                    cfg.gateway.fast_path = gap_core::config::FastPathConfig::default();
                     cfg.auth.allow_anonymous = false;
                     cfg.security.policy_dir = policy_dir.display().to_string();
                     cfg.security.four_eyes_approval = false;
@@ -2079,6 +2088,96 @@ impl OmniGapEngine {
         };
 
         let now_ms = self.inner.clock.unix_millis();
+
+        // GAP v1.4.0 (`RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
+        // surface construction on repeated clean read-only queries with matching tenant, snapshot
+        // generation, Cedar policy version, pre-execution visibility digest, and variables.
+        let resp_cache = self.inner.response_cache.load();
+        let mut pre_parse_key: Option<PreParseFastPathKey> = None;
+        if resp_cache.is_enabled()
+            && !request_wants_execution_receipt(&req.extensions)
+            && ctx.idempotency_key.is_none()
+            && caller_ctx.taint_risk_score < RULE_OF_TWO_HIGH_RISK_SCORE
+        {
+            let is_agent_or_service = matches!(
+                ctx.principal.kind,
+                PrincipalKind::Agent | PrincipalKind::Service
+            );
+            let session_ctx_id = if is_agent_or_service {
+                Some(derive_session_context_id(ctx, &caller_ctx))
+            } else {
+                None
+            };
+            let mut peek_authz_ctx = if let Some(ref cid) = session_ctx_id {
+                let (peek, _) = self.inner.session_risk.authz_context_for_principal(
+                    &ctx.principal,
+                    cid,
+                    ActionRiskContribution::default(),
+                    false,
+                );
+                peek
+            } else {
+                AuthzContext::from_request(ctx, now_ms, caller_ctx.taint_risk_score)
+            };
+            peek_authz_ctx.risk_score = peek_authz_ctx.risk_score.max(caller_ctx.taint_risk_score);
+            if !peek_authz_ctx.tainted_dataflow {
+                let fp_key = PreParseFastPathKey {
+                    tenant: ctx.tenant.clone(),
+                    snapshot_gen: generation,
+                    policy_version: self.inner.policy.policy_version_u64(),
+                    caller_pre_vis_hash: compute_pre_execution_visibility_hash(
+                        &ctx.principal,
+                        &peek_authz_ctx,
+                        true,
+                        false,
+                    ),
+                    doc_blake3: *blake3::hash(query_text.as_bytes()).as_bytes(),
+                    operation_name: req.operation_name.clone(),
+                    canonical_variables_hash: canonical_variables_hash(&sanitized_vars),
+                    ext_tokens_estimate: false,
+                    transport_origin: transport_origin_label(&ctx.principal, false, false),
+                    operation_mode: OperationMode::Hybrid,
+                    is_registered: resolved.is_registered,
+                };
+                if let Some(entry) = resp_cache.get_fast_path(&fp_key) {
+                    if entry.accesses_sensitive {
+                        if let Some(ref cid) = session_ctx_id {
+                            let _ = self.inner.session_risk.authz_context_for_principal(
+                                &ctx.principal,
+                                cid,
+                                ActionRiskContribution {
+                                    accesses_sensitive: true,
+                                    ..Default::default()
+                                },
+                                true,
+                            );
+                        }
+                    }
+                    let mut exts = JsonMap::new();
+                    exts.insert(
+                        "gap".to_owned(),
+                        json!({
+                            "generation": entry.response.extensions.generation,
+                            "cost": {
+                                "planned": entry.response.extensions.cost.planned,
+                                "actual": entry.response.extensions.cost.actual,
+                            },
+                            "partial": false,
+                            "planCache": "bypass",
+                            "responseCache": "hit",
+                            "fastPath": "pre_parse",
+                        }),
+                    );
+                    return GraphqlResponse {
+                        data: entry.response.data.clone(),
+                        errors: Vec::new(),
+                        extensions: exts,
+                    };
+                }
+                pre_parse_key = Some(fp_key);
+            }
+        }
+
         let base_authz_ctx =
             AuthzContext::from_request(ctx, now_ms, caller_ctx.taint_risk_score);
         let base_visibility = OmniVisibility::new(
@@ -2173,6 +2272,11 @@ impl OmniGapEngine {
                             } else {
                                 match target_op.operation_type {
                                     OperationType::Query => {
+                                        let fp_for_query = if has_intro {
+                                            None
+                                        } else {
+                                            pre_parse_key.take()
+                                        };
                                         self.exec_query_with_joins(
                                             ctx,
                                             query_text,
@@ -2181,6 +2285,8 @@ impl OmniGapEngine {
                                             &sanitized_vars,
                                             &req.extensions,
                                             &authz_ctx,
+                                            fp_for_query,
+                                            taint_summary.sensitive_access,
                                         )
                                         .await
                                     }
@@ -2311,6 +2417,8 @@ impl OmniGapEngine {
         variables: &JsonMap<String, JsonValue>,
         req_extensions: &JsonMap<String, JsonValue>,
         authz_ctx: &AuthzContext,
+        pre_parse_key: Option<PreParseFastPathKey>,
+        accesses_sensitive: bool,
     ) -> GraphqlResponse {
         let generation = ctx.snapshot.generation;
         let doc_hash = blake3_hash(query_text.as_bytes());
@@ -2556,6 +2664,21 @@ impl OmniGapEngine {
                     &entry_meta,
                     Some(&pre_epochs),
                 );
+                if let Some(fp_key) = pre_parse_key {
+                    if let Ok(encoded) = serde_json::to_vec(&cacheable) {
+                        let _ = resp_cache.insert_fast_path_if_cacheable(
+                            fp_key,
+                            &cacheable,
+                            Bytes::from(encoded),
+                            false,
+                            cost.planned,
+                            accesses_sensitive,
+                            None,
+                            &entry_meta,
+                            Some(&pre_epochs),
+                        );
+                    }
+                }
             }
         }
 

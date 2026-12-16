@@ -12,7 +12,7 @@ use super::{
     is_external_chat_invocation, is_prompt_injection_tainted, is_tool_output_injection_tainted,
     is_trajectory_event_tainted, normalize_a2a_session_id, reconcile_live_player_context,
     reflect_on_trajectory, resolve_chat_caller_device, to_api_role, ChatMessage, ChatRequest,
-    FunctionDefinition, Tool, TrajectoryStep,
+    FunctionCall, FunctionDefinition, Tool, ToolCall, TrajectoryStep,
 };
 
 pub const GAP_LIBRARIAN_SYSTEM_PROMPT: &str = r#"You are Omni Music's smart AI Librarian running on Graph Agent Protocol (GAP). Speak Vietnamese by default (unless the user writes in English or another language).
@@ -20,9 +20,13 @@ pub const GAP_LIBRARIAN_SYSTEM_PROMPT: &str = r#"You are Omni Music's smart AI L
 You execute all capabilities through ONLY 5 GAP Meta-Tools (`McpFacade` contract):
 1. `gap_search` — search visible operations, types, or categories (`query`, `kinds`, `limit`, `budget_tokens`).
 2. `gap_describe` — inspect L0 metagraph (`overview: true`), operation list (`operations: true`), or L1/L2 SDL (`types: [...]`, `depth`).
-3. `gap_query` — execute read-only GAP-QL GraphQL queries. **Batch multiple reads in a SINGLE aliased GraphQL query whenever possible** (e.g. `{ tracks: searchTracks(query: "jazz") { id title artist } playlists: getPlaylists { id name } }`).
+3. `gap_query` — execute read-only GAP-QL GraphQL queries. **Batch multiple reads in a SINGLE aliased GraphQL query whenever possible** and request **minimal fields** (e.g. `{ tracks: searchTracks(query: "jazz") { id title artist } playlists: getPlaylists { id name } }`).
 4. `gap_mutate` — execute state-changing GAP-QL mutations (`query`, `variables`, `dry_run`, `idempotency_key`, `budget`). Destructive mutations pause for human UI approval (`ApprovalRequired`).
 5. `gap_task` — inspect, list, cancel, or submit durable asynchronous tasks (`downloadYoutube` etc.). Never invent approvals.
+
+Multi-Step Pipelines:
+- When an action depends on the output of a previous query or mutation, chain them in ONE `gap_query` (`Query.gap.pipeline`) or `gap_mutate` (`Mutation.gap.runPipeline`) call instead of extra ReAct turns:
+  `mutation { gap { runPipeline(input: { steps: [{ id: "s1", gapql: "..." }, { id: "s2", dependsOn: ["s1"], gapql: "mutation($v: ID!) { ... }", bindings: [{ fromStep: "s1", path: "/searchTracks/0/id", toVar: "v", mode: VALUE, onMissing: FAIL }] }] }) { state steps { id status data errors { code message } } } } }`
 
 Rules:
 - Read `[GAP_RELEVANT_SCHEMA]` first: when the matching query or mutation signature is already shown there, call `gap_query` or `gap_mutate` IMMEDIATELY on Turn 1 without wasting a search turn.
@@ -275,6 +279,7 @@ fn build_gap_harness_guidance(
 
 /// Pre-Routed Discovery (`ADR-017` mitigation): invoke `RouteDiscoveryService::resolve` (via
 /// `OmniGapEngine`) BEFORE Turn 1 and inject Top-5 L1 SDL signatures into `[GAP_RELEVANT_SCHEMA]`.
+/// When an `OmniS1Backend` is attached, fetch top-12 BM25 candidates and rerank to Top-5 with S1.
 pub async fn build_pre_routed_discovery_block(
     engine: &std::sync::Arc<crate::gap_gateway::engine::OmniGapEngine>,
     caller: &crate::gap_gateway::caller_ctx::OmniCallerCtx,
@@ -283,10 +288,14 @@ pub async fn build_pre_routed_discovery_block(
 ) -> (String, Value) {
     use gap_core::traits::{DiscoveryRequest, DiscoveryService};
 
+    let limit = max_candidates.clamp(1, 5);
+    let active_s1 = engine.typed_s1_backend();
+    let fetch_k = if active_s1.is_some() { 10 } else { limit };
+
     let agent_ctx = engine.build_request_context(caller, true);
     let req = DiscoveryRequest {
         intent: prompt.to_owned(),
-        top_k: max_candidates.clamp(1, 5),
+        top_k: fetch_k,
         scopes: Vec::new(),
     };
     let resolution = crate::gap_gateway::caller_ctx::scope_caller_ctx(
@@ -297,11 +306,44 @@ pub async fn build_pre_routed_discovery_block(
 
     match resolution {
         Ok(res) if !res.candidates.is_empty() => {
+            let mut router_label = res.router.clone();
+            let ordered_indices: Vec<usize> = if let Some(s1_be) = active_s1 {
+                let pairs: Vec<(String, String)> = res
+                    .candidates
+                    .iter()
+                    .take(12)
+                    .map(|c| (c.element_id.clone(), c.synopsis.clone()))
+                    .collect();
+                let prompt_owned = prompt.to_owned();
+                let reranked = tokio::task::spawn_blocking(move || {
+                    crate::system_one::rerank_discovery_candidates_with_s1(
+                        &prompt_owned,
+                        &pairs,
+                        &s1_be,
+                        limit,
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ranked) = reranked.filter(|r| !r.is_empty()) {
+                    router_label = format!("{}+s1_rerank", res.router);
+                    ranked.into_iter().map(|(idx, _)| idx).collect()
+                } else {
+                    (0..res.candidates.len().min(limit)).collect()
+                }
+            } else {
+                (0..res.candidates.len().min(limit)).collect()
+            };
+
             let mut out = String::from(
                 "\n\n[GAP_RELEVANT_SCHEMA — Pre-Routed Top-5 Visible GAP-QL Operations (execute directly via `gap_query`/`gap_mutate`, batch reads with aliases)]\n",
             );
             let mut summary_items = Vec::new();
-            for (idx, cand) in res.candidates.iter().take(5).enumerate() {
+            for (rank, cand_idx) in ordered_indices.into_iter().enumerate() {
+                let Some(cand) = res.candidates.get(cand_idx) else {
+                    continue;
+                };
                 let sdl_line = cand
                     .sdl
                     .as_deref()
@@ -310,7 +352,7 @@ pub async fn build_pre_routed_discovery_block(
                 let compact_sdl: String = sdl_line.chars().take(260).collect();
                 out.push_str(&format!(
                     "{}. `{}` (score={:.3}) — {}\n",
-                    idx + 1,
+                    rank + 1,
                     cand.element_id,
                     cand.score,
                     cand.synopsis
@@ -327,7 +369,7 @@ pub async fn build_pre_routed_discovery_block(
             }
             out.push_str("[/GAP_RELEVANT_SCHEMA]");
             let snap = json!({
-                "router": res.router,
+                "router": router_label,
                 "tokensEstimate": res.tokens_estimate,
                 "candidates": summary_items,
             });
@@ -1050,6 +1092,255 @@ pub fn write_dream_consolidation_to_context_store(
     edges_written
 }
 
+fn format_track_lines(items: &[Value], max_items: usize) -> String {
+    let mut lines = Vec::new();
+    for (idx, item) in items.iter().take(max_items).enumerate() {
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("Unknown Track");
+        let artist = item
+            .get("artist")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if artist.is_empty() {
+            lines.push(format!("{}. **{}**", idx + 1, title));
+        } else {
+            lines.push(format!("{}. **{}** — {}", idx + 1, title, artist));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_fast_path_reply(
+    tool: &str,
+    args: &Value,
+    default_reply: &str,
+    data: Option<&Value>,
+) -> String {
+    let out = data.and_then(|d| d.get("out"));
+    match tool {
+        "playback_control" => {
+            if let Some(track) = out.and_then(|o| o.get("payload")).and_then(|p| p.get("track")) {
+                let title = track.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                let artist = track.get("artist").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if !title.is_empty() && !artist.is_empty() {
+                    return format!("Đang phát \"{}\" — {}.", title, artist);
+                }
+                if !title.is_empty() {
+                    return format!("Đang phát \"{}\".", title);
+                }
+            }
+            if !default_reply.trim().is_empty() {
+                default_reply.to_string()
+            } else {
+                "Đã điều khiển trình phát.".to_string()
+            }
+        }
+        "library_search" => {
+            if let Some(arr) = out.and_then(Value::as_array) {
+                if arr.is_empty() {
+                    let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    if q.is_empty() {
+                        return "Không tìm thấy bài hát nào trong thư viện.".to_string();
+                    }
+                    return format!("Không tìm thấy bài hát phù hợp với \"{}\" trong thư viện.", q);
+                }
+                return format!("Tìm thấy {} bài hát trong thư viện:\n{}", arr.len(), format_track_lines(arr, 8));
+            }
+            default_reply.to_string()
+        }
+        "queue_manage" => {
+            if let Some(arr) = out.and_then(|o| o.get("queue")).and_then(Value::as_array) {
+                if arr.is_empty() {
+                    return "Hàng đợi phát hiện đang trống.".to_string();
+                }
+                return format!("Danh sách đợi hiện tại ({} bài):\n{}", arr.len(), format_track_lines(arr, 10));
+            }
+            if !default_reply.trim().is_empty() {
+                default_reply.to_string()
+            } else {
+                "Đã cập nhật hàng đợi phát.".to_string()
+            }
+        }
+        "list_rooms" => {
+            if let Some(arr) = out.and_then(Value::as_array) {
+                if arr.is_empty() {
+                    return "Hiện chưa có phòng nghe nhạc nào đang mở.".to_string();
+                }
+                let mut lines = Vec::new();
+                for (idx, rm) in arr.iter().take(10).enumerate() {
+                    let name = rm.get("name").and_then(Value::as_str).unwrap_or("Phòng nghe");
+                    let members = rm.get("member_count").and_then(Value::as_u64).unwrap_or(0);
+                    let max_m = rm.get("max_members").and_then(Value::as_u64).unwrap_or(0);
+                    let vis = rm.get("visibility").and_then(Value::as_str).unwrap_or("public");
+                    let lock_note = if rm.get("has_password").and_then(Value::as_bool).unwrap_or(false) {
+                        ", có mật khẩu"
+                    } else {
+                        ""
+                    };
+                    let pin_note = if rm.get("is_pinned").and_then(Value::as_bool).unwrap_or(false) {
+                        " [Ghim]"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "{}. **{}**{} ({}, {}/{} thành viên{})",
+                        idx + 1, name, pin_note, vis, members, max_m, lock_note
+                    ));
+                }
+                return format!("Các phòng nghe nhạc hiện có ({}):\n{}", arr.len(), lines.join("\n"));
+            }
+            default_reply.to_string()
+        }
+        "open_space" => {
+            if let Some(arr) = out.and_then(Value::as_array) {
+                let header = if !default_reply.trim().is_empty() {
+                    default_reply.to_string()
+                } else {
+                    "Danh sách nhạc không gian AI:".to_string()
+                };
+                if arr.is_empty() {
+                    return header;
+                }
+                return format!("{}\n{}", header, format_track_lines(arr, 6));
+            }
+            default_reply.to_string()
+        }
+        _ => {
+            if !default_reply.trim().is_empty() {
+                default_reply.to_string()
+            } else {
+                out.map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default()
+            }
+        }
+    }
+}
+
+enum SystemOneFastPathOutcome {
+    Handled(String),
+    Escalate {
+        decision: Option<crate::system_one::LayaIntentDecision>,
+    },
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize, suffix: &str) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}{suffix}")
+}
+
+fn compact_json_value_inner(val: &mut Value, parent_key: Option<&str>) -> bool {
+    let mut changed = false;
+    match val {
+        Value::Array(arr) => {
+            let total = arr.len();
+            if total > 25 {
+                arr.truncate(20);
+                arr.push(json!({
+                    "_truncated": true,
+                    "total_count": total,
+                    "omitted_count": total - 20,
+                }));
+                changed = true;
+            }
+            for item in arr.iter_mut() {
+                if compact_json_value_inner(item, parent_key) {
+                    changed = true;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if compact_json_value_inner(v, Some(k.as_str())) {
+                    changed = true;
+                }
+            }
+        }
+        Value::String(s) => {
+            let limit = if parent_key.is_some_and(|k| k.to_ascii_lowercase().contains("lyric")) {
+                2400
+            } else {
+                800
+            };
+            if s.chars().count() > limit {
+                *s = truncate_utf8_chars(s, limit, "… [truncated]");
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Compact large JSON arrays (>25 elements) and long string fields returned by GAP meta-tools
+/// before storing the result in LLM conversation history. Callers must run taint/injection scans
+/// on the raw uncompacted string BEFORE calling this function.
+pub(crate) fn compact_gap_tool_output(tool_name: &str, raw: &str, max_chars: usize) -> String {
+    let total_chars = raw.chars().count();
+    if matches!(
+        tool_name,
+        "gap_query" | "gap_search" | "gap_describe" | "gap_task" | "gap_mutate"
+    ) {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+            let compacted = compact_json_value_inner(&mut parsed, None);
+            if compacted || total_chars > max_chars {
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    let s_chars = serialized.chars().count();
+                    if s_chars <= max_chars {
+                        return serialized;
+                    }
+                    return truncate_utf8_chars(
+                        &serialized,
+                        max_chars,
+                        &format!("\n...[truncated, kept {}/{} chars]", max_chars, s_chars),
+                    );
+                }
+            }
+        }
+    }
+    if total_chars <= max_chars {
+        return raw.to_owned();
+    }
+    truncate_utf8_chars(
+        raw,
+        max_chars,
+        &format!("\n...[truncated, kept {}/{} chars]", max_chars, total_chars),
+    )
+}
+
+/// Resolve the endpoint + API key for an opted-in fast-tier model without ever forwarding a
+/// cloud API key to a local Ollama daemon when mixing e.g. `ollama/gemma4:31b-cloud` (strong)
+/// with `ollama/qwen3:1.7b` (local fast).
+pub(crate) fn resolve_fast_tier_endpoint(
+    primary_model: &str,
+    primary_base_url: &str,
+    primary_api_key: &str,
+    fast_model: &str,
+) -> (String, String) {
+    let fast_lower = fast_model.trim().to_ascii_lowercase();
+    let fast_is_local_ollama = fast_lower.starts_with("ollama/")
+        && !fast_lower.contains(":cloud")
+        && !fast_lower.contains("-cloud");
+    if fast_is_local_ollama
+        && (crate::llm_client::is_ollama_cloud_url(primary_base_url)
+            || primary_model.trim().to_ascii_lowercase().starts_with("openai/")
+            || !crate::llm_client::is_local_endpoint(primary_base_url))
+    {
+        return ("http://127.0.0.1:11434".to_string(), String::new());
+    }
+    (primary_base_url.to_string(), primary_api_key.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_system_one_fast_path_with_gap(
     handles: &std::sync::Arc<crate::connectors::OmniRuntimeHandles>,
@@ -1060,33 +1351,37 @@ async fn try_system_one_fast_path_with_gap(
     caller_dev: &str,
     session_id: &str,
     agui_tx: Option<&tokio::sync::mpsc::Sender<gap_agui::AgUiEvent>>,
-) -> Option<String> {
+) -> SystemOneFastPathOutcome {
     let settings = if let Some(ref app) = handles.app_handle {
         crate::app_settings::load(app)
     } else {
         crate::app_settings::load_in_dir(&handles.app_data_dir())
     };
     if !settings.use_system_one {
-        return None;
+        return SystemOneFastPathOutcome::Escalate { decision: None };
     }
     let dir = handles.app_data_dir();
-    let backend = tokio::task::spawn_blocking(move || {
+    let Some(backend) = tokio::task::spawn_blocking(move || {
         crate::app_settings::get_or_init_active_s1_backend(&dir)
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten() else {
+        return SystemOneFastPathOutcome::Escalate { decision: None };
+    };
     engine.set_typed_s1_backend(Some(std::sync::Arc::clone(&backend)));
 
     let context_value: Option<serde_json::Value> =
         context_json.and_then(|s| serde_json::from_str(s).ok());
     let prompt_owned = prompt.to_owned();
-    let decision = tokio::task::spawn_blocking(move || {
+    let Some(decision) = tokio::task::spawn_blocking(move || {
         crate::system_one::query_gap_s1_for_intent(&prompt_owned, context_value.as_ref(), &backend)
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten() else {
+        return SystemOneFastPathOutcome::Escalate { decision: None };
+    };
 
     let min_confidence = if decision.needs_llm {
         1.0
@@ -1099,7 +1394,9 @@ async fn try_system_one_fast_path_with_gap(
     };
     if decision.confidence < min_confidence || decision.needs_llm || decision.is_injection_suspected
     {
-        return None;
+        return SystemOneFastPathOutcome::Escalate {
+            decision: Some(decision),
+        };
     }
 
     let mut vars = serde_json::Map::new();
@@ -1109,7 +1406,7 @@ async fn try_system_one_fast_path_with_gap(
         None
     };
 
-    let doc = match decision.tool.as_str() {
+    let doc: String = match decision.tool.as_str() {
         "playback_control" => {
             vars.insert(
                 "action".to_owned(),
@@ -1128,7 +1425,7 @@ async fn try_system_one_fast_path_with_gap(
             if let Some(ref d) = target_dev {
                 vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($action: String!, $query: String, $value: Float, $targetDeviceId: ID) { out: clientPlaybackAction(action: $action, query: $query, value: $value, targetDeviceId: $targetDeviceId) { ok event targetDeviceId action target payload { action target query value band gain gains minutes tab target_device_id track { id title artist album } } } }"
+            "mutation($action: String!, $query: String, $value: Float, $targetDeviceId: ID) { out: clientPlaybackAction(action: $action, query: $query, value: $value, targetDeviceId: $targetDeviceId) { ok event targetDeviceId action target payload { action target query value band gain gains minutes tab target_device_id track { id title artist album } } } }".to_owned()
         }
         "queue_manage" => {
             vars.insert(
@@ -1150,7 +1447,7 @@ async fn try_system_one_fast_path_with_gap(
             if let Some(ref d) = target_dev {
                 vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($action: String!, $trackQuery: String, $targetDeviceId: ID) { out: clientQueueAction(action: $action, trackQuery: $trackQuery, targetDeviceId: $targetDeviceId) { ok event scope targetDeviceId } }"
+            "mutation($action: String!, $trackQuery: String, $targetDeviceId: ID) { out: clientQueueAction(action: $action, trackQuery: $trackQuery, targetDeviceId: $targetDeviceId) { ok event scope targetDeviceId queue { id title artist } } }".to_owned()
         }
         "navigate_ui" => {
             let tab = decision
@@ -1163,7 +1460,7 @@ async fn try_system_one_fast_path_with_gap(
             if let Some(ref d) = target_dev {
                 vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($tab: String!, $targetDeviceId: ID) { out: clientNavigateUi(tab: $tab, targetDeviceId: $targetDeviceId) { ok event targetDeviceId tab } }"
+            "mutation($tab: String!, $targetDeviceId: ID) { out: clientNavigateUi(tab: $tab, targetDeviceId: $targetDeviceId) { ok event targetDeviceId tab } }".to_owned()
         }
         "sleep_timer" => {
             let mins = decision
@@ -1175,7 +1472,7 @@ async fn try_system_one_fast_path_with_gap(
             if let Some(ref d) = target_dev {
                 vars.insert("targetDeviceId".to_owned(), json!(d));
             }
-            "mutation($minutes: Float!, $targetDeviceId: ID) { out: clientSleepTimer(minutes: $minutes, targetDeviceId: $targetDeviceId) { ok event targetDeviceId minutes } }"
+            "mutation($minutes: Float!, $targetDeviceId: ID) { out: clientSleepTimer(minutes: $minutes, targetDeviceId: $targetDeviceId) { ok event targetDeviceId minutes } }".to_owned()
         }
         "library_search" => {
             let q = decision
@@ -1184,9 +1481,34 @@ async fn try_system_one_fast_path_with_gap(
                 .cloned()
                 .unwrap_or_else(|| json!(""));
             vars.insert("query".to_owned(), q);
-            "query($query: String) { out: searchTracks(query: $query) { id title artist album duration } }"
+            "query($query: String) { out: searchTracks(query: $query) { id title artist album duration } }".to_owned()
         }
-        _ => return None,
+        "toggle_favorite" => {
+            let Some(tid) = decision.args.get("track_id").cloned() else {
+                return SystemOneFastPathOutcome::Escalate {
+                    decision: Some(decision),
+                };
+            };
+            vars.insert("trackId".to_owned(), tid);
+            "mutation($trackId: ID!) { out: toggleFavorite(trackId: $trackId) }".to_owned()
+        }
+        "open_space" => {
+            let field = match decision.args.get("space").and_then(Value::as_str) {
+                Some("focus") => "getFocusSpace",
+                Some("workout") => "getWorkoutSpace",
+                Some("relax") => "getRelaxSpace",
+                _ => "getDailyMix",
+            };
+            format!("query {{ out: {field} {{ id title artist album duration }} }}")
+        }
+        "list_rooms" => {
+            "query { out: roomList { id name visibility has_password member_count max_members is_pinned } }".to_owned()
+        }
+        _ => {
+            return SystemOneFastPathOutcome::Escalate {
+                decision: Some(decision),
+            };
+        }
     };
 
     let now_ms = std::time::SystemTime::now()
@@ -1204,7 +1526,7 @@ async fn try_system_one_fast_path_with_gap(
         engine,
         caller.clone(),
         true,
-        Some(doc.to_owned()),
+        Some(doc),
         None,
         Some(vars),
         None,
@@ -1213,56 +1535,47 @@ async fn try_system_one_fast_path_with_gap(
     .await;
 
     if !resp.errors.is_empty() {
-        return None;
+        return SystemOneFastPathOutcome::Escalate {
+            decision: Some(decision),
+        };
     }
 
-    let raw_out = resp
-        .data
-        .as_ref()
-        .and_then(|d| d.get("out"))
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_default();
-
-    let ai_response = if decision.tool == "playback_control" {
-        let resolved_track = resp
-            .data
-            .as_ref()
-            .and_then(|d| d.get("out"))
-            .and_then(|o| o.get("payload"))
-            .and_then(|p| p.get("track"));
-        if let Some(track) = resolved_track {
-            let title = track
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let artist = track
-                .get("artist")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !title.is_empty() && !artist.is_empty() {
-                format!("Đang phát \"{}\" — {}.", title, artist)
-            } else if !title.is_empty() {
-                format!("Đang phát \"{}\".", title)
-            } else if !decision.reply.trim().is_empty() {
-                decision.reply.clone()
-            } else {
-                raw_out
+    if decision.tool == "open_space" {
+        let tracks = resp.data.as_ref().and_then(|d| d.get("out")).and_then(Value::as_array);
+        let Some(arr) = tracks.filter(|a| !a.is_empty()) else {
+            // Empty space in library -> escalate gracefully to LLM so it can recommend or search YouTube.
+            return SystemOneFastPathOutcome::Escalate {
+                decision: Some(decision),
+            };
+        };
+        if decision.args.get("autoplay").and_then(Value::as_bool) == Some(true) {
+            if let Some(first_id) = arr[0].get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let mut play_vars = serde_json::Map::new();
+                play_vars.insert("query".to_owned(), json!(first_id));
+                if let Some(ref d) = target_dev {
+                    play_vars.insert("targetDeviceId".to_owned(), json!(d));
+                }
+                let _ = crate::gap_gateway::ipc::execute_gap_graphql(
+                    engine,
+                    caller.clone(),
+                    true,
+                    Some("mutation($query: String, $targetDeviceId: ID) { out: clientPlaybackAction(action: \"play\", query: $query, targetDeviceId: $targetDeviceId) { ok } }".to_owned()),
+                    None,
+                    Some(play_vars),
+                    None,
+                    None,
+                )
+                .await;
             }
-        } else if !decision.reply.trim().is_empty() {
-            decision.reply.clone()
-        } else {
-            raw_out
         }
-    } else if decision.reply.trim().is_empty() || raw_out.len() > 80 {
-        raw_out
-    } else {
-        decision.reply.clone()
-    };
+    }
+
+    let ai_response = format_fast_path_reply(
+        &decision.tool,
+        &decision.args,
+        &decision.reply,
+        resp.data.as_ref(),
+    );
 
     emit_agui(
         agui_tx,
@@ -1324,7 +1637,7 @@ async fn try_system_one_fast_path_with_gap(
     )
     .await;
 
-    Some(ai_response)
+    SystemOneFastPathOutcome::Handled(ai_response)
 }
 
 fn build_llm_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -1333,6 +1646,428 @@ fn build_llm_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::C
         builder = builder.no_proxy();
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct PartialStreamToolCall {
+    id: Option<String>,
+    call_type: Option<String>,
+    name: String,
+    args_raw: String,
+    args_obj: Option<Value>,
+}
+
+fn finalize_stream_tool_calls(
+    map: std::collections::BTreeMap<usize, PartialStreamToolCall>,
+) -> Vec<ToolCall> {
+    map.into_values()
+        .filter(|p| !p.name.is_empty() || p.id.is_some())
+        .map(|p| {
+            let arguments = if let Some(obj) = p.args_obj {
+                obj
+            } else if p.args_raw.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str::<Value>(&p.args_raw).unwrap_or(Value::String(p.args_raw))
+            };
+            ToolCall {
+                id: p.id,
+                call_type: p.call_type.unwrap_or_else(|| "function".to_string()),
+                function: FunctionCall {
+                    name: p.name,
+                    arguments,
+                },
+            }
+        })
+        .collect()
+}
+
+fn merge_openai_delta_tool_calls(
+    map: &mut std::collections::BTreeMap<usize, PartialStreamToolCall>,
+    deltas: &[Value],
+) {
+    for tc in deltas {
+        let idx = tc
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|u| u as usize)
+            .unwrap_or_else(|| {
+                if tc.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    map.keys().next_back().map_or(0, |k| k + 1)
+                } else {
+                    map.keys().next_back().copied().unwrap_or(0)
+                }
+            });
+        let entry = map.entry(idx).or_default();
+        if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            entry.id = Some(id.to_owned());
+        }
+        if let Some(ty) = tc.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            entry.call_type = Some(ty.to_owned());
+        }
+        if let Some(func) = tc.get("function") {
+            if let Some(name) = func.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                entry.name.push_str(name);
+            }
+            if let Some(args) = func.get("arguments") {
+                match args {
+                    Value::String(s) => entry.args_raw.push_str(s),
+                    other => entry.args_obj = Some(other.clone()),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_live_chat_delta(
+    delta: &str,
+    stream_msg_id: &mut Option<String>,
+    handles: &crate::connectors::OmniRuntimeHandles,
+    agui_tx: Option<&tokio::sync::mpsc::Sender<gap_agui::AgUiEvent>>,
+    effective_sid: &str,
+    turn_id: &str,
+    redact_msg: &impl Fn(String) -> String,
+    now_ms: &impl Fn() -> u64,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    let safe_delta = redact_msg(delta.to_owned());
+    let mid = match stream_msg_id.as_ref() {
+        Some(existing) => existing.clone(),
+        None => {
+            let fresh = format!("msg_stream_{}", uuid::Uuid::new_v4());
+            *stream_msg_id = Some(fresh.clone());
+            emit_agui(
+                agui_tx,
+                gap_agui::AgUiEvent::text_message_start(&fresh, "assistant", Some(now_ms())),
+            )
+            .await;
+            handles.emit_event(
+                "agent-chat-delta",
+                json!({
+                    "session_id": effective_sid,
+                    "turn_id": turn_id,
+                    "phase": "start",
+                    "message_id": &fresh,
+                    "source": "llm",
+                }),
+            );
+            fresh
+        }
+    };
+    emit_agui(
+        agui_tx,
+        gap_agui::AgUiEvent::text_message_content(&mid, &safe_delta, Some(now_ms())),
+    )
+    .await;
+    handles.emit_event(
+        "agent-chat-delta",
+        json!({
+            "session_id": effective_sid,
+            "turn_id": turn_id,
+            "phase": "delta",
+            "message_id": &mid,
+            "delta": safe_delta,
+            "source": "llm",
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_llm_chat_response(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    actual_model: &str,
+    req_body: &ChatRequest,
+    handles: &crate::connectors::OmniRuntimeHandles,
+    agui_tx: Option<&tokio::sync::mpsc::Sender<gap_agui::AgUiEvent>>,
+    effective_sid: &str,
+    turn_id: &str,
+    redact_msg: &impl Fn(String) -> String,
+    now_ms: &impl Fn() -> u64,
+) -> Result<(ChatMessage, bool), String> {
+    use futures_util::StreamExt;
+
+    let mut req_builder = client.post(url).json(req_body);
+    if !api_key.trim().is_empty() {
+        req_builder = req_builder.bearer_auth(api_key.trim());
+    }
+
+    let res = req_builder.send().await.map_err(|e| redact_msg(e.to_string()))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        if status.as_u16() == 401 && api_key.trim().is_empty() {
+            return Err(redact_msg(format!(
+                "Máy chủ AI từ chối (401) và ứng dụng không có API key để gửi. ({})",
+                body.trim()
+            )));
+        }
+        if status.as_u16() == 404 && body.contains("not found") {
+            return Err(redact_msg(format!(
+                "Model '{}' không tồn tại trên máy chủ AI. ({})",
+                actual_model,
+                body.trim()
+            )));
+        }
+        return Err(redact_msg(format!("AI API error: {} - {}", status, body)));
+    }
+
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut is_sse = content_type.contains("text/event-stream");
+    let mut saw_ndjson =
+        content_type.contains("x-ndjson") || content_type.contains("application/ndjson");
+
+    let mut byte_buf: Vec<u8> = Vec::new();
+    let mut fallback_raw: Vec<u8> = Vec::new();
+    let mut content_acc = String::new();
+    let mut sse_tool_calls: std::collections::BTreeMap<usize, PartialStreamToolCall> =
+        std::collections::BTreeMap::new();
+    let mut ndjson_tool_calls: Vec<ToolCall> = Vec::new();
+    let mut stream_msg_id: Option<String> = None;
+    let mut stream = res.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| redact_msg(e.to_string()))?;
+        if !is_sse && !saw_ndjson && fallback_raw.len() < 4 * 1024 * 1024 {
+            fallback_raw.extend_from_slice(&chunk);
+        }
+        byte_buf.extend_from_slice(&chunk);
+
+        while let Some(nl_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = byte_buf.drain(..=nl_pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_sse || trimmed.starts_with("data:") || trimmed.starts_with(':') {
+                is_sse = true;
+                if trimmed.starts_with(':') {
+                    continue;
+                }
+                let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+                        if let Some(delta) = choice.get("delta") {
+                            if let Some(txt) = delta.get("content").and_then(Value::as_str) {
+                                content_acc.push_str(txt);
+                                emit_live_chat_delta(
+                                    txt,
+                                    &mut stream_msg_id,
+                                    handles,
+                                    agui_tx,
+                                    effective_sid,
+                                    turn_id,
+                                    redact_msg,
+                                    now_ms,
+                                )
+                                .await;
+                            }
+                            if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                                merge_openai_delta_tool_calls(&mut sse_tool_calls, tc_arr);
+                            }
+                        } else if let Some(msg_val) = choice.get("message") {
+                            if let Ok(mut parsed) = serde_json::from_value::<ChatMessage>(msg_val.clone()) {
+                                parsed.content = redact_msg(parsed.content);
+                                return Ok((parsed, false));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(msg_val) = val.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")) {
+                    if let Ok(mut parsed) = serde_json::from_value::<ChatMessage>(msg_val.clone()) {
+                        parsed.content = redact_msg(parsed.content);
+                        return Ok((parsed, false));
+                    }
+                }
+                if let Some(done) = val.get("done").and_then(Value::as_bool) {
+                    if !done {
+                        saw_ndjson = true;
+                    }
+                    if saw_ndjson {
+                        if let Some(msg) = val.get("message") {
+                            if let Some(txt) = msg.get("content").and_then(Value::as_str) {
+                                if !txt.is_empty() {
+                                    content_acc.push_str(txt);
+                                    emit_live_chat_delta(
+                                        txt,
+                                        &mut stream_msg_id,
+                                        handles,
+                                        agui_tx,
+                                        effective_sid,
+                                        turn_id,
+                                        redact_msg,
+                                        now_ms,
+                                    )
+                                    .await;
+                                }
+                            }
+                            if let Some(tc_val) = msg.get("tool_calls").filter(|v| v.is_array()) {
+                                if let Ok(mut parsed_tcs) = serde_json::from_value::<Vec<ToolCall>>(tc_val.clone()) {
+                                    ndjson_tool_calls.append(&mut parsed_tcs);
+                                }
+                            }
+                        }
+                    } else if let Some(msg_val) = val.get("message") {
+                        if let Ok(mut parsed) = serde_json::from_value::<ChatMessage>(msg_val.clone()) {
+                            parsed.content = redact_msg(parsed.content);
+                            return Ok((parsed, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Handle any trailing single-JSON response without a trailing newline (or non-streaming proxy).
+    if !is_sse && !saw_ndjson {
+        let json_bytes = if !fallback_raw.is_empty() {
+            &fallback_raw
+        } else {
+            &byte_buf
+        };
+        let raw_str = String::from_utf8_lossy(json_bytes);
+        if let Ok(json_res) = serde_json::from_str::<Value>(raw_str.trim()) {
+            let mut assistant_msg: ChatMessage = if let Some(choices) = json_res.get("choices") {
+                let msg_val = choices
+                    .get(0)
+                    .and_then(|c| c.get("message"))
+                    .ok_or_else(|| "No message in OpenAI response".to_string())?;
+                serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
+            } else if let Some(msg_val) = json_res.get("message") {
+                serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
+            } else {
+                return Err("Unexpected AI response format".to_string());
+            };
+            assistant_msg.content = redact_msg(assistant_msg.content);
+            return Ok((assistant_msg, false));
+        }
+    }
+
+    // Also flush a final trailing NDJSON/SSE line lacking `\n` if we already entered streaming mode.
+    if !byte_buf.is_empty() && (is_sse || saw_ndjson) {
+        let rem = String::from_utf8_lossy(&byte_buf);
+        let trimmed = rem.trim();
+        if is_sse {
+            if let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) {
+                if payload != "[DONE]" {
+                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        if let Some(delta) = val.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) {
+                            if let Some(txt) = delta.get("content").and_then(Value::as_str) {
+                                content_acc.push_str(txt);
+                                emit_live_chat_delta(
+                                    txt,
+                                    &mut stream_msg_id,
+                                    handles,
+                                    agui_tx,
+                                    effective_sid,
+                                    turn_id,
+                                    redact_msg,
+                                    now_ms,
+                                )
+                                .await;
+                            }
+                            if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                                merge_openai_delta_tool_calls(&mut sse_tool_calls, tc_arr);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if saw_ndjson {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(msg) = val.get("message") {
+                    if let Some(txt) = msg.get("content").and_then(Value::as_str) {
+                        if !txt.is_empty() {
+                            content_acc.push_str(txt);
+                            emit_live_chat_delta(
+                                txt,
+                                &mut stream_msg_id,
+                                handles,
+                                agui_tx,
+                                effective_sid,
+                                turn_id,
+                                redact_msg,
+                                now_ms,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some(tc_val) = msg.get("tool_calls").filter(|v| v.is_array()) {
+                        if let Ok(mut parsed_tcs) = serde_json::from_value::<Vec<ToolCall>>(tc_val.clone()) {
+                            ndjson_tool_calls.append(&mut parsed_tcs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut final_tools = finalize_stream_tool_calls(sse_tool_calls);
+    final_tools.append(&mut ndjson_tool_calls);
+    let has_tool_calls = !final_tools.is_empty();
+    let safe_content = redact_msg(content_acc);
+    let streamed_any_text = stream_msg_id.is_some();
+
+    if let Some(ref mid) = stream_msg_id {
+        emit_agui(
+            agui_tx,
+            gap_agui::AgUiEvent::text_message_end(mid, Some(now_ms())),
+        )
+        .await;
+        if has_tool_calls {
+            handles.emit_event(
+                "agent-chat-delta",
+                json!({
+                    "session_id": effective_sid,
+                    "turn_id": turn_id,
+                    "phase": "reset",
+                    "message_id": mid,
+                    "source": "llm",
+                }),
+            );
+        } else {
+            handles.emit_event(
+                "agent-chat-delta",
+                json!({
+                    "session_id": effective_sid,
+                    "turn_id": turn_id,
+                    "phase": "end",
+                    "message_id": mid,
+                    "content": &safe_content,
+                    "source": "llm",
+                }),
+            );
+        }
+    }
+
+    Ok((
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: safe_content,
+            tool_calls: if has_tool_calls { Some(final_tools) } else { None },
+            tool_call_id: None,
+        },
+        streamed_any_text,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1410,7 +2145,8 @@ pub async fn run_agent_loop_with_gap(
         });
     }
 
-    // Pre-Routed Discovery (`ADR-017` mitigation): inject compact Top-5 L1 SDL before Turn 1.
+    // Pre-Routed Discovery (`ADR-017` mitigation): append compact Top-5 L1 SDL AFTER the
+    // stable prefix and volatile context tail so LLM KV/Prompt Caches hit maximally.
     let already_has_schema = messages.first().is_some_and(|m| {
         m.role == "system"
             && (m.content.contains("[GAP_RELEVANT_SCHEMA —")
@@ -1426,7 +2162,11 @@ pub async fn run_agent_loop_with_gap(
             build_pre_routed_discovery_block(&engine, caller, &latest_user_prompt, 5).await;
         if let Some(sys_msg) = messages.first_mut() {
             if sys_msg.role == "system" {
-                sys_msg.content.push_str(&pre_routed_block);
+                if let Some(app_ctx_idx) = sys_msg.content.find("\nApp Context (Current Track/State):") {
+                    sys_msg.content.insert_str(app_ctx_idx, &pre_routed_block);
+                } else {
+                    sys_msg.content.push_str(&pre_routed_block);
+                }
             }
         }
         emit_agui(
@@ -1490,52 +2230,35 @@ pub async fn run_agent_loop_with_gap(
             model: actual_model.to_string(),
             messages: messages.clone(),
             tools: Some(active_tools.clone()),
-            stream: false,
+            stream: true,
             temperature: if is_openai_compat { Some(0.1) } else { None },
             options: if is_openai_compat {
                 None
             } else {
                 Some(json!({ "temperature": 0.1 }))
             },
+            keep_alive: if is_openai_compat {
+                None
+            } else {
+                Some("10m".to_string())
+            },
         };
 
-        let mut req_builder = client.post(&url).json(&req_body);
-        if !api_key.trim().is_empty() {
-            req_builder = req_builder.bearer_auth(api_key.trim());
-        }
-
-        let res = req_builder.send().await.map_err(|e| redact_msg(e.to_string()))?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().await.unwrap_or_default();
-            if status.as_u16() == 401 && api_key.trim().is_empty() {
-                return Err(redact_msg(format!(
-                    "Máy chủ AI từ chối (401) và ứng dụng không có API key để gửi. ({})",
-                    body.trim()
-                )));
-            }
-            if status.as_u16() == 404 && body.contains("not found") {
-                return Err(redact_msg(format!(
-                    "Model '{}' không tồn tại trên máy chủ AI. ({})",
-                    actual_model,
-                    body.trim()
-                )));
-            }
-            return Err(redact_msg(format!("AI API error: {} - {}", status, body)));
-        }
-
-        let json_res: Value = res.json().await.map_err(|e| redact_msg(e.to_string()))?;
-        let assistant_msg: ChatMessage = if let Some(choices) = json_res.get("choices") {
-            let msg_val = choices
-                .get(0)
-                .and_then(|c| c.get("message"))
-                .ok_or_else(|| "No message in OpenAI response".to_string())?;
-            serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
-        } else if let Some(msg_val) = json_res.get("message") {
-            serde_json::from_value(msg_val.clone()).map_err(|e| redact_msg(e.to_string()))?
-        } else {
-            return Err("Unexpected AI response format".to_string());
-        };
+        let effective_sid = session_id.unwrap_or("");
+        let (assistant_msg, streamed_any_text) = stream_llm_chat_response(
+            &client,
+            &url,
+            api_key,
+            actual_model,
+            &req_body,
+            &handles,
+            agui_tx.as_ref(),
+            effective_sid,
+            &turn_id,
+            &redact_msg,
+            &now_ms,
+        )
+        .await?;
 
         messages.push(assistant_msg.clone());
         let has_tool_calls = assistant_msg
@@ -1659,6 +2382,7 @@ pub async fn run_agent_loop_with_gap(
                 if !is_quarantined && is_tool_output_injection_tainted(&tool_result) {
                     is_quarantined = true;
                 }
+                let compacted_tool_result = compact_gap_tool_output(tool_name, &tool_result, 6000);
 
                 trajectory_steps.push(TrajectoryStep {
                     iteration,
@@ -1693,7 +2417,7 @@ pub async fn run_agent_loop_with_gap(
 
                 messages.push(ChatMessage {
                     role: "tool".to_string(),
-                    content: tool_result,
+                    content: compacted_tool_result,
                     tool_calls: None,
                     tool_call_id: call.id.clone().or(Some(call_id)),
                 });
@@ -1740,26 +2464,28 @@ pub async fn run_agent_loop_with_gap(
                 });
             }
 
-            let msg_id = format!("msg_final_{}", uuid::Uuid::new_v4());
-            emit_agui(
-                agui_tx.as_ref(),
-                gap_agui::AgUiEvent::text_message_start(&msg_id, "assistant", Some(now_ms())),
-            )
-            .await;
-            emit_agui(
-                agui_tx.as_ref(),
-                gap_agui::AgUiEvent::text_message_content(
-                    &msg_id,
-                    &assistant_msg.content,
-                    Some(now_ms()),
-                ),
-            )
-            .await;
-            emit_agui(
-                agui_tx.as_ref(),
-                gap_agui::AgUiEvent::text_message_end(&msg_id, Some(now_ms())),
-            )
-            .await;
+            if !streamed_any_text {
+                let msg_id = format!("msg_final_{}", uuid::Uuid::new_v4());
+                emit_agui(
+                    agui_tx.as_ref(),
+                    gap_agui::AgUiEvent::text_message_start(&msg_id, "assistant", Some(now_ms())),
+                )
+                .await;
+                emit_agui(
+                    agui_tx.as_ref(),
+                    gap_agui::AgUiEvent::text_message_content(
+                        &msg_id,
+                        &assistant_msg.content,
+                        Some(now_ms()),
+                    ),
+                )
+                .await;
+                emit_agui(
+                    agui_tx.as_ref(),
+                    gap_agui::AgUiEvent::text_message_end(&msg_id, Some(now_ms())),
+                )
+                .await;
+            }
             emit_agui(
                 agui_tx.as_ref(),
                 gap_agui::AgUiEvent::step_finished(&step_name, Some(now_ms())),
@@ -1878,15 +2604,7 @@ pub async fn agent_chat_with_gap(
         resolved_ctx = enrich_context_with_active_room(resolved_ctx, &rooms_guard, &caller_dev);
     }
     if let Some(ref json_str) = resolved_ctx {
-        context_str.push_str(&format!("\nApp Context (Current Track/State): {}", json_str));
-    }
-    if caller_perm != "read" {
-        if let Some(ref app) = handles.app_handle {
-            if let Some(audio_eng) = app.try_state::<crate::audio_engine::AudioEngine>() {
-                let eq_gains = audio_eng.get_eq_gains();
-                context_str.push_str(&format!("\nCurrent EQ Gains (10 bands in dB): {:?}", eq_gains));
-            }
-        }
+        let _ = json_str;
     }
 
     match crate::lyrics::check_ai_sync_available() {
@@ -1902,12 +2620,11 @@ pub async fn agent_chat_with_gap(
     let is_system_event_turn = prompt.trim_start().starts_with("[SYSTEM_EVENT]");
     let mut session_tainted =
         intent_route.is_injection_suspected || is_prompt_injection_tainted(&prompt);
+    let mut volatile_prev_trace: Option<String> = None;
 
     let db_res = handles.with_db_conn(|conn| {
         if let Ok(prior_recs) = crate::db::get_chat_history(conn, &session_id, 20) {
-            if let Some(prev_trace) = extract_previous_turn_tool_trace(&prior_recs) {
-                context_str.push_str(&format!("\n\n{}", prev_trace));
-            }
+            volatile_prev_trace = extract_previous_turn_tool_trace(&prior_recs);
         }
         if !session_tainted && is_system_event_turn {
             if let Ok(events) = crate::db::get_session_trajectory_events(conn, &session_id, 15) {
@@ -1966,6 +2683,23 @@ pub async fn agent_chat_with_gap(
         context_str.push_str(&build_gap_harness_guidance(&intent_route, &[]));
     }
 
+    // Place turn-volatile data (previous trace, live EQ gains, current track context) AFTER
+    // session-stable system prompt & memories so upstream Prompt/KV Caches stay warm.
+    if let Some(ref prev_trace) = volatile_prev_trace {
+        context_str.push_str(&format!("\n\n{}", prev_trace));
+    }
+    if caller_perm != "read" {
+        if let Some(ref app) = handles.app_handle {
+            if let Some(audio_eng) = app.try_state::<crate::audio_engine::AudioEngine>() {
+                let eq_gains = audio_eng.get_eq_gains();
+                context_str.push_str(&format!("\nCurrent EQ Gains (10 bands in dB): {:?}", eq_gains));
+            }
+        }
+    }
+    if let Some(ref json_str) = resolved_ctx {
+        context_str.push_str(&format!("\nApp Context (Current Track/State): {}", json_str));
+    }
+
     if is_external && caller_perm == "write" {
         handles.emit_event(
             "agent-external-chat-turn",
@@ -1977,8 +2711,9 @@ pub async fn agent_chat_with_gap(
         );
     }
 
+    let mut escalated_s1_decision: Option<crate::system_one::LayaIntentDecision> = None;
     if !session_tainted {
-        if let Some(fast_response) = try_system_one_fast_path_with_gap(
+        match try_system_one_fast_path_with_gap(
             &handles,
             &engine,
             &input.caller,
@@ -1990,31 +2725,36 @@ pub async fn agent_chat_with_gap(
         )
         .await
         {
-            if is_external && caller_perm == "write" {
-                handles.emit_event(
-                    "agent-external-chat-turn",
-                    json!({
-                        "phase": "complete",
-                        "session_id": &session_id,
-                        "prompt": &prompt,
-                        "response": &fast_response,
-                        "source": "system_one",
-                        "metadata": json!({"source": "system_one"}),
-                    }),
-                );
+            SystemOneFastPathOutcome::Handled(fast_response) => {
+                if is_external && caller_perm == "write" {
+                    handles.emit_event(
+                        "agent-external-chat-turn",
+                        json!({
+                            "phase": "complete",
+                            "session_id": &session_id,
+                            "prompt": &prompt,
+                            "response": &fast_response,
+                            "source": "system_one",
+                            "metadata": json!({"source": "system_one"}),
+                        }),
+                    );
+                }
+                emit_agui(
+                    agui_tx.as_ref(),
+                    gap_agui::AgUiEvent::run_finished(
+                        &session_id,
+                        &run_id,
+                        gap_agui::RunOutcome::Success,
+                        Some(json!({ "reply": &fast_response, "source": "system_one" })),
+                        Some(now_ms()),
+                    ),
+                )
+                .await;
+                return Ok(fast_response);
             }
-            emit_agui(
-                agui_tx.as_ref(),
-                gap_agui::AgUiEvent::run_finished(
-                    &session_id,
-                    &run_id,
-                    gap_agui::RunOutcome::Success,
-                    Some(json!({ "reply": &fast_response, "source": "system_one" })),
-                    Some(now_ms()),
-                ),
-            )
-            .await;
-            return Ok(fast_response);
+            SystemOneFastPathOutcome::Escalate { decision } => {
+                escalated_s1_decision = decision;
+            }
         }
     }
 
@@ -2051,21 +2791,102 @@ pub async fn agent_chat_with_gap(
         loop_caller.taint_risk_score = loop_caller.taint_risk_score.max(100);
     }
 
-    let (ai_response, trajectory_meta) = match run_agent_loop_with_gap(
-        messages.clone(),
-        &agent_model,
-        &api_base_url,
-        &api_key,
-        std::sync::Arc::clone(&handles),
-        std::sync::Arc::clone(&engine),
-        &loop_caller,
-        &caller_dev,
-        Some(&session_id),
-        resolved_ctx.as_deref(),
-        agui_tx.clone(),
-    )
-    .await
-    {
+    let stored_settings = if let Some(ref app) = handles.app_handle {
+        crate::app_settings::load(app)
+    } else {
+        crate::app_settings::load_in_dir(&handles.app_data_dir())
+    };
+    let fast_model_opt = if input.agent_model.trim().is_empty() {
+        stored_settings
+            .fast_agent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != agent_model.trim())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let use_fast_tier = fast_model_opt.as_ref().is_some_and(|_| {
+        crate::system_one::should_route_to_fast_llm(
+            &prompt,
+            &intent_route,
+            escalated_s1_decision.as_ref(),
+            session_tainted,
+            true,
+        )
+    });
+
+    let mut used_tier = "strong";
+    let mut used_model = agent_model.clone();
+    let fast_attempt = if use_fast_tier {
+        if let Some(ref fast_model) = fast_model_opt {
+            let (fast_url, fast_key) = resolve_fast_tier_endpoint(
+                &agent_model,
+                &api_base_url,
+                &api_key,
+                fast_model,
+            );
+            match run_agent_loop_with_gap(
+                messages.clone(),
+                fast_model,
+                &fast_url,
+                &fast_key,
+                std::sync::Arc::clone(&handles),
+                std::sync::Arc::clone(&engine),
+                &loop_caller,
+                &caller_dev,
+                Some(&session_id),
+                resolved_ctx.as_deref(),
+                agui_tx.clone(),
+            )
+            .await
+            {
+                Ok(pair) => {
+                    used_tier = "fast";
+                    used_model = fast_model.clone();
+                    Some(Ok(pair))
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Fast-tier LLM `{}` failed ({}); falling back to primary model `{}`",
+                        fast_model,
+                        redact_msg(err),
+                        agent_model
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let loop_res = match fast_attempt {
+        Some(res) => res,
+        None => {
+            used_tier = "strong";
+            used_model = agent_model.clone();
+            run_agent_loop_with_gap(
+                messages.clone(),
+                &agent_model,
+                &api_base_url,
+                &api_key,
+                std::sync::Arc::clone(&handles),
+                std::sync::Arc::clone(&engine),
+                &loop_caller,
+                &caller_dev,
+                Some(&session_id),
+                resolved_ctx.as_deref(),
+                agui_tx.clone(),
+            )
+            .await
+        }
+    };
+
+    let (ai_response, mut trajectory_meta) = match loop_res {
         Ok(pair) => pair,
         Err(err) => {
             let scrubbed = redact_msg(err);
@@ -2083,6 +2904,10 @@ pub async fn agent_chat_with_gap(
             return Err(scrubbed);
         }
     };
+    if let Value::Object(ref mut map) = trajectory_meta {
+        map.insert("model_tier".to_owned(), json!(used_tier));
+        map.insert("model".to_owned(), json!(&used_model));
+    }
 
     let _ = handles.with_db_conn(|conn| {
         let meta_str = trajectory_meta.to_string();
@@ -2102,6 +2927,8 @@ pub async fn agent_chat_with_gap(
         json!({
             "session_id": &session_id,
             "source": "system_two",
+            "model_tier": used_tier,
+            "model": &used_model,
         }),
     );
 
@@ -2421,4 +3248,67 @@ pub async fn agent_chat_with_permission_gap(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod p1_p2_tests {
+    use super::*;
+
+    #[test]
+    fn test_compact_tool_output_and_fast_tier_endpoint_isolation() {
+        let items: Vec<Value> = (0..40).map(|i| json!({ "id": format!("t-{i}") })).collect();
+        let big_json = json!({
+            "tracks": items,
+            "lyrics": "La ".repeat(400),
+            "long_lyrics": "L".repeat(2600),
+            "description": "D".repeat(950),
+        })
+        .to_string();
+
+        let compacted = compact_gap_tool_output("gap_query", &big_json, 6000);
+        let parsed: Value = serde_json::from_str(&compacted).unwrap();
+        let arr = parsed["tracks"].as_array().unwrap();
+        assert_eq!(arr.len(), 21);
+        assert_eq!(arr[20]["_truncated"], true);
+        assert_eq!(arr[20]["total_count"], 40);
+        assert_eq!(arr[20]["omitted_count"], 20);
+        // `lyrics` of 1200 chars preserved (< 2400 cap); `long_lyrics` capped at 2400; `description` capped at 800
+        assert_eq!(parsed["lyrics"].as_str().unwrap().chars().count(), 1200);
+        assert!(parsed["long_lyrics"].as_str().unwrap().contains("[truncated]"));
+        assert!(parsed["description"].as_str().unwrap().contains("[truncated]"));
+
+        // UTF-8 multi-byte Vietnamese fallback truncation never panics
+        let vi_raw = "Âm nhạc Việt Nam ".repeat(60);
+        let vi_compact = compact_gap_tool_output("gap_search", &vi_raw, 120);
+        assert!(vi_compact.contains("truncated, kept 120/"));
+
+        // Cloud primary + local fast Ollama never leaks cloud API key to localhost
+        let (local_url, local_key) = resolve_fast_tier_endpoint(
+            "ollama/gemma4:31b-cloud",
+            "https://ollama.com",
+            "secret-cloud-key",
+            "ollama/qwen3:1.7b",
+        );
+        assert_eq!(local_url, "http://127.0.0.1:11434");
+        assert!(local_key.is_empty());
+
+        // Cloud fast tier or shared OpenAI proxy keeps primary base URL & API key
+        let (cloud_url, cloud_key) = resolve_fast_tier_endpoint(
+            "ollama/gemma4:31b-cloud",
+            "https://ollama.com",
+            "secret-cloud-key",
+            "ollama/qwen3:cloud",
+        );
+        assert_eq!(cloud_url, "https://ollama.com");
+        assert_eq!(cloud_key, "secret-cloud-key");
+
+        let (proxy_url, proxy_key) = resolve_fast_tier_endpoint(
+            "openai/gpt-5",
+            "http://127.0.0.1:4000/v1",
+            "sk-proxy",
+            "openai/gpt-4o-mini",
+        );
+        assert_eq!(proxy_url, "http://127.0.0.1:4000/v1");
+        assert_eq!(proxy_key, "sk-proxy");
+    }
 }
