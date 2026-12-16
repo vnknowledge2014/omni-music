@@ -127,9 +127,10 @@
 
   async function toggleFav(track: Track) {
     if (!authState.canWrite) return
+    const nextFav = !track.is_favorite
     try {
       await call('toggle_favorite', { trackId: track.id })
-      track.is_favorite = !track.is_favorite
+      track.is_favorite = nextFav
     } catch (err) {
       toasts.error(i18n.t('main.fav_error', { error: err }))
     }

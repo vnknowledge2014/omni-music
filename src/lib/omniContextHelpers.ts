@@ -18,6 +18,7 @@ export interface AudioContextInput {
   isShuffle: boolean
   repeatMode: string
   autoEqEnabled: boolean
+  activeTab?: string | null
   personalQueue?: Array<{ id: string; title: string; artist: string }>
 }
 
@@ -55,6 +56,7 @@ export function buildAgentContextPayload(state: AudioContextInput): string {
       isShuffle: state.isShuffle,
       repeatMode: state.repeatMode,
       autoEqEnabled: state.autoEqEnabled,
+      activeTab: state.activeTab ?? null,
       personalQueue: state.personalQueue ?? [],
     })
   }
@@ -78,6 +80,7 @@ export function buildAgentContextPayload(state: AudioContextInput): string {
     isShuffle: state.isShuffle,
     repeatMode: state.repeatMode,
     autoEqEnabled: state.autoEqEnabled,
+    activeTab: state.activeTab ?? null,
     personalQueue: state.personalQueue ?? [],
   })
 }
@@ -186,4 +189,57 @@ export function shouldPersistExternalSessionId(externalSessionId?: string | null
   if (!externalSessionId || !externalSessionId.trim()) return false
   const trimmed = externalSessionId.trim()
   return trimmed !== A2A_DEFAULT_SESSION_ID && !trimmed.startsWith('omni-a2a-')
+}
+
+const AGENT_NAVIGATE_TAB_MAP: Record<string, string> = {
+  home: 'home',
+  search: 'search',
+  library: 'library',
+  all: 'library',
+  all_tracks: 'library',
+  'all-tracks': 'library',
+  tracks: 'library',
+  songs: 'library',
+  playlists: 'playlists',
+  playlist: 'playlists',
+  rooms: 'rooms',
+  room: 'rooms',
+  listening_rooms: 'rooms',
+  'listening-rooms': 'rooms',
+  albums: 'albums',
+  album: 'albums',
+  artists: 'artists',
+  artist: 'artists',
+  'artist-view': 'artists',
+  artist_view: 'artists',
+  favorites: 'favorites',
+  favorite: 'favorites',
+  favourites: 'favorites',
+  favourite: 'favorites',
+  liked: 'favorites',
+  liked_songs: 'favorites',
+  eq: 'eq',
+  equalizer: 'eq',
+  equaliser: 'eq',
+  download: 'download',
+  downloads: 'download',
+  settings: 'settings',
+  setting: 'settings',
+  preferences: 'settings',
+  lyrics: 'lyrics',
+  lyric: 'lyrics',
+  queue: 'queue',
+  up_next: 'queue',
+  'up-next': 'queue',
+  shazam: 'shazam',
+}
+
+/**
+ * Normalize an incoming `agent-navigate` tab name (including singular/common aliases)
+ * to a canonical frontend view ID, or `null` if the tab is unknown.
+ */
+export function resolveAgentNavigateTab(rawTab: string | null | undefined): string | null {
+  if (!rawTab) return null
+  const key = rawTab.trim().toLowerCase()
+  return AGENT_NAVIGATE_TAB_MAP[key] ?? null
 }

@@ -1479,6 +1479,7 @@ function createAudioState() {
   subscribe<{
     action: string
     track?: any
+    tracks?: any[]
     position?: number | null
     query?: string
     from?: number
@@ -1487,7 +1488,7 @@ function createAudioState() {
   }>(
     'agent-queue-control',
     (event) => {
-      const { action, track, position, query, from, to, target_device_id } = event.payload
+      const { action, track, tracks, position, query, from, to, target_device_id } = event.payload
       if (!agentActionIsForUs(target_device_id)) return
       // Positions arrive 1-based, matching the numbered list the model was
       // shown, so what it says lines up with what the user read back.
@@ -1516,10 +1517,18 @@ function createAudioState() {
         publishState(true)
         return
       }
-      if (!track) return
-      const t = mapRustTrack(track)
-      if (action === 'add') enqueueLocal(t)
-      else if (action === 'play_next') insertNextLocal(t)
+      const incoming =
+        Array.isArray(tracks) && tracks.length > 0 ? tracks : track ? [track] : []
+      if (incoming.length === 0) return
+      if (action === 'add') {
+        for (const item of incoming) {
+          enqueueLocal(mapRustTrack(item))
+        }
+      } else if (action === 'play_next') {
+        for (let i = incoming.length - 1; i >= 0; i--) {
+          insertNextLocal(mapRustTrack(incoming[i]))
+        }
+      }
       publishState(true)
     },
   )
@@ -1914,10 +1923,23 @@ function createAudioState() {
     }
   })
 
-  // Agent favorite toggle — sync heart icon on currentTrack
-  subscribe<{ track_id: string }>('agent-favorite-toggled', (event) => {
-    if (currentTrack && currentTrack.id === event.payload.track_id) {
-      currentTrack = { ...currentTrack, is_favorite: !currentTrack.is_favorite };
+  // Agent favorite toggle — sync heart icon on currentTrack and libraryTracks idempotently
+  subscribe<{ track_id: string; is_favorite?: boolean }>('agent-favorite-toggled', (event) => {
+    const p = event.payload;
+    if (!p?.track_id) return;
+    const nextFav =
+      typeof p.is_favorite === 'boolean'
+        ? p.is_favorite
+        : currentTrack?.id === p.track_id
+          ? !currentTrack.is_favorite
+          : undefined;
+    if (nextFav === undefined) return;
+    if (currentTrack && currentTrack.id === p.track_id) {
+      currentTrack = { ...currentTrack, is_favorite: nextFav };
+    }
+    const idx = libraryTracks.findIndex((t) => t.id === p.track_id);
+    if (idx !== -1) {
+      libraryTracks[idx] = { ...libraryTracks[idx], is_favorite: nextFav };
     }
   })
 
@@ -2102,7 +2124,13 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     const p = event.payload
     if (!p) return
     if (isGuestMode() && p.target_device_id !== selfDeviceId) return
-    if (p.target_device_id && p.target_device_id !== selfDeviceId) return
+    if (
+      p.target_device_id &&
+      p.target_device_id !== selfDeviceId &&
+      !(isTauri() && p.target_device_id === deviceId())
+    ) {
+      return
+    }
     const { action, target, band, gain, gains } = p;
     if (action === 'restore_gains' || Array.isArray(gains)) {
       const gainsArr = Array.isArray(gains)
@@ -2123,7 +2151,8 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     } else if (action === 'reset') {
       applyEqPreset('Flat');
     } else if (action === 'apply_preset') {
-      if (typeof target === 'string' && target.includes(',')) {
+      if (typeof target !== 'string' || !target.trim()) return;
+      if (target.includes(',')) {
         const parsed = target.split(',').map(s => parseFloat(s.trim()));
         if (parsed.length > 0 && !parsed.some(isNaN)) {
           parsed.forEach((val, i) => {

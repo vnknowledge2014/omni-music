@@ -3974,4 +3974,361 @@ async fn m4_p2_response_cache_settings_toggle_and_two_tier_fast_strong_llm_routi
     llm_srv.abort();
 }
 
+#[tokio::test]
+async fn m4_system_one_fast_path_handles_19_field_context_and_calibrated_nav_prompts() {
+    use axum::{Json, Router, routing::post};
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let mut events_rx = gw.handles.events_tx.subscribe();
+    let s1_calls = Arc::new(AtomicUsize::new(0));
+    let s1_calls_srv = Arc::clone(&s1_calls);
+
+    let s1_app = Router::new().route(
+        "/v1/systemone",
+        post(move |Json(body): Json<Value>| {
+            let s1_calls_inner = Arc::clone(&s1_calls_srv);
+            async move {
+                s1_calls_inner.fetch_add(1, Ordering::SeqCst);
+                let state_str = body
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .expect("state sent to S1 must be a clean prompt string, not JSON object");
+                if state_str.contains("nghệ sĩ") {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "web_discovery",
+                                "probabilities": {"web_discovery": 0.76, "device_settings": 0.24},
+                                "confidence": 0.76
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.07 },
+                            "navigate_tab": {
+                                "type": "choice",
+                                "choice": "artists",
+                                "probabilities": {"artists": 0.47, "none": 0.53},
+                                "confidence": 0.47
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "device_settings",
+                                "probabilities": {"device_settings": 0.66, "playback": 0.34},
+                                "confidence": 0.66
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.11 },
+                            "navigate_tab": {
+                                "type": "choice",
+                                "choice": "settings",
+                                "probabilities": {"settings": 0.44, "eq": 0.30, "none": 0.26},
+                                "confidence": 0.44
+                            }
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+    let s1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_addr = s1_listener.local_addr().unwrap();
+    let s1_srv = tokio::spawn(async move {
+        let _ = axum::serve(s1_listener, s1_app).await;
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/unreachable-llm",
+            "api_base_url": "http://127.0.0.1:1",
+            "lan_access": true,
+            "use_system_one": true,
+            "system_one_provider": "jev_custom",
+            "system_one_url": format!("http://{s1_addr}/v1/systemone"),
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = crate::app_settings::refresh_active_s1_backend_in_dir(
+        &gw.handles.app_data_dir(),
+        Some(&gw.engine),
+    );
+
+    let full_19_field_ctx = json!({
+        "id": null,
+        "title": null,
+        "artist": null,
+        "album": null,
+        "duration": 0,
+        "source_type": null,
+        "file_path": null,
+        "video_id": null,
+        "isPlaying": false,
+        "isBuffering": false,
+        "bufferProgress": null,
+        "isMirroring": false,
+        "activeDeviceName": null,
+        "currentTime": 0,
+        "volume": 80,
+        "isShuffle": false,
+        "repeatMode": "off",
+        "autoEqEnabled": false,
+        "personalQueue": []
+    })
+    .to_string();
+
+    let client = reqwest::Client::new();
+    for (run_id, prompt, expected_tab, expected_phrase) in [
+        ("s1-art-1", "đưa tôi đến giao diện nghệ sĩ", "artists", "Nghệ sĩ"),
+        ("s1-eq-1", "chuyển sang bộ chỉnh âm", "eq", "Bộ chỉnh âm"),
+    ] {
+        let resp = client
+            .post(format!("{}/ag-ui", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .json(&json!({
+                "threadId": "s1-19-field-session",
+                "runId": run_id,
+                "prompt": prompt,
+                "contextJson": full_19_field_ctx
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse = resp.text().await.unwrap();
+        assert!(
+            sse.contains(expected_phrase) && sse.contains(r#""source":"system_one""#),
+            "expected System-1 fast-path reply containing `{expected_phrase}` for `{prompt}`, got:\n{sse}"
+        );
+        let mut saw_tab = false;
+        while let Ok((ev_name, payload)) = events_rx.try_recv() {
+            if ev_name == "agent-navigate" && payload["tab"] == expected_tab {
+                saw_tab = true;
+            }
+        }
+        assert!(saw_tab, "expected agent-navigate tab `{expected_tab}` for `{prompt}`");
+    }
+
+    assert_eq!(s1_calls.load(Ordering::SeqCst), 2);
+    s1_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_action_verification_guard_retries_hallucination_and_s1_escalates_missing_track() {
+    use axum::{Json, Router, routing::post};
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let mut events_rx = gw.handles.events_tx.subscribe();
+
+    // Seed prior assistant message proposing Artists UI navigation.
+    let session_id = "guard-retry-session";
+    gw.handles
+        .with_db_conn(|conn| {
+            crate::db::create_chat_session_scoped(conn, session_id, "desktop")
+                .map_err(|e| e.to_string())?;
+            crate::db::save_chat_message_scoped(
+                conn,
+                session_id,
+                "assistant",
+                "Bạn muốn tôi đưa bạn đi đâu?\n1. Quay lại Giao diện Nghệ sĩ\n2. Quay lại Giao diện Phòng nghe",
+                None,
+                "desktop",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Mock S1: returns playback_control(query) on "nonexistent song xyz", needs_llm=0.95 on "option 1"
+    let s1_app = Router::new().route(
+        "/v1/systemone",
+        post(|Json(body): Json<Value>| async move {
+            let st = body.get("state").and_then(Value::as_str).unwrap_or_default();
+            if st.contains("nonexistent") {
+                Json(json!({
+                    "model": "laya:322m-multilingual-bf16",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "playback",
+                            "probabilities": {"playback": 0.96, "web_discovery": 0.04},
+                            "confidence": 0.96
+                        },
+                        "needs_llm": { "type": "noul", "noul": 0.05 },
+                        "navigate_tab": {
+                            "type": "choice",
+                            "choice": "none",
+                            "probabilities": {"none": 0.99},
+                            "confidence": 0.99
+                        }
+                    }
+                }))
+            } else {
+                Json(json!({
+                    "model": "laya:322m-multilingual-bf16",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "playback",
+                            "probabilities": {"playback": 0.80},
+                            "confidence": 0.80
+                        },
+                        "needs_llm": { "type": "noul", "noul": 0.95 },
+                        "navigate_tab": {
+                            "type": "choice",
+                            "choice": "none",
+                            "probabilities": {"none": 0.95},
+                            "confidence": 0.95
+                        }
+                    }
+                }))
+            }
+        }),
+    );
+    let s1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_addr = s1_listener.local_addr().unwrap();
+    let s1_srv = tokio::spawn(async move {
+        let _ = axum::serve(s1_listener, s1_app).await;
+    });
+
+    // Mock LLM:
+    // Call 1 (after S1 escalates missing track): honestly says track is not in library
+    // Call 2 ("option 1"): hallucinates action claim with 0 tool calls -> triggers verification guard!
+    // Call 3 (retry after SYSTEM VERIFICATION ERROR): actually calls gap_mutate(clientNavigateUi(tab: "artists"))
+    // Call 4 (after tool result): confirms navigation
+    let (llm_url, llm_calls, _llm_task) = start_mock_llm_server(vec![
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Bài hát nonexistent song xyz chưa có trong thư viện."
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Tôi đã đưa bạn quay trở lại Giao diện Nghệ sĩ rồi nhé! 🎤✨"
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_retry_nav_1",
+                        "type": "function",
+                        "function": {
+                            "name": "gap_mutate",
+                            "arguments": r#"{"query":"mutation { clientNavigateUi(tab: \"artists\") { ok event targetDeviceId tab } }"}"#
+                        }
+                    }]
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Đã chuyển sang Giao diện Nghệ sĩ rồi nhé!"
+                }
+            }]
+        }),
+    ])
+    .await;
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/mock-guard-llm",
+            "api_base_url": llm_url,
+            "lan_access": true,
+            "use_system_one": true,
+            "system_one_provider": "jev_custom",
+            "system_one_url": format!("http://{s1_addr}/v1/systemone"),
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = crate::app_settings::refresh_active_s1_backend_in_dir(
+        &gw.handles.app_data_dir(),
+        Some(&gw.engine),
+    );
+
+    let client = reqwest::Client::new();
+
+    // Part A: S1 `play` query not in DB MUST escalate to LLM instead of emitting bogus play event.
+    let miss_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": "s1-miss-track",
+            "runId": "run-miss-1",
+            "prompt": "phát bài nonexistent song xyz"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), StatusCode::OK);
+    let miss_sse = miss_resp.text().await.unwrap();
+    assert!(
+        miss_sse.contains("chưa có trong thư viện") && !miss_sse.contains(r#""source":"system_one""#),
+        "missing local track must escalate to LLM, got:\n{miss_sse}"
+    );
+    while let Ok((ev, _)) = events_rx.try_recv() {
+        assert_ne!(ev, "agent-playback-control", "must not emit bogus play event for missing track");
+    }
+
+    // Part B: "option 1" with hallucinating LLM -> retried -> `clientNavigateUi(tab: "artists")` runs!
+    let nav_resp = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": session_id,
+            "runId": "run-opt-1",
+            "prompt": "option 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_resp.status(), StatusCode::OK);
+    let nav_sse = nav_resp.text().await.unwrap();
+    assert!(
+        nav_sse.contains("Đã chuyển sang Giao diện Nghệ sĩ rồi nhé!"),
+        "expected retried confirmation, got:\n{nav_sse}"
+    );
+
+    let mut saw_artists_nav = false;
+    while let Ok((ev, payload)) = events_rx.try_recv() {
+        if ev == "agent-navigate" && payload["tab"] == "artists" {
+            saw_artists_nav = true;
+        }
+    }
+    assert!(saw_artists_nav, "retry guard must produce real agent-navigate(tab: artists) event");
+
+    let recorded_retry = gw
+        .handles
+        .with_db_reader(|conn| {
+            crate::db::get_session_trajectory_events(conn, session_id, 20)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap()
+        .into_iter()
+        .any(|ev| ev.event_type == "action_verification_retry");
+    assert!(recorded_retry, "expected action_verification_retry trajectory event");
+    assert_eq!(llm_calls.lock().unwrap().len(), 4);
+
+    s1_srv.abort();
+}
+
 

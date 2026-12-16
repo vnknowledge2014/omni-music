@@ -47,6 +47,7 @@
   import { deviceId, isGuestMode } from './lib/deviceSync'
   import { toasts } from './lib/toastState.svelte.ts'
   import { stopListening } from './lib/events'
+  import { resolveAgentNavigateTab } from './lib/omniContextHelpers'
   import { SlidersHorizontal, Settings as SettingsIcon } from '@lucide/svelte'
 
   const rawMenuItems: MenuItem[] = $derived([
@@ -508,15 +509,7 @@
       const targetDeviceId = event.payload?.target_device_id || event.payload?.targetDeviceId;
       if (isGuestMode() && targetDeviceId !== deviceId()) return;
       if (targetDeviceId && targetDeviceId !== deviceId() && !(isTauri() && targetDeviceId === 'desktop')) return;
-      const tabMap: Record<string, string> = {
-        'home': 'home', 'search': 'search', 'playlists': 'playlists',
-        'rooms': 'rooms', 'room': 'rooms',
-        'albums': 'albums', 'artists': 'artists', 'favorites': 'favorites',
-        'equalizer': 'eq', 'eq': 'eq', 'download': 'download',
-        'settings': 'settings', 'lyrics': 'lyrics', 'queue': 'queue',
-      };
-      const targetTab = event.payload?.tab;
-      const mapped = targetTab ? (tabMap[targetTab] || targetTab) : '';
+      const mapped = resolveAgentNavigateTab(event.payload?.tab);
       if (!mapped || (mapped === 'shazam' && !isTauri()) || (mapped === 'download' && !canAccessDownloadTab())) return;
       activeId = mapped;
     })
@@ -851,7 +844,7 @@
         {/if}
       </div>
       {#if showContextPane}
-        <OmniContextPane onClose={() => { showContextPane = false }} />
+        <OmniContextPane activeTab={activeId} onClose={() => { showContextPane = false }} />
       {/if}
       
       {#if isDraggingFile && isDesktop}

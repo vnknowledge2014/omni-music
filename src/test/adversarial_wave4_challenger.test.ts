@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DESKTOP_ONLY_COMMANDS, isDesktopOnly } from '../lib/hostCapabilities'
+import { resolveAgentNavigateTab } from '../lib/omniContextHelpers'
 
 /**
  * Adversarial Empirical Verification Suite for Wave 4 (R4)
@@ -193,24 +194,8 @@ describe('Wave 4 Challenger: agent-navigate Device Targeting and Web Shazam Guar
   ): string {
     const targetDeviceId = eventPayload.target_device_id || eventPayload.targetDeviceId
     if (targetDeviceId && targetDeviceId !== currentDeviceId && !(isTauriEnv && targetDeviceId === 'desktop')) return currentActiveId
-    const tabMap: Record<string, string> = {
-      home: 'home',
-      search: 'search',
-      playlists: 'playlists',
-      rooms: 'rooms',
-      room: 'rooms',
-      albums: 'albums',
-      artists: 'artists',
-      favorites: 'favorites',
-      equalizer: 'eq',
-      eq: 'eq',
-      download: 'download',
-      settings: 'settings',
-      lyrics: 'lyrics',
-      queue: 'queue',
-    }
-    const mapped = tabMap[eventPayload.tab] || eventPayload.tab
-    if (mapped === 'shazam' && !isTauriEnv) return currentActiveId
+    const mapped = resolveAgentNavigateTab(eventPayload.tab)
+    if (!mapped || (mapped === 'shazam' && !isTauriEnv)) return currentActiveId
     return mapped
   }
 
@@ -314,6 +299,24 @@ describe('Wave 4 Challenger: agent-navigate Device Targeting and Web Shazam Guar
       initialTab
     )
     expect(resDesktop).toBe('shazam')
+  })
+
+  it('normalizes singular/common tab aliases and rejects unknown tabs without corrupting activeId', () => {
+    expect(resolveAgentNavigateTab('artist')).toBe('artists')
+    expect(resolveAgentNavigateTab('album')).toBe('albums')
+    expect(resolveAgentNavigateTab('playlist')).toBe('playlists')
+    expect(resolveAgentNavigateTab('favorite')).toBe('favorites')
+    expect(resolveAgentNavigateTab('room')).toBe('rooms')
+    expect(resolveAgentNavigateTab('equalizer')).toBe('eq')
+    expect(resolveAgentNavigateTab('library')).toBe('library')
+    expect(resolveAgentNavigateTab('artist-nonsense')).toBeNull()
+
+    expect(
+      handleAgentNavigate({ tab: 'artist', target_device_id: LOCAL_DEV_ID }, LOCAL_DEV_ID, true, 'library')
+    ).toBe('artists')
+    expect(
+      handleAgentNavigate({ tab: 'artist-nonsense', target_device_id: LOCAL_DEV_ID }, LOCAL_DEV_ID, true, 'rooms')
+    ).toBe('rooms')
   })
 })
 

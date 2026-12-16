@@ -74,6 +74,9 @@ type SyncCommandPayload {
     gain: Float
     gains: [Float!]
     minutes: Float
+    position: Int
+    from: Int
+    to: Int
     tab: String
     track: PlaybackTrackSummary
     tracks: [PlaybackTrackSummary!]
@@ -260,8 +263,12 @@ type Mutation {
         track_id: ID,
         trackQuery: String,
         track_query: String,
+        query: String,
         tracks: [String!],
         trackIds: [ID!],
+        position: Int,
+        from: Int,
+        to: Int,
         targetDeviceId: ID,
         target_device_id: ID,
         deviceId: ID,
@@ -295,6 +302,28 @@ type Subscription {
     playbackStateChanged: SyncEvent!
 }
 "#;
+
+pub(crate) fn normalize_navigate_tab(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "home" => Some("home"),
+        "search" => Some("search"),
+        "library" | "all" | "all_tracks" | "all-tracks" | "tracks" | "songs" => Some("library"),
+        "playlists" | "playlist" => Some("playlists"),
+        "rooms" | "room" | "listening_rooms" | "listening-rooms" => Some("rooms"),
+        "albums" | "album" => Some("albums"),
+        "artists" | "artist" | "artist-view" | "artist_view" => Some("artists"),
+        "favorites" | "favorite" | "favourites" | "favourite" | "liked" | "liked_songs" => {
+            Some("favorites")
+        }
+        "eq" | "equalizer" | "equaliser" => Some("eq"),
+        "download" | "downloads" => Some("download"),
+        "settings" | "setting" | "preferences" => Some("settings"),
+        "lyrics" | "lyric" => Some("lyrics"),
+        "queue" | "up_next" | "up-next" => Some("queue"),
+        "shazam" => Some("shazam"),
+        _ => None,
+    }
+}
 
 fn normalize_track_summary(val: Value) -> Value {
     match val {
@@ -532,7 +561,7 @@ impl Connector for SyncConnector {
                 "clientQueueAction",
                 ProtoOpKind::Mutation,
                 SideEffectHint::SeNone,
-                "Agent SSE tool: inspect or update personal client playback queue via targeted SSE.",
+                "Agent SSE tool: inspect or update personal client playback queue via targeted SSE. Supported actions: show, add, play_next, remove, reorder, clear.",
                 vec![
                     ex("Show or clear client playback queue via SSE", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title artist duration } } }"),
                     ex("Xem hoặc quản lý hàng đợi phát nhạc cá nhân", "mutation { clientQueueAction(action: \"clear\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
@@ -546,7 +575,7 @@ impl Connector for SyncConnector {
                 "clientNavigateUi",
                 ProtoOpKind::Mutation,
                 SideEffectHint::SeNone,
-                "Agent SSE tool: navigate requesting client UI to a specific tab (home, search, rooms, library, settings, etc.).",
+                "Agent SSE tool: navigate requesting client UI to a valid tab. Valid tab values: home, search, library, playlists, rooms, albums, artists, favorites, eq, download, settings, lyrics, queue, shazam.",
                 vec![
                     ex("Navigate client UI to listening rooms tab", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
                     ex("Chuyển tab giao diện trên trình duyệt khách", "mutation { clientNavigateUi(tab: \"library\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
@@ -715,6 +744,22 @@ impl Connector for SyncConnector {
                     let band = crate::connectors::arg_i64(&args, &["band"]);
                     let gain = arg_f64(&args, &["gain"]);
                     let gains = crate::connectors::arg_f32_vec(&args, &["gains"]);
+
+                    if eq_action == "apply_preset"
+                        && eq_target.as_deref().is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(ngc_invalid(
+                            "apply_preset requires `preset` (or `target`/`query`)",
+                        ));
+                    }
+                    if eq_action == "set_band" {
+                        if band.is_none_or(|b| !(0..10).contains(&b)) {
+                            return Err(ngc_invalid("set_band requires `band` in 0..=9"));
+                        }
+                        if gain.is_none_or(|g| !g.is_finite()) {
+                            return Err(ngc_invalid("set_band requires a finite numeric `gain`"));
+                        }
+                    }
 
                     if request.dry_run {
                         return mutate_dry_run_ok(json!({
@@ -938,7 +983,7 @@ impl Connector for SyncConnector {
                             "",
                         )
                     }
-                    "clear" | "add" | "play_next" => {
+                    "clear" => {
                         if request.dry_run {
                             return mutate_dry_run_ok(json!({
                                 "wouldEmit": "agent-queue-control",
@@ -946,54 +991,112 @@ impl Connector for SyncConnector {
                                 "targetDeviceId": target
                             }));
                         }
+                        let payload = json!({
+                            "action": "clear",
+                            "tracks": [],
+                            "target_device_id": target
+                        });
+                        self.handles.emit_event("agent-queue-control", payload.clone());
+                        mutate_ok(
+                            json!({
+                                "ok": true,
+                                "event": "agent-queue-control",
+                                "targetDeviceId": target,
+                                "payload": payload
+                            }),
+                            "",
+                        )
+                    }
+                    "add" | "play_next" => {
                         let mut resolved_tracks = Vec::new();
-                        if action != "clear" {
-                            let ids = arg_string_vec(&args, &["trackIds", "track_ids"])
-                                .unwrap_or_default();
-                            if !ids.is_empty() {
-                                self.handles
-                                    .with_db_reader(|conn| {
-                                        for tid in &ids {
-                                            if let Ok(Some(t)) = crate::db::get_track_by_id(conn, tid)
-                                            {
-                                                resolved_tracks.push(t);
-                                            }
-                                        }
-                                        Ok(())
-                                    })
-                                    .map_err(ngc_from_domain_err)?;
-                            } else if let Some(tid) = arg_str(&args, &["trackId", "track_id"]) {
-                                self.handles
-                                    .with_db_reader(|conn| {
-                                        if let Ok(Some(t)) = crate::db::get_track_by_id(conn, &tid)
+                        let ids = arg_string_vec(&args, &["trackIds", "track_ids"])
+                            .unwrap_or_default();
+                        if !ids.is_empty() {
+                            self.handles
+                                .with_db_reader(|conn| {
+                                    for tid in &ids {
+                                        if let Ok(Some(t)) = crate::db::get_track_by_id(conn, tid)
                                         {
                                             resolved_tracks.push(t);
                                         }
-                                        Ok(())
-                                    })
-                                    .map_err(ngc_from_domain_err)?;
-                            } else if let Some(q) = arg_str(&args, &["trackQuery", "track_query"]) {
-                                self.handles
-                                    .with_db_reader(|conn| {
-                                        if let Ok(hits) = crate::db::search_tracks(conn, &q) {
+                                    }
+                                    Ok(())
+                                })
+                                .map_err(ngc_from_domain_err)?;
+                        } else if let Some(tid) = arg_str(&args, &["trackId", "track_id"]) {
+                            self.handles
+                                .with_db_reader(|conn| {
+                                    if let Ok(Some(t)) = crate::db::get_track_by_id(conn, &tid)
+                                    {
+                                        resolved_tracks.push(t);
+                                    }
+                                    Ok(())
+                                })
+                                .map_err(ngc_from_domain_err)?;
+                        } else if let Some(q) =
+                            arg_str(&args, &["trackQuery", "track_query", "query"])
+                        {
+                            self.handles
+                                .with_db_reader(|conn| {
+                                    if let Ok(hits) = crate::db::search_tracks(conn, &q) {
+                                        if let Some(first) = hits.into_iter().next() {
+                                            resolved_tracks.push(first);
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                                .map_err(ngc_from_domain_err)?;
+                        } else if let Some(items) = arg_string_vec(&args, &["tracks"]) {
+                            self.handles
+                                .with_db_reader(|conn| {
+                                    for item in &items {
+                                        let trimmed = item.trim();
+                                        if trimmed.is_empty() {
+                                            continue;
+                                        }
+                                        if let Ok(Some(by_id)) =
+                                            crate::db::get_track_by_id(conn, trimmed)
+                                        {
+                                            resolved_tracks.push(by_id);
+                                        } else if let Ok(hits) =
+                                            crate::db::search_tracks(conn, trimmed)
+                                        {
                                             if let Some(first) = hits.into_iter().next() {
                                                 resolved_tracks.push(first);
                                             }
                                         }
-                                        Ok(())
-                                    })
-                                    .map_err(ngc_from_domain_err)?;
-                            }
+                                    }
+                                    Ok(())
+                                })
+                                .map_err(ngc_from_domain_err)?;
                         }
 
+                        if resolved_tracks.is_empty() {
+                            return Err(ngc_invalid(
+                                "no matching track found in library for clientQueueAction; search tracks first or pass a valid trackId/trackQuery",
+                            ));
+                        }
+                        if request.dry_run {
+                            return mutate_dry_run_ok(json!({
+                                "wouldEmit": "agent-queue-control",
+                                "action": action,
+                                "targetDeviceId": target
+                            }));
+                        }
+
+                        let first_track = resolved_tracks.first().cloned();
                         let payload = json!({
                             "action": action,
+                            "track": first_track,
                             "tracks": resolved_tracks,
                             "target_device_id": target
                         });
                         self.handles.emit_event("agent-queue-control", payload.clone());
                         let mut res_payload = payload;
                         if let Some(obj) = res_payload.as_object_mut() {
+                            if let Some(t) = obj.remove("track") {
+                                obj.insert("track".to_owned(), normalize_track_summary(t));
+                            }
                             if let Some(Value::Array(ts)) = obj.remove("tracks") {
                                 let normalized: Vec<Value> =
                                     ts.into_iter().map(normalize_track_summary).collect();
@@ -1010,13 +1113,96 @@ impl Connector for SyncConnector {
                             "",
                         )
                     }
+                    "remove" => {
+                        let position = crate::connectors::arg_i64(&args, &["position"]);
+                        let query = arg_str(&args, &["query", "trackQuery", "track_query"])
+                            .filter(|s| !s.trim().is_empty());
+                        if let Some(pos) = position {
+                            if pos < 1 {
+                                return Err(ngc_invalid(
+                                    "remove `position` must be a 1-based positive integer",
+                                ));
+                            }
+                        } else if query.is_none() {
+                            return Err(ngc_invalid(
+                                "remove requires a 1-based `position` or non-empty `query`",
+                            ));
+                        }
+                        if request.dry_run {
+                            return mutate_dry_run_ok(json!({
+                                "wouldEmit": "agent-queue-control",
+                                "action": "remove",
+                                "position": position,
+                                "query": query,
+                                "targetDeviceId": target
+                            }));
+                        }
+                        let payload = json!({
+                            "action": "remove",
+                            "position": position,
+                            "query": query,
+                            "target_device_id": target
+                        });
+                        self.handles.emit_event("agent-queue-control", payload.clone());
+                        mutate_ok(
+                            json!({
+                                "ok": true,
+                                "event": "agent-queue-control",
+                                "targetDeviceId": target,
+                                "payload": payload
+                            }),
+                            "",
+                        )
+                    }
+                    "reorder" => {
+                        let Some(from) = crate::connectors::arg_i64(&args, &["from"]).filter(|&n| n >= 1) else {
+                            return Err(ngc_invalid(
+                                "reorder requires 1-based positive integers `from` and `to`",
+                            ));
+                        };
+                        let Some(to) = crate::connectors::arg_i64(&args, &["to"]).filter(|&n| n >= 1) else {
+                            return Err(ngc_invalid(
+                                "reorder requires 1-based positive integers `from` and `to`",
+                            ));
+                        };
+                        if request.dry_run {
+                            return mutate_dry_run_ok(json!({
+                                "wouldEmit": "agent-queue-control",
+                                "action": "reorder",
+                                "from": from,
+                                "to": to,
+                                "targetDeviceId": target
+                            }));
+                        }
+                        let payload = json!({
+                            "action": "reorder",
+                            "from": from,
+                            "to": to,
+                            "target_device_id": target
+                        });
+                        self.handles.emit_event("agent-queue-control", payload.clone());
+                        mutate_ok(
+                            json!({
+                                "ok": true,
+                                "event": "agent-queue-control",
+                                "targetDeviceId": target,
+                                "payload": payload
+                            }),
+                            "",
+                        )
+                    }
                     _ => Err(ngc_invalid(format!(
                         "unsupported clientQueueAction `{action}`"
                     ))),
                 }
             }
             "clientNavigateUi" => {
-                let tab = req_str(&args, &["tab"])?;
+                let raw_tab = req_str(&args, &["tab"])?;
+                let Some(tab) = normalize_navigate_tab(&raw_tab) else {
+                    return Err(ngc_invalid(format!(
+                        "invalid tab `{raw_tab}`; valid tabs: home, search, library, playlists, rooms, albums, artists, favorites, eq, download, settings, lyrics, queue, shazam"
+                    )));
+                };
                 let target = self
                     .resolve_client_target(&args, &meta)
                     .map_err(ngc_from_domain_err)?;

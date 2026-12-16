@@ -33,6 +33,7 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
       isShuffle: false,
       repeatMode: 'off',
       autoEqEnabled: true,
+      activeTab: 'artists',
     })
 
     const parsed = JSON.parse(raw)
@@ -44,6 +45,7 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
     expect(parsed.isMirroring).toBe(true)
     expect(parsed.activeDeviceName).toBe('MacBook Pro')
     expect(parsed.autoEqEnabled).toBe(true)
+    expect(parsed.activeTab).toBe('artists')
   })
 
   it('builds a complete idle context payload when no track is loaded', () => {
@@ -70,6 +72,7 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
     expect(parsed.volume).toBe(0.65)
     expect(parsed.isShuffle).toBe(true)
     expect(parsed.repeatMode).toBe('all')
+    expect(parsed.activeTab).toBeNull()
   })
 
   it('formats live tool execution status across all 3 locales', () => {

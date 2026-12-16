@@ -314,14 +314,15 @@
 
   async function toggleFavorite() {
     if (!authState.canWrite || !activeTrackId) return
+    const nextFav = !activeIsFavorite
     try {
       await call('toggle_favorite', { trackId: activeTrackId })
       if (!isRoomMode && audioState.currentTrack && audioState.currentTrack.id === activeTrackId) {
-        audioState.currentTrack.is_favorite = !audioState.currentTrack.is_favorite
+        audioState.currentTrack.is_favorite = nextFav
       }
       const libTrack = audioState.tracks.find((t) => t.id === activeTrackId)
       if (libTrack && libTrack !== audioState.currentTrack) {
-        libTrack.is_favorite = !libTrack.is_favorite
+        libTrack.is_favorite = nextFav
       }
     } catch (e) {
       console.error('Failed to toggle favorite', e)

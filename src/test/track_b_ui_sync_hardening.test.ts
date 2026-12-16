@@ -397,6 +397,54 @@ describe('Track B: UI Zero-Emoji, Desktop/Room Audio Sync, A2A Isolation & IME H
       })
       expect(audioState.eqBands[0]).toBe(3.5)
       expect(audioState.activePreset).toBe('Rock')
+
+      // agent-audio-eq apply_preset with null target must NOT throw TypeError
+      expect(() =>
+        emitEvent('agent-audio-eq', {
+          action: 'apply_preset',
+          target: null,
+          target_device_id: selfId,
+        }),
+      ).not.toThrow()
+      expect(audioState.activePreset).toBe('Rock')
+
+      // agent-queue-control handles plural `tracks` array for `add` and `play_next`
+      emitEvent('agent-queue-control', { action: 'clear', target_device_id: selfId })
+      emitEvent('agent-queue-control', {
+        action: 'add',
+        tracks: [
+          { id: 'qt-1', title: 'Queue One', artist: 'A', album: 'Alb', duration: 120 },
+          { id: 'qt-2', title: 'Queue Two', artist: 'B', album: 'Alb', duration: 130 },
+        ],
+        target_device_id: selfId,
+      })
+      expect(audioState.upcomingQueue.map((t) => t.id)).toEqual(['qt-1', 'qt-2'])
+
+      emitEvent('agent-queue-control', {
+        action: 'play_next',
+        tracks: [
+          { id: 'qt-3', title: 'Next First', artist: 'C', album: 'Alb', duration: 110 },
+          { id: 'qt-4', title: 'Next Second', artist: 'D', album: 'Alb', duration: 115 },
+        ],
+        target_device_id: selfId,
+      })
+      expect(audioState.upcomingQueue.slice(0, 2).map((t) => t.id)).toEqual(['qt-3', 'qt-4'])
+
+      // agent-favorite-toggled updates currentTrack and tracks idempotently when boolean given
+      const favTrack = {
+        id: 'fav-t-1',
+        title: 'Fav Track',
+        artist: 'Artist',
+        album: 'Album',
+        duration: '3:00',
+        is_favorite: false,
+      }
+      audioState.purgeMissingTracks([favTrack])
+      audioState.playTrack(favTrack)
+      emitEvent('agent-favorite-toggled', { track_id: 'fav-t-1', is_favorite: true })
+      emitEvent('agent-favorite-toggled', { track_id: 'fav-t-1', is_favorite: true })
+      expect(audioState.currentTrack?.is_favorite).toBe(true)
+      expect(audioState.tracks[0]?.is_favorite).toBe(true)
     })
   })
 

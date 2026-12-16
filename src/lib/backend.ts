@@ -1405,7 +1405,7 @@ export async function streamAgUiChat(
             callbacks.onToolDone?.()
             break
           case 'TEXT_MESSAGE_START':
-            if (sawToolSinceText) {
+            if (sawToolSinceText || text.length > 0) {
               text = ''
               sawToolSinceText = false
               callbacks.onTextReset?.()

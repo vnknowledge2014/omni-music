@@ -1347,19 +1347,33 @@ impl Connector for LibraryConnector {
                     return mutate_ok(Value::Bool(true), "");
                 }
                 let track_id = req_str(&args, &["trackId", "track_id"])?;
-                let undo_tok = self
+                let (is_fav, undo_tok) = self
                     .handles
                     .with_db_conn(|conn| {
+                        let Some(_) = crate::db::get_track_by_id(conn, &track_id)
+                            .map_err(|e| e.to_string())?
+                        else {
+                            return Err(format!("track not found: {track_id}"));
+                        };
                         crate::db::toggle_favorite(conn, &track_id).map_err(|e| e.to_string())?;
-                        Ok(Self::record_undo_conn(
+                        let updated_fav = crate::db::get_track_by_id(conn, &track_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|t| t.is_favorite)
+                            .unwrap_or(false);
+                        let tok = Self::record_undo_conn(
                             conn,
                             "toggle_favorite",
                             "Đổi trạng thái yêu thích",
                             json!({ "track_id": track_id }),
-                        ))
+                        );
+                        Ok((updated_fav, tok))
                     })
                     .map_err(ngc_from_domain_err)?;
                 self.handles.emit_event("favorites-updated", json!(track_id));
+                self.handles.emit_event(
+                    "agent-favorite-toggled",
+                    json!({ "track_id": track_id, "is_favorite": is_fav }),
+                );
                 self.handles
                     .emit_event("metadata_fixed", json!("favorite_toggled"));
                 mutate_ok(Value::Bool(true), undo_tok)

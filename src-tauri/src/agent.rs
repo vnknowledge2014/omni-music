@@ -980,6 +980,11 @@ pub fn classify_tool_outcome(result: &str) -> &'static str {
                         return "error";
                     }
                 }
+                if let Some(errs) = map.get("errors").and_then(|v| v.as_array()) {
+                    if !errs.is_empty() {
+                        return "error";
+                    }
+                }
                 if let Some(status) = map.get("status").and_then(|v| v.as_str()) {
                     let s = status.to_lowercase();
                     if s == "error" || s == "failed" {
@@ -1217,6 +1222,9 @@ pub fn reconcile_live_player_context(
                         }
                         if let Some(pq_val) = local_obj.get("personalQueue") {
                             merged_obj.insert("personalQueue".to_string(), pq_val.clone());
+                        }
+                        if let Some(tab_val) = local_obj.get("activeTab").filter(|v| !v.is_null()) {
+                            merged_obj.insert("activeTab".to_string(), tab_val.clone());
                         }
                     }
                     return Some(merged.to_string());
@@ -4267,5 +4275,55 @@ mod tests {
             cached_q[0].get("title").and_then(|v| v.as_str()),
             Some("Nơi Này Có Anh")
         );
+    }
+
+    #[test]
+    fn test_classify_tool_outcome_graphql_errors_and_active_tab_preserved() {
+        let gql_err = json!({
+            "errors": [{
+                "message": "the required argument `Mutation.clientNavigateUi(tab:)` is not provided",
+                "extensions": { "code": "GAP_MISSING_ARGUMENT" }
+            }]
+        })
+        .to_string();
+        assert_eq!(classify_tool_outcome(&gql_err), "error");
+
+        let gql_ok = json!({ "data": { "ok": true }, "errors": [] }).to_string();
+        assert_eq!(classify_tool_outcome(&gql_ok), "success");
+
+        let local_ctx = json!({
+            "id": null,
+            "isPlaying": false,
+            "activeTab": "artists",
+            "personalQueue": [{ "id": "q1", "title": "Song 1" }],
+        })
+        .to_string();
+        let snap = crate::playback_sync::PlaybackSnapshot {
+            device_id: "phone-1".to_string(),
+            device_name: "Phone".to_string(),
+            track: Some(json!({
+                "id": "trk-live-1",
+                "title": "Live Song",
+                "artist": "Live Artist",
+                "album": "Live Album",
+                "duration": 210,
+                "source_type": "local",
+                "file_path": "/music/live.mp3",
+            })),
+            position_seconds: 15.0,
+            duration_seconds: 210.0,
+            is_playing: true,
+            volume: 0.8,
+            shuffle: false,
+            repeat_mode: "none".to_string(),
+            updated_at: 2000,
+            updated_at_ms: 2_000_000,
+            queue: None,
+        };
+        let reconciled = reconcile_live_player_context(Some(&local_ctx), Some(&snap), 2005)
+            .expect("reconciled context");
+        let parsed: Value = serde_json::from_str(&reconciled).unwrap();
+        assert_eq!(parsed["id"], "trk-live-1");
+        assert_eq!(parsed["activeTab"], "artists");
     }
 }

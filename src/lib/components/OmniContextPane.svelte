@@ -23,10 +23,11 @@
   import { safeLocalGet, safeLocalRemove, safeLocalSet } from '../storage';
 
   interface Props {
+    activeTab?: string;
     onClose?: () => void;
   }
 
-  let { onClose }: Props = $props();
+  let { activeTab, onClose }: Props = $props();
   const covers = createBrokenImageTracker();
 
   function sanitizedMarkdown(content: string): string {
@@ -562,6 +563,7 @@
       isShuffle: isRoomMode ? false : audioState.isShuffle,
       repeatMode: isRoomMode ? roomSync.repeatMode : audioState.repeatMode,
       autoEqEnabled: audioState.autoEqEnabled,
+      activeTab: activeTab ?? null,
       personalQueue: audioState.upcomingQueue ?? [],
     });
 

@@ -2692,3 +2692,160 @@ async fn m4_subscription_forwarding_parity_across_all_4_branches() {
     assert_eq!(sync_events, vec!["agent-tool-status", "omni-agent-turn-meta"]);
 }
 
+#[tokio::test]
+async fn m3_sync_client_navigate_ui_normalizes_aliases_and_rejects_unknown_tab() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let mut rx = handles.subscribe_events();
+
+    // 1. Singular alias `"artist"` normalizes to `"artists"` in response + `agent-navigate` payload.
+    let res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientNavigateUi(tab: "artist", targetDeviceId: "desktop") { ok event targetDeviceId tab } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(res["clientNavigateUi"]["ok"], true);
+    assert_eq!(res["clientNavigateUi"]["tab"], "artists");
+    assert_eq!(res["clientNavigateUi"]["targetDeviceId"], "desktop");
+
+    let (ev_name, ev_payload) = rx.try_recv().expect("agent-navigate event emitted");
+    assert_eq!(ev_name, "agent-navigate");
+    assert_eq!(ev_payload["tab"], "artists");
+    assert_eq!(ev_payload["target_device_id"], "desktop");
+
+    // 2. Unknown tab `"nonexistent-view"` fails validation and emits NO `agent-navigate` event.
+    let errs = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientNavigateUi(tab: "nonexistent-view", targetDeviceId: "desktop") { ok tab } }"#,
+        None,
+    )
+    .await;
+    assert!(
+        !errs.is_empty() && errs[0].message().contains("invalid tab"),
+        "expected invalid tab validation error, got: {errs:?}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "invalid tab must NOT emit agent-navigate event"
+    );
+}
+
+#[tokio::test]
+async fn m3_sync_queue_eq_validation_and_library_favorite_event() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(
+                conn,
+                "trk-fav-1",
+                "I Want It That Way",
+                "Backstreet Boys",
+                "Millennium",
+                "/music/bsb.mp3",
+            );
+            Ok(())
+        })
+        .expect("insert sample track");
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let mut rx = handles.subscribe_events();
+
+    // 1. `clientQueueAction(add)` emits both singular `track` and array `tracks`.
+    let q_add = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientQueueAction(action: "add", trackQuery: "Want It That Way", targetDeviceId: "desktop") { ok event targetDeviceId payload { action track { id title } tracks { id title } } } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(q_add["clientQueueAction"]["ok"], true);
+    assert_eq!(q_add["clientQueueAction"]["payload"]["track"]["id"], "trk-fav-1");
+    assert_eq!(q_add["clientQueueAction"]["payload"]["tracks"][0]["id"], "trk-fav-1");
+    let (ev_name, ev_payload) = rx.try_recv().expect("agent-queue-control emitted");
+    assert_eq!(ev_name, "agent-queue-control");
+    assert_eq!(ev_payload["track"]["id"], "trk-fav-1");
+    assert_eq!(ev_payload["tracks"][0]["id"], "trk-fav-1");
+
+    // 2. Non-existent track fails validation and emits NO event.
+    let q_miss = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientQueueAction(action: "add", trackQuery: "nonexistent-xyz", targetDeviceId: "desktop") { ok } }"#,
+        None,
+    )
+    .await;
+    assert!(!q_miss.is_empty() && q_miss[0].message().contains("no matching track"));
+    assert!(rx.try_recv().is_err());
+
+    // 3. `remove` & `reorder` succeed and emit `agent-queue-control`.
+    let q_rm = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientQueueAction(action: "remove", position: 1, targetDeviceId: "desktop") { ok payload { action position } } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(q_rm["clientQueueAction"]["payload"]["action"], "remove");
+    assert_eq!(q_rm["clientQueueAction"]["payload"]["position"], 1);
+    let (ev_rm, p_rm) = rx.try_recv().expect("remove event");
+    assert_eq!(ev_rm, "agent-queue-control");
+    assert_eq!(p_rm["position"], 1);
+
+    let q_re = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientQueueAction(action: "reorder", from: 1, to: 2, targetDeviceId: "desktop") { ok payload { action from to } } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(q_re["clientQueueAction"]["payload"]["from"], 1);
+    assert_eq!(q_re["clientQueueAction"]["payload"]["to"], 2);
+    let (ev_re, p_re) = rx.try_recv().expect("reorder event");
+    assert_eq!(ev_re, "agent-queue-control");
+    assert_eq!(p_re["from"], 1);
+    assert_eq!(p_re["to"], 2);
+
+    // 4. Invalid EQ `apply_preset` / `set_band` args fail validation cleanly.
+    let eq_missing = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientPlaybackAction(action: "apply_preset", targetDeviceId: "desktop") { ok } }"#,
+        None,
+    )
+    .await;
+    assert!(!eq_missing.is_empty() && eq_missing[0].message().contains("apply_preset requires"));
+
+    let eq_oob = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientPlaybackAction(action: "set_band", band: 99, gain: 2.0, targetDeviceId: "desktop") { ok } }"#,
+        None,
+    )
+    .await;
+    assert!(!eq_oob.is_empty() && eq_oob[0].message().contains("set_band requires"));
+
+    // 5. `toggleFavorite` emits `agent-favorite-toggled` with authoritative `is_favorite`.
+    let fav_res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { toggleFavorite(trackId: "trk-fav-1") }"#,
+        None,
+    )
+    .await;
+    assert_eq!(fav_res["toggleFavorite"], true);
+    let mut saw_fav_ev = false;
+    while let Ok((ev, payload)) = rx.try_recv() {
+        if ev == "agent-favorite-toggled"
+            && payload["track_id"] == "trk-fav-1"
+            && payload["is_favorite"] == true
+        {
+            saw_fav_ev = true;
+        }
+    }
+    assert!(saw_fav_ev, "toggleFavorite must emit agent-favorite-toggled with authoritative boolean");
+}
+
+
+

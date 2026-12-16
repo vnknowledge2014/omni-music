@@ -1449,17 +1449,13 @@ pub fn query_gap_s1_for_intent(
         },
     );
 
-    let state_text = match context {
-        Some(ctx) if !ctx.is_null() => json!({
-            "prompt": prompt,
-            "context": ctx,
-        })
-        .to_string(),
-        _ => prompt.to_string(),
-    };
+    let state_text = prompt.trim();
+    if state_text.is_empty() {
+        return None;
+    }
 
     let batch = backend
-        .evaluate_questions(&state_text, &questions, Duration::from_millis(8000))
+        .evaluate_questions(state_text, &questions, Duration::from_millis(8000))
         .ok()?;
 
     let Some(gap_s1::DecisionAnswer::Choice {
@@ -1608,7 +1604,7 @@ fn map_intent_to_tool_and_args_with_s1(
         }
     }
 
-    if let Some(tab) = resolve_safe_navigate_tab(&folded, prompt, s1_nav_tab) {
+    if let Some(tab) = resolve_safe_navigate_tab(&folded, prompt, intent, s1_nav_tab) {
         return Some((
             "navigate_ui".into(),
             json!({ "tab": tab }),
@@ -1911,6 +1907,7 @@ fn map_intent_to_tool_and_args_with_s1(
 fn resolve_safe_navigate_tab(
     folded: &str,
     raw_prompt: &str,
+    intent: &str,
     s1_nav_tab: Option<(&str, f32)>,
 ) -> Option<&'static str> {
     if has_non_navigation_action_keywords(folded) {
@@ -1919,12 +1916,37 @@ fn resolve_safe_navigate_tab(
     if let Some(tab) = extract_navigate_tab(folded, raw_prompt) {
         return Some(tab);
     }
-    if let Some((tab, conf)) = s1_nav_tab {
-        if conf >= 0.80 {
-            return VALID_NAV_TABS.iter().copied().find(|&t| t == tab);
+    if intent == "device_settings" && !has_non_nav_intent_terms(folded) {
+        if let Some((tab, conf)) = s1_nav_tab {
+            if conf >= 0.80 {
+                return VALID_NAV_TABS.iter().copied().find(|&t| t == tab);
+            }
         }
     }
     None
+}
+
+fn has_non_nav_intent_terms(folded: &str) -> bool {
+    let single_terms = [
+        "phat", "play", "dung", "pause", "stop", "next", "prev", "previous", "volume", "thich",
+        "like", "tim", "search", "skip", "shuffle", "repeat", "mute", "unmute", "seek",
+    ];
+    if single_terms
+        .iter()
+        .any(|kw| is_word_boundary_match_lower(folded, kw))
+    {
+        return true;
+    }
+    let phrase_terms = [
+        "chuyen bai",
+        "am luong",
+        "nghe bai",
+        "hen gio",
+        "tat nhac",
+        "tiep theo",
+        "bai truoc",
+    ];
+    phrase_terms.iter().any(|p| folded.contains(p))
 }
 
 fn has_non_navigation_action_keywords(folded: &str) -> bool {
@@ -1998,8 +2020,8 @@ fn extract_navigate_tab(folded: &str, raw_prompt: &str) -> Option<&'static str> 
         ("playlists", &["danh sach phat", "playlist", "playlists", "歌单"]),
         ("queue", &["hang doi", "danh sach doi", "queue", "up next", "播放队列"]),
         ("library", &["tat ca bai hat", "thu vien", "library", "all tracks", "音乐库"]),
-        ("albums", &["album", "albums", "专辑"]),
-        ("artists", &["nghe si", "ca si", "artists", "歌手"]),
+        ("albums", &["album", "albums", "album page", "album view", "专辑"]),
+        ("artists", &["nghe si", "ca si", "artists", "artist page", "artist view", "歌手"]),
         ("download", &["tai nhac", "trang tai", "downloads", "download page", "下载"]),
         ("shazam", &["shazam", "nhan dien nhac", "听歌识曲"]),
         ("search", &["tim kiem", "search", "搜索"]),
@@ -3638,6 +3660,161 @@ mod tests {
             backend: "test".into(),
         };
         assert!(!should_route_to_fast_llm("giảm bass chút", &q_route, Some(&high_noul), false, true));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_s1_state_omits_player_json_context_and_guards_navigate_bias() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured_states: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured_states);
+
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(body): Json<Value>| {
+                let cap = Arc::clone(&captured_srv);
+                async move {
+                    let state_val = body.get("state").cloned().unwrap_or(Value::Null);
+                    cap.lock().unwrap().push(state_val.clone());
+                    let state_str = state_val.as_str().unwrap_or_default();
+                    if state_str.contains("nghệ sĩ") {
+                        Json(json!({
+                            "model": "laya:322m-multilingual-bf16",
+                            "answers": {
+                                "intent": {
+                                    "type": "choice",
+                                    "choice": "web_discovery",
+                                    "probabilities": {"web_discovery": 0.76, "device_settings": 0.24},
+                                    "confidence": 0.76
+                                },
+                                "needs_llm": { "type": "noul", "noul": 0.07 },
+                                "navigate_tab": {
+                                    "type": "choice",
+                                    "choice": "artists",
+                                    "probabilities": {"artists": 0.47, "none": 0.53},
+                                    "confidence": 0.47
+                                }
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "model": "laya:322m-multilingual-bf16",
+                            "answers": {
+                                "intent": {
+                                    "type": "choice",
+                                    "choice": "library_search",
+                                    "probabilities": {"library_search": 0.85, "playback": 0.15},
+                                    "confidence": 0.85
+                                },
+                                "needs_llm": { "type": "noul", "noul": 0.02 },
+                                "navigate_tab": {
+                                    "type": "choice",
+                                    "choice": "favorites",
+                                    "probabilities": {"favorites": 0.99, "none": 0.01},
+                                    "confidence": 0.99
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let be = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+
+        let full_19_field_ctx = json!({
+            "id": "trk-19",
+            "title": "Blue in Green",
+            "artist": "Miles Davis",
+            "album": "Kind of Blue",
+            "duration": 327,
+            "source_type": "local",
+            "file_path": "/music/blue_in_green.flac",
+            "video_id": null,
+            "isPlaying": true,
+            "isBuffering": false,
+            "bufferProgress": null,
+            "isMirroring": false,
+            "activeDeviceName": null,
+            "currentTime": 12.0,
+            "volume": 80,
+            "isShuffle": false,
+            "repeatMode": "off",
+            "autoEqEnabled": false,
+            "personalQueue": []
+        });
+
+        let be1 = be.clone();
+        let ctx1 = full_19_field_ctx.clone();
+        let nav_dec = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("đưa tôi đến giao diện nghệ sĩ", Some(&ctx1), &be1)
+        })
+        .await
+        .unwrap()
+        .expect("artists navigation decision");
+        assert_eq!(nav_dec.tool, "navigate_ui");
+        assert_eq!(nav_dec.args["tab"], "artists");
+        assert!(!nav_dec.needs_llm);
+
+        let be2 = be.clone();
+        let ctx2 = full_19_field_ctx.clone();
+        let fav_dec = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("thích bài này", Some(&ctx2), &be2)
+        })
+        .await
+        .unwrap()
+        .expect("toggle_favorite decision with track context");
+        assert_eq!(fav_dec.tool, "toggle_favorite");
+        assert_eq!(fav_dec.args["track_id"], "trk-19");
+        assert!(!fav_dec.needs_llm);
+
+        let sent = captured_states.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], json!("đưa tôi đến giao diện nghệ sĩ"));
+        assert_eq!(sent[1], json!("thích bài này"));
+
+        // `resolve_safe_navigate_tab` rejects S1 prior bias when intent != device_settings
+        // or non-nav terms appear, while preserving colloquial `device_settings` navigation.
+        assert_eq!(
+            resolve_safe_navigate_tab("tam dung nhac", "tạm dừng nhạc", "playback", Some(("home", 0.97))),
+            None
+        );
+        assert_eq!(
+            resolve_safe_navigate_tab(
+                "vao phong nghe ten la mike",
+                "vào phòng nghe tên là Mike",
+                "playback",
+                Some(("home", 0.97))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_safe_navigate_tab(
+                "cho minh qua cho nghe chung cai",
+                "cho mình qua chỗ nghe chung cái",
+                "device_settings",
+                Some(("rooms", 0.94))
+            ),
+            Some("rooms")
+        );
 
         srv.abort();
     }
