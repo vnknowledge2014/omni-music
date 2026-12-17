@@ -18,11 +18,16 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _test_env import guard_against_prod_target, read_token_file, resolve_data_file
 
 for _venv_site in glob.glob(
     os.path.join(os.path.dirname(__file__), "..", ".venv-test", "lib", "python*", "site-packages")
@@ -77,44 +82,14 @@ def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
 
 
 def find_legacy_token() -> str:
-    env_tok = (os.environ.get("OMNI_SERVER_TOKEN") or os.environ.get("OMNI_TOKEN") or "").strip()
-    if env_tok:
-        return env_tok
-
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            with open(p, "r", encoding="utf-8") as f:
-                tok = f.read().strip()
-                if tok:
-                    return tok
+    tok = read_token_file("server_token", ("OMNI_SERVER_TOKEN", "OMNI_TOKEN"))
+    if tok:
+        return tok
     raise RuntimeError("Master server_token not found.")
 
 
 def find_live_db_path() -> str | None:
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "library.db")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/library.db"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            return p
-    return None
+    return resolve_data_file("library.db")
 
 
 async def do_ws_handshake(
@@ -188,11 +163,11 @@ async def do_ws_handshake(
 
 
 def main():
+    guard_against_prod_target(HOST, PORT, os.path.basename(__file__))
     print(f"=== STARTING ADVERSARIAL CHALLENGE BATTERY ({HTTP_BASE}) ===")
-    legacy_token = find_legacy_token()
-    print(f"[*] Master token retrieved: {legacy_token[:8]}...")
 
     spawned_proc = None
+    temp_data_dir = None
     try:
         requests.get(f"{HTTP_BASE}/api/health", timeout=1)
     except Exception:
@@ -207,6 +182,11 @@ def main():
             print(f"[*] Server not running at {HTTP_BASE}. Auto-launching {bin_path}...")
             env = os.environ.copy()
             env["OMNI_DISABLE_KEYCHAIN"] = "1"
+            if not env.get("OMNI_DATA_DIR"):
+                temp_data_dir = tempfile.mkdtemp(prefix="omni_adv_challenge_")
+                env["OMNI_DATA_DIR"] = temp_data_dir
+                os.environ["OMNI_DATA_DIR"] = temp_data_dir
+            env["OMNI_PORT"] = str(PORT)
             spawned_proc = subprocess.Popen(
                 [bin_path],
                 env=env,
@@ -223,6 +203,9 @@ def main():
                 except Exception:
                     pass
 
+    legacy_token = find_legacy_token()
+    print(f"[*] Master token retrieved: {legacy_token[:8]}...")
+
     try:
         run_battery(legacy_token)
         print("\n=======================================================")
@@ -237,6 +220,8 @@ def main():
                 spawned_proc.wait(timeout=5)
             except Exception:
                 spawned_proc.kill()
+        if temp_data_dir and os.path.isdir(temp_data_dir):
+            shutil.rmtree(temp_data_dir, ignore_errors=True)
 
 
 def gql_call(query: str, variables: dict | None = None, token: str | None = None, op_name: str | None = None, is_mutation: bool = False):

@@ -27,6 +27,9 @@ import sys
 import time
 import uuid
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _test_env import guard_against_prod_target, read_token_file, resolve_data_file
+
 for _venv_site in glob.glob(
     os.path.join(os.path.dirname(__file__), "..", ".venv-test", "lib", "python*", "site-packages")
 ):
@@ -229,44 +232,14 @@ def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
 
 
 def find_legacy_token() -> str:
-    env_tok = (os.environ.get("OMNI_SERVER_TOKEN") or os.environ.get("OMNI_TOKEN") or "").strip()
-    if env_tok:
-        return env_tok
-
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            with open(p, "r", encoding="utf-8") as f:
-                tok = f.read().strip()
-                if tok:
-                    return tok
+    tok = read_token_file("server_token", ("OMNI_SERVER_TOKEN", "OMNI_TOKEN"))
+    if tok:
+        return tok
     raise RuntimeError("Master server_token not found.")
 
 
 def find_live_db_path() -> str | None:
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "library.db")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/library.db"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            return p
-    return None
+    return resolve_data_file("library.db")
 
 
 async def perform_ws_handshake(
@@ -343,6 +316,7 @@ async def perform_ws_handshake(
 
 
 def run_stress_battery():
+    guard_against_prod_target(HOST, PORT, os.path.basename(__file__))
     print("======================================================================")
     print(f"CHALLENGER EMPIRICAL STRESS HARNESS — LIVE OMNI_MUSIC ({HTTP_BASE})")
     print("======================================================================")

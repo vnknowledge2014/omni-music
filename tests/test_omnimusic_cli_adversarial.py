@@ -14,6 +14,9 @@ import urllib.error
 import urllib.request
 import uuid
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _test_env import guard_against_prod_target, read_token_file
+
 HOST = os.environ.get("OMNI_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OMNI_PORT", "37711"))
 HTTP_BASE = f"http://{HOST}:{PORT}"
@@ -26,35 +29,10 @@ RESULTS = []
 
 
 def find_server_token() -> str | None:
-    env_tok = (
-        os.environ.get("OMNI_SERVER_TOKEN")
-        or os.environ.get("OMNI_TOKEN")
-        or os.environ.get("OMNIMUSIC_TOKEN")
-        or ""
-    ).strip()
-    if env_tok:
-        return env_tok
-
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    tok = f.read().strip()
-                    if tok:
-                        return tok
-            except Exception:
-                pass
-    return None
+    return read_token_file(
+        "server_token",
+        ("OMNI_SERVER_TOKEN", "OMNI_TOKEN", "OMNIMUSIC_TOKEN"),
+    )
 
 
 def cli_env() -> dict[str, str]:
@@ -830,6 +808,7 @@ def test_native_gap_protocol():
 
 
 def main():
+    guard_against_prod_target(HOST, PORT, os.path.basename(__file__))
     print("=" * 60)
     print(f"STARTING OMNIMUSIC EMPIRICAL ADVERSARIAL STRESS TEST ({HTTP_BASE})")
     print("=" * 60)

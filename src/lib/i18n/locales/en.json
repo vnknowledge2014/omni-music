@@ -370,7 +370,13 @@
     "tool_library": "Searching your library...",
     "tool_eq": "Tuning equalizer...",
     "tool_download": "Preparing download...",
+    "tool_clarify": "Preparing a clarifying question...",
     "tool_generic": "Running {tool}...",
+    "clarify_badge": "Clarify intent ({round}/{max})",
+    "clarify_recommended": "Recommended",
+    "clarify_run_recommended": "Run recommended",
+    "clarify_or_type": "or type another reply below",
+    "clarify_answered": "Answered",
     "system_one_badge": "Fast response from System-1 (Laya)",
     "chat_error": "Error: {error}"
   },

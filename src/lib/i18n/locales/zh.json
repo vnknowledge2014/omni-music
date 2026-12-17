@@ -370,7 +370,13 @@
     "tool_library": "正在搜索音乐媒体库...",
     "tool_eq": "正在调整均衡器 (EQ)...",
     "tool_download": "正在准备下载...",
+    "tool_clarify": "正在生成澄清问题...",
     "tool_generic": "正在运行 {tool}...",
+    "clarify_badge": "明确意图 ({round}/{max})",
+    "clarify_recommended": "推荐",
+    "clarify_run_recommended": "按推荐直接执行",
+    "clarify_or_type": "或在下方输入其他回复",
+    "clarify_answered": "已确认",
     "system_one_badge": "由 System-1 (Laya) 快速响应",
     "chat_error": "错误：{error}"
   },

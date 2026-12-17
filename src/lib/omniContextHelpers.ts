@@ -127,6 +127,8 @@ export function formatActiveToolStatus(
     case 'download_track':
     case 'library_manage':
       return t('omni_context.tool_download')
+    case 'clarify_intent':
+      return t('omni_context.tool_clarify')
     default:
       return t('omni_context.tool_generic', { tool: activeToolName })
   }

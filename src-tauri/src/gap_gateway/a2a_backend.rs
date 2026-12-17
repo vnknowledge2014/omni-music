@@ -180,6 +180,8 @@ impl OmniA2aTaskBackend {
             GapJsonValue::Bool(true),
         );
 
+        let bg_text = text.clone();
+        let clarification_auto = extract_a2a_clarification_auto(&req.message);
         if req.return_immediately {
             let status = A2aTaskStatus {
                 state: A2aTaskState::Submitted,
@@ -226,7 +228,13 @@ impl OmniA2aTaskBackend {
                 }
 
                 let (status, artifacts) = bg_self
-                    .execute_text_status(&bg_ctx, &task_id, &context_id, text)
+                    .execute_text_status(
+                        &bg_ctx,
+                        &task_id,
+                        &context_id,
+                        bg_text,
+                        clarification_auto,
+                    )
                     .await;
                 let completed_now = status
                     .timestamp
@@ -252,7 +260,7 @@ impl OmniA2aTaskBackend {
         }
 
         let (status, artifacts) = self
-            .execute_text_status(ctx, &task_id, &context_id, text)
+            .execute_text_status(ctx, &task_id, &context_id, text, clarification_auto)
             .await;
         let task = A2aTask {
             id: task_id,
@@ -447,6 +455,7 @@ impl OmniA2aTaskBackend {
         task_id: &str,
         context_id: &str,
         prompt: String,
+        clarification_auto: bool,
     ) -> (A2aTaskStatus, Vec<A2aArtifact>) {
         // Security invariant: remote A2A text prompts MUST NEVER gain desktop IPC privileges.
         let mut caller = caller_ctx_from_request(ctx);
@@ -473,6 +482,7 @@ impl OmniA2aTaskBackend {
             api_key: String::new(),
             device_id,
             caller,
+            clarification_auto,
         };
 
         let result = crate::agent::agent_chat_with_gap(
@@ -484,6 +494,7 @@ impl OmniA2aTaskBackend {
         .await;
 
         let pending_approvals = crate::agent::pending_gap_approvals_for_session(&norm_session_id);
+        let pending_clarification = crate::agent::take_pending_gap_clarification(&norm_session_id);
         let now = self.clock.now_timestamp();
 
         match result {
@@ -521,6 +532,50 @@ impl OmniA2aTaskBackend {
                         state: A2aTaskState::InputRequired,
                         message: Some(A2aMessage {
                             message_id: format!("msg-approval-{task_id}"),
+                            context_id: Some(context_id.to_owned()),
+                            task_id: Some(task_id.to_owned()),
+                            role: A2aRole::Agent,
+                            parts,
+                            metadata: BTreeMap::new(),
+                            extensions: Vec::new(),
+                            reference_task_ids: Vec::new(),
+                        }),
+                        timestamp: Some(now),
+                    };
+                    (status, Vec::new())
+                } else if let Some(clar) = pending_clarification {
+                    let recommended_opt = clar
+                        .options
+                        .iter()
+                        .find(|o| o.recommended)
+                        .or_else(|| clar.options.first())
+                        .cloned();
+                    let clar_data = json!({
+                        "kind": "clarification_required",
+                        "question": clar.question,
+                        "reason": clar.reason,
+                        "missingSlots": clar.missing_slots,
+                        "round": clar.round,
+                        "maxRounds": clar.max_rounds,
+                        "allowFreeText": clar.allow_free_text,
+                        "options": clar.options,
+                        "recommendedOption": recommended_opt,
+                    });
+                    let parts = vec![
+                        A2aPart::Text {
+                            text: scrubbed_reply,
+                            metadata: BTreeMap::new(),
+                        },
+                        A2aPart::Data {
+                            data: serde_to_gap_json(&clar_data),
+                            media_type: "application/json".to_owned(),
+                            metadata: BTreeMap::new(),
+                        },
+                    ];
+                    let status = A2aTaskStatus {
+                        state: A2aTaskState::InputRequired,
+                        message: Some(A2aMessage {
+                            message_id: format!("msg-clarify-{task_id}"),
                             context_id: Some(context_id.to_owned()),
                             task_id: Some(task_id.to_owned()),
                             role: A2aRole::Agent,
@@ -786,7 +841,8 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                 .await
             } else if task.metadata.get(OMNI_AGENT_TASK_META_KEY) == Some(&GapJsonValue::Bool(true))
             {
-                let continuation_text = collect_optional_text_from_message(&req.message);
+                let continuation_text = extract_a2a_continuation_text(&req.message, &task);
+                let clarification_auto = extract_a2a_clarification_auto(&req.message);
                 if continuation_text.is_empty() {
                     (
                         A2aTaskStatus {
@@ -809,8 +865,14 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                         Vec::new(),
                     )
                 } else {
-                    self.execute_text_status(ctx, &task.id, &task.context_id, continuation_text)
-                        .await
+                    self.execute_text_status(
+                        ctx,
+                        &task.id,
+                        &task.context_id,
+                        continuation_text,
+                        clarification_auto,
+                    )
+                    .await
                 }
             } else {
                 (
@@ -1139,6 +1201,110 @@ fn collect_optional_text_from_message(msg: &A2aMessage) -> String {
         }
     }
     segments.join(" ")
+}
+
+fn gap_json_has_auto_clarification_flag(v: &GapJsonValue) -> bool {
+    let obj = gap_json_to_serde(v);
+    let mode_auto = obj
+        .get("clarificationMode")
+        .or_else(|| obj.get("clarification_mode"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+    let non_interactive = obj
+        .get("nonInteractive")
+        .or_else(|| obj.get("non_interactive"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let clar_auto = obj
+        .get("clarificationAuto")
+        .or_else(|| obj.get("clarification_auto"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    mode_auto || non_interactive || clar_auto
+}
+
+fn extract_a2a_clarification_auto(msg: &A2aMessage) -> bool {
+    let meta_mode_auto = msg
+        .metadata
+        .get("clarificationMode")
+        .or_else(|| msg.metadata.get("clarification_mode"))
+        .and_then(|v| match v {
+            GapJsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+    let meta_non_interactive = msg
+        .metadata
+        .get("nonInteractive")
+        .or_else(|| msg.metadata.get("non_interactive"))
+        .or_else(|| msg.metadata.get("clarificationAuto"))
+        .or_else(|| msg.metadata.get("clarification_auto"))
+        .is_some_and(|v| matches!(v, GapJsonValue::Bool(true)));
+    if meta_mode_auto || meta_non_interactive {
+        return true;
+    }
+    msg.parts.iter().any(|p| match p {
+        A2aPart::Data { data, .. } => gap_json_has_auto_clarification_flag(data),
+        _ => false,
+    })
+}
+
+fn extract_a2a_continuation_text(msg: &A2aMessage, prev_task: &A2aTask) -> String {
+    let direct = collect_optional_text_from_message(msg);
+    if !direct.is_empty() {
+        return direct;
+    }
+    for part in &msg.parts {
+        let A2aPart::Data { data, .. } = part else {
+            continue;
+        };
+        let val = gap_json_to_serde(data);
+        for key in [
+            "replyText",
+            "reply_text",
+            "selectedOptionText",
+            "selected_option_text",
+            "answer",
+            "text",
+        ] {
+            if let Some(s) = val.get(key).and_then(JsonValue::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_owned();
+            }
+        }
+        if let Some(opt_id) = val
+            .get("selectedOptionId")
+            .or_else(|| val.get("selected_option_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(prev_msg) = &prev_task.status.message {
+                for prev_part in &prev_msg.parts {
+                    let A2aPart::Data { data: prev_data, .. } = prev_part else {
+                        continue;
+                    };
+                    let prev_val = gap_json_to_serde(prev_data);
+                    if let Some(opts) = prev_val.get("options").and_then(JsonValue::as_array) {
+                        if let Some(found) = opts.iter().find(|o| {
+                            o.get("id").and_then(JsonValue::as_str) == Some(opt_id)
+                        }) {
+                            if let Some(rt) = found
+                                .get("reply_text")
+                                .or_else(|| found.get("label"))
+                                .and_then(JsonValue::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return rt.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            return opt_id.to_owned();
+        }
+    }
+    String::new()
 }
 
 fn serde_to_gap_json(v: &JsonValue) -> GapJsonValue {

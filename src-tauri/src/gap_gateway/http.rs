@@ -1678,6 +1678,19 @@ async fn execute_ag_ui_chat_sse(
         .unwrap_or("")
         .to_owned();
 
+    let clarification_auto = body
+        .get("clarificationAuto")
+        .or_else(|| body.get("clarification_auto"))
+        .or_else(|| body.get("nonInteractive"))
+        .or_else(|| body.get("non_interactive"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+        || body
+            .get("clarificationMode")
+            .or_else(|| body.get("clarification_mode"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("auto"));
+
     let (caller, device_id) = match resolve_agui_chat_caller(caller, &body, &redactor) {
         Ok(res) => res,
         Err(err) => {
@@ -1712,6 +1725,7 @@ async fn execute_ag_ui_chat_sse(
             api_key,
             device_id,
             caller,
+            clarification_auto,
         };
         if let Err(err) =
             crate::agent::agent_chat_with_gap(handles, engine, input, Some(tx.clone())).await

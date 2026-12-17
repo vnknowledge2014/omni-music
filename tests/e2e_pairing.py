@@ -35,6 +35,9 @@ import urllib.parse
 import uuid
 from typing import Any
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _test_env import guard_against_prod_target, read_token_file, resolve_data_file
+
 for _venv_site in glob.glob(
     os.path.join(os.path.dirname(__file__), "..", ".venv-test", "lib", "python*", "site-packages")
 ):
@@ -138,29 +141,10 @@ async def ws_handshake(http_base: str, code: str) -> tuple[str, str, str]:
 
 
 def find_legacy_token() -> str:
-    """Read the desktop app's server token from env or its cross-platform data directory."""
-    env_tok = (os.environ.get("OMNI_SERVER_TOKEN") or os.environ.get("OMNI_TOKEN") or "").strip()
-    if env_tok:
-        return env_tok
-
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
-        )
-    candidates.extend([
-        os.path.expanduser(
-            "~/Library/Application Support/com.omnimusic.desktop/server_token"
-        ),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ])
-    for path in candidates:
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                val = f.read().strip()
-                if val:
-                    return val
+    """Read the desktop app's server token from env or its data directory."""
+    tok = read_token_file("server_token", ("OMNI_SERVER_TOKEN", "OMNI_TOKEN"))
+    if tok:
+        return tok
     raise RuntimeError(
         "Could not find server_token. Open Omni Music once so it creates the token, "
         "or set OMNI_SERVER_TOKEN / OMNI_TOKEN explicitly."
@@ -168,20 +152,7 @@ def find_legacy_token() -> str:
 
 
 def find_live_db_path() -> str | None:
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "library.db")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/library.db"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            return p
-    return None
+    return resolve_data_file("library.db")
 
 
 def run_app_test(
@@ -576,6 +547,7 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
+    guard_against_prod_target(HOST, PORT, os.path.basename(__file__))
     return run_app_test(HTTP_BASE, is_self_test=False)
 
 

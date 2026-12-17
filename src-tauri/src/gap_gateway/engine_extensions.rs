@@ -1681,6 +1681,7 @@ impl OmniDelegatedStepClient {
                     .map(str::to_owned),
                 device_id: caller.paired_device_id.clone(),
                 caller: caller.clone(),
+                clarification_auto: false,
             };
             let engine_arc = Arc::new(engine.clone());
             let tenant = ctx.tenant_scope();

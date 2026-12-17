@@ -1172,6 +1172,7 @@ impl Connector for LibrarianConnector {
                                 api_key,
                                 device_id: dev_id,
                                 caller,
+                                clarification_auto: false,
                             },
                             None,
                         )

@@ -1208,6 +1208,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
             caller: OmniCallerCtx::desktop(loop_ip()),
+            clarification_auto: false,
         },
         None,
     )
@@ -1225,7 +1226,14 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
         .collect();
     assert_eq!(
         sent_tool_names,
-        vec!["gap_search", "gap_describe", "gap_query", "gap_mutate", "gap_task"]
+        vec![
+            "gap_search",
+            "gap_describe",
+            "gap_query",
+            "gap_mutate",
+            "gap_task",
+            "clarify_intent",
+        ]
     );
     let turn1_sys = recorded_a[0]["messages"][0]["content"].as_str().unwrap();
     assert!(
@@ -1269,6 +1277,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
             caller: OmniCallerCtx::desktop(loop_ip()),
+            clarification_auto: false,
         },
         None,
     )
@@ -1345,6 +1354,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
             caller: OmniCallerCtx::desktop(loop_ip()),
+            clarification_auto: false,
         },
         None,
     )
@@ -4329,6 +4339,341 @@ async fn m4_action_verification_guard_retries_hallucination_and_s1_escalates_mis
     assert_eq!(llm_calls.lock().unwrap().len(), 4);
 
     s1_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_clarify_intent_bounded_rounds_agui_and_a2a_input_required() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let mut events_rx = gw.handles.events_tx.subscribe();
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let recorded_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let call_idx_srv = Arc::clone(&call_idx);
+    let recorded_srv = Arc::clone(&recorded_calls);
+
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let idx = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+            recorded_srv.lock().unwrap().push(body);
+            async move {
+                let msg = match idx {
+                    // Case 1 (AG-UI Round 1): ambiguous prompt triggers `clarify_intent`
+                    0 => json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-clarify-1",
+                            "type": "function",
+                            "function": {
+                                "name": "clarify_intent",
+                                "arguments": json!({
+                                    "question": "Bạn muốn tôi mở lại màn hình nào?",
+                                    "reason": "Thiếu đích điều hướng trong ngữ cảnh.",
+                                    "missing_slots": ["target_tab"],
+                                    "options": [
+                                        { "id": "opt_artists", "label": "Giao diện Nghệ sĩ", "reply_text": "Đưa tôi đến tab Nghệ sĩ", "recommended": true },
+                                        { "id": "opt_albums", "label": "Giao diện Album", "reply_text": "Đưa tôi đến tab Album" }
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    }),
+                    // Case 2 (AG-UI Round 2): still asks 2nd clarification -> allowed (2/2)
+                    1 => json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-clarify-2",
+                            "type": "function",
+                            "function": {
+                                "name": "clarify_intent",
+                                "arguments": json!({
+                                    "question": "Bạn muốn lọc nghệ sĩ nào?",
+                                    "options": [
+                                        { "id": "opt_all", "label": "Tất cả nghệ sĩ", "recommended": true },
+                                        { "id": "opt_fav", "label": "Nghệ sĩ yêu thích" }
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    }),
+                    // Case 2 (AG-UI Round 3): cap reached -> `clarify_intent` removed -> direct reply
+                    2 => json!({
+                        "role": "assistant",
+                        "content": "Đã hoàn tất theo phương án mặc định."
+                    }),
+                    // Case 3a (A2A InputRequired): asks clarification with options
+                    3 => json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-a2a-clarify",
+                            "type": "function",
+                            "function": {
+                                "name": "clarify_intent",
+                                "arguments": json!({
+                                    "question": "Which playlist should receive the track?",
+                                    "missing_slots": ["playlist_id"],
+                                    "options": [
+                                        { "id": "opt_1", "label": "Night Mix", "reply_text": "Use Night Mix playlist", "recommended": true },
+                                        { "id": "opt_2", "label": "Chill Hits", "reply_text": "Use Chill Hits playlist" }
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    }),
+                    // Case 3b (A2A resume_task): receives resolved continuation text and completes
+                    4 => json!({
+                        "role": "assistant",
+                        "content": "Added track to Night Mix playlist."
+                    }),
+                    // Case 4 (A2A clarificationMode=auto): no clarify_intent tool, immediate completion
+                    _ => json!({
+                        "role": "assistant",
+                        "content": "Executed immediately with auto default."
+                    }),
+                };
+                Json(json!({ "choices": [{ "message": msg }] }))
+            }
+        }),
+    );
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        axum::serve(llm_listener, llm_app).await.unwrap();
+    });
+
+    std::fs::write(
+        gw.handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/mock-clarify",
+            "api_base_url": format!("http://{llm_addr}/v1"),
+            "lan_access": true,
+            "use_system_one": false,
+            "guest_access_enabled": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let sess = "clarify-bounded-sess";
+
+    // Case 1: Round 1 `clarify_intent` -> AG-UI CUSTOM + RUN_FINISHED(Interrupt) + DB metadata
+    let r1 = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": sess,
+            "runId": "run-clarify-1",
+            "prompt": "làm lại nhé"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let sse1 = r1.text().await.unwrap();
+    assert!(
+        sse1.contains(r#""name":"clarification_required""#)
+            && sse1.contains("Bạn muốn tôi mở lại màn hình nào?")
+            && sse1.contains(r#""reason":"clarification_required""#),
+        "expected structured clarification AG-UI CUSTOM + Interrupt, got:\n{sse1}"
+    );
+
+    let mut saw_turn_meta_clar = false;
+    while let Ok((ev, payload)) = events_rx.try_recv() {
+        if ev == "omni-agent-turn-meta" && payload.get("clarification").is_some() {
+            saw_turn_meta_clar = true;
+        }
+    }
+    assert!(saw_turn_meta_clar, "expected omni-agent-turn-meta with clarification payload");
+
+    let db_msgs = gw
+        .handles
+        .with_db_reader(|conn| crate::db::get_chat_history(conn, sess, 10).map_err(|e| e.to_string()))
+        .unwrap();
+    let agent_meta_1: Value = db_msgs
+        .iter()
+        .rfind(|m| m.role == "agent")
+        .and_then(|m| m.metadata_json.as_deref())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .expect("saved clarification metadata in DB");
+    assert_eq!(agent_meta_1["clarification"]["round"], 1);
+    assert_eq!(agent_meta_1["clarification"]["options"][0]["recommended"], true);
+
+    let traj = gw
+        .handles
+        .with_db_reader(|conn| {
+            crate::db::get_session_trajectory_events(conn, sess, 20).map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert!(traj.iter().any(|e| e.event_type == "clarification_requested"));
+    assert!(!traj.iter().any(|e| e.event_type == "action_verification_retry"));
+
+    // Case 2: Round 2 clarifies (2/2), then Round 3 omits `clarify_intent` & injects cap notice
+    let r2 = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": sess,
+            "runId": "run-clarify-2",
+            "prompt": "giao dien nghe si"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let _ = r2.text().await.unwrap();
+
+    let r3 = client
+        .post(format!("{}/ag-ui", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "threadId": sess,
+            "runId": "run-clarify-3",
+            "prompt": "tất cả"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let sse3 = r3.text().await.unwrap();
+    assert!(sse3.contains("Đã hoàn tất theo phương án mặc định."));
+
+    {
+        let calls = recorded_calls.lock().unwrap();
+        let r3_tools: Vec<&str> = calls[2]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            r3_tools,
+            vec!["gap_search", "gap_describe", "gap_query", "gap_mutate", "gap_task"],
+            "round 3 after 2 clarification rounds must omit clarify_intent"
+        );
+        let r3_sys = calls[2]["messages"][0]["content"].as_str().unwrap();
+        assert!(r3_sys.contains("[CLARIFICATION CAP REACHED (2/2)]"));
+    }
+
+    // Case 3: A2A `SendMessage` -> `TASK_STATE_INPUT_REQUIRED` + structured Data -> `resume_task` via `selectedOptionId`
+    let a2a_clar: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-a2a-clar-1",
+                    "contextId": "ctx-a2a-clarify",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "add this to that playlist" }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        a2a_clar["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED",
+        "ambiguous A2A prompt must return INPUT_REQUIRED: {a2a_clar}"
+    );
+    let a2a_task_id = a2a_clar["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let a2a_data_part = a2a_clar["result"]["task"]["status"]["message"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|p| p.get("data"))
+        .expect("expected structured A2A clarification data part");
+    assert_eq!(a2a_data_part["kind"], "clarification_required");
+    assert_eq!(a2a_data_part["recommendedOption"]["id"], "opt_1");
+
+    let a2a_resumed: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 902,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-a2a-clar-2",
+                    "contextId": "ctx-a2a-clarify",
+                    "taskId": a2a_task_id,
+                    "role": "ROLE_USER",
+                    "parts": [{
+                        "data": { "selectedOptionId": "opt_1" },
+                        "mediaType": "application/json"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        a2a_resumed["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED",
+        "resumed A2A clarification task must complete: {a2a_resumed}"
+    );
+    assert!(a2a_resumed.to_string().contains("Night Mix"));
+
+    // Case 4: A2A `clarificationMode: "auto"` skips `clarify_intent` and injects NON-INTERACTIVE AUTO MODE
+    let a2a_auto: Value = client
+        .post(format!("{}/a2a", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 903,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-a2a-auto-1",
+                    "contextId": "ctx-a2a-auto",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "do that again" }],
+                    "metadata": { "clarificationMode": "auto" }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a2a_auto["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+
+    {
+        let calls = recorded_calls.lock().unwrap();
+        let auto_call = calls.last().unwrap();
+        let auto_tools: Vec<&str> = auto_call["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            auto_tools,
+            vec!["gap_search", "gap_describe", "gap_query", "gap_mutate", "gap_task"]
+        );
+        let auto_sys = auto_call["messages"][0]["content"].as_str().unwrap();
+        assert!(auto_sys.contains("[NON-INTERACTIVE AUTO MODE]"));
+    }
+
+    llm_srv.abort();
 }
 
 

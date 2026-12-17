@@ -19,6 +19,10 @@ const BASE = `http://${HOST}:${PORT}`;
 const E2E_SESSION_ID = `omni-e2e-test-session-${Date.now()}`;
 
 function candidateTokenPaths(): string[] {
+  const omniDir = (process.env.OMNI_DATA_DIR || '').trim();
+  if (omniDir) {
+    return [path.join(omniDir, 'server_token')];
+  }
   const home = os.homedir();
   const paths = [
     path.join(home, 'Library/Application Support/com.omnimusic.desktop/server_token'),

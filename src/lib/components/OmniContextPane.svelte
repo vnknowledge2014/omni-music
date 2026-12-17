@@ -15,6 +15,11 @@
     shouldPersistExternalSessionId,
     type ChatSessionSummary,
   } from '../omniContextHelpers';
+  import {
+    normalizeClarificationPayload,
+    parseMessageMetadata,
+    type ChatClarification,
+  } from '../chatClarification';
   import { Sparkles, Info, Activity, Wand2, RefreshCw, Send, Plus, History, Trash2, Zap, X, Music } from '@lucide/svelte';
   import { i18n } from '../i18n/index.svelte.ts';
   import { marked } from 'marked';
@@ -34,16 +39,6 @@
     if (!content) return '';
     const raw = marked.parse(content, { breaks: true, gfm: true }) as string;
     return sanitizeMarkdownHtml(raw);
-  }
-
-  function parseMessageSource(metadataJson?: string): 'system_one' | 'llm' {
-    if (!metadataJson) return 'llm';
-    try {
-      const meta = JSON.parse(metadataJson);
-      return meta.source === 'system_one' ? 'system_one' : 'llm';
-    } catch {
-      return 'llm';
-    }
   }
 
   function parseSuggestions(content: string): { text: string, suggestions: string[] } {
@@ -76,7 +71,12 @@
       : audioState.currentTrack,
   );
 
-  let chatMessages: { role: 'user' | 'agent', content: string, source?: 'system_one' | 'llm' }[] = $state([]);
+  let chatMessages: {
+    role: 'user' | 'agent'
+    content: string
+    source?: 'system_one' | 'llm'
+    clarification?: ChatClarification
+  }[] = $state([]);
   let chatInput = $state('');
   let isChatting = $state(false);
   let activeToolName = $state<string | null>(null);
@@ -84,6 +84,7 @@
   let showSessionList = $state(false);
   let isLocalTurnInFlight = false;
   let pendingTurnSource: 'system_one' | 'llm' | null = null;
+  let pendingTurnClarification: ChatClarification | null = null;
   let liveStreamMsgIdx: number | null = null;
 
   function applyLiveStreamContent(content: string, src: 'system_one' | 'llm') {
@@ -169,11 +170,15 @@
                 h.content.trimStart().startsWith('[SYSTEM_EVENT]')
               ),
           )
-          .map((h) => ({
-            role: h.role,
-            content: h.content,
-            source: h.source || parseMessageSource(h.metadata_json),
-          }));
+          .map((h) => {
+            const parsedMeta = parseMessageMetadata(h.metadata_json);
+            return {
+              role: h.role,
+              content: h.content,
+              source: h.source || parsedMeta.source,
+              ...(parsedMeta.clarification ? { clarification: parsedMeta.clarification } : {}),
+            };
+          });
       }
     } catch (e) {
       console.error('Failed to load selected chat session:', e);
@@ -283,11 +288,15 @@
           if (Array.isArray(history) && !isLocalTurnInFlight) {
               chatMessages = history
                   .filter(h => !(h.role === 'user' && typeof h.content === 'string' && h.content.trimStart().startsWith('[SYSTEM_EVENT]')))
-                  .map(h => ({
-                    role: h.role,
-                    content: h.content,
-                    source: h.source || parseMessageSource(h.metadata_json),
-                  }));
+                  .map((h) => {
+                    const parsedMeta = parseMessageMetadata(h.metadata_json);
+                    return {
+                      role: h.role,
+                      content: h.content,
+                      source: h.source || parsedMeta.source,
+                      ...(parsedMeta.clarification ? { clarification: parsedMeta.clarification } : {}),
+                    };
+                  });
           }
       }).catch(e => {
           console.error('Failed to load chat history:', e);
@@ -338,15 +347,19 @@
       }
       const role: 'user' | 'agent' = detail.role || 'agent';
       const source: 'system_one' | 'llm' = detail.source === 'system_one' ? 'system_one' : 'llm';
+      const clarification = normalizeClarificationPayload(detail?.clarification ?? detail?.metadata?.clarification) ?? undefined;
       const lastIdx = chatMessages.length - 1;
       const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
       if (lastMsg && lastMsg.role === role && lastMsg.content === msg) {
         if (source === 'system_one' && lastMsg.source !== 'system_one') {
           chatMessages[lastIdx].source = 'system_one';
         }
+        if (clarification && !lastMsg.clarification) {
+          chatMessages[lastIdx].clarification = clarification;
+        }
         return;
       }
-      chatMessages = [...chatMessages, { role, content: msg, source }];
+      chatMessages = [...chatMessages, { role, content: msg, source, ...(clarification ? { clarification } : {}) }];
     };
     window.addEventListener('omni-agent-system-response', handleSystemResponse);
 
@@ -365,15 +378,28 @@
     const unlistenTurnMeta = safeSubscribe<{
       session_id?: string;
       source?: 'llm' | 'system_one';
+      clarification?: unknown;
     }>('omni-agent-turn-meta', (event) => {
       const p = event.payload;
       if (!p || !p.session_id || !shouldPersistExternalSessionId(p.session_id)) return;
       if (p.session_id !== sessionId) return;
       const nextSource: 'llm' | 'system_one' = p.source ?? 'system_one';
+      const nextClar = normalizeClarificationPayload(p.clarification);
       pendingTurnSource = nextSource;
+      if (nextClar) {
+        pendingTurnClarification = nextClar;
+      }
       const lastIdx = chatMessages.length - 1;
-      if (lastIdx >= 0 && chatMessages[lastIdx].role === 'agent') {
-        chatMessages[lastIdx].source = nextSource;
+      if (
+        lastIdx >= 0 &&
+        chatMessages[lastIdx].role === 'agent' &&
+        (!isLocalTurnInFlight || liveStreamMsgIdx === lastIdx)
+      ) {
+        chatMessages[lastIdx] = {
+          ...chatMessages[lastIdx],
+          source: nextSource,
+          ...(nextClar ? { clarification: nextClar } : {}),
+        };
       }
     });
 
@@ -427,7 +453,7 @@
       response?: string;
       error?: string;
       source?: 'llm' | 'system_one';
-      metadata?: { source?: 'llm' | 'system_one' };
+      metadata?: { source?: 'llm' | 'system_one'; clarification?: unknown };
     }>('agent-external-chat-turn', (event) => {
       externalTurnChain = externalTurnChain
         .then(async () => {
@@ -459,11 +485,15 @@
                           h.content.trimStart().startsWith('[SYSTEM_EVENT]')
                         ),
                     )
-                    .map((h) => ({
-                      role: h.role,
-                      content: h.content,
-                      source: h.source || parseMessageSource(h.metadata_json),
-                    }));
+                    .map((h) => {
+                      const parsedMeta = parseMessageMetadata(h.metadata_json);
+                      return {
+                        role: h.role,
+                        content: h.content,
+                        source: h.source || parsedMeta.source,
+                        ...(parsedMeta.clarification ? { clarification: parsedMeta.clarification } : {}),
+                      };
+                    });
                 } else {
                   chatMessages = [];
                 }
@@ -486,17 +516,22 @@
             if (p.response) {
               const extSource: 'llm' | 'system_one' =
                 p.source ?? p.metadata?.source ?? 'llm';
+              const extClar = normalizeClarificationPayload(p.metadata?.clarification) ?? undefined;
               const lastIdx = chatMessages.length - 1;
               const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
               if (lastMsg && lastMsg.role === 'agent' && lastMsg.content === p.response) {
                 if (extSource === 'system_one' && lastMsg.source !== 'system_one') {
                   chatMessages[lastIdx].source = 'system_one';
                 }
+                if (extClar && !lastMsg.clarification) {
+                  chatMessages[lastIdx].clarification = extClar;
+                }
               } else {
-                chatMessages = [...chatMessages, { role: 'agent', content: p.response, source: extSource }];
+                chatMessages = [...chatMessages, { role: 'agent', content: p.response, source: extSource, ...(extClar ? { clarification: extClar } : {}) }];
               }
             }
             pendingTurnSource = null;
+            pendingTurnClarification = null;
             activeToolName = null;
             isChatting = false;
             refreshChatSessions();
@@ -543,6 +578,7 @@
     activeToolName = null;
     isLocalTurnInFlight = true;
     pendingTurnSource = null;
+    pendingTurnClarification = null;
     liveStreamMsgIdx = null;
     
     const model = /* resolved by the backend from shared settings */ '';
@@ -589,6 +625,7 @@
       const devId = chatDeviceId();
       let result = '';
       let streamSource: 'llm' | 'system_one' | undefined;
+      let streamClarification: ChatClarification | undefined;
       if (isTauri()) {
         result = await call<string>('agent_chat', {
           deviceId: devId,
@@ -621,6 +658,15 @@
                 chatMessages[liveStreamMsgIdx].source = src;
               }
             },
+            onClarification: (clar) => {
+              pendingTurnClarification = clar;
+              if (liveStreamMsgIdx !== null && chatMessages[liveStreamMsgIdx]?.role === 'agent') {
+                chatMessages[liveStreamMsgIdx] = {
+                  ...chatMessages[liveStreamMsgIdx],
+                  clarification: clar,
+                };
+              }
+            },
             onTextReset: () => {
               resetLiveStreamBubble();
             },
@@ -631,29 +677,56 @@
         );
         result = streamed.text;
         streamSource = streamed.source;
+        streamClarification = streamed.clarification;
       }
       const resolvedSource: 'system_one' | 'llm' = pendingTurnSource ?? streamSource ?? 'llm';
+      const resolvedClarification = pendingTurnClarification ?? streamClarification;
       pendingTurnSource = null;
+      pendingTurnClarification = null;
       if (liveStreamMsgIdx !== null && chatMessages[liveStreamMsgIdx]?.role === 'agent') {
         if (result) {
-          chatMessages[liveStreamMsgIdx] = { role: 'agent', content: result, source: resolvedSource };
+          chatMessages[liveStreamMsgIdx] = {
+            role: 'agent',
+            content: result,
+            source: resolvedSource,
+            ...(resolvedClarification ? { clarification: resolvedClarification } : {}),
+          };
         } else {
-          chatMessages[liveStreamMsgIdx].source = resolvedSource;
+          chatMessages[liveStreamMsgIdx] = {
+            ...chatMessages[liveStreamMsgIdx],
+            source: resolvedSource,
+            ...(resolvedClarification ? { clarification: resolvedClarification } : {}),
+          };
         }
       } else {
         const lastIdx = chatMessages.length - 1;
         const lastMsg = lastIdx >= 0 ? chatMessages[lastIdx] : undefined;
         if (lastMsg && lastMsg.role === 'agent' && lastMsg.content === result) {
-          chatMessages[lastIdx].source = resolvedSource;
+          chatMessages[lastIdx] = {
+            ...chatMessages[lastIdx],
+            source: resolvedSource,
+            ...(resolvedClarification ? { clarification: resolvedClarification } : {}),
+          };
         } else if (result) {
-          chatMessages = [...chatMessages, { role: 'agent', content: result, source: resolvedSource }];
+          chatMessages = [
+            ...chatMessages,
+            {
+              role: 'agent',
+              content: result,
+              source: resolvedSource,
+              ...(resolvedClarification ? { clarification: resolvedClarification } : {}),
+            },
+          ];
         }
       }
     } catch (e: any) {
       pendingTurnSource = null;
+      pendingTurnClarification = null;
       resetLiveStreamBubble();
       chatMessages = [...chatMessages, { role: 'agent', content: i18n.t('omni_context.chat_error', { error: e.toString() }), source: 'llm' }];
     } finally {
+      pendingTurnSource = null;
+      pendingTurnClarification = null;
       liveStreamMsgIdx = null;
       isLocalTurnInFlight = false;
       activeToolName = null;
@@ -989,7 +1062,68 @@
             </span>
           {/if}
           {@html sanitizedMarkdown(parsed.text)}
-          {#if parsed.suggestions.length > 0}
+          {#if msg.clarification}
+            {@const clar = msg.clarification}
+            {@const isActiveCard = msgIdx === chatMessages.length - 1 && !isChatting}
+            {@const recommendedOpt = clar.options.find((o) => o.recommended) ?? clar.options[0]}
+            <div class="clarification-card" class:answered={!isActiveCard}>
+              <div class="clarification-header">
+                <span class="clarification-badge">
+                  {i18n.t('omni_context.clarify_badge', { round: clar.round, max: clar.max_rounds })}
+                </span>
+                {#if !isActiveCard}
+                  <span class="clarification-answered">{i18n.t('omni_context.clarify_answered')}</span>
+                {/if}
+              </div>
+              {#if clar.reason}
+                <div class="clarification-reason">{clar.reason}</div>
+              {/if}
+              <div class="clarification-options">
+                {#each clar.options as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="clarification-option"
+                    class:recommended={opt.recommended}
+                    disabled={!isActiveCard}
+                    onclick={() => {
+                      chatInput = opt.reply_text || opt.label;
+                      sendChatMessage();
+                    }}
+                  >
+                    <span class="clarification-option-top">
+                      <span class="clarification-option-label">{opt.label}</span>
+                      {#if opt.recommended}
+                        <span class="clarification-rec-pill">{i18n.t('omni_context.clarify_recommended')}</span>
+                      {/if}
+                    </span>
+                    {#if opt.description}
+                      <span class="clarification-option-desc">{opt.description}</span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+              {#if isActiveCard}
+                <div class="clarification-footer">
+                  {#if recommendedOpt}
+                    <button
+                      type="button"
+                      class="clarification-quick-rec"
+                      onclick={() => {
+                        chatInput = recommendedOpt.reply_text || recommendedOpt.label;
+                        sendChatMessage();
+                      }}
+                    >
+                      {i18n.t('omni_context.clarify_run_recommended')}
+                    </button>
+                  {/if}
+                  {#if clar.allow_free_text}
+                    <span class="clarification-hint">{i18n.t('omni_context.clarify_or_type')}</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+          {#if parsed.suggestions.length > 0 && !msg.clarification}
             <div class="chat-suggestions">
               {#each parsed.suggestions as sug}
                 <button type="button" class="suggestion-chip" onclick={() => { chatInput = sug; sendChatMessage(); }}>{sug}</button>
@@ -1492,7 +1626,7 @@
     white-space: nowrap;
   }
 
-  :where(.chat-session-trigger, .chat-icon-btn, .chat-session-item, .re-analyze-btn, .suggestion-chip, .send-btn):focus-visible,
+  :where(.chat-session-trigger, .chat-icon-btn, .chat-session-item, .re-analyze-btn, .suggestion-chip, .clarification-option, .clarification-quick-rec, .send-btn):focus-visible,
   .chat-input-wrapper textarea:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -1638,6 +1772,150 @@
   .suggestion-chip:hover {
     background: rgba(var(--accent-rgb, 29, 185, 84), 0.25);
     transform: translateY(-1px);
+  }
+
+  .clarification-card {
+    width: 100%;
+    margin-top: 6px;
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(var(--accent-rgb, 29, 185, 84), 0.28);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    box-sizing: border-box;
+  }
+
+  .clarification-card.answered {
+    border-color: var(--glass-border);
+    opacity: 0.72;
+  }
+
+  .clarification-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .clarification-badge {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.14);
+    border: 1px solid rgba(var(--accent-rgb, 29, 185, 84), 0.3);
+    border-radius: 999px;
+    padding: 2px 8px;
+  }
+
+  .clarification-answered {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .clarification-reason {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    line-height: 1.35;
+  }
+
+  .clarification-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .clarification-option {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--glass-border-strong);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-h);
+    font: inherit;
+    font-size: 0.84rem;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+  }
+
+  .clarification-option.recommended {
+    border-color: rgba(var(--accent-rgb, 29, 185, 84), 0.5);
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.1);
+  }
+
+  .clarification-option:hover:not(:disabled) {
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.18);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
+
+  .clarification-option:disabled {
+    cursor: default;
+  }
+
+  .clarification-option-top {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .clarification-option-label {
+    font-weight: 600;
+  }
+
+  .clarification-rec-pill {
+    flex-shrink: 0;
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: #06130b;
+    background: var(--accent);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+
+  .clarification-option-desc {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    line-height: 1.3;
+  }
+
+  .clarification-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .clarification-quick-rec {
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.18);
+    border: 1px solid rgba(var(--accent-rgb, 29, 185, 84), 0.4);
+    color: var(--accent);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+
+  .clarification-quick-rec:hover {
+    background: rgba(var(--accent-rgb, 29, 185, 84), 0.28);
+  }
+
+  .clarification-hint {
+    font-size: 0.75rem;
+    color: var(--text-muted);
   }
 
   .chat-input-wrapper {

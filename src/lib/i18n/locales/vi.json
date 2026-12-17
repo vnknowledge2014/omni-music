@@ -370,7 +370,13 @@
     "tool_library": "Đang tìm trong thư viện nhạc...",
     "tool_eq": "Đang tinh chỉnh bộ chỉnh âm (EQ)...",
     "tool_download": "Đang chuẩn bị tải bài hát...",
+    "tool_clarify": "Đang chuẩn bị câu hỏi làm rõ...",
     "tool_generic": "Đang chạy công cụ {tool}...",
+    "clarify_badge": "Làm rõ ngữ cảnh ({round}/{max})",
+    "clarify_recommended": "Đề xuất",
+    "clarify_run_recommended": "Làm luôn theo đề xuất",
+    "clarify_or_type": "hoặc gõ câu trả lời khác bên dưới",
+    "clarify_answered": "Đã chuyển lượt",
     "system_one_badge": "Phản hồi nhanh từ System-1 (Laya)",
     "chat_error": "Lỗi: {error}"
   },

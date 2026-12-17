@@ -22,6 +22,9 @@ import urllib.error
 import urllib.request
 import uuid
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _test_env import guard_against_prod_target, read_token_file, resolve_data_file
+
 for _venv_site in glob.glob(
     os.path.join(os.path.dirname(__file__), "..", ".venv-test", "lib", "python*", "site-packages")
 ):
@@ -37,47 +40,11 @@ SERVER_URL = f"http://{HOST}:{PORT}"
 
 
 def find_master_token() -> str | None:
-    env_tok = (os.environ.get("OMNI_SERVER_TOKEN") or os.environ.get("OMNI_TOKEN") or "").strip()
-    if env_tok:
-        return env_tok
-
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "server_token")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/server_token"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/server_token"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    val = f.read().strip()
-                    if val:
-                        return val
-            except Exception:
-                pass
-    return None
+    return read_token_file("server_token", ("OMNI_SERVER_TOKEN", "OMNI_TOKEN"))
 
 
 def find_live_db_path() -> str | None:
-    candidates = []
-    if os.environ.get("XDG_DATA_HOME"):
-        candidates.append(
-            os.path.join(os.environ["XDG_DATA_HOME"], "com.omnimusic.desktop", "library.db")
-        )
-    candidates.extend([
-        os.path.expanduser("~/Library/Application Support/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/.local/share/com.omnimusic.desktop/library.db"),
-        os.path.expanduser("~/AppData/Roaming/com.omnimusic.desktop/library.db"),
-    ])
-    for p in candidates:
-        if os.path.exists(p):
-            return p
-    return None
+    return resolve_data_file("library.db")
 
 
 def http_get(url: str) -> tuple[int, dict | str]:
@@ -297,6 +264,7 @@ def gql_err_code(body: dict | str) -> str:
 
 
 def run_challenge_suite() -> bool:
+    guard_against_prod_target(HOST, PORT, os.path.basename(__file__))
     print("=====================================================================")
     print(f"   CHALLENGER M2-2: EMPIRICAL WAVE 2 VERIFICATION ({SERVER_URL})   ")
     print("=====================================================================")

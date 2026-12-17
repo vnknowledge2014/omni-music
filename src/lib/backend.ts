@@ -27,6 +27,10 @@ import {
   type GapBatchCallItem,
   type GapGraphqlEnvelope,
 } from './gapClient'
+import {
+  normalizeClarificationPayload,
+  type ChatClarification,
+} from './chatClarification'
 
 export type UnlistenFn = () => void | Promise<void>
 export interface BackendEvent<T> {
@@ -1359,6 +1363,7 @@ export interface AgUiStreamCallbacks {
   onTextReset?: () => void
   onTextDelta?: (delta: string, accumulated: string) => void
   onMetaSource?: (source: 'llm' | 'system_one') => void
+  onClarification?: (clarification: ChatClarification) => void
 }
 
 function normalizeChatSource(raw: unknown): 'llm' | 'system_one' | undefined {
@@ -1373,12 +1378,15 @@ export async function streamAgUiChat(
   input: AgUiChatInput,
   callbacks: AgUiStreamCallbacks = {},
   signal?: AbortSignal,
-): Promise<{ text: string; source: 'llm' | 'system_one' }> {
-  const attempt = async (retryOnRecoveredToken: boolean): Promise<{ text: string; source: 'llm' | 'system_one' }> => {
+): Promise<{ text: string; source: 'llm' | 'system_one'; clarification?: ChatClarification }> {
+  const attempt = async (
+    retryOnRecoveredToken: boolean,
+  ): Promise<{ text: string; source: 'llm' | 'system_one'; clarification?: ChatClarification }> => {
     const token = authToken()
     const client = new GapClient({ baseUrl: apiBaseUrl(), token })
     let text = ''
     let source: 'llm' | 'system_one' = 'llm'
+    let clarification: ChatClarification | undefined
     let runError: string | null = null
     let sawToolSinceText = false
 
@@ -1437,6 +1445,14 @@ export async function streamAgUiChat(
               source = resSrc
               callbacks.onMetaSource?.(resSrc)
             }
+            if (typeof res === 'object' && res) {
+              const metaObj = res.metadata as Record<string, unknown> | undefined
+              const clar = normalizeClarificationPayload(metaObj?.clarification ?? res.clarification)
+              if (clar && !clarification) {
+                clarification = clar
+                callbacks.onClarification?.(clar)
+              }
+            }
             if (!text && !runError) {
               if (typeof res === 'string' && res) {
                 text = res
@@ -1452,6 +1468,12 @@ export async function streamAgUiChat(
               if (customSrc) {
                 source = customSrc
                 callbacks.onMetaSource?.(customSrc)
+              }
+            } else if (ev.name === 'clarification_required' && ev.value && typeof ev.value === 'object') {
+              const clar = normalizeClarificationPayload(ev.value)
+              if (clar) {
+                clarification = clar
+                callbacks.onClarification?.(clar)
               }
             }
             break
@@ -1470,7 +1492,7 @@ export async function streamAgUiChat(
     if (runError && (!text || sawToolSinceText)) {
       throw new Error(runError)
     }
-    return { text, source }
+    return clarification ? { text, source, clarification } : { text, source }
   }
 
   return attempt(true)

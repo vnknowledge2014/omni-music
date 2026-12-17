@@ -22,9 +22,22 @@
 set -euo pipefail
 
 OMNI_HOST="${OMNI_HOST:-127.0.0.1}"
-OMNI_PORT="${OMNI_PORT:-37711}"
 OMNI_SELF_TEST_PORT="${OMNI_SELF_TEST_PORT:-38712}"
+TEMP_OMNI_DATA_DIR=""
+if [[ -z "${SKIP_DESKTOP:-}" ]]; then
+    OMNI_PORT="${OMNI_PORT:-38711}"
+    if [[ -z "${OMNI_DATA_DIR:-}" ]]; then
+        TEMP_OMNI_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_music_e2e_XXXXXX")"
+        OMNI_DATA_DIR="$TEMP_OMNI_DATA_DIR"
+    fi
+    export OMNI_DISABLE_KEYCHAIN=1
+else
+    OMNI_PORT="${OMNI_PORT:-37711}"
+fi
 export OMNI_HOST OMNI_PORT
+if [[ -n "${OMNI_DATA_DIR:-}" ]]; then
+    export OMNI_DATA_DIR
+fi
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
@@ -49,6 +62,9 @@ cleanup() {
         kill -KILL -- "-$TAURI_PID" 2>/dev/null || kill -KILL "$TAURI_PID" 2>/dev/null || true
         wait "$TAURI_PID" 2>/dev/null || true
         pkill -f "laya_daemon.mjs" 2>/dev/null || true
+    fi
+    if [[ -n "${TEMP_OMNI_DATA_DIR:-}" && -d "${TEMP_OMNI_DATA_DIR:-}" ]]; then
+        rm -rf "$TEMP_OMNI_DATA_DIR"
     fi
 }
 trap cleanup EXIT
@@ -90,9 +106,10 @@ run "PAKE e2e self-test (mock server on :$OMNI_SELF_TEST_PORT)" "OMNI_DISABLE_KE
 # 4. Start the desktop app if requested
 if [[ -z "${SKIP_DESKTOP:-}" ]]; then
     echo ""
-    echo "▶ Starting Omni Music desktop app..."
+    echo "▶ Starting Omni Music desktop app (isolated OMNI_DATA_DIR=$OMNI_DATA_DIR on :$OMNI_PORT)..."
     echo "   (this uses 'npm run tauri dev'; to use a release build, start it yourself and set SKIP_DESKTOP=1)"
-    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' npm run tauri dev &
+    OMNI_DATA_DIR="$OMNI_DATA_DIR" OMNI_PORT="$OMNI_PORT" OMNI_DISABLE_KEYCHAIN=1 \
+        python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' npm run tauri dev &
     TAURI_PID=$!
     echo "   tauri dev PGID/PID: $TAURI_PID"
 
@@ -112,13 +129,21 @@ if [[ -z "${SKIP_DESKTOP:-}" ]]; then
 fi
 
 # 5. Live-server tests (require the app to be running on $OMNI_HOST:$OMNI_PORT)
-run "Adversarial challenge live suite" "OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT python3 tests/adversarial_challenge.py"
-run "Adversarial stress harness" "OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT python3 tests/challenger_stress_harness.py"
-run "M2-R2 empirical test" "OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT python3 tests/challenger_m2_r2_empirical_test.py"
-run "OmniMusicCLI adversarial suite" "OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT python3 tests/test_omnimusic_cli_adversarial.py"
+LIVE_TEST_ENV="OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT"
+if [[ -n "${OMNI_DATA_DIR:-}" ]]; then
+    LIVE_TEST_ENV="$LIVE_TEST_ENV OMNI_DATA_DIR=\"$OMNI_DATA_DIR\""
+fi
+if [[ -n "${OMNI_ALLOW_PROD_LIVE_TESTS:-}" ]]; then
+    LIVE_TEST_ENV="$LIVE_TEST_ENV OMNI_ALLOW_PROD_LIVE_TESTS=\"$OMNI_ALLOW_PROD_LIVE_TESTS\""
+fi
+
+run "Adversarial challenge live suite" "$LIVE_TEST_ENV python3 tests/adversarial_challenge.py"
+run "Adversarial stress harness" "$LIVE_TEST_ENV python3 tests/challenger_stress_harness.py"
+run "M2-R2 empirical test" "$LIVE_TEST_ENV python3 tests/challenger_m2_r2_empirical_test.py"
+run "OmniMusicCLI adversarial suite" "$LIVE_TEST_ENV python3 tests/test_omnimusic_cli_adversarial.py"
 
 # 6. Browser E2E (uses the Vite dev server on 127.0.0.1:5180 + live web_host on $OMNI_HOST:$OMNI_PORT)
-run "Playwright E2E" "OMNI_HOST=$OMNI_HOST OMNI_PORT=$OMNI_PORT npx playwright test"
+run "Playwright E2E" "$LIVE_TEST_ENV npx playwright test"
 
 # 7. Cleanup runs automatically via EXIT trap
 cleanup

@@ -13,6 +13,10 @@ const BASE = `http://${HOST}:${PORT}`;
 const UI_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2728}\u{2726}\u{26A0}\u{23F3}\u{2705}\u{274C}]/u;
 
 function candidateTokenPaths(): string[] {
+  const omniDir = (process.env.OMNI_DATA_DIR || '').trim();
+  if (omniDir) {
+    return [path.join(omniDir, 'server_token')];
+  }
   const home = os.homedir();
   const paths = [
     path.join(home, 'Library/Application Support/com.omnimusic.desktop/server_token'),
@@ -26,6 +30,15 @@ function candidateTokenPaths(): string[] {
 }
 
 function guestToken(): string | null {
+  const omniDir = (process.env.OMNI_DATA_DIR || '').trim();
+  if (omniDir) {
+    try {
+      const val = fs.readFileSync(path.join(omniDir, 'guest_token'), 'utf8').trim();
+      if (val) return val;
+    } catch {
+      return null;
+    }
+  }
   const home = os.homedir();
   const paths = [
     path.join(home, 'Library/Application Support/com.omnimusic.desktop/guest_token'),
