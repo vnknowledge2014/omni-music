@@ -1834,6 +1834,7 @@ fn open_url_in_os_browser(url: &str) -> Result<String, String> {
 pub(crate) fn open_allowlisted_doc_url(target: &str) -> Result<String, String> {
     let url = match target.trim() {
         "laya_docs" => "https://github.com/receptron/laya",
+        "laya_serve_docs" => "https://github.com/NandhaKishorM/laya",
         "ollama_docs" => "https://ollama.com/library",
         "gemini_docs" => "https://aistudio.google.com/apikey",
         "jev_docs" => "https://typesafe.ai",

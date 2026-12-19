@@ -44,6 +44,10 @@
     DEFAULT_OLLAMA_SYSTEM_ONE_MODEL,
     DEFAULT_GEMINI_SYSTEM_ONE_URL,
     DEFAULT_GEMINI_SYSTEM_ONE_MODEL,
+    DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL,
+    DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL,
+    DEFAULT_JEV_LTS_SYSTEM_ONE_URL,
+    DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL,
     DEFAULT_JEV_SYSTEM_ONE_URL,
     DEFAULT_JEV_SYSTEM_ONE_MODEL,
     type SystemOneProviderId,
@@ -770,7 +774,15 @@
   }
 
   function isKnownSystemOneProvider(v: string): v is SystemOneProviderId {
-    return v === 'auto' || v === 'ollama' || v === 'gemini' || v === 'jev_custom' || v === 'laya_daemon'
+    return (
+      v === 'auto' ||
+      v === 'ollama' ||
+      v === 'gemini' ||
+      v === 'laya_serve' ||
+      v === 'jev_lts' ||
+      v === 'jev_custom' ||
+      v === 'laya_daemon'
+    )
   }
 
   function formatSizeGb(bytes?: number | null): string {
@@ -787,6 +799,10 @@
         return DEFAULT_OLLAMA_SYSTEM_ONE_URL
       case 'gemini':
         return DEFAULT_GEMINI_SYSTEM_ONE_URL
+      case 'laya_serve':
+        return DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL
+      case 'jev_lts':
+        return DEFAULT_JEV_LTS_SYSTEM_ONE_URL
       case 'jev_custom':
         return DEFAULT_JEV_SYSTEM_ONE_URL
       case 'laya_daemon':
@@ -801,6 +817,10 @@
         return systemOneOllamaModels[0]?.name || DEFAULT_OLLAMA_SYSTEM_ONE_MODEL
       case 'gemini':
         return DEFAULT_GEMINI_SYSTEM_ONE_MODEL
+      case 'laya_serve':
+        return DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL
+      case 'jev_lts':
+        return DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL
       case 'jev_custom':
         return DEFAULT_JEV_SYSTEM_ONE_MODEL
       case 'laya_daemon':
@@ -814,6 +834,10 @@
         return 'Ollama'
       case 'gemini':
         return 'Gemini'
+      case 'laya_serve':
+        return 'Laya 0.6 / Vega-U'
+      case 'jev_lts':
+        return 'Jev 1.16 LTSafe'
       case 'jev_custom':
         return 'Jev'
       case 'laya_daemon':
@@ -862,7 +886,7 @@
   let systemOneCustomModelMode = $state(false)
 
   let systemOneGuideDialog = $state<HTMLDialogElement | null>(null)
-  let systemOneGuideTab = $state<'ollama' | 'gemini' | 'jev' | 'laya'>('ollama')
+  let systemOneGuideTab = $state<'ollama' | 'gemini' | 'laya_serve' | 'jev' | 'laya'>('ollama')
   let systemOneCopiedId = $state<string | null>(null)
   let guidePressedOutside = false
 
@@ -870,6 +894,8 @@
     { value: 'auto' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_auto') },
     { value: 'ollama' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_ollama') },
     { value: 'gemini' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_gemini') },
+    { value: 'laya_serve' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_laya_serve') },
+    { value: 'jev_lts' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_jev_lts') },
     { value: 'jev_custom' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_jev') },
     { value: 'laya_daemon' as SystemOneProviderId, label: i18n.t('settings.system_one_provider_laya') },
   ])
@@ -896,9 +922,14 @@
 
   const systemOneNeedsApiKey = $derived(
     systemOneProvider === 'gemini' ||
+      systemOneProvider === 'laya_serve' ||
+      systemOneProvider === 'jev_lts' ||
       systemOneProvider === 'jev_custom' ||
       (systemOneProvider === 'auto' &&
-        (systemOneEffectiveProvider === 'gemini' || systemOneEffectiveProvider === 'jev_custom')),
+        (systemOneEffectiveProvider === 'gemini' ||
+          systemOneEffectiveProvider === 'laya_serve' ||
+          systemOneEffectiveProvider === 'jev_lts' ||
+          systemOneEffectiveProvider === 'jev_custom')),
   )
 
   async function loadSystemOneStatus(probe = false) {
@@ -1033,7 +1064,8 @@
   function openLayaInstallGuide() {
     const active = systemOneProvider === 'auto' ? systemOneEffectiveProvider : systemOneProvider
     if (active === 'gemini') systemOneGuideTab = 'gemini'
-    else if (active === 'jev_custom') systemOneGuideTab = 'jev'
+    else if (active === 'laya_serve') systemOneGuideTab = 'laya_serve'
+    else if (active === 'jev_lts' || active === 'jev_custom') systemOneGuideTab = 'jev'
     else if (active === 'laya_daemon') systemOneGuideTab = 'laya'
     else systemOneGuideTab = 'ollama'
 
@@ -1131,15 +1163,19 @@
     }
   }
 
-  async function openOfficialSystemOneDoc(target: 'ollama_docs' | 'gemini_docs' | 'jev_docs' | 'laya_docs') {
+  async function openOfficialSystemOneDoc(
+    target: 'ollama_docs' | 'gemini_docs' | 'laya_serve_docs' | 'jev_docs' | 'laya_docs',
+  ) {
     const fallbackUrl =
       target === 'ollama_docs'
         ? 'https://ollama.com/library'
         : target === 'gemini_docs'
           ? 'https://aistudio.google.com/apikey'
-          : target === 'jev_docs'
-            ? 'https://typesafe.ai'
-            : 'https://github.com/receptron/laya'
+          : target === 'laya_serve_docs'
+            ? 'https://github.com/NandhaKishorM/laya'
+            : target === 'jev_docs'
+              ? 'https://typesafe.ai'
+              : 'https://github.com/receptron/laya'
     if (isTauri()) {
       try {
         await call('open_web_ui', { target })
@@ -2402,6 +2438,17 @@
         <button
           type="button"
           role="tab"
+          aria-selected={systemOneGuideTab === 'laya_serve'}
+          class="seg-btn"
+          class:active={systemOneGuideTab === 'laya_serve'}
+          data-testid="s1-tab-laya-serve"
+          onclick={() => (systemOneGuideTab = 'laya_serve')}
+        >
+          {i18n.t('settings.system_one_tab_laya_serve')}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={systemOneGuideTab === 'jev'}
           class="seg-btn"
           class:active={systemOneGuideTab === 'jev'}
@@ -2512,7 +2559,7 @@
           <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_gemini_desc')}</p>
           <p class="s1-step-label">{i18n.t('settings.system_one_guide_gemini_step')}</p>
           <div class="s1-cmd-block">
-            <code>POST https://generativelanguage.googleapis.com/v1beta/decisions (gemini-decision-1)</code>
+            <code>POST https://generativelanguage.googleapis.com/v1beta/decisions (gemini-decision-2 / gemini-decision-1)</code>
           </div>
           <div class="s1-guide-actions">
             {#if isTauri()}
@@ -2534,6 +2581,56 @@
               {i18n.t('settings.system_one_open_docs')}
             </button>
           </div>
+        {:else if systemOneGuideTab === 'laya_serve'}
+          <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_laya_serve_desc')}</p>
+          <p class="s1-step-label">{i18n.t('settings.system_one_guide_laya_serve_step')}</p>
+          <div class="s1-cmd-block">
+            <code><Terminal size={14} aria-hidden="true" /> pip install laya-serve &amp;&amp; laya-serve</code>
+            <button
+              type="button"
+              class="api-key-btn"
+              data-testid="s1-copy-laya-serve-cmd"
+              onclick={() => copyGuideCommand('laya-serve-pip', 'pip install laya-serve && laya-serve')}
+            >
+              {#if systemOneCopiedId === 'laya-serve-pip'}
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copied_cmd')}
+              {:else}
+                <Copy size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_copy_cmd')}
+              {/if}
+            </button>
+          </div>
+          <div class="s1-guide-actions">
+            {#if isTauri()}
+              <button
+                type="button"
+                class="btn-primary press"
+                data-testid="s1-apply-laya-serve-btn"
+                onclick={() => applyGuideProviderPreset('laya_serve', DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL)}
+              >
+                <Check size={15} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_preset')}
+              </button>
+              <button
+                type="button"
+                class="api-key-btn"
+                data-testid="s1-apply-vega-btn"
+                onclick={() => applyGuideProviderPreset('laya_serve', 'vega')}
+              >
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_vega')}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="api-key-btn"
+              onclick={() => openOfficialSystemOneDoc('laya_serve_docs')}
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+              {i18n.t('settings.system_one_open_docs')}
+            </button>
+          </div>
         {:else if systemOneGuideTab === 'jev'}
           <p class="s1-guide-desc">{i18n.t('settings.system_one_guide_jev_desc')}</p>
           <p class="s1-step-label">{i18n.t('settings.system_one_guide_jev_step')}</p>
@@ -2549,6 +2646,15 @@
               >
                 <Check size={15} aria-hidden="true" />
                 {i18n.t('settings.system_one_apply_preset')}
+              </button>
+              <button
+                type="button"
+                class="api-key-btn"
+                data-testid="s1-apply-jev-lts-btn"
+                onclick={() => applyGuideProviderPreset('jev_lts', DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL)}
+              >
+                <Check size={14} aria-hidden="true" />
+                {i18n.t('settings.system_one_apply_jev_lts')}
               </button>
             {/if}
             <button

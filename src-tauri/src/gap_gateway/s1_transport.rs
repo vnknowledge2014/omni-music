@@ -26,9 +26,10 @@ use gap_route::GroupOption;
 use gap_route::s1_adapter::DecisionBackend;
 use gap_s1::{
     DecisionBatchResponse, DecisionHttpResponse, DecisionHttpTransport, DecisionQuestion,
-    GEMINI_DECISION_1_DEFAULT_MODEL, GeminiDecisionBackend, GeminiDecisionConfig,
-    JEV_DEFAULT_MODEL, JevBackend, JevConfig, MultiHeadDecisionBackend,
-    RECEPTON_LAYA_DEFAULT_MODEL, ReceptronLayaBackend, ReceptronLayaConfig, softmax_logits,
+    GEMINI_DECISION_2_DEFAULT_MODEL, GeminiDecisionBackend, GeminiDecisionConfig,
+    JEV_DEFAULT_MODEL, JEV_LTS_DEFAULT_MODEL, JevBackend, JevConfig, LAYA_SERVE_DEFAULT_MODEL,
+    LayaServeBackend, LayaServeConfig, MultiHeadDecisionBackend, RECEPTON_LAYA_DEFAULT_MODEL,
+    ReceptronLayaBackend, ReceptronLayaConfig, softmax_logits,
 };
 use gap_sec::egress::{
     DnsResolver, EgressGuard, EgressPolicy, Scheme, StdDnsResolver, parse_target_url,
@@ -447,6 +448,8 @@ pub enum SystemOneProviderKind {
     Auto,
     Ollama,
     Gemini,
+    LayaServe,
+    JevLts,
     JevCustom,
     LayaDaemon,
 }
@@ -458,6 +461,8 @@ impl SystemOneProviderKind {
             Self::Auto => "auto",
             Self::Ollama => "ollama",
             Self::Gemini => "gemini",
+            Self::LayaServe => "laya_serve",
+            Self::JevLts => "jev_lts",
             Self::JevCustom => "jev_custom",
             Self::LayaDaemon => "laya_daemon",
         }
@@ -467,7 +472,15 @@ impl SystemOneProviderKind {
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ollama" => Self::Ollama,
-            "gemini" | "gemini_decision" | "gemini-decision-1" => Self::Gemini,
+            "gemini"
+            | "gemini_decision"
+            | "gemini_decisions"
+            | "gemini-decision-1"
+            | "gemini-decision-2"
+            | "gemini_decision_1"
+            | "gemini_decision_2" => Self::Gemini,
+            "laya_serve" | "laya-serve" | "vega" | "vega-u" | "vega_u" => Self::LayaServe,
+            "jev_lts" | "jev-lts" | "jev-1.16.0" | "jev_1_16" => Self::JevLts,
             "jev" | "jev_custom" | "openjev" | "custom" => Self::JevCustom,
             "laya" | "laya_daemon" | "receptron" => Self::LayaDaemon,
             _ => Self::Auto,
@@ -482,7 +495,20 @@ impl SystemOneProviderKind {
                 | "ollama"
                 | "gemini"
                 | "gemini_decision"
+                | "gemini_decisions"
                 | "gemini-decision-1"
+                | "gemini-decision-2"
+                | "gemini_decision_1"
+                | "gemini_decision_2"
+                | "laya_serve"
+                | "laya-serve"
+                | "vega"
+                | "vega-u"
+                | "vega_u"
+                | "jev_lts"
+                | "jev-lts"
+                | "jev-1.16.0"
+                | "jev_1_16"
                 | "jev"
                 | "jev_custom"
                 | "openjev"
@@ -524,6 +550,14 @@ pub enum OmniS1Backend {
         model: String,
         inner: GeminiDecisionBackend,
     },
+    LayaServe {
+        model: String,
+        inner: LayaServeBackend,
+    },
+    JevLts {
+        model: String,
+        inner: JevBackend,
+    },
     JevCustom {
         model: String,
         inner: JevBackend,
@@ -560,7 +594,7 @@ pub fn normalize_provider_endpoint(provider: SystemOneProviderKind, raw: &str) -
             .unwrap_or(trimmed)
             .trim_end_matches('/')
             .to_owned(),
-        SystemOneProviderKind::JevCustom => {
+        SystemOneProviderKind::JevCustom | SystemOneProviderKind::JevLts => {
             if trimmed.ends_with("/v1/systemone") || trimmed.ends_with("/systemone") {
                 trimmed.to_owned()
             } else if trimmed.ends_with("/v1") {
@@ -569,7 +603,7 @@ pub fn normalize_provider_endpoint(provider: SystemOneProviderKind, raw: &str) -
                 trimmed.to_owned()
             }
         }
-        SystemOneProviderKind::LayaDaemon => {
+        SystemOneProviderKind::LayaDaemon | SystemOneProviderKind::LayaServe => {
             let without_suffix = trimmed
                 .strip_suffix("/v1/systemone")
                 .or_else(|| trimmed.strip_suffix("/systemone"))
@@ -622,17 +656,47 @@ impl OmniS1Backend {
             }
             SystemOneProviderKind::Gemini => {
                 let model = if spec.model.trim().is_empty() {
-                    GEMINI_DECISION_1_DEFAULT_MODEL.to_owned()
+                    GEMINI_DECISION_2_DEFAULT_MODEL.to_owned()
                 } else {
                     spec.model.trim().to_owned()
                 };
-                let mut cfg = GeminiDecisionConfig::strict(endpoint, spec.api_key.clone());
+                let mut cfg = GeminiDecisionConfig::strict_v2(endpoint, spec.api_key.clone());
                 cfg.model = model.clone();
                 cfg.io_timeout = timeout;
                 cfg.transport = transport;
                 Ok(Self::Gemini {
                     model,
                     inner: GeminiDecisionBackend::new(cfg),
+                })
+            }
+            SystemOneProviderKind::LayaServe => {
+                let model = if spec.model.trim().is_empty() {
+                    LAYA_SERVE_DEFAULT_MODEL.to_owned()
+                } else {
+                    spec.model.trim().to_owned()
+                };
+                let mut cfg = LayaServeConfig::strict(endpoint, spec.api_key.clone())
+                    .with_model(model.clone());
+                cfg.io_timeout = timeout;
+                cfg.transport = transport;
+                Ok(Self::LayaServe {
+                    model,
+                    inner: LayaServeBackend::new(cfg),
+                })
+            }
+            SystemOneProviderKind::JevLts => {
+                let model = if spec.model.trim().is_empty() {
+                    JEV_LTS_DEFAULT_MODEL.to_owned()
+                } else {
+                    spec.model.trim().to_owned()
+                };
+                let mut cfg = JevConfig::strict_lts(endpoint, spec.api_key.clone());
+                cfg.model = model.clone();
+                cfg.io_timeout = timeout;
+                cfg.transport = transport;
+                Ok(Self::JevLts {
+                    model,
+                    inner: JevBackend::new(cfg),
                 })
             }
             SystemOneProviderKind::JevCustom => {
@@ -674,6 +738,8 @@ impl OmniS1Backend {
         match self {
             Self::Ollama { .. } => SystemOneProviderKind::Ollama,
             Self::Gemini { .. } => SystemOneProviderKind::Gemini,
+            Self::LayaServe { .. } => SystemOneProviderKind::LayaServe,
+            Self::JevLts { .. } => SystemOneProviderKind::JevLts,
             Self::JevCustom { .. } => SystemOneProviderKind::JevCustom,
             Self::LayaDaemon { .. } => SystemOneProviderKind::LayaDaemon,
         }
@@ -684,6 +750,8 @@ impl OmniS1Backend {
         match self {
             Self::Ollama { .. } => "ollama",
             Self::Gemini { .. } => "gemini",
+            Self::LayaServe { .. } => "laya_serve",
+            Self::JevLts { .. } => "jev_lts",
             Self::JevCustom { .. } => "jev",
             Self::LayaDaemon { .. } => "laya",
         }
@@ -694,6 +762,8 @@ impl OmniS1Backend {
         match self {
             Self::Ollama { model, .. }
             | Self::Gemini { model, .. }
+            | Self::LayaServe { model, .. }
+            | Self::JevLts { model, .. }
             | Self::JevCustom { model, .. }
             | Self::LayaDaemon { model, .. } => model,
         }
@@ -708,7 +778,12 @@ impl OmniS1Backend {
         timeout: Duration,
     ) -> GapResult<DecisionBatchResponse> {
         let res = match self {
-            Self::Ollama { inner, .. } | Self::JevCustom { inner, .. } => {
+            Self::Ollama { inner, .. }
+            | Self::JevLts { inner, .. }
+            | Self::JevCustom { inner, .. } => {
+                inner.evaluate_questions(state_json_or_text, questions, timeout)
+            }
+            Self::LayaServe { inner, .. } => {
                 inner.evaluate_questions(state_json_or_text, questions, timeout)
             }
             Self::Gemini { inner, .. } => {
@@ -748,18 +823,22 @@ impl OmniS1Backend {
 impl DecisionBackend for OmniS1Backend {
     fn model_id(&self) -> &str {
         match self {
-            Self::Ollama { inner, .. } | Self::JevCustom { inner, .. } => {
-                DecisionBackend::model_id(inner)
-            }
+            Self::Ollama { inner, .. }
+            | Self::JevLts { inner, .. }
+            | Self::JevCustom { inner, .. } => DecisionBackend::model_id(inner),
             Self::Gemini { inner, .. } => DecisionBackend::model_id(inner),
+            Self::LayaServe { inner, .. } => DecisionBackend::model_id(inner),
             Self::LayaDaemon { inner, .. } => DecisionBackend::model_id(inner),
         }
     }
 
     fn head_max_len(&self) -> usize {
         match self {
-            Self::Ollama { inner, .. } | Self::JevCustom { inner, .. } => inner.head_max_len(),
+            Self::Ollama { inner, .. }
+            | Self::JevLts { inner, .. }
+            | Self::JevCustom { inner, .. } => inner.head_max_len(),
             Self::Gemini { inner, .. } => inner.head_max_len(),
+            Self::LayaServe { inner, .. } => inner.head_max_len(),
             Self::LayaDaemon { inner, .. } => inner.head_max_len(),
         }
     }
@@ -771,10 +850,11 @@ impl DecisionBackend for OmniS1Backend {
         options: &'a [GroupOption],
     ) -> BoxFuture<'a, GapResult<Vec<f32>>> {
         match self {
-            Self::Ollama { inner, .. } | Self::JevCustom { inner, .. } => {
-                inner.score_choice(state_jcs, question, options)
-            }
+            Self::Ollama { inner, .. }
+            | Self::JevLts { inner, .. }
+            | Self::JevCustom { inner, .. } => inner.score_choice(state_jcs, question, options),
             Self::Gemini { inner, .. } => inner.score_choice(state_jcs, question, options),
+            Self::LayaServe { inner, .. } => inner.score_choice(state_jcs, question, options),
             Self::LayaDaemon { inner, .. } => inner.score_choice(state_jcs, question, options),
         }
     }
@@ -787,10 +867,15 @@ impl DecisionBackend for OmniS1Backend {
         timeout: Duration,
     ) -> BoxFuture<'a, GapResult<Vec<f32>>> {
         match self {
-            Self::Ollama { inner, .. } | Self::JevCustom { inner, .. } => {
+            Self::Ollama { inner, .. }
+            | Self::JevLts { inner, .. }
+            | Self::JevCustom { inner, .. } => {
                 inner.score_choice_with_timeout(state_jcs, question, options, timeout)
             }
             Self::Gemini { inner, .. } => {
+                inner.score_choice_with_timeout(state_jcs, question, options, timeout)
+            }
+            Self::LayaServe { inner, .. } => {
                 inner.score_choice_with_timeout(state_jcs, question, options, timeout)
             }
             Self::LayaDaemon { inner, .. } => {
@@ -816,7 +901,7 @@ impl MultiHeadDecisionBackend for OmniS1Backend {
 }
 
 /// Live-swappable `GQL-025` [`DecisionEvaluationService`] wrapping `gap_server::wiring_s1::S1DecisionService`
-/// over [`OmniS1Backend`] (all 5 `SystemOneProviderKind` variants) or a fallback raw [`DecisionBackend`],
+/// over [`OmniS1Backend`] (all 7 `SystemOneProviderKind` variants) or a fallback raw [`DecisionBackend`],
 /// degrading cleanly with `output_tokens == 0` when System-1 is disabled or offline (`INV-17`).
 #[derive(Clone)]
 pub struct OmniDecisionService {
@@ -916,18 +1001,30 @@ impl OmniDecisionService {
                         prior: 0.0,
                     })
                     .collect(),
-                DecisionQuestionKind::Noul => vec![
-                    GroupOption {
-                        key: "yes".to_owned(),
-                        text: "Yes / True".to_owned(),
-                        prior: 0.0,
-                    },
-                    GroupOption {
-                        key: "no".to_owned(),
-                        text: "No / False".to_owned(),
-                        prior: 0.0,
-                    },
-                ],
+                DecisionQuestionKind::Noul => {
+                    let true_text = q
+                        .criteria
+                        .iter()
+                        .find(|c| c.key == "true")
+                        .map_or_else(|| "Yes / True".to_owned(), |c| c.description.clone());
+                    let false_text = q
+                        .criteria
+                        .iter()
+                        .find(|c| c.key == "false")
+                        .map_or_else(|| "No / False".to_owned(), |c| c.description.clone());
+                    vec![
+                        GroupOption {
+                            key: "yes".to_owned(),
+                            text: true_text,
+                            prior: 0.0,
+                        },
+                        GroupOption {
+                            key: "no".to_owned(),
+                            text: false_text,
+                            prior: 0.0,
+                        },
+                    ]
+                }
             };
 
             let logits = match raw
@@ -1450,7 +1547,7 @@ mod tests {
         let gemini_be = OmniS1Backend::from_spec(&OmniS1BackendSpec {
             provider: SystemOneProviderKind::Gemini,
             endpoint: base.clone(),
-            model: GEMINI_DECISION_1_DEFAULT_MODEL.to_owned(),
+            model: gap_s1::GEMINI_DECISION_1_DEFAULT_MODEL.to_owned(),
             api_key: Some(SecretString::new(gemini_secret.to_owned())),
             timeout: Duration::from_secs(2),
         })
@@ -1479,6 +1576,225 @@ mod tests {
         assert_eq!(log[3].0, "systemone");
         assert_eq!(log[3].1.as_deref(), Some("Bearer s1-jev-unit-test-secret-002"));
         assert_eq!(log[3].3.get("model").and_then(Value::as_str), Some("nvidia/decision-v1"));
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m18_s1_providers_laya_serve_vega_jev_lts_gemini_v2_and_noul_criteria() {
+        let captured =
+            Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Value)>::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        let app = Router::new()
+            .route(
+                "/v1/systemone",
+                post({
+                    let cap = Arc::clone(&cap_clone);
+                    move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let req_model = body
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            cap.lock().unwrap().push(("systemone".into(), auth, None, body));
+                            if req_model == "vega" {
+                                Json(json!({
+                                    "model": "nandakishorm/vega-U",
+                                    "routing": { "model": "vega", "repo": "nandakishorm/vega-U", "reason": "pinned" },
+                                    "answers": {
+                                        "n_q": {
+                                            "type": "noul",
+                                            "noul": 0.91,
+                                            "answer_confidence": 0.91,
+                                            "prediction_set": ["true"],
+                                            "abstain": false,
+                                            "unbound": true,
+                                            "route": "auto",
+                                            "abstention": "passed"
+                                        }
+                                    },
+                                    "usage": {
+                                        "input_tokens": 42,
+                                        "output_tokens": 0,
+                                        "truncated": true,
+                                        "state_tokens_dropped": 7
+                                    }
+                                }))
+                            } else {
+                                Json(json!({
+                                    "model": req_model,
+                                    "answers": {
+                                        "n_q": { "type": "noul", "noul": 0.88, "confidence": 0.88 }
+                                    },
+                                    "usage": { "input_tokens": 18, "output_tokens": 0 }
+                                }))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1beta/decisions",
+                post({
+                    let cap = Arc::clone(&cap_clone);
+                    move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let xkey = headers
+                                .get("x-goog-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let model = body
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or(GEMINI_DECISION_2_DEFAULT_MODEL)
+                                .to_owned();
+                            cap.lock().unwrap().push(("gemini".into(), None, xkey, body));
+                            Json(json!({
+                                "model": model,
+                                "answers": {
+                                    "n_q": { "type": "noul", "noul": 0.85, "confidence": 0.85 }
+                                },
+                                "usage": { "total_input_tokens": 14, "total_output_tokens": 0 }
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{port}");
+
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "n_q".to_owned(),
+            DecisionQuestion::noul_with_criteria(
+                "Route to music player?",
+                "User explicitly asks to play audio",
+                "General informational question",
+            ),
+        );
+
+        // 1. LayaServe default model
+        let laya_default = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+            provider: SystemOneProviderKind::LayaServe,
+            endpoint: format!("{base}/v1/systemone"),
+            model: String::new(),
+            api_key: None,
+            timeout: Duration::from_secs(2),
+        })
+        .expect("laya_serve default backend");
+        assert_eq!(laya_default.provider_label(), "laya_serve");
+        assert_eq!(laya_default.model_name(), LAYA_SERVE_DEFAULT_MODEL);
+        let default_res = laya_default
+            .evaluate_questions("Play Bohemian Rhapsody", &questions, Duration::from_secs(2))
+            .expect("laya_serve default eval");
+        assert_eq!(default_res.output_tokens, 0);
+
+        // 2. LayaServe Vega-U (73K context + conformal answer_meta + routing_model)
+        let vega_secret = "s1-laya-serve-canary-7788";
+        let vega_be = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+            provider: SystemOneProviderKind::LayaServe,
+            endpoint: base.clone(),
+            model: gap_s1::LAYA_SERVE_VEGA_MODEL.to_owned(),
+            api_key: Some(SecretString::new(vega_secret.to_owned())),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("laya_serve vega backend");
+        assert_eq!(vega_be.head_max_len(), gap_s1::LAYA_SERVE_VEGA_HEAD_MAX_LEN);
+        let vega_res = vega_be
+            .evaluate_questions("Play music", &questions, Duration::from_secs(2))
+            .expect("vega eval");
+        assert_eq!(vega_res.output_tokens, 0);
+        assert_eq!(vega_res.routing_model.as_deref(), Some("vega"));
+        assert!(vega_res.truncated);
+        assert_eq!(vega_res.state_tokens_dropped, 7);
+        let meta = vega_res.answer_meta.get("n_q").expect("answer_meta for n_q");
+        assert_eq!(meta.abstain, Some(false));
+        assert_eq!(meta.unbound, Some(true));
+        assert_eq!(meta.route.as_deref(), Some("auto"));
+
+        // 3. Jev 1.16.0 LTSafe default model + NoulWithCriteria
+        let jev_lts_secret = "s1-jev-lts-canary-4455";
+        let jev_lts_be = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+            provider: SystemOneProviderKind::JevLts,
+            endpoint: base.clone(),
+            model: String::new(),
+            api_key: Some(SecretString::new(jev_lts_secret.to_owned())),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("jev_lts backend");
+        assert_eq!(jev_lts_be.provider_label(), "jev_lts");
+        assert_eq!(jev_lts_be.model_name(), JEV_LTS_DEFAULT_MODEL);
+        let jev_res = jev_lts_be
+            .evaluate_questions("Play track", &questions, Duration::from_secs(2))
+            .expect("jev_lts eval");
+        assert_eq!(jev_res.model, JEV_LTS_DEFAULT_MODEL);
+        assert_eq!(jev_res.output_tokens, 0);
+
+        // 4. Gemini Decision 2 default + Gemini Decision 1 backward compatibility
+        let gem_secret = "s1-gem-v2-canary-1122";
+        let gem_v2 = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+            provider: SystemOneProviderKind::Gemini,
+            endpoint: base.clone(),
+            model: String::new(),
+            api_key: Some(SecretString::new(gem_secret.to_owned())),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("gemini v2 default backend");
+        assert_eq!(gem_v2.model_name(), GEMINI_DECISION_2_DEFAULT_MODEL);
+        let gem_v2_res = gem_v2
+            .evaluate_questions("Play track", &questions, Duration::from_secs(2))
+            .expect("gemini v2 eval");
+        assert_eq!(gem_v2_res.model, "gemini-decision-2");
+        assert_eq!(gem_v2_res.output_tokens, 0);
+
+        let gem_v1 = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+            provider: SystemOneProviderKind::Gemini,
+            endpoint: base,
+            model: gap_s1::GEMINI_DECISION_1_DEFAULT_MODEL.to_owned(),
+            api_key: Some(SecretString::new(gem_secret.to_owned())),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("gemini v1 explicit backend");
+        let gem_v1_res = gem_v1
+            .evaluate_questions("Play track", &questions, Duration::from_secs(2))
+            .expect("gemini v1 eval");
+        assert_eq!(gem_v1_res.model, "gemini-decision-1");
+        assert_eq!(gem_v1_res.output_tokens, 0);
+
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        assert_eq!(
+            log[1].1.as_deref(),
+            Some("Bearer s1-laya-serve-canary-7788")
+        );
+        assert_eq!(
+            log[1].3["questions"]["n_q"]["criteria"],
+            json!({
+                "true": "User explicitly asks to play audio",
+                "false": "General informational question"
+            })
+        );
+        assert_eq!(
+            log[2].1.as_deref(),
+            Some("Bearer s1-jev-lts-canary-4455")
+        );
+        assert_eq!(log[2].3["model"], json!("jev-1.16.0"));
+        assert_eq!(log[3].2.as_deref(), Some(gem_secret));
+        assert_eq!(log[3].3["model"], json!("gemini-decision-2"));
+        assert_eq!(log[4].3["model"], json!("gemini-decision-1"));
 
         srv.abort();
     }

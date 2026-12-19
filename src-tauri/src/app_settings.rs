@@ -30,7 +30,11 @@ pub const DEFAULT_SYSTEM_ONE_PROVIDER: &str = "auto";
 pub const DEFAULT_OLLAMA_SYSTEM_ONE_URL: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OLLAMA_SYSTEM_ONE_MODEL: &str = "laya:322m-multilingual-bf16";
 pub const DEFAULT_GEMINI_SYSTEM_ONE_URL: &str = "https://generativelanguage.googleapis.com";
-pub const DEFAULT_GEMINI_SYSTEM_ONE_MODEL: &str = "gemini-decision-1";
+pub const DEFAULT_GEMINI_SYSTEM_ONE_MODEL: &str = "gemini-decision-2";
+pub const DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL: &str = "http://127.0.0.1:8000";
+pub const DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL: &str = "convaiinnovations/laya";
+pub const DEFAULT_JEV_LTS_SYSTEM_ONE_URL: &str = "http://127.0.0.1:8000/v1/systemone";
+pub const DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL: &str = "jev-1.16.0";
 pub const DEFAULT_JEV_SYSTEM_ONE_URL: &str = "http://127.0.0.1:8000/v1/systemone";
 pub const DEFAULT_JEV_SYSTEM_ONE_MODEL: &str = "jev-latest";
 pub const DEFAULT_LAYA_SYSTEM_ONE_URL: &str = "http://127.0.0.1:8788/v1/systemone";
@@ -55,11 +59,11 @@ pub struct AgentSettings {
     /// Jev/OpenJev `/v1/systemone`, or local Laya daemon URL).
     #[serde(default)]
     pub system_one_url: Option<String>,
-    /// Selected System-1 provider mode: `"auto"`, `"ollama"`, `"gemini"`, `"jev_custom"`, or `"laya_daemon"`.
+    /// Selected System-1 provider mode: `"auto"`, `"ollama"`, `"gemini"`, `"laya_serve"`, `"jev_lts"`, `"jev_custom"`, or `"laya_daemon"`.
     #[serde(default = "default_system_one_provider")]
     pub system_one_provider: String,
     /// Optional explicit System-1 decision model ID (e.g. `"laya:322m-multilingual-bf16"`,
-    /// `"gemini-decision-1"`, or `"jev-latest"`).
+    /// `"gemini-decision-2"`, `"vega"`, `"jev-1.16.0"`, or `"jev-latest"`).
     #[serde(default)]
     pub system_one_model: Option<String>,
     /// Enable the fast System-1 decision engine (`gap-s1`) for routing and UI intent control.
@@ -665,6 +669,28 @@ pub(crate) fn resolve_system_one_config_in_dir(
             let mdl = configured_model.unwrap_or_else(|| DEFAULT_GEMINI_SYSTEM_ONE_MODEL.to_owned());
             (SystemOneProviderKind::Gemini, ep, mdl)
         }
+        SystemOneProviderKind::LayaServe => {
+            let ep = normalize_provider_endpoint(
+                SystemOneProviderKind::LayaServe,
+                configured_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL),
+            );
+            let mdl =
+                configured_model.unwrap_or_else(|| DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL.to_owned());
+            (SystemOneProviderKind::LayaServe, ep, mdl)
+        }
+        SystemOneProviderKind::JevLts => {
+            let ep = normalize_provider_endpoint(
+                SystemOneProviderKind::JevLts,
+                configured_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_JEV_LTS_SYSTEM_ONE_URL),
+            );
+            let mdl =
+                configured_model.unwrap_or_else(|| DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL.to_owned());
+            (SystemOneProviderKind::JevLts, ep, mdl)
+        }
         SystemOneProviderKind::JevCustom => {
             let ep = normalize_provider_endpoint(
                 SystemOneProviderKind::JevCustom,
@@ -726,7 +752,10 @@ pub(crate) fn resolve_system_one_config_in_dir(
 
     let api_key = if matches!(
         effective_provider,
-        SystemOneProviderKind::Gemini | SystemOneProviderKind::JevCustom
+        SystemOneProviderKind::Gemini
+            | SystemOneProviderKind::LayaServe
+            | SystemOneProviderKind::JevLts
+            | SystemOneProviderKind::JevCustom
     ) {
         crate::secrets::get_system_one_api_key_in_dir(dir)
     } else {
@@ -895,7 +924,10 @@ pub(crate) async fn get_system_one_status_in_dir(
         let installed = match resolved.effective_provider {
             SystemOneProviderKind::Ollama => !ollama_decision_models.is_empty(),
             SystemOneProviderKind::LayaDaemon => laya_daemon_installed,
-            SystemOneProviderKind::Gemini | SystemOneProviderKind::JevCustom => true,
+            SystemOneProviderKind::Gemini
+            | SystemOneProviderKind::LayaServe
+            | SystemOneProviderKind::JevLts
+            | SystemOneProviderKind::JevCustom => true,
             SystemOneProviderKind::Auto => !ollama_decision_models.is_empty() || laya_daemon_installed,
         };
 
@@ -962,7 +994,9 @@ pub(crate) async fn get_system_one_status_in_dir(
                             || resolved.endpoint.starts_with("http://localhost")
                     }
                 }
-                SystemOneProviderKind::JevCustom => {
+                SystemOneProviderKind::LayaServe
+                | SystemOneProviderKind::JevLts
+                | SystemOneProviderKind::JevCustom => {
                     probe_http_health(&resolved.endpoint, Duration::from_millis(600))
                 }
                 SystemOneProviderKind::Auto => false,
@@ -1244,7 +1278,55 @@ mod tests {
         assert_eq!(res_gem.effective_provider, SystemOneProviderKind::Gemini);
         assert_eq!(res_gem.endpoint, DEFAULT_GEMINI_SYSTEM_ONE_URL);
         assert_eq!(res_gem.model, DEFAULT_GEMINI_SYSTEM_ONE_MODEL);
+        assert_eq!(res_gem.model, "gemini-decision-2");
         assert_eq!(res_gem.api_key.as_deref(), Some("gem-key-abc"));
+
+        let gem_v1_settings = AgentSettings {
+            system_one_provider: "gemini".into(),
+            system_one_url: None,
+            system_one_model: Some("gemini-decision-1".into()),
+            ..res_gem_base_from(&gemini_settings)
+        };
+        let res_gem_v1 = resolve_system_one_config_in_dir(tmp.path(), &gem_v1_settings, &[], false);
+        assert_eq!(res_gem_v1.model, "gemini-decision-1");
+
+        let laya_serve_settings = AgentSettings {
+            system_one_provider: "laya_serve".into(),
+            system_one_url: None,
+            system_one_model: None,
+            ..res_gem_base_from(&gemini_settings)
+        };
+        let res_ls = resolve_system_one_config_in_dir(tmp.path(), &laya_serve_settings, &[], false);
+        assert_eq!(res_ls.effective_provider, SystemOneProviderKind::LayaServe);
+        assert_eq!(res_ls.endpoint, DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL);
+        assert_eq!(res_ls.model, DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL);
+        assert_eq!(res_ls.api_key.as_deref(), Some("gem-key-abc"));
+
+        let vega_settings = AgentSettings {
+            system_one_provider: "vega".into(),
+            system_one_url: Some("http://127.0.0.1:8000/v1/systemone".into()),
+            system_one_model: Some("vega".into()),
+            ..res_gem_base_from(&gemini_settings)
+        };
+        let res_vega = resolve_system_one_config_in_dir(tmp.path(), &vega_settings, &[], false);
+        assert_eq!(res_vega.effective_provider, SystemOneProviderKind::LayaServe);
+        assert_eq!(res_vega.endpoint, "http://127.0.0.1:8000");
+        assert_eq!(res_vega.model, "vega");
+
+        let jev_lts_settings = AgentSettings {
+            system_one_provider: "jev_lts".into(),
+            system_one_url: None,
+            system_one_model: None,
+            ..res_gem_base_from(&gemini_settings)
+        };
+        let res_jev_lts = resolve_system_one_config_in_dir(tmp.path(), &jev_lts_settings, &[], false);
+        assert_eq!(res_jev_lts.effective_provider, SystemOneProviderKind::JevLts);
+        assert_eq!(res_jev_lts.endpoint, DEFAULT_JEV_LTS_SYSTEM_ONE_URL);
+        assert_eq!(res_jev_lts.model, "jev-1.16.0");
+    }
+
+    fn res_gem_base_from(src: &AgentSettings) -> AgentSettings {
+        src.clone()
     }
 
     #[test]

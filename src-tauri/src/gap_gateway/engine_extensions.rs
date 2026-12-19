@@ -839,11 +839,13 @@ pub(crate) async fn exec_gap_decide(
                     ),
                 ));
             }
-            DecisionQuestionKind::Noul if !raw_criteria.is_empty() => {
+            DecisionQuestionKind::Noul
+                if !raw_criteria.is_empty() && raw_criteria.len() != 2 =>
+            {
                 return Err(GapError::new(
                     ErrorCode::ValidationError,
                     format!(
-                        "`input.questions[{q_idx}].criteria` must be omitted/empty for NOUL (`GQL-025`)"
+                        "`input.questions[{q_idx}].criteria` for NOUL must be omitted/empty or contain exact 2 keys `true` and `false` (`GQL-025`, `RTE-047`)"
                     ),
                 ));
             }
@@ -889,6 +891,19 @@ pub(crate) async fn exec_gap_decide(
                 key: c_key,
                 description: c_desc,
             });
+        }
+        if kind == DecisionQuestionKind::Noul
+            && !criteria.is_empty()
+            && !(crit_keys.len() == 2
+                && crit_keys.contains("true")
+                && crit_keys.contains("false"))
+        {
+            return Err(GapError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "`input.questions[{q_idx}].criteria` for NOUL must contain exact keys `true` and `false` (`GQL-025`, `RTE-047`)"
+                ),
+            ));
         }
 
         questions.push(DecisionQuestionInput {

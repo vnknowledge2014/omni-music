@@ -28,12 +28,16 @@ export const DEFAULT_AGENT_MODEL = 'ollama/llama3'
 /** Must match DEFAULT_SYSTEM_ONE_URL in src-tauri/src/app_settings.rs. */
 export const DEFAULT_SYSTEM_ONE_URL = 'http://127.0.0.1:8788/v1/systemone';
 
-export type SystemOneProviderId = 'auto' | 'ollama' | 'gemini' | 'jev_custom' | 'laya_daemon';
+export type SystemOneProviderId = 'auto' | 'ollama' | 'gemini' | 'laya_serve' | 'jev_lts' | 'jev_custom' | 'laya_daemon';
 export const DEFAULT_SYSTEM_ONE_PROVIDER: SystemOneProviderId = 'auto';
 export const DEFAULT_OLLAMA_SYSTEM_ONE_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_SYSTEM_ONE_MODEL = 'laya:322m-multilingual-bf16';
 export const DEFAULT_GEMINI_SYSTEM_ONE_URL = 'https://generativelanguage.googleapis.com';
-export const DEFAULT_GEMINI_SYSTEM_ONE_MODEL = 'gemini-decision-1';
+export const DEFAULT_GEMINI_SYSTEM_ONE_MODEL = 'gemini-decision-2';
+export const DEFAULT_LAYA_SERVE_SYSTEM_ONE_URL = 'http://127.0.0.1:8000';
+export const DEFAULT_LAYA_SERVE_SYSTEM_ONE_MODEL = 'convaiinnovations/laya';
+export const DEFAULT_JEV_LTS_SYSTEM_ONE_URL = 'http://127.0.0.1:8000/v1/systemone';
+export const DEFAULT_JEV_LTS_SYSTEM_ONE_MODEL = 'jev-1.16.0';
 export const DEFAULT_JEV_SYSTEM_ONE_URL = 'http://127.0.0.1:8000/v1/systemone';
 export const DEFAULT_JEV_SYSTEM_ONE_MODEL = 'jev-latest';
 

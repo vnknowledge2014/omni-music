@@ -445,7 +445,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(readyz_resp.status(), StatusCode::OK);
     let readyz_json: Value = readyz_resp.json().await.unwrap();
-    assert_eq!(readyz_json["gapVersion"], "1.4.0");
+    assert_eq!(readyz_json["gapVersion"], "1.4.1");
     assert_eq!(readyz_json["embedIpc"], true);
     assert_eq!(readyz_json["gapbIpc"], true);
     assert_eq!(readyz_json["preParseResponseCache"], true);
@@ -3148,7 +3148,7 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz_off["gapVersion"], "1.4.0");
+    assert_eq!(readyz_off["gapVersion"], "1.4.1");
     assert_eq!(readyz_off["gapbIpc"], true);
     assert_eq!(readyz_off["preParseResponseCache"], true);
     assert_eq!(readyz_off["responseCacheEnabled"], false);
@@ -4674,6 +4674,142 @@ async fn m4_clarify_intent_bounded_rounds_agui_and_a2a_input_required() {
     }
 
     llm_srv.abort();
+}
+
+#[tokio::test]
+async fn m4_m18_query_gap_decide_noul_two_entry_criteria_and_validation_error() {
+    use crate::gap_gateway::s1_transport::{
+        OmniS1Backend, OmniS1BackendSpec, SystemOneProviderKind,
+    };
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let s1_captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let s1_app = Router::new().route(
+        "/v1/systemone",
+        post({
+            let cap = Arc::clone(&s1_captured);
+            move |Json(body): Json<Value>| {
+                let cap = Arc::clone(&cap);
+                async move {
+                    cap.lock().unwrap().push(body);
+                    Json(json!({
+                        "model": "nandakishorm/vega-U",
+                        "routing": { "model": "vega", "repo": "nandakishorm/vega-U" },
+                        "answers": {
+                            "intent": { "type": "noul", "noul": 0.94, "confidence": 0.94 }
+                        },
+                        "usage": { "input_tokens": 22, "output_tokens": 0 }
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s1_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, s1_app).await;
+    });
+
+    let backend = OmniS1Backend::from_spec(&OmniS1BackendSpec {
+        provider: SystemOneProviderKind::LayaServe,
+        endpoint: format!("http://127.0.0.1:{s1_port}"),
+        model: "vega".to_owned(),
+        api_key: None,
+        timeout: Duration::from_secs(3),
+    })
+    .expect("laya_serve vega backend");
+    gw.engine.set_typed_s1_backend(Some(Arc::new(backend)));
+
+    let client = reqwest::Client::new();
+    let valid_resp: Value = client
+        .post(format!("{}/graphql", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .json(&json!({
+            "query": r#"
+                query {
+                  gap {
+                    decide(input: {
+                      state: { prompt: "Play Backstreet Boys now" },
+                      questions: [{
+                        key: "intent",
+                        kind: NOUL,
+                        instructions: "Is this an immediate playback command?",
+                        criteria: [
+                          { key: "false", description: "Informational query only" },
+                          { key: "true", description: "Immediate playback action requested" }
+                        ]
+                      }]
+                    }) {
+                      status
+                      model
+                      outputTokens
+                      answers {
+                        key
+                        kind
+                        noul
+                        yes
+                        confidence
+                      }
+                    }
+                  }
+                }
+            "#
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let decide = &valid_resp["data"]["gap"]["decide"];
+    assert_eq!(decide["status"], "COMPLETED", "resp={valid_resp}");
+    assert_eq!(decide["outputTokens"], 0);
+    assert_eq!(decide["answers"][0]["kind"], "NOUL");
+    assert_eq!(decide["answers"][0]["yes"], true);
+
+    {
+        let calls = s1_captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], json!("vega"));
+        assert_eq!(
+            calls[0]["questions"]["intent"]["criteria"],
+            json!({
+                "true": "Immediate playback action requested",
+                "false": "Informational query only"
+            })
+        );
+    }
+
+    for invalid_criteria in [
+        r#"[{ key: "true", description: "Only one entry" }]"#,
+        r#"[{ key: "yes", description: "Wrong key" }, { key: "no", description: "Wrong key" }]"#,
+    ] {
+        let bad_resp: Value = client
+            .post(format!("{}/graphql", gw.base_url))
+            .bearer_auth(&gw.master_token)
+            .json(&json!({
+                "query": format!(
+                    r#"query {{ gap {{ decide(input: {{ state: {{}}, questions: [{{ key: "q", kind: NOUL, instructions: "Check?", criteria: {invalid_criteria} }}] }}) {{ status }} }} }}"#
+                )
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            bad_resp.to_string().contains("GAP_VALIDATION_ERROR"),
+            "invalid NOUL criteria `{invalid_criteria}` must yield GAP_VALIDATION_ERROR: {bad_resp}"
+        );
+    }
+    assert_eq!(
+        s1_captured.lock().unwrap().len(),
+        1,
+        "invalid NOUL criteria must fail validation before hitting S1 server"
+    );
+
+    srv.abort();
 }
 
 
