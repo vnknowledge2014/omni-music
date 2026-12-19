@@ -48,6 +48,7 @@
   import { toasts } from './lib/toastState.svelte.ts'
   import { stopListening } from './lib/events'
   import { resolveAgentNavigateTab } from './lib/omniContextHelpers'
+  import { registerOmniWebMcp } from './lib/webMcp'
   import { SlidersHorizontal, Settings as SettingsIcon } from '@lucide/svelte'
 
   const rawMenuItems: MenuItem[] = $derived([
@@ -623,9 +624,72 @@
       else unlistenStreamBuffered = u;
     }).catch(() => {});
 
+    const unregisterWebMcp = registerOmniWebMcp({
+      getActiveTab: () => activeId,
+      isTauri: () => isTauri(),
+      canAccessDownloadTab: () => canAccessDownloadTab(),
+      resolveTab: (raw) => resolveAgentNavigateTab(raw),
+      setActiveTab: (tab) => {
+        activeId = tab
+      },
+      getRoomSnapshot: () => ({
+        isInRoom: roomSync.isInRoom,
+        playbackSource: roomSync.activePlaybackSource,
+        currentRoomId: roomSync.currentRoom?.meta.id ?? null,
+        currentRoomName: roomSync.currentRoom?.meta.name ?? null,
+        isPlaying: roomSync.isInRoom && roomSync.activePlaybackSource === 'room'
+          ? Boolean(roomSync.currentRoom?.playback?.is_playing)
+          : Boolean(audioState.isPlaying),
+        canControlPlayback: roomSync.canControlPlayback,
+        trackTitle: roomSync.isInRoom && roomSync.activePlaybackSource === 'room'
+          ? (roomSync.currentRoom?.playback?.track?.title ?? null)
+          : (audioState.currentTrack?.title ?? null),
+        trackArtist: roomSync.isInRoom && roomSync.activePlaybackSource === 'room'
+          ? (roomSync.currentRoom?.playback?.track?.artist ?? null)
+          : (audioState.currentTrack?.artist ?? null),
+      }),
+      joinRoomAction: async ({ roomId, autoPlay, password }) => {
+        await roomSync.handleAgentRoomAction({
+          action: 'join',
+          room_id: roomId,
+          auto_play: autoPlay,
+          password: password ?? null,
+          target_device_id: isTauri() ? 'desktop' : deviceId(),
+        })
+        return {
+          ok: roomSync.currentRoom?.meta.id === roomId,
+          roomId,
+          playbackSource: roomSync.activePlaybackSource,
+          isPlaying: Boolean(roomSync.currentRoom?.playback?.is_playing),
+        }
+      },
+      leaveRoomAction: async (roomId) => {
+        const res = await roomSync.leaveRoom(roomId)
+        return { ok: Boolean(res?.ok) }
+      },
+      switchPlaybackSource: (source) => {
+        roomSync.selectPlaybackSource(source)
+        return { ok: true, playbackSource: roomSync.activePlaybackSource }
+      },
+      roomPlaybackAction: async (action) => {
+        if (!roomSync.isInRoom) {
+          throw new Error('Not currently joined to a listening room')
+        }
+        if (!roomSync.canControlPlayback) {
+          throw new Error('Current role cannot control room playback')
+        }
+        if (action === 'play') await roomSync.play()
+        else if (action === 'pause') await roomSync.pause()
+        else if (action === 'next') await roomSync.skip()
+        else await roomSync.previous()
+        return { ok: true, action }
+      },
+    })
+
     // Return a synchronous cleanup function so Svelte calls it on destroy.
     return () => {
       cancelled = true
+      unregisterWebMcp()
       if (reloadDebounce) clearTimeout(reloadDebounce)
       // unlisten() returns a Promise; calling it bare leaks an unhandled
       // rejection on teardown (see lib/events.ts).

@@ -1,4 +1,4 @@
-# Vendored GAP (Graph Agent Protocol) v1.4.0 (Milestone M17, commit 78d355d) subset workspace for Omni Music.
+# Vendored GAP (Graph Agent Protocol) v1.5.0 (Milestone M19, commit 735dd86) subset workspace for Omni Music.
 # Excludes bench/*, fuzz/, non-vendored adapters/crates, and store-surreal/surrealdb (BSL-1.1).
 
 [workspace]
@@ -26,8 +26,10 @@ gap-ingest = { path = "crates/gap-ingest", version = "0.1.0" }
 gap-mcp = { path = "adapters/gap-mcp", version = "0.1.0" }
 gap-models = { path = "crates/gap-models", version = "0.1.0" }
 gap-net = { path = "crates/gap-net", version = "0.1.0" }
+gap-ngc-browser = { path = "stubs/gap-ngc-browser", version = "0.1.0" }
 gap-ngc-cli = { path = "stubs/gap-ngc-cli", version = "0.1.0" }
 gap-ngc-code = { path = "stubs/gap-ngc-code", version = "0.1.0" }
+gap-ngc-computer = { path = "stubs/gap-ngc-computer", version = "0.1.0" }
 gap-ngc-graphql = { path = "stubs/gap-ngc-graphql", version = "0.1.0" }
 gap-ngc-grpc = { path = "stubs/gap-ngc-grpc", version = "0.1.0" }
 gap-ngc-ndc = { path = "stubs/gap-ngc-ndc", version = "0.1.0" }

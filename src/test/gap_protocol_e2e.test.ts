@@ -1,6 +1,6 @@
 /**
  * End-to-end GAP-QL protocol tests for the frontend transport layer:
- * - Persisted operation coverage across all 142 domain/GAP query & mutation commands
+ * - Persisted operation coverage across all 144 domain/GAP query & mutation commands
  * - Typed GraphQL selection set verification (zero selectionless Object/List-of-Objects)
  * - Alias binding, NonNull defaults, and falsy zero/false preservation
  * - Idempotency-Key attachment on mutations only (safeRandomUuid LAN HTTP compatible)
@@ -65,9 +65,9 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
     else delete g.window
   })
 
-  it('covers all 142 GAP query/mutation commands with valid GraphQL selection sets and balanced braces', () => {
+  it('covers all 144 GAP query/mutation commands with valid GraphQL selection sets and balanced braces', () => {
     const cmds = Object.keys(GAP_OPERATIONS)
-    expect(cmds.length).toBe(142)
+    expect(cmds.length).toBe(144)
 
     const SCALAR_RETURN_OPS = new Set([
       'get_genres',

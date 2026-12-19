@@ -1809,7 +1809,7 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
                 "federationInbound": gateway.peer.is_inbound_enabled(),
-                "gapVersion": "1.4.1",
+                "gapVersion": "1.5.0",
                 "snapshotCache": {
                     "fromCache": gateway.engine.snapshot_cache_from_cache(),
                 },

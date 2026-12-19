@@ -255,7 +255,9 @@ permit (
                     "sync.clientNavigateUi",
                     "clientNavigateUi",
                     "sync.clientSleepTimer",
-                    "clientSleepTimer"
+                    "clientSleepTimer",
+                    "sync.clientRoomAction",
+                    "clientRoomAction"
                 ].contains(resource.id)
         )
 };

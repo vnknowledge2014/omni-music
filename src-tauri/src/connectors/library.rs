@@ -1,4 +1,4 @@
-//! `library` GAP Connector (`TrustTier::T0`, `Protocol::Sql`, 34 operations).
+//! `library` GAP Connector (`TrustTier::T0`, `Protocol::Sql`, 36 operations).
 //!
 //! Includes batched SQL `WHERE ... IN (...)` hydration on `ReadOnlyPool` for nested
 //! `Album.tracks`, `Artist.tracks`, `Playlist.tracks`, `Track.lyrics`, and `Track.cachedEq`,
@@ -100,6 +100,14 @@ type StreamMatchResult {
     matches: [StreamMatchEntry!]!
 }
 
+type AddTracksToPlaylistResult {
+    ok: Boolean!
+    playlist_id: ID!
+    added_count: Int!
+    skipped_count: Int!
+    total_count: Int!
+}
+
 type LibraryEvent {
     event: String!
     playlist_id: ID
@@ -140,6 +148,7 @@ type Mutation {
     updatePlaylist(id: ID, playlistId: ID, playlist_id: ID, name: String, description: String, coverUrl: String, cover_url: String, compensationToken: String): Boolean!
     deletePlaylist(playlistId: ID, playlist_id: ID, id: ID, compensationToken: String): Boolean!
     addTrackToPlaylist(playlistId: ID, playlist_id: ID, trackId: ID, track_id: ID, compensationToken: String): Boolean!
+    addTracksToPlaylist(playlistId: ID, playlist_id: ID, trackIds: [ID!], track_ids: [ID!], compensationToken: String): AddTracksToPlaylistResult!
     removeTrackFromPlaylist(playlistId: ID, playlist_id: ID, position: Int, compensationToken: String): Boolean!
     toggleFavorite(trackId: ID, track_id: ID, compensationToken: String): Boolean!
     incrementPlayCount(trackId: ID, track_id: ID): Boolean!
@@ -160,6 +169,10 @@ pub fn compensation_map() -> BTreeMap<String, String> {
     map.insert(
         "addTrackToPlaylist".to_owned(),
         "library.removeTrackFromPlaylist".to_owned(),
+    );
+    map.insert(
+        "addTracksToPlaylist".to_owned(),
+        "library.addTracksToPlaylist".to_owned(),
     );
     map.insert(
         "removeTrackFromPlaylist".to_owned(),
@@ -670,6 +683,11 @@ impl Connector for LibraryConnector {
                 ex("thêm bài hát vào playlist", "mutation { addTrackToPlaylist(playlistId: \"p1\", trackId: \"t1\") }"),
                 ex("添加歌曲到歌单", "mutation { addTrackToPlaylist(playlistId: \"p1\", trackId: \"t1\") }"),
             ], "library.removeTrackFromPlaylist", true, vec![]),
+            op_desc("addTracksToPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Add multiple tracks to a playlist in a single atomic transaction, deduplicating existing entries with one batch undo token.", vec![
+                ex("add multiple tracks songs batch to playlist", "mutation { addTracksToPlaylist(playlistId: \"p1\", trackIds: [\"t1\", \"t2\"]) { ok playlist_id added_count skipped_count total_count } }"),
+                ex("thêm nhiều bài hát hàng loạt vào playlist", "mutation { addTracksToPlaylist(playlistId: \"p1\", trackIds: [\"t1\", \"t2\"]) { ok added_count skipped_count total_count } }"),
+                ex("批量添加多首歌曲到歌单", "mutation { addTracksToPlaylist(playlistId: \"p1\", trackIds: [\"t1\", \"t2\"]) { ok added_count skipped_count total_count } }"),
+            ], "library.addTracksToPlaylist", true, vec![]),
             op_desc("removeTrackFromPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Remove a track from a playlist by position.", vec![
                 ex("remove track from playlist", "mutation { removeTrackFromPlaylist(playlistId: \"p1\", position: 0) }"),
                 ex("xoá bài hát khỏi playlist", "mutation { removeTrackFromPlaylist(playlistId: \"p1\", position: 0) }"),
@@ -1304,6 +1322,99 @@ impl Connector for LibraryConnector {
                     .emit_event("playlist-updated", json!(playlist_id));
                 self.handles.emit_event("playlists_changed", Value::Null);
                 mutate_ok(Value::Bool(true), undo_tok)
+            }
+            "addTracksToPlaylist" => {
+                if self.maybe_run_undo_token(&args)?.is_some() {
+                    let pid = arg_str(&args, &["playlistId", "playlist_id"]).unwrap_or_default();
+                    return mutate_ok(
+                        json!({
+                            "ok": true,
+                            "playlist_id": pid,
+                            "added_count": 0,
+                            "skipped_count": 0,
+                            "total_count": 0
+                        }),
+                        "",
+                    );
+                }
+                let playlist_id = req_str(&args, &["playlistId", "playlist_id"])?;
+                let raw_ids =
+                    arg_string_vec(&args, &["trackIds", "track_ids"]).unwrap_or_default();
+                let mut deduped = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for raw in raw_ids {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                        deduped.push(trimmed.to_owned());
+                    }
+                }
+                if deduped.is_empty() {
+                    return Err(ngc_invalid("trackIds must not be empty"));
+                }
+                if request.dry_run {
+                    return mutate_dry_run_ok(json!({
+                        "wouldAdd": deduped.len(),
+                        "playlist_id": playlist_id
+                    }));
+                }
+                let (added_count, skipped_count, total_count, undo_tok) = self
+                    .handles
+                    .with_db_conn(|conn| {
+                        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                        let mut added_ids = Vec::new();
+                        let mut skipped = 0usize;
+                        for tid in &deduped {
+                            let inserted = crate::db::add_track_to_playlist_checked(
+                                &tx,
+                                &playlist_id,
+                                tid,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if inserted {
+                                added_ids.push(tid.clone());
+                            } else {
+                                skipped += 1;
+                            }
+                        }
+                        let total: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?1",
+                                rusqlite::params![playlist_id],
+                                |row| row.get(0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let tok = if added_ids.is_empty() {
+                            String::new()
+                        } else {
+                            Self::record_undo_conn(
+                                &tx,
+                                "playlist_add_track",
+                                "Thêm nhiều bài hát vào playlist",
+                                json!({
+                                    "playlist_id": playlist_id,
+                                    "added_track_ids": added_ids,
+                                }),
+                            )
+                        };
+                        tx.commit().map_err(|e| e.to_string())?;
+                        Ok((added_ids.len(), skipped, total.max(0) as usize, tok))
+                    })
+                    .map_err(ngc_from_domain_err)?;
+                if added_count > 0 {
+                    self.handles
+                        .emit_event("playlist-updated", json!(playlist_id));
+                    self.handles.emit_event("playlists_changed", Value::Null);
+                }
+                mutate_ok(
+                    json!({
+                        "ok": true,
+                        "playlist_id": playlist_id,
+                        "added_count": added_count,
+                        "skipped_count": skipped_count,
+                        "total_count": total_count
+                    }),
+                    undo_tok,
+                )
             }
             "removeTrackFromPlaylist" => {
                 if self.maybe_run_undo_token(&args)?.is_some() {

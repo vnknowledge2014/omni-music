@@ -904,6 +904,76 @@ pub fn record_agent_room_token_grant(
     }
 }
 
+const VERIFIED_ROOM_ACTION_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static VERIFIED_ROOM_ACTION_JOIN_TICKETS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(crate) async fn verify_room_action_join_password(
+    state: &RoomState,
+    room_id: &str,
+    target_device_id: Option<&str>,
+    password: Option<&str>,
+    is_admin: bool,
+    grant_ticket: bool,
+) -> Result<(), String> {
+    let (vis_snap, pwd_hash_snap) = {
+        let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
+        let room = rooms_map
+            .get(room_id)
+            .ok_or_else(|| "Room not found".to_string())?;
+        (room.meta.visibility.clone(), room.meta.password_hash.clone())
+    };
+
+    if vis_snap == "private" && !is_admin {
+        if let Some(hash) = pwd_hash_snap {
+            let pwd = password.unwrap_or("").trim().to_string();
+            if pwd.is_empty() {
+                return Err("403: Password required".to_string());
+            }
+            if let Err(retry_after) = state.check_room_pw_fail_limit(room_id) {
+                return Err(format!(
+                    "429: Too many failed password attempts. Please try again after {}s",
+                    retry_after.as_secs()
+                ));
+            }
+            let _permit = bcrypt_semaphore().acquire().await.map_err(|e| e.to_string())?;
+            let valid = tokio::task::spawn_blocking(move || {
+                bcrypt::verify(&pwd, &hash).unwrap_or(false)
+            })
+            .await
+            .map_err(|e| format!("Verify task failed: {}", e))?;
+            if !valid {
+                state.record_room_pw_failure(room_id);
+                return Err("403: Incorrect room password".to_string());
+            }
+            if grant_ticket {
+                if let Some(dev) = target_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(mut map) = VERIFIED_ROOM_ACTION_JOIN_TICKETS.lock() {
+                        let now = std::time::Instant::now();
+                        map.retain(|_, ts| now.saturating_duration_since(*ts) < VERIFIED_ROOM_ACTION_TICKET_TTL);
+                        if map.len() >= 256 {
+                            map.clear();
+                        }
+                        map.insert((room_id.to_owned(), dev.to_owned()), now);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn consume_verified_room_action_join_ticket(room_id: &str, device_id: &str) -> bool {
+    let Ok(mut map) = VERIFIED_ROOM_ACTION_JOIN_TICKETS.lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    map.retain(|_, ts| now.saturating_duration_since(*ts) < VERIFIED_ROOM_ACTION_TICKET_TTL);
+    map.remove(&(room_id.to_owned(), device_id.to_owned())).is_some()
+}
+
 pub fn take_agent_room_token_grant(
     session_id: &str,
     device_id: &str,
@@ -2220,11 +2290,15 @@ pub(crate) async fn room_join_ctx(
 
     let pwd_to_verify = if vis_snap == "private" && !admin_override {
         if let Some(hash) = pwd_hash_snap {
-            let pwd = password.as_deref().unwrap_or("").trim().to_string();
-            if pwd.is_empty() {
-                return Err("403: Password required".to_string());
+            if consume_verified_room_action_join_ticket(&room_id, &dev_id) {
+                None
+            } else {
+                let pwd = password.as_deref().unwrap_or("").trim().to_string();
+                if pwd.is_empty() {
+                    return Err("403: Password required".to_string());
+                }
+                Some((pwd, hash))
             }
-            Some((pwd, hash))
         } else {
             None
         }

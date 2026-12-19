@@ -504,6 +504,7 @@ pub const EXPOSED_COMMANDS: &[&str] = &[
     "update_playlist",
     "delete_playlist",
     "add_track_to_playlist",
+    "add_tracks_to_playlist",
     "remove_track_from_playlist",
     "toggle_favorite",
     "increment_play_count",
@@ -2122,6 +2123,7 @@ mod tests {
             "update_playlist",
             "delete_playlist",
             "add_track_to_playlist",
+            "add_tracks_to_playlist",
             "remove_track_from_playlist",
             "toggle_favorite",
             "increment_play_count",
@@ -2161,8 +2163,8 @@ mod tests {
             "read"
         );
 
-        // Invariant: all 93 EXPOSED_COMMANDS have a valid privilege tier
-        assert_eq!(EXPOSED_COMMANDS.len(), 93);
+        // Invariant: all 94 EXPOSED_COMMANDS have a valid privilege tier
+        assert_eq!(EXPOSED_COMMANDS.len(), 94);
         for cmd in EXPOSED_COMMANDS {
             let perm = required_permission_for_command(cmd);
             assert!(

@@ -3,8 +3,8 @@
 //! Empirical challenges:
 //! 1. RBAC permissions:
 //!    - Does `permission_sufficient("read", "write")` return false?
-//!    - Confirm all 93 commands in `EXPOSED_COMMANDS` require their exact declared permission.
-//!    - Confirm 45 read, 21 playback, and 27 write commands.
+//!    - Confirm all 94 commands in `EXPOSED_COMMANDS` require their exact declared permission.
+//!    - Confirm 45 read, 21 playback, and 28 write commands.
 //!    - Confirm unexposed commands (e.g. `delete_track`, `set_mini_player`, `scan_folder`) are rejected.
 //! 2. Paired device token permission storage and hash retrieval in SQLite.
 //! 3. Event payload structure for `agent-navigate` with target device targeting.
@@ -17,11 +17,11 @@ use app_lib::server::{is_exposed, required_permission_for_command, EXPOSED_COMMA
 
 #[test]
 fn test_adversarial_exposed_commands_cardinality_and_uniqueness() {
-    // 1. Cardinality check: EXPOSED_COMMANDS must have exactly 93 commands
+    // 1. Cardinality check: EXPOSED_COMMANDS must have exactly 94 commands
     assert_eq!(
         EXPOSED_COMMANDS.len(),
-        93,
-        "EXPOSED_COMMANDS must contain exactly 93 commands, got {}",
+        94,
+        "EXPOSED_COMMANDS must contain exactly 94 commands, got {}",
         EXPOSED_COMMANDS.len()
     );
 
@@ -57,10 +57,11 @@ fn test_adversarial_rbac_command_partitioning_and_permission_mapping() {
     // Exact count check for each tier
     assert_eq!(read_cmds.len(), 45, "Expected exactly 45 read queries, found {}", read_cmds.len());
     assert_eq!(playback_cmds.len(), 21, "Expected exactly 21 playback commands, found {}", playback_cmds.len());
-    assert_eq!(write_cmds.len(), 27, "Expected exactly 27 write commands, found {}", write_cmds.len());
-    assert_eq!(read_cmds.len() + playback_cmds.len() + write_cmds.len(), 93);
+    assert_eq!(write_cmds.len(), 28, "Expected exactly 28 write commands, found {}", write_cmds.len());
+    assert_eq!(read_cmds.len() + playback_cmds.len() + write_cmds.len(), 94);
 
     // Critical R4 & Wave 5 RBAC tier commands
+    assert_eq!(required_permission_for_command("add_tracks_to_playlist"), "write");
     assert_eq!(required_permission_for_command("get_cached_track_eq"), "read");
     assert_eq!(required_permission_for_command("get_room_share_info"), "read");
     assert_eq!(required_permission_for_command("room_playback_ready"), "read");

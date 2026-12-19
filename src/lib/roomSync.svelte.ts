@@ -1832,10 +1832,18 @@ export class RoomSyncService {
       },
     ).then((u) => this.unlisteners.push(u))
 
-    // 6. agent-room-action: AI agent room_manage tool created/joined/left/deleted a room for this device
+    // 6. agent-room-action: AI agent room_manage / sync.clientRoomAction joined/left/switched source for this device
     subscribe<{
-      action: 'sync_joined' | 'sync_left' | string
+      action: 'join' | 'sync_joined' | 'leave' | 'sync_left' | 'switch_source' | string
       room_id?: string
+      roomId?: string
+      auto_play?: boolean
+      autoPlay?: boolean
+      playback_source?: 'room' | 'personal' | string
+      playbackSource?: 'room' | 'personal' | string
+      password?: string | null
+      admin_bypass?: boolean
+      adminBypass?: boolean
       target_device_id?: string | null
       targetDeviceId?: string | null
     }>('agent-room-action', (e) => {
@@ -1900,6 +1908,14 @@ export class RoomSyncService {
   async handleAgentRoomAction(payload: {
     action: string
     room_id?: string
+    roomId?: string
+    auto_play?: boolean
+    autoPlay?: boolean
+    playback_source?: 'room' | 'personal' | string
+    playbackSource?: 'room' | 'personal' | string
+    password?: string | null
+    admin_bypass?: boolean
+    adminBypass?: boolean
     target_device_id?: string | null
     targetDeviceId?: string | null
   }) {
@@ -1909,8 +1925,11 @@ export class RoomSyncService {
     const isForThisDevice = target === localId || (isTauri() && target === 'desktop')
     if (!isForThisDevice) return
 
-    if (payload.action === 'sync_joined') {
-      const roomId = payload.room_id
+    const roomId = payload.room_id || payload.roomId
+    const autoPlay = Boolean(payload.auto_play ?? payload.autoPlay)
+    const adminBypass = payload.admin_bypass ?? payload.adminBypass
+
+    if (payload.action === 'join' || payload.action === 'sync_joined') {
       if (!roomId) return
       const gen = ++this.roomActionGen
       this.pendingJoinRoomId = roomId
@@ -1918,9 +1937,13 @@ export class RoomSyncService {
       this.lastError = null
       try {
         try {
-          audioState.stop()
+          if (typeof (audioState as any).suspendForRoom === 'function') {
+            ;(audioState as any).suspendForRoom()
+          } else {
+            audioState.stop()
+          }
         } catch (err) {
-          console.warn('Error stopping personal audio playback:', err)
+          console.warn('Error suspending personal audio playback:', err)
         }
         this.playbackSource = 'room'
         this.localRoomAudioMuted = false
@@ -1931,6 +1954,33 @@ export class RoomSyncService {
         if (gen !== this.roomActionGen) return
         if (!room || !room.meta) {
           throw new Error('Room not found')
+        }
+        const alreadyMember = Boolean(
+          room.members?.[localId] ||
+            (isTauri() && target === 'desktop' && room.members?.['desktop']),
+        )
+        if (!alreadyMember) {
+          await this.joinRoom(
+            roomId,
+            payload.password ?? undefined,
+            undefined,
+            adminBypass ? true : undefined,
+          )
+          if (this.currentRoom?.meta.id !== roomId) return
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('omni-navigate-rooms', { detail: { room_id: roomId } }),
+            )
+          }
+          if (
+            autoPlay &&
+            !this.currentRoom.playback?.is_playing &&
+            this.canControlPlayback &&
+            (this.currentRoom.playback?.track || (this.currentRoom.playback?.queue?.length ?? 0) > 0)
+          ) {
+            await this.play(roomId)
+          }
+          return
         }
         const resolvedSelfId = room.members?.[localId]
           ? localId
@@ -1997,6 +2047,15 @@ export class RoomSyncService {
             new CustomEvent('omni-navigate-rooms', { detail: { room_id: roomId } }),
           )
         }
+
+        if (
+          autoPlay &&
+          !this.currentRoom.playback?.is_playing &&
+          this.canControlPlayback &&
+          (this.currentRoom.playback?.track || (this.currentRoom.playback?.queue?.length ?? 0) > 0)
+        ) {
+          await this.play(roomId)
+        }
       } catch (err: any) {
         if (gen !== this.roomActionGen) return
         this.pendingJoinRoomId = null
@@ -2010,14 +2069,27 @@ export class RoomSyncService {
           this.isConnecting = false
         }
       }
+    } else if (payload.action === 'leave') {
+      if (
+        !roomId ||
+        this.currentRoom?.meta.id === roomId ||
+        this.pendingJoinRoomId === roomId
+      ) {
+        await this.leaveRoom(roomId)
+      }
     } else if (payload.action === 'sync_left') {
       if (
-        !payload.room_id ||
-        this.currentRoom?.meta.id === payload.room_id ||
-        this.pendingJoinRoomId === payload.room_id ||
+        !roomId ||
+        this.currentRoom?.meta.id === roomId ||
+        this.pendingJoinRoomId === roomId ||
         (!this.currentRoom && !this.pendingJoinRoomId)
       ) {
         this.cleanupRoomLocal()
+      }
+    } else if (payload.action === 'switch_source') {
+      const source = payload.playback_source || payload.playbackSource
+      if (source === 'room' || source === 'personal') {
+        this.selectPlaybackSource(source)
       }
     }
   }

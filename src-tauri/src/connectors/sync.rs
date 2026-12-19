@@ -1,10 +1,10 @@
-//! `sync` GAP Connector (`TrustTier::T0`, 7 operations).
+//! `sync` GAP Connector (`TrustTier::T0`, 9 operations).
 //!
 //! Handles cross-device Spotify-Connect style playback snapshots (`getPlaybackState`,
 //! `publishPlaybackState`, `sendRemoteCommand`) and targeted SSE browser/self client control
-//! (`clientPlaybackAction`, `clientQueueAction`, `clientNavigateUi`, `clientSleepTimer`),
-//! strictly scoped to `target_device_id` so remote browser/guest callers never command
-//! Mac host hardware speakers directly.
+//! (`clientPlaybackAction`, `clientQueueAction`, `clientNavigateUi`, `clientSleepTimer`,
+//! `clientRoomAction`), strictly scoped to `target_device_id` so remote browser/guest callers
+//! never command Mac host hardware speakers directly.
 
 use std::sync::Arc;
 
@@ -117,6 +117,16 @@ type ClientSleepTimerResult {
     event: String!
     targetDeviceId: ID
     minutes: Float!
+}
+
+type ClientRoomResult {
+    ok: Boolean!
+    event: String!
+    action: String!
+    roomId: ID
+    targetDeviceId: ID
+    autoPlay: Boolean
+    playbackSource: String
 }
 
 type SyncEvent {
@@ -296,6 +306,23 @@ type Mutation {
         requesterDeviceId: ID,
         requester_device_id: ID
     ): ClientSleepTimerResult!
+
+    clientRoomAction(
+        action: String!,
+        roomId: ID,
+        room_id: ID,
+        password: String,
+        autoPlay: Boolean,
+        auto_play: Boolean,
+        playbackSource: String,
+        playback_source: String,
+        targetDeviceId: ID,
+        target_device_id: ID,
+        deviceId: ID,
+        device_id: ID,
+        requesterDeviceId: ID,
+        requester_device_id: ID
+    ): ClientRoomResult!
 }
 
 type Subscription {
@@ -594,6 +621,20 @@ impl Connector for SyncConnector {
                     ex("Set 30-minute sleep timer on client", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
                     ex("Hẹn giờ tắt nhạc cho thiết bị khách", "mutation { clientSleepTimer(minutes: 15, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
                     ex("为客户端设置睡眠定时关闭", "mutation { clientSleepTimer(minutes: 30, targetDeviceId: \"web-1\") { ok event targetDeviceId minutes } }"),
+                ],
+                "",
+                true,
+                vec!["targetDeviceId"],
+            ),
+            op_desc(
+                "clientRoomAction",
+                ProtoOpKind::Mutation,
+                SideEffectHint::SeNone,
+                "Direct a target client device (desktop or self) to join/leave a listening room or switch playback source ('room' | 'personal').",
+                vec![
+                    ex("Join desktop player into listening room and auto-play", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
+                    ex("Đưa trình phát Desktop vào phòng nghe và tự phát nhạc", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
+                    ex("让桌面端加入听歌房并切换播放源自动播放", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
                 ],
                 "",
                 true,
@@ -1251,6 +1292,96 @@ impl Connector for SyncConnector {
                         "event": "agent-sleep-timer",
                         "targetDeviceId": target,
                         "minutes": minutes
+                    }),
+                    "",
+                )
+            }
+            "clientRoomAction" => {
+                let raw_action = req_str(&args, &["action"])?.trim().to_ascii_lowercase();
+                let normalized = match raw_action.as_str() {
+                    "join" | "sync_joined" | "enter" => "join",
+                    "leave" | "sync_left" | "exit" => "leave",
+                    "switch_source" | "source" => "switch_source",
+                    other => {
+                        return Err(ngc_invalid(format!(
+                            "unsupported clientRoomAction `{other}`; expected join, leave, or switch_source"
+                        )));
+                    }
+                };
+                let target = self
+                    .resolve_client_target(&args, &meta)
+                    .map_err(ngc_from_domain_err)?;
+                let room_id = arg_str(&args, &["roomId", "room_id"])
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let auto_play = crate::connectors::arg_bool(&args, &["autoPlay", "auto_play"]);
+                let playback_source = arg_str(&args, &["playbackSource", "playback_source"])
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let password = arg_str(&args, &["password"]).filter(|s| !s.is_empty());
+                if let Some(ref pw) = password {
+                    crate::secrets::register_redactor_secret(pw);
+                }
+
+                if normalized == "join" {
+                    let Some(ref rid) = room_id else {
+                        return Err(ngc_invalid(
+                            "clientRoomAction `join` requires a non-empty `roomId`",
+                        ));
+                    };
+                    let room_state = self.handles.room_state();
+                    crate::room::verify_room_action_join_password(
+                        &room_state,
+                        rid,
+                        target.as_deref(),
+                        password.as_deref(),
+                        meta.permission == "write",
+                        !request.dry_run,
+                    )
+                    .await
+                    .map_err(ngc_from_domain_err)?;
+                }
+                if normalized == "switch_source"
+                    && !matches!(playback_source.as_deref(), Some("room" | "personal"))
+                {
+                    return Err(ngc_invalid(
+                        "clientRoomAction `switch_source` requires `playbackSource` of `room` or `personal`",
+                    ));
+                }
+
+                if request.dry_run {
+                    return mutate_dry_run_ok(json!({
+                        "wouldEmit": "agent-room-action",
+                        "action": normalized,
+                        "roomId": room_id,
+                        "targetDeviceId": target,
+                        "autoPlay": auto_play,
+                        "playbackSource": playback_source
+                    }));
+                }
+
+                let mut payload = json!({
+                    "action": normalized,
+                    "room_id": room_id,
+                    "target_device_id": target,
+                    "auto_play": auto_play,
+                    "playback_source": playback_source,
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    if target.as_deref() == Some("desktop") && meta.permission == "write" {
+                        obj.insert("admin_bypass".to_owned(), Value::Bool(true));
+                    }
+                }
+                self.handles.emit_event("agent-room-action", payload);
+                mutate_ok(
+                    json!({
+                        "ok": true,
+                        "event": "agent-room-action",
+                        "action": normalized,
+                        "roomId": room_id,
+                        "targetDeviceId": target,
+                        "autoPlay": auto_play,
+                        "playbackSource": playback_source
                     }),
                     "",
                 )

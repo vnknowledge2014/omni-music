@@ -848,6 +848,41 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
+/// Strips `<gap:untrusted...>` opening tags and `</gap:untrusted>` closing tags
+/// while keeping inner text intact so wrapped JSON error payloads remain parseable.
+fn strip_untrusted_tag_markers(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut byte_idx = 0;
+    let bytes = raw.as_bytes();
+    let total = bytes.len();
+
+    while byte_idx < total {
+        let rem = &raw[byte_idx..];
+        let rem_bytes = rem.as_bytes();
+
+        if rem_bytes.len() >= 14 && rem_bytes[..14].eq_ignore_ascii_case(b"<gap:untrusted") {
+            let next_byte = rem_bytes.get(14);
+            if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                if let Some(gt) = rem.find('>') {
+                    byte_idx += gt + 1;
+                    continue;
+                }
+            }
+        }
+        if rem_bytes.len() >= 16 && rem_bytes[..16].eq_ignore_ascii_case(b"</gap:untrusted>") {
+            byte_idx += 16;
+            continue;
+        }
+        if let Some(ch) = rem.chars().next() {
+            out.push(ch);
+            byte_idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Strips all `<untrusted_data...>` to `</untrusted_data>` blocks and
 /// `<<UNTRUSTED_DATA...>>` to `<</UNTRUSTED_DATA>>` blocks from raw tool output.
 /// Returns the stripped output along with a boolean indicating whether any
@@ -968,9 +1003,21 @@ pub fn classify_tool_outcome(result: &str) -> &'static str {
         return "error";
     }
 
-    // Check for JSON error / status
-    if stripped_trimmed.starts_with('{') {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(stripped_trimmed) {
+    // Check for JSON error / status (including GraphQL errors wrapped with `<gap:untrusted>` tags
+    // and `runPipeline`/`pipeline` partial/step failures).
+    let marker_stripped = strip_untrusted_tag_markers(raw_trimmed);
+    let marker_trimmed = marker_stripped.trim();
+    let json_candidate = if stripped_trimmed.starts_with('{') {
+        Some(stripped_trimmed.to_owned())
+    } else if marker_trimmed.starts_with('{') {
+        Some(marker_trimmed.to_owned())
+    } else {
+        None
+    };
+    if let Some(ref candidate) = json_candidate {
+        let parsed = serde_json::from_str::<serde_json::Value>(candidate)
+            .or_else(|_| serde_json::from_str::<serde_json::Value>(marker_trimmed));
+        if let Ok(val) = parsed {
             if let Some(map) = val.as_object() {
                 if map.is_empty() {
                     return "empty";
@@ -983,6 +1030,27 @@ pub fn classify_tool_outcome(result: &str) -> &'static str {
                 if let Some(errs) = map.get("errors").and_then(|v| v.as_array()) {
                     if !errs.is_empty() {
                         return "error";
+                    }
+                }
+                if let Some(gap_obj) = map
+                    .get("data")
+                    .and_then(|d| d.get("gap"))
+                    .and_then(|g| g.as_object())
+                {
+                    for field in ["runPipeline", "pipeline"] {
+                        if let Some(steps) = gap_obj
+                            .get(field)
+                            .and_then(|p| p.get("steps"))
+                            .and_then(|s| s.as_array())
+                        {
+                            if steps.iter().any(|st| {
+                                st.get("status")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("FAILED"))
+                            }) {
+                                return "error";
+                            }
+                        }
                     }
                 }
                 if let Some(status) = map.get("status").and_then(|v| v.as_str()) {
@@ -2084,6 +2152,24 @@ mod tests {
         );
         assert_eq!(
             classify_tool_outcome(r#"{"status": "error", "message": "unauthorized"}"#),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_outcome(
+                r#"{"errors":[{"code":"GAP_DENIED","message":"<gap:untrusted source=\"gap\">missing_compensate_for_reversible</gap:untrusted>"}]}"#
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_outcome(
+                r#"<gap:untrusted source="gap">{"data":{"gap":{"runPipeline":{"steps":[{"id":"s1","status":"FAILED"}]}}}}</gap:untrusted>"#
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_outcome(
+                r#"{"data":{"gap":{"pipeline":{"steps":[{"id":"s1","status":"OK"},{"id":"s2","status":"FAILED"}]}}}}"#
+            ),
             "error"
         );
         assert_eq!(classify_tool_outcome(""), "error");

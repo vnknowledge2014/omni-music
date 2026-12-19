@@ -935,7 +935,7 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v1.4.1` (`Milestone M18`) [`EmbeddedGateway`]
+    /// Lazily constructs and caches the zero-fork `GAP v1.5.0` (`Milestone M19`) [`EmbeddedGateway`]
     /// backed by `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
@@ -2089,7 +2089,7 @@ impl OmniGapEngine {
 
         let now_ms = self.inner.clock.unix_millis();
 
-        // GAP v1.4.1 (`Milestone M18`, `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
+        // GAP v1.5.0 (`Milestone M19`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
         // surface construction on repeated clean read-only queries with matching tenant, snapshot
         // generation, Cedar policy version, pre-execution visibility digest, and variables.
         let resp_cache = self.inner.response_cache.load();

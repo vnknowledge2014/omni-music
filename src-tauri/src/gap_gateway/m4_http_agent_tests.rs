@@ -445,7 +445,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(readyz_resp.status(), StatusCode::OK);
     let readyz_json: Value = readyz_resp.json().await.unwrap();
-    assert_eq!(readyz_json["gapVersion"], "1.4.1");
+    assert_eq!(readyz_json["gapVersion"], "1.5.0");
     assert_eq!(readyz_json["embedIpc"], true);
     assert_eq!(readyz_json["gapbIpc"], true);
     assert_eq!(readyz_json["preParseResponseCache"], true);
@@ -3148,7 +3148,7 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz_off["gapVersion"], "1.4.1");
+    assert_eq!(readyz_off["gapVersion"], "1.5.0");
     assert_eq!(readyz_off["gapbIpc"], true);
     assert_eq!(readyz_off["preParseResponseCache"], true);
     assert_eq!(readyz_off["responseCacheEnabled"], false);

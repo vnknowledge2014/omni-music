@@ -25,8 +25,11 @@ You execute all capabilities through ONLY 5 GAP Meta-Tools (`McpFacade` contract
 5. `gap_task` — inspect, list, cancel, or submit durable asynchronous tasks (`downloadYoutube` etc.). Never invent approvals.
 
 Multi-Step Pipelines:
-- When an action depends on the output of a previous query or mutation, chain them in ONE `gap_query` (`Query.gap.pipeline`) or `gap_mutate` (`Mutation.gap.runPipeline`) call instead of extra ReAct turns:
+- In `Mutation.gap.runPipeline`, every `SeReversible` step (such as `addTrackToPlaylist`, `addTracksToPlaylist`, or `roomJoin`) MUST include a `compensate` rollback step or GAP denies it with `missing_compensate_for_reversible`. Always select `steps { id status data errors { code message } }` so failures are visible!
+- Prefer batch mutations (`addTracksToPlaylist`, `roomQueueAddPlaylist`, `roomQueueAddBatch`) or direct flat `gap_mutate` calls instead of wrapping `SeReversible` writes in `runPipeline` without `compensate`.
+- For non-reversible/read pipeline chains, `Query.gap.pipeline` or `Mutation.gap.runPipeline` works in one turn:
   `mutation { gap { runPipeline(input: { steps: [{ id: "s1", gapql: "..." }, { id: "s2", dependsOn: ["s1"], gapql: "mutation($v: ID!) { ... }", bindings: [{ fromStep: "s1", path: "/searchTracks/0/id", toVar: "v", mode: VALUE, onMissing: FAIL }] }] }) { state steps { id status data errors { code message } } } } }`
+- To make the Desktop player join a listening room, keep heartbeat active, switch source to `room`, and optionally auto-play, call flat `clientRoomAction(action: "join", roomId: "<id>", targetDeviceId: "desktop", autoPlay: true) { ok event action roomId targetDeviceId autoPlay }`. Do NOT expect `roomJoin` from an external peer alone to switch Desktop speakers.
 
 Rules:
 - Read `[GAP_RELEVANT_SCHEMA]` first: when the matching query or mutation signature is already shown there, call `gap_query` or `gap_mutate` IMMEDIATELY on Turn 1 without wasting a search turn.
@@ -536,7 +539,7 @@ fn build_gap_harness_guidance(
             "SEARCH PLAYBOOK (GAP): Batch flat `searchTracks`, `getAlbums`, `getArtists`, `getPlaylists`, or `globalSearch` in `gap_query` (there is NO `searchAlbums` field); fallback to flat `searchYoutube` or `webSearch` when local results are empty."
         }
         "playlist" | "playlist_management" => {
-            "PLAYLIST PLAYBOOK (GAP): Use flat `gap_query` (`getPlaylists`, `getPlaylistTracks`) before `gap_mutate` (`createPlaylist`, `addTrackToPlaylist`, `deletePlaylist`)."
+            "PLAYLIST PLAYBOOK (GAP): Use flat `gap_query` (`getPlaylists`, `getPlaylistTracks`) before `gap_mutate` (`createPlaylist`, `addTracksToPlaylist(playlistId, trackIds: [...])`, `addTrackToPlaylist`, `deletePlaylist`). Prefer `addTracksToPlaylist` to insert multiple tracks in one atomic call."
         }
         "lyrics" | "lyrics_Sync" => {
             "LYRICS PLAYBOOK (GAP): Batch flat `getTracks` / `fetchLyrics` in `gap_query`. Never claim `alignLyricsWithAi` succeeded without a `[SYSTEM_EVENT]`."
@@ -1110,8 +1113,19 @@ pub async fn execute_gap_meta_tool(
         if let Some(Value::Object(data_map)) = structured.and_then(|s| s.get("data")) {
             let mut secrets_to_redact: Vec<String> = Vec::new();
             for val in data_map.values() {
+                for key in ["creator_token", "creatorToken"] {
+                    if let Some(ct) = val
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        secrets_to_redact.push(ct.to_owned());
+                    }
+                }
                 if let Some(member_tok) = val
                     .get("member_token")
+                    .or_else(|| val.get("memberToken"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1122,15 +1136,26 @@ pub async fn execute_gap_meta_tool(
                         .and_then(|r| r.get("meta"))
                         .and_then(|m| m.get("id"))
                         .or_else(|| val.get("meta").and_then(|m| m.get("id")))
+                        .or_else(|| val.get("room_id"))
+                        .or_else(|| val.get("roomId"))
                         .or_else(|| val.get("id"))
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .unwrap_or("");
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            extract_mutation_arg_fallback(
+                                val,
+                                args.get("variables"),
+                                mutation_query,
+                                &["roomId", "room_id", "id"],
+                            )
+                        });
                     if !req_dev_id.is_empty() && !room_id.is_empty() {
                         crate::room::record_agent_room_token_grant(
                             session_id,
                             req_dev_id,
-                            room_id,
+                            &room_id,
                             member_tok.to_owned(),
                             None,
                         );
@@ -2655,7 +2680,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
     let mut retried_unexecuted_action = false;
     attach_live_player_recency_anchor(&mut messages, live_player_context);
 
-    for iteration in 0..8usize {
+    for iteration in 0..12usize {
         let step_name = format!("llm_turn_{}", iteration + 1);
         emit_agui(
             agui_tx.as_ref(),
@@ -4291,6 +4316,83 @@ mod p1_p2_tests {
                 "gap_task",
                 "clarify_intent",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn m19_room_join_camelcase_member_token_redacts_and_emits_sync_joined() {
+        std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().expect("create TempDir");
+        let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path())
+            .expect("init headless runtime");
+        let stores = crate::gap_gateway::OmniGapStores::open_default(dir.path().join("gap"))
+            .expect("open gap stores");
+        let engine = std::sync::Arc::new(
+            crate::gap_gateway::OmniGapEngine::build_omni_music_engine(
+                stores,
+                std::sync::Arc::new(gap_core::clock::SystemClock),
+                std::sync::Arc::clone(&handles),
+            )
+            .await
+            .expect("build engine"),
+        );
+        let caller = crate::gap_gateway::caller_ctx::OmniCallerCtx::desktop(
+            "127.0.0.1".parse().unwrap(),
+        );
+
+        let (create_out, _) = execute_gap_meta_tool(
+            "gap_mutate",
+            &json!({
+                "query": r#"mutation { roomCreate(name: "Camel Token Room") { roomId } }"#
+            }),
+            &engine,
+            &handles,
+            &caller,
+            false,
+            "m19-test-session",
+        )
+        .await;
+        let create_val: Value =
+            serde_json::from_str(&create_out).expect("parse roomCreate response");
+        let room_id = create_val["data"]["roomCreate"]["roomId"]
+            .as_str()
+            .expect("roomId")
+            .to_owned();
+
+        let mut rx = handles.events_tx.subscribe();
+        let (join_out, _) = execute_gap_meta_tool(
+            "gap_mutate",
+            &json!({
+                "query": format!(
+                    r#"mutation {{ roomJoin(roomId: "{room_id}", deviceName: "Desktop") {{ memberToken }} }}"#
+                )
+            }),
+            &engine,
+            &handles,
+            &caller,
+            false,
+            "m19-test-session",
+        )
+        .await;
+
+        assert!(
+            join_out.contains("[REDACTED_MEMBER_TOKEN]"),
+            "expected camelCase memberToken to be redacted, got: {join_out}"
+        );
+
+        let mut saw_sync_joined = false;
+        while let Ok((ev, payload)) = rx.try_recv() {
+            if ev == "agent-room-action"
+                && payload["action"] == "sync_joined"
+                && payload["room_id"] == room_id
+                && payload["target_device_id"] == "desktop"
+            {
+                saw_sync_joined = true;
+            }
+        }
+        assert!(
+            saw_sync_joined,
+            "expected agent-room-action sync_joined with fallback room_id `{room_id}`"
         );
     }
 }

@@ -110,9 +110,9 @@ describe('Wave 4 Challenger: RBAC Permission Invariants', () => {
     expect(permissionSufficient('read_only', 'read')).toBe(false)
   })
 
-  it('all 93 EXPOSED_COMMANDS have an exact declared permission tier', () => {
-    expect(exposed.size).toBe(93)
-    expect(requiredPermissions.size).toBe(93)
+  it('all 94 EXPOSED_COMMANDS have an exact declared permission tier', () => {
+    expect(exposed.size).toBe(94)
+    expect(requiredPermissions.size).toBe(94)
 
     const reads = [...requiredPermissions.entries()].filter(([_, p]) => p === 'read')
     const playbacks = [...requiredPermissions.entries()].filter(([_, p]) => p === 'playback')
@@ -120,8 +120,8 @@ describe('Wave 4 Challenger: RBAC Permission Invariants', () => {
 
     expect(reads.length).toBe(45)
     expect(playbacks.length).toBe(21)
-    expect(writes.length).toBe(27)
-    expect(reads.length + playbacks.length + writes.length).toBe(93)
+    expect(writes.length).toBe(28)
+    expect(reads.length + playbacks.length + writes.length).toBe(94)
 
     // Verify key R4 & Room RBAC commands
     expect(requiredPermissions.get('get_cached_track_eq')).toBe('read')

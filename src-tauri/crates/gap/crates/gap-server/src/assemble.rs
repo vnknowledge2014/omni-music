@@ -1051,6 +1051,34 @@ impl BranchFactory for DefaultBranchFactory {
                     )
                     .await
                 }
+                BranchProtocol::Browser => {
+                    let spec = branch
+                        .browser
+                        .as_ref()
+                        .ok_or_else(|| missing_table("browser"))?;
+                    crate::runtime_m8::build_default_browser_branch(
+                        server_file,
+                        branch_index,
+                        &branch.id,
+                        branch.trust_tier(),
+                        spec,
+                    )
+                    .await
+                }
+                BranchProtocol::Computer => {
+                    let spec = branch
+                        .computer
+                        .as_ref()
+                        .ok_or_else(|| missing_table("computer"))?;
+                    crate::runtime_m8::build_default_computer_branch(
+                        server_file,
+                        branch_index,
+                        &branch.id,
+                        branch.trust_tier(),
+                        spec,
+                    )
+                    .await
+                }
             }
         })
     }
@@ -1806,6 +1834,27 @@ fn branch_protocol_and_endpoint(branch: &BranchSpec) -> (Protocol, Endpoint) {
                     .as_ref()
                     .map_or_else(String::new, |s| s.url.clone()),
                 transport: "http".to_owned(),
+            },
+        ),
+        BranchProtocol::Browser => (
+            snap_proto,
+            Endpoint {
+                uri: branch
+                    .browser
+                    .as_ref()
+                    .map_or_else(String::new, |b| b.cdp_endpoint.clone()),
+                transport: custom_name.unwrap_or("browser").to_owned(),
+            },
+        ),
+        BranchProtocol::Computer => (
+            snap_proto,
+            Endpoint {
+                uri: branch
+                    .computer
+                    .as_ref()
+                    .and_then(|c| c.sandbox_endpoint.clone())
+                    .unwrap_or_default(),
+                transport: custom_name.unwrap_or("computer").to_owned(),
             },
         ),
     }

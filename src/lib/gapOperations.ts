@@ -1,5 +1,5 @@
 /**
- * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 142
+ * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 144
  * Omni Music query/mutation operations across the 7 native graph connectors
  * (`library`, `audio`, `sync`, `rooms`, `media`, `librarian`, `system`).
  */
@@ -78,7 +78,11 @@ const SYNC_COMMAND_PAYLOAD_SELECTION = `{ action target query value band gain ga
 const CLIENT_PLAYBACK_SELECTION = `{ ok event targetDeviceId action target payload ${SYNC_COMMAND_PAYLOAD_SELECTION} }`
 const CLIENT_QUEUE_SELECTION = `{ ok event scope targetDeviceId queue ${PLAYBACK_TRACK_SUMMARY_SELECTION} payload ${SYNC_COMMAND_PAYLOAD_SELECTION} }`
 const CLIENT_NAVIGATE_SELECTION = '{ ok event targetDeviceId tab }'
+const ADD_TRACKS_TO_PLAYLIST_SELECTION =
+  '{ ok playlist_id added_count skipped_count total_count }'
 const CLIENT_SLEEP_TIMER_SELECTION = '{ ok event targetDeviceId minutes }'
+const CLIENT_ROOM_SELECTION =
+  '{ ok event action roomId targetDeviceId autoPlay playbackSource }'
 const ROOM_META_FIELDS =
   'id name description visibility has_password owner_device_id owner_name cover_url max_members playback_mode created_at is_pinned repeat_mode sync_volume request_policy creator_device_id linked_playlist_id'
 const ROOM_META_SELECTION = `{ ${ROOM_META_FIELDS} }`
@@ -572,6 +576,16 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('playlistId', 'ID', camelAliases('playlistId')),
       a('trackId', 'ID', camelAliases('trackId')),
     ],
+  },
+  {
+    cmd: 'add_tracks_to_playlist',
+    kind: 'mutation',
+    gqlField: 'addTracksToPlaylist',
+    args: [
+      a('playlistId', 'ID', camelAliases('playlistId')),
+      a('trackIds', '[ID!]', camelAliases('trackIds')),
+    ],
+    selection: ADD_TRACKS_TO_PLAYLIST_SELECTION,
   },
   {
     cmd: 'remove_track_from_playlist',
@@ -1177,6 +1191,22 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
     ],
     selection: CLIENT_SLEEP_TIMER_SELECTION,
+  },
+  {
+    cmd: 'client_room_action',
+    kind: 'mutation',
+    gqlField: 'clientRoomAction',
+    args: [
+      a('action', 'String!', ['action'], 'join'),
+      a('roomId', 'ID', camelAliases('roomId')),
+      a('password', 'String', ['password']),
+      a('autoPlay', 'Boolean', camelAliases('autoPlay')),
+      a('playbackSource', 'String', camelAliases('playbackSource')),
+      a('targetDeviceId', 'ID', camelAliases('targetDeviceId')),
+      a('deviceId', 'ID', camelAliases('deviceId')),
+      a('requesterDeviceId', 'ID', camelAliases('requesterDeviceId')),
+    ],
+    selection: CLIENT_ROOM_SELECTION,
   },
 
   // ── Rooms v2 queries & mutations ────────────────────────────────────

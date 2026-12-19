@@ -1,5 +1,5 @@
 //! Comprehensive Milestone 3 integration, batching, Saga, @join, and RBAC parity tests
-//! covering all 7 domain connectors (93 EXPOSED + 41 DESKTOP_ONLY + 8 Agent-only + 4 Subscriptions = 146 ops).
+//! covering all 7 domain connectors (94 EXPOSED + 41 DESKTOP_ONLY + 9 Agent-only + 4 Subscriptions = 148 ops).
 //!
 //! Uses strictly isolated `tempfile::TempDir` storage (`OmniRuntimeHandles::for_test`) and
 //! `OMNI_DISABLE_KEYCHAIN=1`; NEVER reads or mutates the user desktop `library.db`.
@@ -89,6 +89,7 @@ const AGENT_ONLY_OPS: &[(&str, &str)] = &[
     ("sync.clientQueueAction", "playback"),
     ("sync.clientNavigateUi", "playback"),
     ("sync.clientSleepTimer", "playback"),
+    ("sync.clientRoomAction", "playback"),
     ("media.webSearch", "read"),
     ("media.imageSearch", "read"),
     ("media.searchHeadphoneEq", "read"),
@@ -260,11 +261,11 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
         );
     }
 
-    // Exact 146 operations count (93 exposed + 41 desktop + 8 agent + 4 subscriptions)
+    // Exact 148 operations count (94 exposed + 41 desktop + 9 agent + 4 subscriptions)
     assert_eq!(
         all_ops.len(),
-        146,
-        "expected exactly 146 operations (93 exposed + 41 desktop + 8 agent + 4 subscriptions), got {}",
+        148,
+        "expected exactly 148 operations (94 exposed + 41 desktop + 9 agent + 4 subscriptions), got {}",
         all_ops.len()
     );
 
@@ -279,9 +280,9 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
         })
         .collect();
 
-    assert_eq!(EXPOSED_COMMANDS.len(), 93);
+    assert_eq!(EXPOSED_COMMANDS.len(), 94);
     assert_eq!(DESKTOP_ONLY_COMMANDS_SPEC.len(), 41);
-    assert_eq!(AGENT_ONLY_OPS.len(), 8);
+    assert_eq!(AGENT_ONLY_OPS.len(), 9);
     assert_eq!(SUBSCRIPTION_OPS.len(), 4);
 
     // Every EXPOSED command must appear in Snapshot and NOT be host:desktop.
@@ -369,7 +370,7 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
 }
 
 #[tokio::test]
-async fn m3_exhaustive_rbac_matrix_146_x_6_and_approval_gate() {
+async fn m3_exhaustive_rbac_matrix_148_x_6_and_approval_gate() {
     let (_dir, _handles, engine) = setup_test_engine().await;
     let snap = engine.pin_snapshot();
     let policy = CompiledPolicySet::compile(&omni_cedar_schema(), &[OMNI_CEDAR_POLICIES])
@@ -451,6 +452,7 @@ async fn m3_exhaustive_rbac_matrix_146_x_6_and_approval_gate() {
                                         | "sync.clientQueueAction"
                                         | "sync.clientNavigateUi"
                                         | "sync.clientSleepTimer"
+                                        | "sync.clientRoomAction"
                                 )
                         }
                         _ => false,
@@ -483,7 +485,7 @@ async fn m3_exhaustive_rbac_matrix_146_x_6_and_approval_gate() {
         }
     }
 
-    assert_eq!(checked_pairs, 146 * 6);
+    assert_eq!(checked_pairs, 148 * 6);
 
     // Runtime execution checks through OmniGapEngine::execute for critical subtle boundaries:
     let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
@@ -2209,7 +2211,7 @@ async fn m3_schema_zero_opaque_json_and_field_projection() {
     let snap = engine.pin_snapshot();
 
     // 1. Assert 0 JSON scalars ANYWHERE (top-level returns, nested object fields, input types,
-    //    and `scalar JSON` declarations) across all 7 domain branches (146 ops).
+    //    and `scalar JSON` declarations) across all 7 domain branches (148 ops).
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut sdl_json_branches = Vec::new();
     for branch_name in [
@@ -2256,8 +2258,8 @@ async fn m3_schema_zero_opaque_json_and_field_projection() {
             }
         }
     }
-    assert_eq!(total_ops, 146, "expected 146 operations across 7 branches");
-    assert_eq!(checked_qm, 142, "expected 142 Query/Mutation ops (146 - 4 subscriptions)");
+    assert_eq!(total_ops, 148, "expected 148 operations across 7 branches");
+    assert_eq!(checked_qm, 144, "expected 144 Query/Mutation ops (148 - 4 subscriptions)");
     assert!(
         opaque_hits.is_empty(),
         "found forbidden opaque top-level JSON Query/Mutation returns: {opaque_hits:#?}"
@@ -2845,6 +2847,301 @@ async fn m3_sync_queue_eq_validation_and_library_favorite_event() {
         }
     }
     assert!(saw_fav_ev, "toggleFavorite must emit agent-favorite-toggled with authoritative boolean");
+}
+
+#[tokio::test]
+async fn m19_add_tracks_to_playlist_batch_dedupe_and_undo() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "batch-t1", "Song 1", "Artist", "Album", "/tmp/b1.mp3");
+            insert_sample_track(conn, "batch-t2", "Song 2", "Artist", "Album", "/tmp/b2.mp3");
+            insert_sample_track(conn, "batch-t3", "Song 3", "Artist", "Album", "/tmp/b3.mp3");
+            Ok(())
+        })
+        .expect("seed tracks");
+
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "BSB Batch Test") { id name } }"#,
+        None,
+    )
+    .await;
+    let playlist_id = created["createPlaylist"]["id"].as_str().expect("playlist id").to_owned();
+
+    // Pre-insert batch-t1 to test deduplication against existing rows + duplicate input entries
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($pid: ID!, $tid: ID!) { addTrackToPlaylist(playlistId: $pid, trackId: $tid) }"#,
+        Some(json!({ "pid": playlist_id, "tid": "batch-t1" })),
+    )
+    .await;
+
+    let mut rx = handles.events_tx.subscribe();
+    let batch_res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($pid: ID!, $ids: [ID!]!) {
+            addTracksToPlaylist(playlistId: $pid, trackIds: $ids) {
+                ok playlist_id added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "pid": playlist_id, "ids": ["batch-t1", "batch-t2", "batch-t2", "batch-t3"] })),
+    )
+    .await;
+
+    assert_eq!(batch_res["addTracksToPlaylist"]["ok"], true);
+    assert_eq!(batch_res["addTracksToPlaylist"]["playlist_id"], playlist_id);
+    assert_eq!(batch_res["addTracksToPlaylist"]["added_count"], 2);
+    assert_eq!(batch_res["addTracksToPlaylist"]["skipped_count"], 1);
+    assert_eq!(batch_res["addTracksToPlaylist"]["total_count"], 3);
+
+    // Must emit playlist-updated once for the batch mutation
+    let mut updated_events = 0usize;
+    while let Ok((ev, _)) = rx.try_recv() {
+        if ev == "playlist-updated" {
+            updated_events += 1;
+        }
+    }
+    assert_eq!(updated_events, 1, "addTracksToPlaylist must emit playlist-updated once");
+
+    // Batch undo removes only batch-t2 and batch-t3, preserving pre-existing batch-t1
+    handles
+        .with_db_conn(|conn| {
+            crate::agent::undo_last_action_with_conn(conn, None)?;
+            Ok(())
+        })
+        .expect("undo batch add");
+
+    let tracks_after_undo = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query($pid: ID!) { getPlaylistTracks(playlistId: $pid) { id } }"#,
+        Some(json!({ "pid": playlist_id })),
+    )
+    .await;
+    let remaining_ids: Vec<&str> = tracks_after_undo["getPlaylistTracks"]
+        .as_array()
+        .expect("tracks array")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(remaining_ids, vec!["batch-t1"]);
+}
+
+#[tokio::test]
+async fn m19_client_room_action_rbac_validation_and_no_password_echo() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let write_ctx = ctx_for(&engine, &OmniCallerCtx::paired("peer-w", "write", ip()), true);
+    let read_ctx = ctx_for(&engine, &OmniCallerCtx::paired("peer-r", "read", ip()), true);
+    let play_ctx = ctx_for(&engine, &OmniCallerCtx::paired("peer-p", "playback", ip()), true);
+    let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), true);
+
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "Secret Room", visibility: "private", password: "top-secret-pw") { roomId } }"#,
+        None,
+    )
+    .await;
+    let room_id = created["roomCreate"]["roomId"].as_str().expect("roomId").to_owned();
+
+    let mut rx = handles.events_tx.subscribe();
+
+    // 1. write-tier federated peer targeting desktop succeeds and NEVER echoes password
+    let ok_res = gql(
+        &engine,
+        &write_ctx,
+        r#"mutation($rid: ID!) {
+            clientRoomAction(action: "join", roomId: $rid, targetDeviceId: "desktop", autoPlay: true, password: "top-secret-pw") {
+                ok event action roomId targetDeviceId autoPlay playbackSource
+            }
+        }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert_eq!(ok_res["clientRoomAction"]["ok"], true);
+    assert_eq!(ok_res["clientRoomAction"]["event"], "agent-room-action");
+    assert_eq!(ok_res["clientRoomAction"]["action"], "join");
+    assert_eq!(ok_res["clientRoomAction"]["roomId"], room_id);
+    assert_eq!(ok_res["clientRoomAction"]["targetDeviceId"], "desktop");
+    assert_eq!(ok_res["clientRoomAction"]["autoPlay"], true);
+    assert!(
+        !ok_res.to_string().contains("top-secret-pw"),
+        "clientRoomAction GraphQL response must never echo room password"
+    );
+
+    let mut saw_event = false;
+    while let Ok((ev, payload)) = rx.try_recv() {
+        if ev == "agent-room-action" {
+            assert_eq!(payload["action"], "join");
+            assert_eq!(payload["room_id"], room_id);
+            assert_eq!(payload["target_device_id"], "desktop");
+            assert_eq!(payload["auto_play"], true);
+            assert_eq!(payload["admin_bypass"], true);
+            assert!(
+                payload.get("password").is_none(),
+                "agent-room-action broadcast must never contain a password field"
+            );
+            assert!(
+                !payload.to_string().contains("top-secret-pw"),
+                "agent-room-action broadcast must never leak room password"
+            );
+            saw_event = true;
+        }
+    }
+    assert!(saw_event, "clientRoomAction must emit agent-room-action event");
+
+    // 1b. Non-admin self-target on private password-protected room enforces password and grants 1-time ticket
+    let no_pw_errs = gql_err(
+        &engine,
+        &play_ctx,
+        r#"mutation($rid: ID!) { clientRoomAction(action: "join", roomId: $rid, targetDeviceId: "peer-p") { ok } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert!(!no_pw_errs.is_empty(), "non-admin join without password must fail");
+
+    let bad_pw_errs = gql_err(
+        &engine,
+        &play_ctx,
+        r#"mutation($rid: ID!) { clientRoomAction(action: "join", roomId: $rid, targetDeviceId: "peer-p", password: "wrong") { ok } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert!(!bad_pw_errs.is_empty(), "non-admin join with wrong password must fail");
+
+    let self_ok = gql(
+        &engine,
+        &play_ctx,
+        r#"mutation($rid: ID!) {
+            clientRoomAction(action: "join", roomId: $rid, targetDeviceId: "peer-p", password: "top-secret-pw") {
+                ok event action roomId targetDeviceId
+            }
+        }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert_eq!(self_ok["clientRoomAction"]["ok"], true);
+    assert!(!self_ok.to_string().contains("top-secret-pw"));
+
+    let mut saw_self_ev = false;
+    while let Ok((ev, payload)) = rx.try_recv() {
+        if ev == "agent-room-action" && payload["target_device_id"] == "peer-p" {
+            assert!(payload.get("password").is_none());
+            assert!(!payload.to_string().contains("top-secret-pw"));
+            saw_self_ev = true;
+        }
+    }
+    assert!(saw_self_ev, "self-target join must emit event without password");
+
+    // Subsequent roomJoin succeeds via 1-time verified ticket without re-sending password
+    let ticket_join = gql(
+        &engine,
+        &play_ctx,
+        r#"mutation($rid: ID!) { roomJoin(roomId: $rid, deviceId: "peer-p", deviceName: "Peer P") { role } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert!(ticket_join["roomJoin"]["role"].as_str().is_some());
+
+    // Ticket is 1-time: a second roomJoin without password is rejected again
+    let reuse_errs = gql_err(
+        &engine,
+        &play_ctx,
+        r#"mutation($rid: ID!) { roomJoin(roomId: $rid, deviceId: "peer-p", deviceName: "Peer P") { role } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert!(!reuse_errs.is_empty(), "verified ticket must be single-use");
+
+    // 2. read / playback / guest targeting "desktop" are rejected
+    for (label, ctx) in [("read", &read_ctx), ("playback", &play_ctx), ("guest", &guest_ctx)] {
+        let errs = gql_err(
+            &engine,
+            ctx,
+            r#"mutation($rid: ID!) { clientRoomAction(action: "join", roomId: $rid, targetDeviceId: "desktop") { ok } }"#,
+            Some(json!({ "rid": room_id })),
+        )
+        .await;
+        assert!(
+            !errs.is_empty(),
+            "{label} caller must be rejected when targeting desktop"
+        );
+    }
+
+    // 3. nonexistent roomId is rejected
+    let missing_errs = gql_err(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { clientRoomAction(action: "join", roomId: "does-not-exist", targetDeviceId: "desktop") { ok } }"#,
+        None,
+    )
+    .await;
+    assert!(!missing_errs.is_empty(), "nonexistent roomId must fail");
+
+    // 4. dry_run emits zero events
+    let _ = rx.try_recv();
+    let dry = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(format!(
+                    r#"mutation {{ clientRoomAction(action: "leave", roomId: "{room_id}", targetDeviceId: "desktop") {{ ok }} }}"#
+                )),
+                variables: serde_json::Map::new(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(dry.errors.is_empty(), "leave action valid: {:?}", dry.errors);
+    let mut emitted_after_leave = 0usize;
+    while let Ok((ev, _)) = rx.try_recv() {
+        if ev == "agent-room-action" {
+            emitted_after_leave += 1;
+        }
+    }
+    assert_eq!(emitted_after_leave, 1, "non-dry-run leave emits once");
+
+    // Also invoke connector directly with dry_run: true to guarantee zero emitted events
+    let sync_conn = super::sync::SyncConnector::new(Arc::clone(&handles));
+    let mut req_args = prost_types::Struct::default();
+    req_args.fields.insert(
+        "action".to_owned(),
+        prost_types::Value { kind: Some(prost_types::value::Kind::StringValue("join".to_owned())) },
+    );
+    req_args.fields.insert(
+        "roomId".to_owned(),
+        prost_types::Value { kind: Some(prost_types::value::Kind::StringValue(room_id.clone())) },
+    );
+    req_args.fields.insert(
+        "targetDeviceId".to_owned(),
+        prost_types::Value { kind: Some(prost_types::value::Kind::StringValue("desktop".to_owned())) },
+    );
+    let dry_resp = crate::gap_gateway::caller_ctx::scope_caller_ctx(
+        OmniCallerCtx::desktop(ip()),
+        sync_conn.mutate(
+            gap_proto::ngc::v1::MutateRequest {
+                operation: "clientRoomAction".to_owned(),
+                arguments: Some(req_args),
+                dry_run: true,
+                ..Default::default()
+            },
+            CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5)),
+        ),
+    )
+    .await
+    .expect("dry_run clientRoomAction ok");
+    assert!(dry_resp.dry_run_report.is_some());
+    assert!(
+        rx.try_recv().is_err(),
+        "dry_run: true clientRoomAction must emit zero events"
+    );
 }
 
 
