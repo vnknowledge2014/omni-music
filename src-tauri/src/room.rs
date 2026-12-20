@@ -3160,6 +3160,7 @@ pub async fn room_queue_add(
 ) -> Result<serde_json::Value, String> {
     room_queue_add_ctx(RoomCtx::App(&app), &state, room_id, track_id, device_id, member_token, _caller_permission).await
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn room_queue_add_batch_ctx(
     ctx: RoomCtx<'_>,
     state: &RoomState,
@@ -3168,6 +3169,7 @@ pub(crate) async fn room_queue_add_batch_ctx(
     device_id: Option<String>,
     member_token: Option<String>,
     _caller_permission: Option<String>,
+    deduplicate: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let dev_id = device_id.as_deref().unwrap_or("desktop").to_string();
     {
@@ -3185,16 +3187,39 @@ pub(crate) async fn room_queue_add_batch_ctx(
         }
     });
 
-    let (count, q_clone, pb_clone) = {
+    let dedupe = deduplicate.unwrap_or(true);
+    let (added_count, skipped_count, q_clone, pb_clone) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
         let room = rooms_map.get_mut(&room_id).ok_or_else(|| "Room not found".to_string())?;
         verify_member_token(room, &dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
         check_room_action_with_caller(room, Some(&dev_id), "queue_manage", _caller_permission.as_deref())?;
 
-        let count = resolved_tracks.len();
+        let mut seen = std::collections::HashSet::new();
+        if dedupe {
+            for entry in &room.playback.queue {
+                seen.insert(entry.track_id.clone());
+            }
+            if let Some(curr_id) = room
+                .playback
+                .track
+                .as_ref()
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                seen.insert(curr_id.to_owned());
+            }
+        }
+
+        let mut added_count = 0usize;
+        let mut skipped_count = 0usize;
         for (track_id, (title, artist, duration, cover_url, file_path, source_type, video_id)) in
             resolved_tracks
         {
+            if dedupe && !seen.insert(track_id.clone()) {
+                skipped_count += 1;
+                continue;
+            }
             let pos = room.playback.queue.len() as i32;
             room.playback.queue.push(QueueEntry {
                 id: track_id.clone(),
@@ -3210,6 +3235,7 @@ pub(crate) async fn room_queue_add_batch_ctx(
                 source_type,
                 video_id,
             });
+            added_count += 1;
         }
 
         if room.playback.track.is_none() && !room.playback.queue.is_empty() {
@@ -3218,7 +3244,7 @@ pub(crate) async fn room_queue_add_batch_ctx(
             room.playback.preloaded_from_queue = true;
         }
 
-        (count, room.playback.queue.clone(), room.playback.clone())
+        (added_count, skipped_count, room.playback.queue.clone(), room.playback.clone())
     };
 
     with_db_conn_ctx(ctx, |conn| {
@@ -3227,7 +3253,12 @@ pub(crate) async fn room_queue_add_batch_ctx(
 
     emit_room_state_ctx(ctx, &room_id, &pb_clone);
     emit_queue_changed_ctx(ctx, &room_id, &q_clone);
-    Ok(json!({ "ok": true, "added_count": count }))
+    Ok(json!({
+        "ok": true,
+        "added_count": added_count,
+        "skipped_count": skipped_count,
+        "total_count": q_clone.len(),
+    }))
 }
 
 
@@ -3243,7 +3274,7 @@ pub async fn room_queue_add_batch(
     _caller_permission: Option<String>,
 
 ) -> Result<serde_json::Value, String> {
-    room_queue_add_batch_ctx(RoomCtx::App(&app), &state, room_id, track_ids, device_id, member_token, _caller_permission).await
+    room_queue_add_batch_ctx(RoomCtx::App(&app), &state, room_id, track_ids, device_id, member_token, _caller_permission, None).await
 }
 pub(crate) async fn room_queue_remove_ctx(
     ctx: RoomCtx<'_>,
@@ -3424,6 +3455,7 @@ pub async fn room_queue_clear(
 ) -> Result<serde_json::Value, String> {
     room_queue_clear_ctx(RoomCtx::App(&app), &state, room_id, device_id, member_token, _caller_permission).await
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn room_queue_add_playlist_ctx(
     ctx: RoomCtx<'_>,
     state: &RoomState,
@@ -3432,6 +3464,8 @@ pub(crate) async fn room_queue_add_playlist_ctx(
     device_id: Option<String>,
     member_token: Option<String>,
     _caller_permission: Option<String>,
+    replace: Option<bool>,
+    deduplicate: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let dev_id = device_id.as_deref().unwrap_or("desktop").to_string();
     {
@@ -3461,15 +3495,48 @@ pub(crate) async fn room_queue_add_playlist_ctx(
         res?;
     }
 
-    let (q_clone, pb_clone) = {
+    let do_replace = replace.unwrap_or(false);
+    let dedupe = deduplicate.unwrap_or(true);
+    let (added_count, skipped_count, q_clone, pb_clone) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
         let room = rooms_map.get_mut(&room_id).ok_or_else(|| "Room not found".to_string())?;
         verify_member_token(room, &dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
         check_room_action_with_caller(room, Some(&dev_id), "queue_manage", _caller_permission.as_deref())?;
 
+        if do_replace {
+            room.playback.queue.clear();
+            if !room.playback.is_playing && room.playback.preloaded_from_queue {
+                room.playback.track = None;
+                room.playback.preloaded_from_queue = false;
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        if dedupe {
+            for entry in &room.playback.queue {
+                seen.insert(entry.track_id.clone());
+            }
+            if let Some(curr_id) = room
+                .playback
+                .track
+                .as_ref()
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                seen.insert(curr_id.to_owned());
+            }
+        }
+
+        let mut added_count = 0usize;
+        let mut skipped_count = 0usize;
         for (track_id, (title, artist, duration, cover_url, file_path, source_type, video_id)) in
             playlist_tracks
         {
+            if dedupe && !seen.insert(track_id.clone()) {
+                skipped_count += 1;
+                continue;
+            }
             let pos = room.playback.queue.len() as i32;
             room.playback.queue.push(QueueEntry {
                 id: track_id.clone(),
@@ -3485,6 +3552,7 @@ pub(crate) async fn room_queue_add_playlist_ctx(
                 source_type,
                 video_id,
             });
+            added_count += 1;
         }
 
         if room.playback.track.is_none() && !room.playback.queue.is_empty() {
@@ -3493,7 +3561,7 @@ pub(crate) async fn room_queue_add_playlist_ctx(
             room.playback.preloaded_from_queue = true;
         }
 
-        (room.playback.queue.clone(), room.playback.clone())
+        (added_count, skipped_count, room.playback.queue.clone(), room.playback.clone())
     };
 
     with_db_conn_ctx(ctx, |conn| {
@@ -3502,7 +3570,12 @@ pub(crate) async fn room_queue_add_playlist_ctx(
 
     emit_room_state_ctx(ctx, &room_id, &pb_clone);
     emit_queue_changed_ctx(ctx, &room_id, &q_clone);
-    Ok(json!({ "ok": true }))
+    Ok(json!({
+        "ok": true,
+        "added_count": added_count,
+        "skipped_count": skipped_count,
+        "total_count": q_clone.len(),
+    }))
 }
 
 
@@ -3518,7 +3591,7 @@ pub async fn room_queue_add_playlist(
     _caller_permission: Option<String>,
 
 ) -> Result<serde_json::Value, String> {
-    room_queue_add_playlist_ctx(RoomCtx::App(&app), &state, room_id, playlist_id, device_id, member_token, _caller_permission).await
+    room_queue_add_playlist_ctx(RoomCtx::App(&app), &state, room_id, playlist_id, device_id, member_token, _caller_permission, None, None).await
 }
 pub(crate) async fn room_heartbeat_from_state(
     state: &RoomState,

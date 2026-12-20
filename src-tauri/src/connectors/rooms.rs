@@ -171,6 +171,9 @@ type RoomJoinResult {
 type RoomAck {
     ok: Boolean!
     noop: Boolean
+    added_count: Int
+    skipped_count: Int
+    total_count: Int
 }
 
 type RoomPlaybackReadyResult {
@@ -186,6 +189,8 @@ type RoomSetRepeatResult {
 type RoomQueueAddBatchResult {
     ok: Boolean!
     added_count: Int!
+    skipped_count: Int
+    total_count: Int
 }
 
 type RoomHeartbeatResult {
@@ -486,6 +491,7 @@ type Mutation {
         room_id: ID,
         trackIds: [ID!],
         track_ids: [ID!],
+        deduplicate: Boolean,
         deviceId: ID,
         device_id: ID,
         memberToken: String,
@@ -527,6 +533,8 @@ type Mutation {
         room_id: ID,
         playlistId: ID,
         playlist_id: ID,
+        replace: Boolean,
+        deduplicate: Boolean,
         deviceId: ID,
         device_id: ID,
         memberToken: String,
@@ -907,10 +915,10 @@ impl Connector for RoomsConnector {
                 ex("Thêm bài hát vào hàng đợi phòng", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
                 ex("添加歌曲到房间队列", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
             ], "rooms.roomQueueRemove", true, vec!["roomId"]),
-            op_desc("roomQueueAddBatch", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Batch append multiple tracks to room queue.", vec![
-                ex("Add multiple tracks to room queue", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
-                ex("Thêm nhiều bài hát vào hàng đợi phòng", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
-                ex("批量添加歌曲到房间队列", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count } }"),
+            op_desc("roomQueueAddBatch", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Batch append multiple tracks to room queue, automatically skipping tracks already playing or queued unless `deduplicate: false`.", vec![
+                ex("Add multiple tracks to room queue without duplicates", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count skipped_count total_count } }"),
+                ex("Thêm nhiều bài hát vào hàng đợi phòng không trùng lặp", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count skipped_count total_count } }"),
+                ex("批量添加歌曲到房间队列（自动去重）", "mutation { roomQueueAddBatch(roomId: \"r1\", trackIds: [\"t1\", \"t2\"]) { ok added_count skipped_count total_count } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomQueueRemove", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Remove a track at queue index from room queue.", vec![
                 ex("Remove item from room queue", "mutation { roomQueueRemove(roomId: \"r1\", position: 0) { ok } }"),
@@ -927,10 +935,10 @@ impl Connector for RoomsConnector {
                 ex("Xoá sạch hàng đợi phòng", "mutation { roomQueueClear(roomId: \"r1\") { ok } }"),
                 ex("清空房间队列", "mutation { roomQueueClear(roomId: \"r1\") { ok } }"),
             ], "", true, vec!["roomId"]),
-            op_desc("roomQueueAddPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Append all tracks from a local playlist into room queue.", vec![
-                ex("Load playlist tracks into room queue", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
-                ex("Thêm toàn bộ playlist vào hàng đợi phòng", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
-                ex("将播放列表加入房间队列", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok } }"),
+            op_desc("roomQueueAddPlaylist", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Append tracks from a local playlist into room queue, automatically skipping tracks already playing or queued. Pass `replace: true` to clear existing queued tracks first, or `deduplicate: false` to allow duplicates.", vec![
+                ex("Load playlist tracks into room queue without duplicates", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok added_count skipped_count total_count } }"),
+                ex("Thêm toàn bộ playlist vào hàng đợi phòng tự loại trùng", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok added_count skipped_count total_count } }"),
+                ex("将播放列表加入房间队列（自动去重，支持 replace）", "mutation { roomQueueAddPlaylist(roomId: \"r1\", playlistId: \"p1\") { ok added_count skipped_count total_count } }"),
             ], "", true, vec!["roomId"]),
             op_desc("roomHeartbeat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Keep member presence alive inside a room (25s interval, 90s timeout).", vec![
                 ex("Send room presence heartbeat", "mutation { roomHeartbeat(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
@@ -1549,6 +1557,7 @@ impl Connector for RoomsConnector {
                 let room_id = req_str(&args, &["roomId", "room_id"])?;
                 let track_ids =
                     arg_string_vec(&args, &["trackIds", "track_ids"]).unwrap_or_default();
+                let deduplicate = crate::connectors::arg_bool(&args, &["deduplicate"]);
                 let out = self
                     .handles
                     .with_room_ctx(|ctx| {
@@ -1560,6 +1569,7 @@ impl Connector for RoomsConnector {
                             dev_id,
                             member_token,
                             caller_perm,
+                            deduplicate,
                         )
                     })
                     .await
@@ -1636,6 +1646,8 @@ impl Connector for RoomsConnector {
             "roomQueueAddPlaylist" => {
                 let room_id = req_str(&args, &["roomId", "room_id"])?;
                 let playlist_id = req_str(&args, &["playlistId", "playlist_id"])?;
+                let replace = crate::connectors::arg_bool(&args, &["replace"]);
+                let deduplicate = crate::connectors::arg_bool(&args, &["deduplicate"]);
                 let out = self
                     .handles
                     .with_room_ctx(|ctx| {
@@ -1647,6 +1659,8 @@ impl Connector for RoomsConnector {
                             dev_id,
                             member_token,
                             caller_perm,
+                            replace,
+                            deduplicate,
                         )
                     })
                     .await

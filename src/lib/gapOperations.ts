@@ -103,7 +103,8 @@ const ROOM_JOIN_SELECTION = `{ role room ${ROOM_DATA_SELECTION} member_token mem
 const ROOM_ACK_SELECTION = '{ ok noop }'
 const ROOM_PLAYBACK_READY_SELECTION = '{ ok promoted }'
 const ROOM_SET_REPEAT_SELECTION = '{ ok repeat_mode }'
-const ROOM_QUEUE_ADD_BATCH_SELECTION = '{ ok added_count }'
+const ROOM_QUEUE_ADD_BATCH_SELECTION = '{ ok added_count skipped_count total_count }'
+const ROOM_QUEUE_ADD_PLAYLIST_SELECTION = '{ ok noop added_count skipped_count total_count }'
 const ROOM_HEARTBEAT_SELECTION = '{ ok member_token memberToken creator_token creatorToken }'
 const ROOM_SAVE_PLAYLIST_SELECTION = '{ ok playlist_id track_count }'
 const ROOM_REQUEST_ADD_SELECTION = '{ status track_id request_id }'
@@ -453,7 +454,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     cmd: 'get_playlists',
     kind: 'query',
     gqlField: 'getPlaylists',
-    args: [],
+    args: [a('query', 'String', ['query'])],
     selection: PLAYLIST_SELECTION,
   },
   {
@@ -1424,6 +1425,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     args: [
       ...ARGS_ROOM_COMMON,
       a('trackIds', '[ID!]', camelAliases('trackIds')),
+      a('deduplicate', 'Boolean', ['deduplicate']),
     ],
     selection: ROOM_QUEUE_ADD_BATCH_SELECTION,
   },
@@ -1462,8 +1464,10 @@ const OPS_LIST: readonly GapOperationDef[] = [
     args: [
       ...ARGS_ROOM_COMMON,
       a('playlistId', 'ID', camelAliases('playlistId')),
+      a('replace', 'Boolean', ['replace']),
+      a('deduplicate', 'Boolean', ['deduplicate']),
     ],
-    selection: ROOM_ACK_SELECTION,
+    selection: ROOM_QUEUE_ADD_PLAYLIST_SELECTION,
   },
   {
     cmd: 'room_heartbeat',

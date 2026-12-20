@@ -1778,6 +1778,8 @@ pub(super) fn authorize_submit_task_parsed_steps(
         };
         let (mut surface, surface_fields) =
             build_touched_surface_for_op_ctx(&surface_ctx, &validated, &surface_vars);
+        // Surface is built fresh for this request against the request-pinned `policy` (`TM-22`).
+        surface.plan_policy_version = policy.policy_version_u64();
         let surface_action = match surface.operation_kind {
             OpKind::Mutation => AuthzAction::Mutate,
             OpKind::Query | OpKind::Subscription | OpKind::Task => AuthzAction::Execute,
@@ -1842,7 +1844,10 @@ pub(super) fn authorize_submit_task_parsed_steps(
                         FieldDecisionOutcome::NullWithError | FieldDecisionOutcome::FailWhole
                     )
                 });
-        if !report.allowed_execution || report.document_error.is_some() || all_included_roots_denied
+        if !report.policy_version_matches
+            || !report.allowed_execution
+            || report.document_error.is_some()
+            || all_included_roots_denied
         {
             return Err(forbidden_transport_error());
         }

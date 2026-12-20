@@ -2981,7 +2981,7 @@ fn loopback_ip() -> IpAddr {
 
 #[tokio::test]
 async fn test_v124_live_rule_of_two_session_risk_and_saga_taint() {
-    use gap_exec::mutate::{canonical_args_hash, sign_approval_proof};
+    use gap_exec::mutate::{canonical_args_hash, sign_approval_proof, sign_approval_proof_v2};
     use gap_exec::saga::SagaStep;
 
     std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
@@ -3052,10 +3052,90 @@ async fn test_v124_live_rule_of_two_session_risk_and_saga_taint() {
     );
 
     // 4. Same tainted Agent mutation succeeds WITH valid Ed25519 ApprovalProof signed by Human ("desktop")
+    // 4a. Legacy `gap-approval-v1` proof AND wrong `target_branch` v2 proof MUST be rejected in GAP v1.5.1 (M20).
     let idem_key = "rule-of-two-approve-1";
     let args_hash = canonical_args_hash("library.createPlaylist", &json!({ "name": "AfterT2" }));
-    let proof = sign_approval_proof(
+    let legacy_proof = sign_approval_proof(
         &engine.stores().approval_signing_key,
+        "apr-rule-of-two-legacy",
+        "desktop",
+        engine.clock().now_timestamp(),
+        "library.createPlaylist",
+        args_hash,
+        idem_key,
+    )
+    .expect("sign legacy v1 approval proof");
+    let mut legacy_ext = JsonMap::new();
+    legacy_ext.insert(
+        "gap".to_owned(),
+        json!({
+            "idempotencyKey": "rule-of-two-legacy-key",
+            "approvalProof": crate::gap_gateway::engine::approval_proof_to_json(&legacy_proof),
+        }),
+    );
+    let legacy_resp = engine
+        .execute(
+            &desktop_agent,
+            GraphqlRequest {
+                query: Some(r#"mutation { createPlaylist(name: "AfterT2") { id name } }"#.to_owned()),
+                extensions: legacy_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            legacy_resp.errors.first().map(|e| e.code()),
+            Some(ErrorCode::ApprovalRequired | ErrorCode::Forbidden)
+        ),
+        "legacy gap-approval-v1 proof must be rejected in GAP v1.5.1: {:?}",
+        legacy_resp.errors
+    );
+
+    let wrong_branch_proof = sign_approval_proof_v2(
+        &engine.stores().approval_signing_key,
+        omni_tenant_id().as_str(),
+        "rooms",
+        "apr-rule-of-two-wrong-branch",
+        "desktop",
+        engine.clock().now_timestamp(),
+        "library.createPlaylist",
+        args_hash,
+        idem_key,
+    )
+    .expect("sign wrong-branch v2 approval proof");
+    let mut wrong_ext = JsonMap::new();
+    wrong_ext.insert(
+        "gap".to_owned(),
+        json!({
+            "idempotencyKey": idem_key,
+            "approvalProof": crate::gap_gateway::engine::approval_proof_to_json(&wrong_branch_proof),
+        }),
+    );
+    let wrong_resp = engine
+        .execute(
+            &desktop_agent,
+            GraphqlRequest {
+                query: Some(r#"mutation { createPlaylist(name: "AfterT2") { id name } }"#.to_owned()),
+                extensions: wrong_ext,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            wrong_resp.errors.first().map(|e| e.code()),
+            Some(ErrorCode::ApprovalRequired | ErrorCode::Forbidden)
+        ),
+        "v2 proof bound to wrong target_branch must be rejected: {:?}",
+        wrong_resp.errors
+    );
+
+    // 4b. Matching `gap-approval-v2` proof bound to `(tenant, branch, op, args_hash, idem_key)` succeeds.
+    let proof = sign_approval_proof_v2(
+        &engine.stores().approval_signing_key,
+        omni_tenant_id().as_str(),
+        "library",
         "apr-rule-of-two-1",
         "desktop",
         engine.clock().now_timestamp(),
@@ -3063,7 +3143,7 @@ async fn test_v124_live_rule_of_two_session_risk_and_saga_taint() {
         args_hash,
         idem_key,
     )
-    .expect("sign Ed25519 approval proof");
+    .expect("sign Ed25519 gap-approval-v2 proof");
     let mut approve_ext = JsonMap::new();
     approve_ext.insert(
         "gap".to_owned(),

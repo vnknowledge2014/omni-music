@@ -3144,5 +3144,224 @@ async fn m19_client_room_action_rbac_validation_and_no_password_echo() {
     );
 }
 
+#[tokio::test]
+async fn m19_get_playlists_query_filter_and_room_queue_dedupe_and_replace() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(conn, "q-t1", "Song 1", "BSB", "Hits", "/tmp/q1.mp3");
+            insert_sample_track(conn, "q-t2", "Song 2", "BSB", "Hits", "/tmp/q2.mp3");
+            insert_sample_track(conn, "q-t3", "Song 3", "BSB", "Hits", "/tmp/q3.mp3");
+            insert_sample_track(conn, "q-t4", "Song 4", "Chill", "Night", "/tmp/q4.mp3");
+            Ok(())
+        })
+        .expect("seed tracks");
+
+    let p1 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "Backstreet Boys Greatest Hits", description: "Official 90s pop") { id } }"#,
+        None,
+    )
+    .await["createPlaylist"]["id"]
+        .as_str()
+        .expect("p1 id")
+        .to_owned();
+    let p2 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "Chill Acoustics", description: "Late night relax") { id } }"#,
+        None,
+    )
+    .await["createPlaylist"]["id"]
+        .as_str()
+        .expect("p2 id")
+        .to_owned();
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($pid: ID!, $ids: [ID!]!) { addTracksToPlaylist(playlistId: $pid, trackIds: $ids) { ok } }"#,
+        Some(json!({ "pid": p1, "ids": ["q-t1", "q-t2", "q-t3"] })),
+    )
+    .await;
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($pid: ID!, $ids: [ID!]!) { addTracksToPlaylist(playlistId: $pid, trackIds: $ids) { ok } }"#,
+        Some(json!({ "pid": p2, "ids": ["q-t4"] })),
+    )
+    .await;
+
+    // 1. `getPlaylists(query: ...)` filters case-insensitively on name and description
+    let all_pl = gql(&engine, &desktop_ctx, r#"query { getPlaylists { id name } }"#, None).await;
+    assert_eq!(all_pl["getPlaylists"].as_array().expect("arr").len(), 2);
+
+    let by_name = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { getPlaylists(query: "backstreet") { id name } }"#,
+        None,
+    )
+    .await;
+    let by_name_ids: Vec<&str> = by_name["getPlaylists"]
+        .as_array()
+        .expect("arr")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(by_name_ids, vec![p1.as_str()]);
+
+    let by_desc = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { getPlaylists(query: "late night") { id name } }"#,
+        None,
+    )
+    .await;
+    let by_desc_ids: Vec<&str> = by_desc["getPlaylists"]
+        .as_array()
+        .expect("arr")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(by_desc_ids, vec![p2.as_str()]);
+
+    // 2. Create room and verify `roomQueueAddBatch` deduplicates by default
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "Dedupe Station") { roomId memberToken } }"#,
+        None,
+    )
+    .await;
+    let room_id = created["roomCreate"]["roomId"].as_str().expect("roomId").to_owned();
+    let member_token = created["roomCreate"]["memberToken"].as_str().expect("memberToken").to_owned();
+
+    let batch_res = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $ids: [ID!]!) {
+            roomQueueAddBatch(roomId: $rid, memberToken: $mt, trackIds: $ids) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "ids": ["q-t1", "q-t2", "q-t2"] })),
+    )
+    .await;
+    assert_eq!(batch_res["roomQueueAddBatch"]["added_count"], 2);
+    assert_eq!(batch_res["roomQueueAddBatch"]["skipped_count"], 1);
+    assert_eq!(batch_res["roomQueueAddBatch"]["total_count"], 2);
+
+    // 3. `roomQueueAddPlaylist` skips existing queued & preloaded playing tracks
+    let pl_add_1 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $pid: ID!) {
+            roomQueueAddPlaylist(roomId: $rid, memberToken: $mt, playlistId: $pid) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "pid": p1 })),
+    )
+    .await;
+    assert_eq!(pl_add_1["roomQueueAddPlaylist"]["added_count"], 1);
+    assert_eq!(pl_add_1["roomQueueAddPlaylist"]["skipped_count"], 2);
+    assert_eq!(pl_add_1["roomQueueAddPlaylist"]["total_count"], 3);
+
+    // Calling again is completely idempotent
+    let pl_add_2 = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $pid: ID!) {
+            roomQueueAddPlaylist(roomId: $rid, memberToken: $mt, playlistId: $pid) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "pid": p1 })),
+    )
+    .await;
+    assert_eq!(pl_add_2["roomQueueAddPlaylist"]["added_count"], 0);
+    assert_eq!(pl_add_2["roomQueueAddPlaylist"]["skipped_count"], 3);
+    assert_eq!(pl_add_2["roomQueueAddPlaylist"]["total_count"], 3);
+
+    // 4. `replace: true` while paused/preloaded clears queue + preloaded track and loads new playlist
+    let rep_paused = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $pid: ID!) {
+            roomQueueAddPlaylist(roomId: $rid, memberToken: $mt, playlistId: $pid, replace: true) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "pid": p2 })),
+    )
+    .await;
+    assert_eq!(rep_paused["roomQueueAddPlaylist"]["added_count"], 1);
+    assert_eq!(rep_paused["roomQueueAddPlaylist"]["skipped_count"], 0);
+    assert_eq!(rep_paused["roomQueueAddPlaylist"]["total_count"], 1);
+
+    let room_after_paused_replace = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query($rid: ID!) { roomGet(roomId: $rid) { playback { trackId is_playing queue { track_id } } } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert_eq!(room_after_paused_replace["roomGet"]["playback"]["trackId"], "q-t4");
+
+    // 5. While actively playing, `replace: true` preserves playing track and replaces queue cleanly
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String) { roomPlay(roomId: $rid, memberToken: $mt) { ok } }"#,
+        Some(json!({ "rid": room_id, "mt": member_token })),
+    )
+    .await;
+
+    let rep_playing = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $pid: ID!) {
+            roomQueueAddPlaylist(roomId: $rid, memberToken: $mt, playlistId: $pid, replace: true) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "pid": p1 })),
+    )
+    .await;
+    assert_eq!(rep_playing["roomQueueAddPlaylist"]["added_count"], 3);
+    assert_eq!(rep_playing["roomQueueAddPlaylist"]["skipped_count"], 0);
+    assert_eq!(rep_playing["roomQueueAddPlaylist"]["total_count"], 3);
+
+    let room_playing = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query($rid: ID!) { roomGet(roomId: $rid) { playback { trackId is_playing } } }"#,
+        Some(json!({ "rid": room_id })),
+    )
+    .await;
+    assert_eq!(room_playing["roomGet"]["playback"]["trackId"], "q-t4");
+    assert_eq!(room_playing["roomGet"]["playback"]["is_playing"], true);
+
+    // 6. `deduplicate: false` explicitly opts out for `roomQueueAddBatch`
+    let allow_dup = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($rid: ID!, $mt: String, $ids: [ID!]!) {
+            roomQueueAddBatch(roomId: $rid, memberToken: $mt, trackIds: $ids, deduplicate: false) {
+                ok added_count skipped_count total_count
+            }
+        }"#,
+        Some(json!({ "rid": room_id, "mt": member_token, "ids": ["q-t4", "q-t4"] })),
+    )
+    .await;
+    assert_eq!(allow_dup["roomQueueAddBatch"]["added_count"], 2);
+    assert_eq!(allow_dup["roomQueueAddBatch"]["skipped_count"], 0);
+    assert_eq!(allow_dup["roomQueueAddBatch"]["total_count"], 5);
+}
+
 
 

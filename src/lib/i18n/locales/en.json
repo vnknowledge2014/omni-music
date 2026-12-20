@@ -251,7 +251,7 @@
     "system_one_tab_jev": "Jev / NVIDIA / Open-Source",
     "system_one_tab_laya": "Manual (@receptron/laya)",
     "system_one_guide_ollama_desc": "Ollama natively exposes /v1/systemone for decision models (such as laya:322m-multilingual-bf16, kev, d3, tev1) with zero extra daemon.",
-    "system_one_guide_gemini_desc": "Google Gemini Decisions (POST /v1beta/decisions, gemini-decision-2 default & gemini-decision-1 compatible) evaluates batches in a single forward pass with zero output tokens via GraphProtocol GAP v1.5.0 gap-s1.",
+    "system_one_guide_gemini_desc": "Google Gemini Decisions (POST /v1beta/decisions, gemini-decision-2 default & gemini-decision-1 compatible) evaluates batches in a single forward pass with zero output tokens via GraphProtocol GAP v1.5.1 gap-s1.",
     "system_one_guide_laya_serve_desc": "NandhaKishorM/laya 0.6 (laya-serve) and Vega-U (14.3M ultra-fast, 73,728-token context) expose POST /v1/systemone with conformal prediction, abstention thresholds, and custom true/false NOUL criteria.",
     "system_one_guide_jev_desc": "Connect any TypeSafe Jev, OpenJev, NVIDIA, or open-source System-1 server exposing /v1/systemone (choice / score / noul).",
     "system_one_guide_laya_desc": "Install @receptron/laya locally for Omni Music to launch an isolated Node.js ONNX sidecar on http://127.0.0.1:8788.",

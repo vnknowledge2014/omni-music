@@ -30,8 +30,8 @@ use gap_core::snapshot::{
 use gap_core::transport_mode::TransportOrigin;
 use gap_core::traits::BoxFuture;
 use gap_exec::mutate::{
-    canonical_args_hash, verify_approval_proof, ApprovalReplayGuard, MutationExecutionRequest,
-    MutationExecutionResult,
+    canonical_args_hash, verify_approval_proof_v2, ApprovalReplayGuard, DEFAULT_MAX_APPROVAL_TTL_MS,
+    MutationExecutionRequest, MutationExecutionResult,
 };
 use gap_exec::tasks::{SubmitTaskInput, TaskStepKind, TaskStepSpec, TaskStrategy, TaskView};
 use gap_ngc_sdk::connector::{BoxStream, CallScope, NgcResult};
@@ -834,8 +834,21 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
         };
         let args_val = JsonValue::Object(args_map);
         let snap = pinned_snapshot(ctx, &self.engine);
-        let canon_op = resolve_peer_operation(&snap, &req.operation)
+        let resolved = resolve_peer_operation(&snap, &req.operation);
+        let canon_op = resolved
+            .as_ref()
             .map(|(_, _, od)| od.id.as_str().to_owned());
+        let target_branch = resolved
+            .as_ref()
+            .map(|(_, bd, _)| bd.id.as_str().to_owned())
+            .or_else(|| req.operation.split_once('.').map(|(b, _)| b.to_owned()))
+            .unwrap_or_else(|| "peer".to_owned());
+        let expected_tenant = if !ctx.tenant_id.is_empty() {
+            ctx.tenant_id.as_str()
+        } else {
+            peer.tenant_id.as_str()
+        };
+        let now_ts = SystemClock.now_timestamp();
 
         let vk = &self.engine.stores().approval_verifying_key;
         let replay_guard = (!req.dry_run).then_some(&*self.replay_guard);
@@ -843,32 +856,44 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
         let verified = match canon_op.as_deref() {
             Some(qualified) if qualified != req.operation => {
                 let qualified_hash = canonical_args_hash(qualified, &args_val);
-                if verify_approval_proof(
+                if verify_approval_proof_v2(
                     vk,
                     proof,
+                    expected_tenant,
+                    &target_branch,
                     qualified,
                     qualified_hash,
                     &ctx.idempotency_key,
+                    now_ts,
+                    DEFAULT_MAX_APPROVAL_TTL_MS,
                     None,
                 )
                 .is_ok()
                 {
-                    verify_approval_proof(
+                    verify_approval_proof_v2(
                         vk,
                         proof,
+                        expected_tenant,
+                        &target_branch,
                         qualified,
                         qualified_hash,
                         &ctx.idempotency_key,
+                        now_ts,
+                        DEFAULT_MAX_APPROVAL_TTL_MS,
                         replay_guard,
                     )
                 } else {
                     let raw_hash = canonical_args_hash(&req.operation, &args_val);
-                    verify_approval_proof(
+                    verify_approval_proof_v2(
                         vk,
                         proof,
+                        expected_tenant,
+                        &target_branch,
                         &req.operation,
                         raw_hash,
                         &ctx.idempotency_key,
+                        now_ts,
+                        DEFAULT_MAX_APPROVAL_TTL_MS,
                         replay_guard,
                     )
                 }
@@ -876,12 +901,16 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
             _ => {
                 let op_name = canon_op.as_deref().unwrap_or(&req.operation);
                 let args_hash = canonical_args_hash(op_name, &args_val);
-                verify_approval_proof(
+                verify_approval_proof_v2(
                     vk,
                     proof,
+                    expected_tenant,
+                    &target_branch,
                     op_name,
                     args_hash,
                     &ctx.idempotency_key,
+                    now_ts,
+                    DEFAULT_MAX_APPROVAL_TTL_MS,
                     replay_guard,
                 )
             }
@@ -1577,23 +1606,32 @@ impl NgcPeerBackend for OmniPeerBackend {
             if let Some(ref proof) = req.approval {
                 let effective_key = idem_key.as_deref().unwrap_or("");
                 let vk = &engine.stores().approval_verifying_key;
+                let now_ts = SystemClock.now_timestamp();
                 let qualified_hash = canonical_args_hash(&qualified_op, &args_json);
                 let raw_hash = canonical_args_hash(&req.operation, &args_json);
-                let valid = verify_approval_proof(
+                let valid = verify_approval_proof_v2(
                     vk,
                     proof,
+                    tenant.as_str(),
+                    branch_id,
                     &qualified_op,
                     qualified_hash,
                     effective_key,
+                    now_ts,
+                    DEFAULT_MAX_APPROVAL_TTL_MS,
                     None,
                 )
                 .is_ok()
-                    || verify_approval_proof(
+                    || verify_approval_proof_v2(
                         vk,
                         proof,
+                        tenant.as_str(),
+                        branch_id,
                         &req.operation,
                         raw_hash,
                         effective_key,
+                        now_ts,
+                        DEFAULT_MAX_APPROVAL_TTL_MS,
                         None,
                     )
                     .is_ok();

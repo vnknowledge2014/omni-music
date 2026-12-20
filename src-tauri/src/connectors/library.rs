@@ -125,7 +125,7 @@ type Query {
     getAlbumTracks(albumId: ID, album_id: ID): [Track!]!
     getArtists: [Artist!]!
     getArtistTracks(artistId: ID, artist_id: ID): [Track!]!
-    getPlaylists: [Playlist!]!
+    getPlaylists(query: String): [Playlist!]!
     getPlaylistTracks(playlistId: ID, playlist_id: ID): [Track!]!
     getFavoriteTracks: [Track!]!
     getPlaybackHistory: [Track!]!
@@ -598,10 +598,11 @@ impl Connector for LibraryConnector {
                 ex("lấy bài hát của nghệ sĩ ca sĩ", "{ getArtistTracks(artistId: \"ar1\") { id title } }"),
                 ex("获取歌手的曲目", "{ getArtistTracks(artistId: \"ar1\") { id title } }"),
             ], "", false, vec!["id"]),
-            op_desc("getPlaylists", ProtoOpKind::Query, SideEffectHint::SeNone, "List all user playlists with optional batched tracks.", vec![
+            op_desc("getPlaylists", ProtoOpKind::Query, SideEffectHint::SeNone, "List or search user playlists by name/description (case-insensitive `query` filter) with optional batched tracks.", vec![
                 ex("list all playlists", "{ getPlaylists { id name } }"),
-                ex("xem danh sách phát playlist", "{ getPlaylists { id name } }"),
-                ex("获取所有播放列表歌单", "{ getPlaylists { id name } }"),
+                ex("search find playlist by name", "{ getPlaylists(query: \"chill\") { id name } }"),
+                ex("tìm kiểm tra playlist danh sách phát theo tên", "{ getPlaylists(query: \"chill\") { id name } }"),
+                ex("搜索查找播放列表歌单", "{ getPlaylists(query: \"chill\") { id name } }"),
             ], "", false, vec!["id"]),
             op_desc("getPlaylistTracks", ProtoOpKind::Query, SideEffectHint::SeNone, "Get ordered tracks inside a playlist.", vec![
                 ex("get songs inside playlist", "{ getPlaylistTracks(playlistId: \"p1\") { id title } }"),
@@ -960,13 +961,27 @@ impl Connector for LibraryConnector {
                 ok_object_stream(rows)
             }
             "getPlaylists" => {
+                let query_filter = arg_str(&args, &["query"])
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
                 let want_tracks = selection_has_field(sel, "tracks");
                 let want_lyrics = selection_has_field(sel, "lyrics");
                 let want_eq = selection_has_field(sel, "cachedEq");
                 let rows = self
                     .handles
                     .with_db_reader(|conn| {
-                        let playlists = crate::db::get_playlists(conn).map_err(|e| e.to_string())?;
+                        let mut playlists =
+                            crate::db::get_playlists(conn).map_err(|e| e.to_string())?;
+                        if let Some(ref q) = query_filter {
+                            playlists.retain(|p| {
+                                p.name.to_lowercase().contains(q)
+                                    || p.description
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .to_lowercase()
+                                        .contains(q)
+                            });
+                        }
                         let mut grouped = if want_tracks {
                             let ids: Vec<String> = playlists.iter().map(|p| p.id.clone()).collect();
                             batch_playlist_tracks(conn, &ids)?

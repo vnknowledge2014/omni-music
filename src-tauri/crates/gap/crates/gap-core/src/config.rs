@@ -41,7 +41,10 @@ pub use branches::{
     SurrealAuthBranchKind, SurrealAuthBranchSpec, SurrealBranchSpec, SurrealSqlEndpointModeConfig,
     VectorBackendKind, VectorBranchSpec, has_forbidden_cua_scheme, validate_branches_and_keys,
 };
-use branches::{has_embedded_userinfo, is_http_url};
+use branches::{
+    has_embedded_userinfo, is_cleartext_http_url, is_http_url, is_loopback_url,
+    is_remote_cleartext_cua_url,
+};
 pub use embeddings::{
     DEFAULT_EMBEDDING_MODEL, EmbeddingAuthHeaderKind, EmbeddingPoolingKind, EmbeddingProviderKind,
     EmbeddingsConfig,
@@ -1185,16 +1188,88 @@ fn coerce_env_value(path: &[String], raw: &str) -> toml::Value {
     toml::Value::String(raw.to_owned())
 }
 
+pub(crate) fn path_has_parent_dir_or_nul(path: &Path) -> bool {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return true;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+}
+
+pub(crate) fn str_has_parent_dir_or_nul(raw: &str) -> bool {
+    path_has_parent_dir_or_nul(Path::new(raw))
+}
+
+fn is_recognized_helper_gap_env(env_key: &str) -> bool {
+    matches!(
+        env_key,
+        "GAP_CONFIG" | "GAP_DRIFT_POLL_INTERVAL_MS" | "GAP_PEER_SUBJECT_ASSERTION"
+    ) || env_key.starts_with("GAP_WORKER_")
+        || env_key.starts_with("GAP_VAULT_")
+}
+
+fn extract_env_secret_refs(toml_str: &str) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let mut rest = toml_str;
+    while let Some(pos) = rest.find("env://") {
+        let after = &rest[pos + "env://".len()..];
+        let mut len = 0usize;
+        for (i, b) in after.bytes().enumerate() {
+            let ok = if i == 0 {
+                b.is_ascii_uppercase() || b == b'_'
+            } else {
+                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+            };
+            if ok {
+                len = i + 1;
+            } else {
+                break;
+            }
+        }
+        if len > 0 {
+            refs.insert(after[..len].to_owned());
+        }
+        rest = &after[len..];
+    }
+    refs
+}
+
 fn insert_env_override(
     root: &mut Table,
     env_key: &str,
     raw_value: &str,
+    referenced_env_vars: &BTreeSet<String>,
 ) -> Result<(), ConfigError> {
     let Some(stripped) = env_key.strip_prefix(ENV_OVERRIDE_PREFIX) else {
         return Ok(());
     };
     if stripped.is_empty() {
         return Err(ConfigError::InvalidEnvKey(env_key.to_owned()));
+    }
+    // Only treat `GAP_*__*` nested keys and `GAP_PROFILE` as config overrides; skip recognized
+    // runtime helper env vars and variables referenced as `env://<VAR>` in the TOML (`INV-15`),
+    // and fail closed on unknown single-underscore `GAP_*` keys.
+    if !stripped.contains("__") {
+        if stripped.eq_ignore_ascii_case("PROFILE") {
+            root.insert(
+                "profile".to_owned(),
+                toml::Value::String(raw_value.to_owned()),
+            );
+            return Ok(());
+        }
+        if is_recognized_helper_gap_env(env_key) || referenced_env_vars.contains(env_key) {
+            return Ok(());
+        }
+        return Err(ConfigError::Parse(format!(
+            "unknown environment override variable `{env_key}` (expected `GAP_*__*`, `GAP_PROFILE`, a recognized helper var, or an `env://` reference)"
+        )));
     }
     let segments: Vec<String> = stripped
         .split("__")
@@ -1269,8 +1344,9 @@ impl GapConfig {
         let mut table: Table = toml_str
             .parse()
             .map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))?;
+        let referenced_env_vars = extract_env_secret_refs(toml_str);
         for (k, v) in env_vars {
-            insert_env_override(&mut table, k.as_ref(), v.as_ref())?;
+            insert_env_override(&mut table, k.as_ref(), v.as_ref(), &referenced_env_vars)?;
         }
         let cfg = Self::deserialize(table)
             .map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))?;
@@ -1304,6 +1380,68 @@ impl GapConfig {
                 field: "auth.allow_anonymous",
                 reason: "anonymous access is forbidden when profile = \"prod\" (SEC-002)"
                     .to_owned(),
+            });
+        }
+        if let Some(jwks) = &self.auth.jwks_uri {
+            if !is_http_url(jwks) || has_embedded_userinfo(jwks) {
+                return Err(ConfigError::Validation {
+                    field: "auth.jwks_uri",
+                    reason: "must be a valid http:// or https:// URL without embedded credentials or control characters (INV-15)".to_owned(),
+                });
+            }
+            if self.profile == Profile::Prod
+                && is_cleartext_http_url(jwks)
+                && !is_loopback_url(jwks)
+            {
+                return Err(ConfigError::Validation {
+                    field: "auth.jwks_uri",
+                    reason: "non-loopback auth.jwks_uri requires https:// when profile = \"prod\" (SEC-001)".to_owned(),
+                });
+            }
+        }
+        if str_has_parent_dir_or_nul(&self.security.policy_dir) {
+            return Err(ConfigError::Validation {
+                field: "security.policy_dir",
+                reason: "policy_dir must not contain `..` path traversal or NUL bytes (SEC-020)"
+                    .to_owned(),
+            });
+        }
+        if self.profile == Profile::Prod {
+            if self.security.allow_unsandboxed {
+                return Err(ConfigError::Validation {
+                    field: "security.allow_unsandboxed",
+                    reason:
+                        "allow_unsandboxed = true is forbidden when profile = \"prod\" (SEC-071)"
+                            .to_owned(),
+                });
+            }
+            if !self.security.four_eyes_approval {
+                return Err(ConfigError::Validation {
+                    field: "security.four_eyes_approval",
+                    reason:
+                        "four_eyes_approval = false is forbidden when profile = \"prod\" (RUN-071)"
+                            .to_owned(),
+                });
+            }
+        }
+        if str_has_parent_dir_or_nul(&self.storage.sqlite_path) {
+            return Err(ConfigError::Validation {
+                field: "storage.sqlite_path",
+                reason: "sqlite_path must not contain `..` path traversal or NUL bytes".to_owned(),
+            });
+        }
+        if str_has_parent_dir_or_nul(&self.storage.blob_dir) {
+            return Err(ConfigError::Validation {
+                field: "storage.blob_dir",
+                reason: "blob_dir must not contain `..` path traversal or NUL bytes".to_owned(),
+            });
+        }
+        if let Some(otlp) = &self.telemetry.otlp_endpoint
+            && (!is_http_url(otlp) || has_embedded_userinfo(otlp))
+        {
+            return Err(ConfigError::Validation {
+                field: "telemetry.otlp_endpoint",
+                reason: "must be a valid http:// or https:// URL without embedded credentials or control characters (OPS-010, INV-15)".to_owned(),
             });
         }
         if let Some(h3_addr) = &self.server.http3_listen
@@ -1343,6 +1481,14 @@ impl GapConfig {
         validate_branches_and_keys(&self.branches, &self.api_keys)?;
         if self.profile == Profile::Prod {
             for (i, branch) in self.branches.iter().enumerate() {
+                if let Some(browser) = &branch.browser
+                    && is_remote_cleartext_cua_url(&browser.cdp_endpoint)
+                {
+                    return Err(ConfigError::InvalidEntry {
+                        path: format!("branches[{i}].browser.cdp_endpoint"),
+                        reason: "remote cleartext ws:// or http:// cdp_endpoint is forbidden when profile = \"prod\" (CUA-003)".to_owned(),
+                    });
+                }
                 if let Some(computer) = &branch.computer
                     && (computer.isolation == CuaIsolationMode::LocalDesktop
                         || computer.allow_local_desktop)
@@ -1455,15 +1601,23 @@ impl GapConfig {
                     .to_owned(),
             });
         }
-        if let Some(ep) = &self.federation.token_exchange.endpoint
-            && (ep.trim().is_empty() || !is_http_url(ep) || has_embedded_userinfo(ep))
-        {
-            return Err(ConfigError::Validation {
-                field: "federation.token_exchange.endpoint",
-                reason:
-                    "must be a non-empty http:// or https:// URL without embedded credentials (INV-15)"
-                        .to_owned(),
-            });
+        if let Some(ep) = &self.federation.token_exchange.endpoint {
+            if ep.trim().is_empty() || !is_http_url(ep) || has_embedded_userinfo(ep) {
+                return Err(ConfigError::Validation {
+                    field: "federation.token_exchange.endpoint",
+                    reason:
+                        "must be a non-empty http:// or https:// URL without embedded credentials (INV-15)"
+                            .to_owned(),
+                });
+            }
+            if self.profile == Profile::Prod && is_cleartext_http_url(ep) && !is_loopback_url(ep) {
+                return Err(ConfigError::Validation {
+                    field: "federation.token_exchange.endpoint",
+                    reason:
+                        "non-loopback token_exchange.endpoint requires https:// when profile = \"prod\" (FED-008)"
+                            .to_owned(),
+                });
+            }
         }
         let mut peer_ids = BTreeSet::new();
         for (i, peer) in self.federation.peers.iter().enumerate() {
@@ -1478,6 +1632,25 @@ impl GapConfig {
                     path: format!("federation.peers[{i}].endpoint"),
                     reason:
                         "must be an http:// or https:// URL without embedded credentials (INV-15)"
+                            .to_owned(),
+                });
+            }
+            if is_cleartext_http_url(&peer.endpoint) && !peer.allow_insecure {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("federation.peers[{i}].endpoint"),
+                    reason:
+                        "cleartext http:// peer endpoint requires allow_insecure = true (FED-008)"
+                            .to_owned(),
+                });
+            }
+            if self.profile == Profile::Prod
+                && peer.allow_insecure
+                && !is_loopback_url(&peer.endpoint)
+            {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("federation.peers[{i}].allow_insecure"),
+                    reason:
+                        "allow_insecure = true on non-loopback peer is forbidden when profile = \"prod\" (FED-008)"
                             .to_owned(),
                 });
             }
@@ -1536,6 +1709,22 @@ impl GapConfig {
                 | RouterProviderConfig::GeminiDecision1
                 | RouterProviderConfig::GeminiDecisions
         );
+        if let Some(ep) = &self.router.endpoint {
+            if !is_http_url(ep) || has_embedded_userinfo(ep) {
+                return Err(ConfigError::Validation {
+                    field: "router.endpoint",
+                    reason: "must be a valid http:// or https:// URL without embedded credentials or control characters (`RTE-049`, `INV-15`)"
+                        .to_owned(),
+                });
+            }
+            if self.profile == Profile::Prod && is_cleartext_http_url(ep) && !is_loopback_url(ep) {
+                return Err(ConfigError::Validation {
+                    field: "router.endpoint",
+                    reason: "non-loopback router.endpoint requires https:// when profile = \"prod\" (`RTE-049`)"
+                        .to_owned(),
+                });
+            }
+        }
         if remote_provider {
             let empty_ep = self
                 .router
@@ -2967,5 +3156,156 @@ x-org-id = "acme"
                 ..
             })
         ));
+    }
+
+    // spec: INV-15, SEC-001, SEC-020, SEC-071, RUN-071, FED-008, OPS-010, RTE-049
+    #[test]
+    fn m20_env_override_ignores_secret_vars_and_validates_prod_security_urls_and_paths() {
+        // Referenced `env://` GAP_* secret vars and recognized helper vars are skipped;
+        // GAP_PROFILE applies; unknown unreferenced GAP_* vars fail closed.
+        let secret_ref_toml = r#"
+[auth]
+introspection_client_secret = "env://GAP_BILLING_TOKEN"
+[router]
+provider = "http_sidecar"
+endpoint = "https://router.example.com"
+api_key_secret = "env://GAP_API_KEY"
+"#;
+        let cfg = GapConfig::from_toml_and_env(
+            secret_ref_toml,
+            [
+                ("GAP_BILLING_TOKEN", "super-secret-token"),
+                ("GAP_API_KEY", "another-secret"),
+                ("GAP_PROFILE", "dev"),
+            ],
+        )
+        .expect("referenced env:// GAP_* secret vars must not break deserialization");
+        assert_eq!(cfg.profile, Profile::Dev);
+        assert!(
+            GapConfig::from_toml_and_env("", [("GAP_COMPLETELY_UNKNOWN_KEY_XYZ", "1")]).is_err(),
+            "unknown unreferenced GAP_* env var must fail closed"
+        );
+
+        // Security posture checks.
+        assert!(matches!(
+            GapConfig::from_toml_str("profile = \"prod\"\n[security]\nallow_unsandboxed = true\n"),
+            Err(ConfigError::Validation {
+                field: "security.allow_unsandboxed",
+                ..
+            })
+        ));
+        assert!(matches!(
+            GapConfig::from_toml_str(
+                "profile = \"prod\"\n[security]\nfour_eyes_approval = false\n"
+            ),
+            Err(ConfigError::Validation {
+                field: "security.four_eyes_approval",
+                ..
+            })
+        ));
+        GapConfig::from_toml_str(
+            "profile = \"dev\"\n[security]\nallow_unsandboxed = true\nfour_eyes_approval = false\n",
+        )
+        .expect("dev profile permits relaxed security toggles");
+
+        for (label, toml, expected_field) in [
+            (
+                "policy_dir traversal",
+                "[security]\npolicy_dir = \"../policies\"\n",
+                "security.policy_dir",
+            ),
+            (
+                "policy_dir nul",
+                "[security]\npolicy_dir = \"pol\\u0000icies\"\n",
+                "security.policy_dir",
+            ),
+            (
+                "sqlite_path traversal",
+                "[storage]\nsqlite_path = \"../state.db\"\n",
+                "storage.sqlite_path",
+            ),
+            (
+                "blob_dir traversal",
+                "[storage]\nblob_dir = \"blobs/../../etc\"\n",
+                "storage.blob_dir",
+            ),
+            (
+                "embeddings ca_cert_path traversal",
+                "[embeddings]\nca_cert_path = \"../ca.pem\"\n",
+                "embeddings.ca_cert_path",
+            ),
+            (
+                "embeddings weights_path traversal",
+                "[embeddings]\nweights_path = \"models/../evil.safetensors\"\n",
+                "embeddings.weights_path",
+            ),
+            (
+                "embeddings tokenizer_path nul",
+                "[embeddings]\ntokenizer_path = \"tok\\u0000.json\"\n",
+                "embeddings.tokenizer_path",
+            ),
+            (
+                "jwks_uri userinfo",
+                "[auth]\njwks_uri = \"https://u:p@idp.example.com/jwks\"\n",
+                "auth.jwks_uri",
+            ),
+            (
+                "jwks_uri remote http in prod",
+                "profile = \"prod\"\n[auth]\njwks_uri = \"http://idp.example.com/jwks\"\n",
+                "auth.jwks_uri",
+            ),
+            (
+                "router.endpoint remote http in prod",
+                "profile = \"prod\"\n[router]\nendpoint = \"http://router.example.com\"\n",
+                "router.endpoint",
+            ),
+            (
+                "router.endpoint userinfo",
+                "[router]\nendpoint = \"https://u:p@router.example.com\"\n",
+                "router.endpoint",
+            ),
+            (
+                "token_exchange remote http in prod",
+                "profile = \"prod\"\n[federation.token_exchange]\nendpoint = \"http://sts.example.com/token\"\n",
+                "federation.token_exchange.endpoint",
+            ),
+            (
+                "otlp_endpoint userinfo",
+                "[telemetry]\notlp_endpoint = \"https://u:p@collector.example.com:4317\"\n",
+                "telemetry.otlp_endpoint",
+            ),
+            (
+                "otlp_endpoint control char",
+                "[telemetry]\notlp_endpoint = \"http://127.0.0.1:4317/v1\\ntraces\"\n",
+                "telemetry.otlp_endpoint",
+            ),
+        ] {
+            let err = GapConfig::from_toml_str(toml)
+                .expect_err(&format!("case `{label}` must fail validation"));
+            assert!(
+                matches!(err, ConfigError::Validation { field, .. } if field == expected_field),
+                "case `{label}` expected `{expected_field}`, got {err:?}"
+            );
+        }
+
+        // Federation peers cleartext rules.
+        let peer_no_flag = GapConfig::from_toml_str(
+            "profile = \"dev\"\n[[federation.peers]]\nid = \"p1\"\nendpoint = \"http://peer.example.com:8443\"\n",
+        );
+        assert!(matches!(
+            peer_no_flag,
+            Err(ConfigError::InvalidEntry { ref path, .. }) if path == "federation.peers[0].endpoint"
+        ));
+        let peer_prod_remote_insecure = GapConfig::from_toml_str(
+            "profile = \"prod\"\n[[federation.peers]]\nid = \"p1\"\nendpoint = \"http://peer.example.com:8443\"\nallow_insecure = true\n",
+        );
+        assert!(matches!(
+            peer_prod_remote_insecure,
+            Err(ConfigError::InvalidEntry { ref path, .. }) if path == "federation.peers[0].allow_insecure"
+        ));
+        GapConfig::from_toml_str(
+            "profile = \"prod\"\n[[federation.peers]]\nid = \"p1\"\nendpoint = \"http://127.0.0.1:8443\"\nallow_insecure = true\n",
+        )
+        .expect("loopback peer with allow_insecure = true allowed");
     }
 }

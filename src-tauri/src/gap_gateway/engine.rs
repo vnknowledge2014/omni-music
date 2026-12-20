@@ -40,9 +40,10 @@ use gap_exec::join::{
     ForeachBatchFetcher, ForeachChunkOutput, JoinErrorMode, JoinExecConfig, execute_foreach_join,
 };
 use gap_exec::mutate::{
-    ApprovalDecisionOutcome, ApprovalGate, ApprovalReplayGuard, MutationExecutionRequest,
-    MutationExecutionResult, MutationPipeline, MutationPipelineConfig, MutationTarget,
-    PendingApproval, SdkMutationTarget, canonical_args_hash, verify_approval_proof,
+    ApprovalDecisionOutcome, ApprovalGate, ApprovalReplayGuard, DEFAULT_MAX_APPROVAL_TTL_MS,
+    MutationExecutionRequest, MutationExecutionResult, MutationPipeline, MutationPipelineConfig,
+    MutationTarget, PendingApproval, SdkMutationTarget, canonical_args_hash,
+    verify_approval_proof_v2,
 };
 use gap_exec::saga::{NoopSagaAlertSink, SagaAlertSink, SagaOutcome, SagaRunContext, SagaRunner, SagaStep};
 use gap_exec::tasks::{
@@ -935,7 +936,7 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v1.5.0` (`Milestone M19`) [`EmbeddedGateway`]
+    /// Lazily constructs and caches the zero-fork `GAP v1.5.1` (`Milestone M20`) [`EmbeddedGateway`]
     /// backed by `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
@@ -962,7 +963,7 @@ impl OmniGapEngine {
                     cfg.gateway.fast_path = gap_core::config::FastPathConfig::default();
                     cfg.auth.allow_anonymous = false;
                     cfg.security.policy_dir = policy_dir.display().to_string();
-                    cfg.security.four_eyes_approval = false;
+                    cfg.security.four_eyes_approval = true;
                     cfg.audit.receipts_enabled = true;
                     cfg.audit.sync_read_receipts = true;
                     cfg.audit.signing_key_secret = Some(gap_core::config::SecretRef::Env {
@@ -2089,7 +2090,7 @@ impl OmniGapEngine {
 
         let now_ms = self.inner.clock.unix_millis();
 
-        // GAP v1.5.0 (`Milestone M19`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
+        // GAP v1.5.1 (`Milestone M20`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
         // surface construction on repeated clean read-only queries with matching tenant, snapshot
         // generation, Cedar policy version, pre-execution visibility digest, and variables.
         let resp_cache = self.inner.response_cache.load();
@@ -2953,12 +2954,16 @@ impl OmniGapEngine {
             if let Some(ref proof) = parsed_approval_proof {
                 let effective_key = idem_key.as_deref().unwrap_or("");
                 let args_hash = canonical_args_hash(&qualified_op, &args_json);
-                if verify_approval_proof(
+                if verify_approval_proof_v2(
                     &self.inner.stores.approval_verifying_key,
                     proof,
+                    ctx.tenant_scope().tenant().as_str(),
+                    branch_id,
                     &qualified_op,
                     args_hash,
                     effective_key,
+                    self.inner.clock.now_timestamp(),
+                    DEFAULT_MAX_APPROVAL_TTL_MS,
                     None,
                 )
                 .is_ok()

@@ -136,6 +136,9 @@ fn make_ctx(
     path: Vec<&str>,
 ) -> RequestContext {
     let tenant = TenantId::new(tenant_slug).expect("valid tenant");
+    let mut snapshot = (*snapshot).clone();
+    snapshot.tenant_id = tenant.clone();
+    let snapshot = Arc::new(snapshot);
     let mut principal = Principal::new("agent-1", PrincipalKind::Agent, tenant.clone());
     principal.scopes.insert("read:all".to_owned());
     let mut trace = TraceCtx::generate_root(true);
@@ -566,10 +569,21 @@ fn outbound_connector_exposes_tasks_strips_bearer_echoes_tenant_and_backs_off() 
         get_polls: AtomicUsize::new(0),
         card: card.clone(),
     });
+    let public_dns = Arc::new(gap_sec::egress::EgressGuard::with_resolver(
+        gap_sec::egress::EgressPolicy::default(),
+        gap_sec::egress::SequenceResolver::new(vec![
+            vec![std::net::SocketAddr::from((
+                [93, 184, 216, 34],
+                443
+            ))];
+            8
+        ]),
+    ));
     let connector = A2aPeerConnector::new(
         A2aPeerConfig::new("peer-b", "node-a", card),
         Arc::clone(&transport),
-    );
+    )
+    .with_egress_guard(public_dns);
 
     let scope = CallScope::for_test((Instant::now() + Duration::from_secs(30)).into());
     let desc = block_on(connector.describe(DescribeRequest::default(), scope))

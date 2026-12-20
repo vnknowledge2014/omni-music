@@ -251,7 +251,7 @@
     "system_one_tab_jev": "Jev / NVIDIA / Mã nguồn mở",
     "system_one_tab_laya": "Cài tay (@receptron/laya)",
     "system_one_guide_ollama_desc": "Ollama hỗ trợ sẵn chuẩn /v1/systemone cho các mô hình Decision (như laya:322m-multilingual-bf16, kev, d3, tev1) ngay trên cổng 11434 mà không cần cài thêm Node.js.",
-    "system_one_guide_gemini_desc": "Google Gemini Decisions (POST /v1beta/decisions, mặc định gemini-decision-2 và tương thích gemini-decision-1) đánh giá phân loại chỉ trong 1 lượt forward không sinh token thừa qua GraphProtocol GAP v1.5.0 gap-s1.",
+    "system_one_guide_gemini_desc": "Google Gemini Decisions (POST /v1beta/decisions, mặc định gemini-decision-2 và tương thích gemini-decision-1) đánh giá phân loại chỉ trong 1 lượt forward không sinh token thừa qua GraphProtocol GAP v1.5.1 gap-s1.",
     "system_one_guide_laya_serve_desc": "NandhaKishorM/laya 0.6 (laya-serve) và Vega-U (14.3M siêu nhẹ, ngữ cảnh 73.728 token) hỗ trợ POST /v1/systemone kèm dự đoán conformal, ngưỡng từ chối (abstention) và tiêu chí NOUL true/false.",
     "system_one_guide_jev_desc": "Kết nối mọi máy chủ TypeSafe Jev, OpenJev, NVIDIA hoặc mô hình nguồn mở hỗ trợ giao thức /v1/systemone (choice / score / noul).",
     "system_one_guide_laya_desc": "Cài đặt thủ công @receptron/laya để Omni Music tự khởi chạy tiến trình Node.js ONNX cục bộ tại http://127.0.0.1:8788.",
