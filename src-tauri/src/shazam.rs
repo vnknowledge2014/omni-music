@@ -555,11 +555,68 @@ fn format_silent_recording_error(tried_devices: &[String], metrics: &SignalMetri
     }
 }
 
+fn should_refresh_output_after_recording(
+    tried_devices: &[String],
+    default_output: Option<&str>,
+) -> bool {
+    tried_devices
+        .iter()
+        .any(|name| is_likely_headset_or_bt_mic(name, default_output))
+}
+
+struct StreamStopGuard(Option<cpal::Stream>);
+
+impl Drop for StreamStopGuard {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            let _ = stream.pause();
+            drop(stream);
+        }
+    }
+}
+
+struct OutputRefreshGuard<'a> {
+    app: &'a tauri::AppHandle,
+    needs_refresh: bool,
+}
+
+impl Drop for OutputRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if self.needs_refresh {
+            use tauri::Manager;
+            if let Some(engine) = self.app.try_state::<crate::audio_engine::AudioEngine>() {
+                let _ = engine.refresh_output_device(std::time::Duration::from_millis(700));
+            }
+        }
+    }
+}
+
 fn resolve_input_device(
     host: &cpal::Host,
     preferred_name: Option<&str>,
 ) -> Result<(cpal::Device, String), String> {
-    if let Some(target) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+    let target_opt = preferred_name.map(str::trim).filter(|s| !s.is_empty());
+
+    // Always prefer `host.default_input_device()` when it matches the request:
+    // in `cpal 0.15.3` on macOS, `default_input_device()` sets `is_default = true`,
+    // avoiding the `_disconnect_listener` `Arc` cycle that keeps non-default
+    // `AudioUnit` instances alive (and pins Bluetooth headsets in 16 kHz HFP/SCO).
+    if let Some(default_dev) = host.default_input_device() {
+        let default_name = default_dev
+            .name()
+            .unwrap_or_else(|_| "Default Microphone".to_string());
+        match target_opt {
+            None => return Ok((default_dev, default_name)),
+            Some(target) if default_name.eq_ignore_ascii_case(target) => {
+                return Ok((default_dev, default_name));
+            }
+            Some(_) => {}
+        }
+    } else if target_opt.is_none() {
+        return Err("No microphone detected. Please connect a microphone.".to_string());
+    }
+
+    if let Some(target) = target_opt {
         if let Ok(devices) = host.input_devices() {
             for dev in devices {
                 if let Ok(name) = dev.name() {
@@ -572,13 +629,7 @@ fn resolve_input_device(
         return Err(format!("Microphone \"{target}\" is no longer available."));
     }
 
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| "No microphone detected. Please connect a microphone.".to_string())?;
-    let name = device
-        .name()
-        .unwrap_or_else(|_| "Default Microphone".to_string());
-    Ok((device, name))
+    Err("No microphone detected. Please connect a microphone.".to_string())
 }
 
 fn emit_shazam_level(
@@ -731,7 +782,11 @@ fn record_from_microphone(
     }
     .map_err(|e| format!("Failed to build input stream for \"{chosen_name}\": {e}"))?;
 
-    stream
+    let stream_guard = StreamStopGuard(Some(stream));
+    stream_guard
+        .0
+        .as_ref()
+        .expect("stream guard holds active stream")
         .play()
         .map_err(|e| format!("Failed to start recording from \"{chosen_name}\": {e}"))?;
 
@@ -802,11 +857,13 @@ fn record_from_microphone(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    drop(stream);
+    drop(stream_guard);
 
     let recorded = match Arc::try_unwrap(samples) {
         Ok(mutex) => mutex.into_inner().unwrap_or_default(),
-        Err(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        // If `cpal` retained the callback on a non-default device `Arc` cycle,
+        // move out the recorded buffer instead of cloning ~800 KB and leaking it.
+        Err(arc) => std::mem::take(&mut *arc.lock().unwrap_or_else(|e| e.into_inner())),
     };
 
     if recorded.len() < (sample_rate as usize) {
@@ -882,12 +939,23 @@ pub async fn shazam_recognize(
             let mut last_open_error: Option<String> = None;
             let mut last_metrics: Option<SignalMetrics> = None;
             let mut chosen_recording: Option<(Vec<i16>, u32)> = None;
+            // Ensures CoreAudio drops & renegotiates Bluetooth A2DP stereo right
+            // after mic capture finishes (even on error, cancel, or panic).
+            let mut refresh_guard = OutputRefreshGuard {
+                app: &app,
+                needs_refresh: false,
+            };
 
             for attempt_idx in 0..max_attempts {
                 if CANCEL_FLAG.load(Ordering::Acquire) {
                     return Err("Recognition cancelled".to_string());
                 }
                 let target_name = candidates.get(attempt_idx).map(String::as_str);
+                if target_name
+                    .is_some_and(|n| is_likely_headset_or_bt_mic(n, default_output.as_deref()))
+                {
+                    refresh_guard.needs_refresh = true;
+                }
                 let has_fallback = attempt_idx + 1 < max_attempts;
                 match record_from_microphone(
                     &app,
@@ -898,6 +966,9 @@ pub async fn shazam_recognize(
                     has_fallback,
                 ) {
                     Ok((raw_samples, device_rate, used_name)) => {
+                        if is_likely_headset_or_bt_mic(&used_name, default_output.as_deref()) {
+                            refresh_guard.needs_refresh = true;
+                        }
                         if CANCEL_FLAG.load(Ordering::Acquire) {
                             return Err("Recognition cancelled".to_string());
                         }
@@ -928,6 +999,11 @@ pub async fn shazam_recognize(
                     }
                 }
             }
+
+            if should_refresh_output_after_recording(&tried_devices, default_output.as_deref()) {
+                refresh_guard.needs_refresh = true;
+            }
+            drop(refresh_guard);
 
             let Some((raw_samples, device_rate)) = chosen_recording else {
                 if let Some(metrics) = last_metrics {
@@ -1184,5 +1260,25 @@ mod tests {
         assert!(quiet_err.contains("EDIFIER W820NB"));
         assert!(quiet_err.contains("95/32767"));
         assert!(quiet_err.contains("headphones"));
+    }
+
+    #[test]
+    fn should_refresh_output_only_when_headset_or_bt_mic_was_used() {
+        assert!(should_refresh_output_after_recording(
+            &["EDIFIER W820NB".to_string()],
+            Some("EDIFIER W820NB")
+        ));
+        assert!(should_refresh_output_after_recording(
+            &["AirPods Pro".to_string()],
+            Some("MacBook Pro Speakers")
+        ));
+        assert!(!should_refresh_output_after_recording(
+            &["MacBook Pro Microphone".to_string()],
+            Some("EDIFIER W820NB")
+        ));
+        assert!(!should_refresh_output_after_recording(
+            &[],
+            Some("EDIFIER W820NB")
+        ));
     }
 }

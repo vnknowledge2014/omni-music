@@ -36,11 +36,11 @@ fn current_default_output_device_id() -> Option<String> {
     let host = cpal::default_host();
     let device = host.default_output_device()?;
     let name = device.name().ok()?;
-    let rate = device
+    let (rate, channels) = device
         .default_output_config()
-        .map(|c| c.sample_rate().0)
-        .unwrap_or(0);
-    Some(format!("{name}@{rate}"))
+        .map(|c| (c.sample_rate().0, c.channels()))
+        .unwrap_or((0, 0));
+    Some(format!("{name}@{rate}x{channels}"))
 }
 
 fn has_output_device_changed(
@@ -399,7 +399,31 @@ pub enum EngineCommand {
     SetVolume(AudioChannel, f32),      // 0.0 – 1.0
     RehydrateAborted(AudioChannel, u64),
     RehydrateFailed(AudioChannel, u64, String),
+    RefreshOutputDevice(Duration),
     Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredRehydrate {
+    due_at: Instant,
+    personal: bool,
+    room: bool,
+}
+
+impl DeferredRehydrate {
+    fn clear_channel(&mut self, ch: AudioChannel) -> bool {
+        match ch {
+            AudioChannel::Personal => self.personal = false,
+            AudioChannel::Room => self.room = false,
+        }
+        !self.personal && !self.room
+    }
+
+    fn merge(&mut self, due_at: Instant, personal: bool, room: bool) {
+        self.due_at = self.due_at.max(due_at);
+        self.personal |= personal;
+        self.room |= room;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -846,6 +870,15 @@ impl AudioEngine {
 
     pub fn get_eq_gains(&self) -> [f32; 10] {
         self.shared.get_eq_gains()
+    }
+
+    /// Release the active CoreAudio `OutputStream` briefly so Bluetooth headsets
+    /// can leave HFP/SCO telephony mode (1ch 16 kHz) and renegotiate A2DP stereo
+    /// (2ch 44.1 kHz) before active channels rehydrate.
+    pub fn refresh_output_device(&self, settle_delay: Duration) -> Result<(), String> {
+        self.cmd_tx
+            .send(EngineCommand::RefreshOutputDevice(settle_delay))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1568,6 +1601,7 @@ fn engine_loop(
 ) {
     let mut active_stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
     let mut active_device: Option<String> = None;
+    let mut deferred_rehydrate: Option<DeferredRehydrate> = None;
     let mut last_device_poll = Instant::now();
     let mut personal_slot = ChannelSlot::new(AudioChannel::Personal);
     let mut room_slot = ChannelSlot::new(AudioChannel::Room);
@@ -1590,8 +1624,10 @@ fn engine_loop(
     loop {
         // When no CoreAudio stream is open and nothing is rehydrating, block on
         // rx.recv() with zero periodic timer wakeups and 0% CPU usage.
-        let sleeping_cold =
-            active_stream.is_none() && !personal_slot.rehydrating && !room_slot.rehydrating;
+        let sleeping_cold = active_stream.is_none()
+            && !personal_slot.rehydrating
+            && !room_slot.rehydrating
+            && deferred_rehydrate.is_none();
 
         let first_cmd = if sleeping_cold {
             match rx.recv() {
@@ -1602,7 +1638,11 @@ fn engine_loop(
                 Err(_) => return,
             }
         } else {
-            let wait = next_tick.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let mut wait = next_tick.saturating_duration_since(now);
+            if let Some(ref d) = deferred_rehydrate {
+                wait = wait.min(d.due_at.saturating_duration_since(now));
+            }
             match rx.recv_timeout(wait) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1655,6 +1695,12 @@ fn engine_loop(
         for cmd in commands {
             match cmd {
                 EngineCommand::InstallPrepared(ch, prepared) => {
+                    if deferred_rehydrate
+                        .as_mut()
+                        .is_some_and(|d| d.clear_channel(ch))
+                    {
+                        deferred_rehydrate = None;
+                    }
                     let ch_state = shared.channel_state(ch);
                     let current_seq = ch_state.cmd_seq.load(Ordering::Acquire);
                     let should_pause = {
@@ -1747,9 +1793,21 @@ fn engine_loop(
                     }
                 }
                 EngineCommand::Pause(ch) => {
+                    if deferred_rehydrate
+                        .as_mut()
+                        .is_some_and(|d| d.clear_channel(ch))
+                    {
+                        deferred_rehydrate = None;
+                    }
                     slot(ch, &mut personal_slot, &mut room_slot).pause();
                 }
                 EngineCommand::Resume(ch) => {
+                    if deferred_rehydrate
+                        .as_mut()
+                        .is_some_and(|d| d.clear_channel(ch))
+                    {
+                        deferred_rehydrate = None;
+                    }
                     let has_live_sink = slot(ch, &mut personal_slot, &mut room_slot).sink.is_some();
                     if has_live_sink && active_stream.is_some() {
                         let current_device = current_default_output_device_id();
@@ -1801,6 +1859,12 @@ fn engine_loop(
                     }
                 }
                 EngineCommand::Stop(ch) => {
+                    if deferred_rehydrate
+                        .as_mut()
+                        .is_some_and(|d| d.clear_channel(ch))
+                    {
+                        deferred_rehydrate = None;
+                    }
                     slot(ch, &mut personal_slot, &mut room_slot).stop(&shared, &app_handle);
                 }
                 EngineCommand::Seek(ch, cmd_seq, seek_seq, secs) => {
@@ -1844,7 +1908,95 @@ fn engine_loop(
                         crate::emit_all(&app_handle, ch.error_event(), err);
                     }
                 }
+                EngineCommand::RefreshOutputDevice(settle_delay) => {
+                    if active_stream.is_some() {
+                        log::info!(
+                            "Refreshing CoreAudio OutputStream (settle {:?}) to restore default device profile",
+                            settle_delay
+                        );
+                        let rehydrate_personal =
+                            personal_slot.suspend_for_device_switch(&shared, || {
+                                crate::emit_all(
+                                    &app_handle,
+                                    AudioChannel::Personal.ended_event(),
+                                    (),
+                                );
+                            });
+                        let rehydrate_room = room_slot.suspend_for_device_switch(&shared, || {
+                            crate::emit_all(&app_handle, AudioChannel::Room.ended_event(), ());
+                        });
+                        active_stream = None;
+                        active_device = None;
+                        idle_since = None;
+                        last_device_poll = Instant::now();
+                        if rehydrate_personal || rehydrate_room {
+                            if settle_delay.is_zero() {
+                                if rehydrate_personal {
+                                    if let Err(e) =
+                                        personal_slot.begin_rehydrate(&shared, &cmd_tx)
+                                    {
+                                        crate::emit_all(
+                                            &app_handle,
+                                            AudioChannel::Personal.error_event(),
+                                            e,
+                                        );
+                                    }
+                                }
+                                if rehydrate_room {
+                                    if let Err(e) = room_slot.begin_rehydrate(&shared, &cmd_tx) {
+                                        crate::emit_all(
+                                            &app_handle,
+                                            AudioChannel::Room.error_event(),
+                                            e,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let due_at = Instant::now() + settle_delay;
+                                if let Some(ref mut d) = deferred_rehydrate {
+                                    d.merge(due_at, rehydrate_personal, rehydrate_room);
+                                } else {
+                                    deferred_rehydrate = Some(DeferredRehydrate {
+                                        due_at,
+                                        personal: rehydrate_personal,
+                                        room: rehydrate_room,
+                                    });
+                                }
+                            }
+                        }
+                    } else if let Some(ref mut d) = deferred_rehydrate {
+                        d.due_at = d.due_at.max(Instant::now() + settle_delay);
+                    }
+                }
                 EngineCommand::Shutdown => return,
+            }
+        }
+
+        if deferred_rehydrate
+            .as_ref()
+            .is_some_and(|d| Instant::now() >= d.due_at)
+        {
+            if let Some(d) = deferred_rehydrate.take() {
+                if d.personal
+                    && !shared
+                        .channel_state(AudioChannel::Personal)
+                        .desired_paused
+                        .load(Ordering::Acquire)
+                {
+                    if let Err(e) = personal_slot.begin_rehydrate(&shared, &cmd_tx) {
+                        crate::emit_all(&app_handle, AudioChannel::Personal.error_event(), e);
+                    }
+                }
+                if d.room
+                    && !shared
+                        .channel_state(AudioChannel::Room)
+                        .desired_paused
+                        .load(Ordering::Acquire)
+                {
+                    if let Err(e) = room_slot.begin_rehydrate(&shared, &cmd_tx) {
+                        crate::emit_all(&app_handle, AudioChannel::Room.error_event(), e);
+                    }
+                }
             }
         }
 
@@ -2303,17 +2455,41 @@ mod tests {
 
     #[test]
     fn test_has_output_device_changed_detects_device_and_sample_rate_switches() {
-        let speakers = Some("MacBook Pro Speakers@48000".to_string());
-        let edifier_a2dp = Some("EDIFIER W820NB@44100".to_string());
-        let edifier_hfp = Some("EDIFIER W820NB@16000".to_string());
+        let speakers_stereo = Some("MacBook Pro Speakers@48000x2".to_string());
+        let speakers_mono = Some("MacBook Pro Speakers@48000x1".to_string());
+        let edifier_a2dp = Some("EDIFIER W820NB@44100x2".to_string());
+        let edifier_hfp = Some("EDIFIER W820NB@16000x1".to_string());
 
-        assert!(!has_output_device_changed(&speakers, &speakers));
-        assert!(has_output_device_changed(&speakers, &edifier_a2dp));
+        assert!(!has_output_device_changed(&speakers_stereo, &speakers_stereo));
+        assert!(has_output_device_changed(&speakers_stereo, &edifier_a2dp));
         assert!(has_output_device_changed(&edifier_hfp, &edifier_a2dp));
+        assert!(has_output_device_changed(&speakers_mono, &speakers_stereo));
         // Transient `None` from CoreAudio query must not tear down active playback.
-        assert!(!has_output_device_changed(&speakers, &None));
+        assert!(!has_output_device_changed(&speakers_stereo, &None));
         assert!(!has_output_device_changed(&None, &edifier_a2dp));
         assert!(!has_output_device_changed(&None, &None));
+    }
+
+    #[test]
+    fn test_deferred_rehydrate_merge_and_channel_clear() {
+        let t1 = Instant::now() + Duration::from_millis(400);
+        let t2 = t1 + Duration::from_millis(300);
+        let mut d = DeferredRehydrate {
+            due_at: t1,
+            personal: true,
+            room: false,
+        };
+        d.merge(t2, false, true);
+        assert_eq!(d.due_at, t2);
+        assert!(d.personal);
+        assert!(d.room);
+
+        assert!(!d.clear_channel(AudioChannel::Personal));
+        assert!(!d.personal);
+        assert!(d.room);
+
+        assert!(d.clear_channel(AudioChannel::Room));
+        assert!(!d.room);
     }
 
     #[test]
