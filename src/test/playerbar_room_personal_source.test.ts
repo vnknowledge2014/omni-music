@@ -526,4 +526,85 @@ describe('PlayerBar Room <-> Personal Source Switcher & Playback Hardening', () 
     expect(audioState.currentTrack).toBeNull()
     expect(localStorage.getItem('omni_playback_state_v1') || '').not.toContain('Bài kiểm thử')
   })
+
+  it('preserves active and queued YouTube stream tracks across purgeMissingTracks after toggling favorite on then off', async () => {
+    const { audioState } = await import('../lib/audio.svelte')
+    const { roomSync } = await import('../lib/roomSync.svelte')
+
+    roomSync.cleanupRoomLocal()
+    audioState.stop()
+
+    const ytPlaying = {
+      id: 'yt-uptown',
+      title: 'Westlife - Uptown Girl (Official Video)',
+      artist: 'Westlife',
+      album: 'YouTube',
+      duration: '3:07',
+      file_path: 'yt:yt-uptown',
+      source_type: 'stream',
+      video_id: 'yt-uptown',
+      is_favorite: false,
+    } as any
+    const ytQueued = {
+      id: 'yt-queued-1',
+      title: 'Westlife - If I Let You Go',
+      artist: 'Westlife',
+      album: 'YouTube',
+      duration: '3:41',
+      file_path: 'yt:yt-queued-1',
+      source_type: 'stream',
+      video_id: 'yt-queued-1',
+      is_favorite: false,
+    } as any
+    const localReal = {
+      id: 'real-1',
+      title: 'Bye Bye Bye',
+      artist: '*NSYNC',
+      album: 'No Strings Attached',
+      duration: '3:58',
+      file_path: '/music/bye.mp3',
+      source_type: 'file',
+      is_favorite: false,
+    } as any
+    const localDeleted = {
+      id: 'deleted-local-1',
+      title: 'Deleted Local Track',
+      artist: 'Old Artist',
+      album: 'Old Album',
+      duration: '3:00',
+      file_path: '/music/deleted.mp3',
+      source_type: 'file',
+      is_favorite: false,
+    } as any
+
+    audioState.playTrack(ytPlaying, [ytPlaying, ytQueued, localDeleted, localReal])
+    expect(audioState.currentTrack?.id).toBe('yt-uptown')
+
+    // Simulate rapid Heart toggle ON -> OFF (emitting agent-favorite-toggled)
+    emitBackendEvent('agent-favorite-toggled', { track_id: 'yt-uptown', is_favorite: true })
+    expect(audioState.currentTrack?.is_favorite).toBe(true)
+    expect(audioState.unplayed.find((t) => t.id === 'yt-queued-1')?.is_favorite).toBe(false)
+    emitBackendEvent('agent-favorite-toggled', { track_id: 'yt-queued-1', is_favorite: true })
+    expect(audioState.unplayed.find((t) => t.id === 'yt-queued-1')?.is_favorite).toBe(true)
+    expect(audioState.queue.find((t) => t.id === 'yt-queued-1')?.is_favorite).toBe(true)
+    emitBackendEvent('agent-favorite-toggled', { track_id: 'yt-queued-1', is_favorite: false })
+
+    emitBackendEvent('agent-favorite-toggled', { track_id: 'yt-uptown', is_favorite: false })
+    expect(audioState.currentTrack?.is_favorite).toBe(false)
+
+    // Simulate `loadTracks()` after `db::get_all_tracks` omits unengaged stream tracks
+    // and also omits deleted local files.
+    audioState.purgeMissingTracks([localReal])
+
+    expect(audioState.currentTrack?.id).toBe('yt-uptown')
+    expect(audioState.currentTrack?.is_favorite).toBe(false)
+    expect(audioState.upcomingQueue.map((t) => t.id)).toContain('yt-queued-1')
+    expect(audioState.upcomingQueue.map((t) => t.id)).toContain('real-1')
+    expect(audioState.upcomingQueue.map((t) => t.id)).not.toContain('deleted-local-1')
+
+    // Deleted local file playing directly must still be cleared
+    audioState.playTrack(localDeleted, [localDeleted, localReal])
+    audioState.purgeMissingTracks([localReal])
+    expect(audioState.currentTrack).toBeNull()
+  })
 })

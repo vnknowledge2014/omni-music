@@ -1175,9 +1175,22 @@ function createAudioState() {
 
   // ── Queue Management ──────────────────────────────────────────────────
 
+  function isLiveStreamTrack(t: Track | null | undefined): boolean {
+    return Boolean(
+      t &&
+        t.source_type === 'stream' &&
+        (Boolean(t.video_id) || t.file_path?.startsWith('yt:')),
+    )
+  }
+
   /**
    * Cleans up the queue by removing any tracks that no longer exist in the provided
    * validTracks list (e.g., deleted from disk/database).
+   *
+   * Live YouTube stream tracks (`source_type === 'stream'` with `video_id` or `yt:` path)
+   * are intentionally omitted by `db::get_all_tracks` while unengaged (`play_count = 0`,
+   * `is_favorite = 0`, not in any playlist/room queue), so they must NOT be stopped or
+   * purged when the library reloads (e.g. after toggling Heart on then off mid-playback).
    */
   function purgeMissingTracks(validTracks: Track[]) {
     libraryTracks = validTracks
@@ -1185,7 +1198,7 @@ function createAudioState() {
     let changed = false
 
     // If current track is missing (e.g. deleted from DB or synthetic test row), stop & clear immediately
-    if (currentTrack && !validIds.has(currentTrack.id)) {
+    if (currentTrack && !validIds.has(currentTrack.id) && !isLiveStreamTrack(currentTrack)) {
       minAcceptedPlayGen = ++playGeneration
       pendingAudioPlay = null
       wasPlayingBeforeRoom = false
@@ -1202,11 +1215,11 @@ function createAudioState() {
       changed = true
     }
 
-    // Filter missing tracks from queues & history
+    // Filter missing tracks from queues & history while keeping live YouTube streams
     const beforeCount = baseQueue.length + unplayed.length + playbackHistory.length
-    baseQueue = baseQueue.filter(t => validIds.has(t.id))
-    unplayed = unplayed.filter(t => validIds.has(t.id))
-    playbackHistory = playbackHistory.filter(t => validIds.has(t.id))
+    baseQueue = baseQueue.filter(t => validIds.has(t.id) || isLiveStreamTrack(t))
+    unplayed = unplayed.filter(t => validIds.has(t.id) || isLiveStreamTrack(t))
+    playbackHistory = playbackHistory.filter(t => validIds.has(t.id) || isLiveStreamTrack(t))
 
     if (baseQueue.length + unplayed.length + playbackHistory.length < beforeCount) {
       changed = true
@@ -1941,6 +1954,8 @@ function createAudioState() {
     if (idx !== -1) {
       libraryTracks[idx] = { ...libraryTracks[idx], is_favorite: nextFav };
     }
+    baseQueue = baseQueue.map((t) => (t.id === p.track_id ? { ...t, is_favorite: nextFav } : t));
+    unplayed = unplayed.map((t) => (t.id === p.track_id ? { ...t, is_favorite: nextFav } : t));
   })
 
   // Listen for agent applying lyrics and update cache + notify LyricsView

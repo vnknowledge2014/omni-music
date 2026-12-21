@@ -312,20 +312,34 @@
     audioState.setVolume(val)
   }
 
+  let favoritePending = $state(false)
+
   async function toggleFavorite() {
-    if (!authState.canWrite || !activeTrackId) return
-    const nextFav = !activeIsFavorite
+    if (!authState.canWrite || !activeTrackId || favoritePending) return
+    const targetId = activeTrackId
+    const prevFav = activeIsFavorite
+    const nextFav = !prevFav
+    const inRoom = isRoomMode
+    favoritePending = true
+    if (!inRoom && audioState.currentTrack && audioState.currentTrack.id === targetId) {
+      audioState.currentTrack.is_favorite = nextFav
+    }
+    const libTrack = audioState.tracks.find((t) => t.id === targetId)
+    if (libTrack && libTrack !== audioState.currentTrack) {
+      libTrack.is_favorite = nextFav
+    }
     try {
-      await call('toggle_favorite', { trackId: activeTrackId })
-      if (!isRoomMode && audioState.currentTrack && audioState.currentTrack.id === activeTrackId) {
-        audioState.currentTrack.is_favorite = nextFav
-      }
-      const libTrack = audioState.tracks.find((t) => t.id === activeTrackId)
-      if (libTrack && libTrack !== audioState.currentTrack) {
-        libTrack.is_favorite = nextFav
-      }
+      await call('toggle_favorite', { trackId: targetId })
     } catch (e) {
+      if (!inRoom && audioState.currentTrack && audioState.currentTrack.id === targetId) {
+        audioState.currentTrack.is_favorite = prevFav
+      }
+      if (libTrack && libTrack !== audioState.currentTrack) {
+        libTrack.is_favorite = prevFav
+      }
       console.error('Failed to toggle favorite', e)
+    } finally {
+      favoritePending = false
     }
   }
 
@@ -715,6 +729,7 @@
             class="icon-btn btn-fav-inline hover-lift press {activeIsFavorite ? 'favorite-active' : ''}"
             aria-label={i18n.t('player.toggle_favorite')}
             aria-pressed={activeIsFavorite}
+            disabled={favoritePending}
             onclick={toggleFavorite}
           >
             <Heart size="18" fill={activeIsFavorite ? 'currentColor' : 'none'} aria-hidden="true" />
@@ -1129,6 +1144,7 @@
               <button
                 type="button"
                 class="more-menu-item"
+                disabled={favoritePending}
                 onclick={() => {
                   toggleFavorite()
                   isMoreMenuOpen = false

@@ -452,9 +452,11 @@
 
     subscribe('metadata_fixed', (event) => {
       console.log('Metadata fixed:', event.payload)
-      status = i18n.t('app.metadata_fixed')
+      if (event.payload !== 'favorite_toggled') {
+        status = i18n.t('app.metadata_fixed')
+        setTimeout(() => { status = '' }, 4000)
+      }
       scheduleReloadTracks(400)
-      setTimeout(() => { status = '' }, 4000)
     }).then((unlisten) => {
       if (cancelled) {
         // Component was destroyed before the promise resolved — clean up immediately.
