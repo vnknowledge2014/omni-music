@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   normalizeString,
   isAlreadyDownloaded,
+  formatShazamError,
   ShazamStateMachine,
   type ShazamResult,
 } from '../lib/shazamUtils'
@@ -221,5 +222,17 @@ describe('Shazam State Transitions & Guardrails', () => {
     // Can start new recognition from error state
     expect(sm.start()).toBe(true)
     expect(sm.state).toBe('listening')
+  })
+
+  it('strips BackendError and Error prefixes in formatShazamError', () => {
+    expect(formatShazamError('BackendError: Recording appears to be silent.')).toBe(
+      'Recording appears to be silent.',
+    )
+    expect(formatShazamError(new Error('Error: No microphone detected.'))).toBe(
+      'No microphone detected.',
+    )
+    expect(formatShazamError('  Raw failure  ')).toBe('Raw failure')
+    expect(formatShazamError(null, 'Fallback msg')).toBe('Fallback msg')
+    expect(formatShazamError('BackendError:   ', 'Fallback msg')).toBe('Fallback msg')
   })
 })

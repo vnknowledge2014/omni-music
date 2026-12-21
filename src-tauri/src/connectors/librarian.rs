@@ -1235,6 +1235,8 @@ impl Connector for LibrarianConnector {
                         )
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles
+                    .emit_event("agent-chat-sessions-changed", json!({ "action": "delete" }));
                 mutate_ok(json!({ "ok": true, "sessionId": session_id }), "")
             }
             "undoLastAgentAction" => {
@@ -1246,13 +1248,19 @@ impl Connector for LibrarianConnector {
                 let msg = self
                     .handles
                     .with_db_conn(|conn| {
+                        let emit = |ev: &str, val: Value| {
+                            self.handles.emit_event(ev, val);
+                        };
                         if let Some(eid) = entry_id {
-                            crate::agent::undo_entry_by_id_with_conn(conn, eid, app_opt)
+                            crate::agent::undo_entry_by_id_with_emitter(conn, eid, app_opt, emit)
                         } else {
-                            crate::agent::undo_last_action_with_conn(conn, app_opt)
+                            crate::agent::undo_last_action_with_emitter(conn, app_opt, emit)
                         }
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event("library-updated", Value::Null);
+                self.handles
+                    .emit_event("metadata_fixed", json!("undo_action"));
                 mutate_ok(json!({ "message": msg }), "")
             }
             "saveAgentMessage" => {
@@ -1273,6 +1281,8 @@ impl Connector for LibrarianConnector {
                         )
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles
+                    .emit_event("agent-chat-sessions-changed", json!({ "action": "message" }));
                 mutate_ok(json!({ "ok": true, "sessionId": session_id }), "")
             }
             "processDownloadFollowup" => {
@@ -1376,6 +1386,8 @@ impl Connector for LibrarianConnector {
                     supersedes_raw: supersedes.as_deref(),
                 });
 
+                self.handles
+                    .emit_event("agent-memories-changed", json!({ "action": "add" }));
                 mutate_ok(
                     json!({
                         "ok": true,
@@ -1408,6 +1420,8 @@ impl Connector for LibrarianConnector {
                         .map_err(ngc_from_domain_err)?;
                 }
                 let _ = self.tombstones_for_delete(&meta, &id);
+                self.handles
+                    .emit_event("agent-memories-changed", json!({ "action": "delete" }));
                 mutate_ok(json!({ "ok": true, "id": id }), "")
             }
             "clearAgentMemories" => {
@@ -1431,6 +1445,8 @@ impl Connector for LibrarianConnector {
                         let _ = self.tombstones_for_delete(&meta, cid);
                     }
                 }
+                self.handles
+                    .emit_event("agent-memories-changed", json!({ "action": "clear" }));
                 mutate_ok(json!({ "ok": true }), "")
             }
             "learnReasoning" => {
@@ -1485,6 +1501,8 @@ impl Connector for LibrarianConnector {
                     track_id: None,
                     supersedes_raw: supersedes.as_deref(),
                 });
+                self.handles
+                    .emit_event("agent-memories-changed", json!({ "action": "learn" }));
                 mutate_ok(
                     json!({
                         "ok": true,

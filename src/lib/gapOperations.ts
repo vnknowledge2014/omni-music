@@ -788,7 +788,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
     cmd: 'shazam_recognize',
     kind: 'mutation',
     gqlField: 'shazamRecognize',
-    args: [],
+    args: [a('deviceName', 'String', camelAliases('deviceName'))],
     selection: SHAZAM_MATCH_SELECTION,
   },
   {

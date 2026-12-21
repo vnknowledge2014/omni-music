@@ -51,6 +51,24 @@
   }
 
   onMount(() => {
+    let mounted = true;
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        if (mounted) void loadAIAndHistory();
+      }, 100);
+    };
+    const track = (ev: string) =>
+      subscribe(ev, scheduleReload).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+
     loadAIAndHistory();
     const handleAuthChanged = () => {
       if (isTauri() || authToken()) {
@@ -58,12 +76,22 @@
       }
     };
     window.addEventListener(AUTH_TOKEN_CHANGED_EVENT, handleAuthChanged);
-    const unlistenMeta = subscribe('metadata_fixed', async () => {
-      await loadAIAndHistory();
-    });
+    const unlisteners = [
+      track('metadata_fixed'),
+      track('library-updated'),
+      track('audio-library-updated'),
+      track('sse-resync'),
+    ];
     return () => {
+      mounted = false;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
       window.removeEventListener(AUTH_TOKEN_CHANGED_EVENT, handleAuthChanged);
-      unlistenMeta.then((f) => f?.()).catch(() => {});
+      for (const p of unlisteners) {
+        p.then((f) => f?.()).catch(() => {});
+      }
     };
   })
 

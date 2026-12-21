@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { call } from '../backend'
+  import { call, subscribe } from '../backend'
+  import { onMount } from 'svelte';
   import MainView from './MainView.svelte';
   import { mapRustTrack, type Track } from '../audio.svelte.ts';
   import { i18n } from '../i18n/index.svelte.ts';
@@ -42,6 +43,42 @@
 
   $effect(() => {
     loadSpace(space);
+  });
+
+  onMount(() => {
+    let mounted = true;
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        if (mounted) void loadSpace(space);
+      }, 100);
+    };
+    const track = (ev: string) =>
+      subscribe(ev, scheduleReload).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+    const unlisteners = [
+      track('metadata_fixed'),
+      track('library-updated'),
+      track('audio-library-updated'),
+      track('sse-resync'),
+    ];
+    return () => {
+      mounted = false;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
+      for (const p of unlisteners) {
+        p.then((u) => u?.()).catch(() => {});
+      }
+    };
   });
 </script>
 

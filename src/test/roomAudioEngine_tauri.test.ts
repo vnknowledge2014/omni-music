@@ -136,4 +136,58 @@ describe('RoomAudioEngine Tauri Desktop audio-position tracking', () => {
 
     engine.destroy()
   })
+
+  it('invokes onError on desktop audio_play failure, skips cancel/abort errors, and clears via onPlaybackReady', async () => {
+    const { RoomAudioEngine } = await import('../lib/roomSync.svelte')
+    const onError = vi.fn()
+    const onPlaybackReady = vi.fn()
+    const engine = new RoomAudioEngine({ onError, onPlaybackReady })
+    await new Promise((r) => setTimeout(r, 10))
+
+    // 1. Real desktop audio_play failure surfaces to onError with current trackId
+    mockCall.mockImplementation((cmd) => {
+      if (cmd === 'audio_play') {
+        return Promise.reject(new Error('yt-dlp failed to download stream audio: HTTP 429'))
+      }
+      return Promise.resolve({ ok: true })
+    })
+    await engine.syncPlayback(
+      { id: 'yt-track-1', title: 'Shape', artist: 'BSB', duration: 229, cover_url: '', video_id: 'OT5msu-dap8' },
+      0,
+      true,
+      80,
+      async () => 'yt:OT5msu-dap8',
+    )
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(
+      'yt-dlp failed to download stream audio: HTTP 429',
+      'yt-track-1',
+    )
+
+    // 2. Abort/cancel errors must NOT surface as user-visible playback errors
+    onError.mockClear()
+    mockCall.mockImplementation((cmd) => {
+      if (cmd === 'audio_play') {
+        return Promise.reject(new Error('Stream cancelled'))
+      }
+      return Promise.resolve({ ok: true })
+    })
+    await engine.play('yt:iFa6I9KN63Q', 0)
+    expect(onError).not.toHaveBeenCalled()
+
+    // 3. Async room-audio-error event also surfaces unless abort/cancel
+    for (const h of listeners['room-audio-error'] ?? []) {
+      h({ payload: 'Audio output init failed: device lost' })
+      h({ payload: 'yt-dlp download aborted' })
+    }
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith('Audio output init failed: device lost', 'yt-track-1')
+
+    // 4. Subsequent successful play notifies onPlaybackReady so UI clears error state
+    mockCall.mockImplementation(() => Promise.resolve({ ok: true }))
+    await engine.play('yt:OT5msu-dap8', 12)
+    expect(onPlaybackReady).toHaveBeenCalledWith('yt-track-1')
+
+    engine.destroy()
+  })
 })

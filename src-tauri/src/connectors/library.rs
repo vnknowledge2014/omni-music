@@ -294,7 +294,11 @@ impl LibraryConnector {
         let app_ref = self.handles.app_handle.as_ref();
         let msg = self
             .handles
-            .with_db_conn(|conn| crate::agent::undo_entry_by_id_with_conn(conn, entry_id, app_ref))
+            .with_db_conn(|conn| {
+                crate::agent::undo_entry_by_id_with_emitter(conn, entry_id, app_ref, |ev, val| {
+                    self.handles.emit_event(ev, val);
+                })
+            })
             .map_err(ngc_from_domain_err)?;
         self.handles.emit_event("library-updated", Value::Null);
         self.handles
@@ -1674,6 +1678,12 @@ impl Connector for LibraryConnector {
                             });
                         }
                     }
+                    self.handles
+                        .emit_event("library-folders-changed", json!({ "action": "add" }));
+                    self.handles.emit_event(
+                        "library-updated",
+                        json!({ "reason": "folder_scanned", "count": count }),
+                    );
                     return mutate_ok(json!(count), comp_tok);
                 }
 
@@ -1699,6 +1709,14 @@ impl Connector for LibraryConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
+                if count > 0 {
+                    self.handles
+                        .emit_event("library-folders-changed", json!({ "action": "add" }));
+                    self.handles.emit_event(
+                        "library-updated",
+                        json!({ "reason": "folder_scanned", "count": count }),
+                    );
+                }
                 mutate_ok(json!(count), "")
             }
             "importFiles" => {
@@ -1757,6 +1775,12 @@ impl Connector for LibraryConnector {
                         Ok(imported)
                     })
                     .map_err(ngc_from_domain_err)?;
+                if count > 0 {
+                    self.handles.emit_event(
+                        "library-updated",
+                        json!({ "reason": "files_imported", "count": count }),
+                    );
+                }
                 mutate_ok(json!(count), "")
             }
             "deleteTrack" => {
@@ -1936,6 +1960,10 @@ impl Connector for LibraryConnector {
                         *guard = new_watcher;
                     }
                 });
+                self.handles
+                    .emit_event("library-folders-changed", json!({ "action": "remove" }));
+                self.handles
+                    .emit_event("library-updated", json!({ "reason": "folder_removed" }));
                 mutate_ok(Value::Bool(true), "")
             }
             other => Err(ngc_invalid(format!("unknown library mutation: {other}"))),
@@ -1964,6 +1992,7 @@ impl Connector for LibraryConnector {
                         | "favorites-updated"
                         | "metadata_fixed"
                         | "audio-library-updated"
+                        | "library-folders-changed"
                         | "custom_presets_changed"
                         | "agent-favorite-toggled"
                         | "apply-lyrics"

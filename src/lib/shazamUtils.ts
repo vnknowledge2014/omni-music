@@ -37,6 +37,21 @@ export function isAlreadyDownloaded(
   });
 }
 
+export function formatShazamError(err: unknown, fallback = 'Unknown error'): string {
+  let raw = ''
+  if (typeof err === 'string') {
+    raw = err
+  } else if (err instanceof Error) {
+    raw = err.message
+  } else if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+    raw = (err as { message: string }).message
+  } else if (err !== null && err !== undefined) {
+    raw = String(err)
+  }
+  const cleaned = raw.replace(/^(?:BackendError|Error)\s*:\s*/i, '').trim()
+  return cleaned || fallback
+}
+
 export class ShazamStateMachine {
   state: ShazamState = 'idle';
 

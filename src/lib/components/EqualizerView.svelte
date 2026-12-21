@@ -35,26 +35,40 @@
   }
 
   let customPresets = $state<Record<string, { id: string, gains: number[] }>>({});
+  let loadSeq = 0;
 
   onMount(() => {
     loadCustomPresets();
-    const unlistenPromise = subscribe('custom_presets_changed', () => {
+    const unlistenPreset = subscribe('custom_presets_changed', () => {
+      loadCustomPresets();
+    });
+    const unlistenResync = subscribe('sse-resync', () => {
       loadCustomPresets();
     });
     return () => {
-      unlistenPromise.then((unlisten) => unlisten?.()).catch(() => {});
+      unlistenPreset.then((unlisten) => unlisten?.()).catch(() => {});
+      unlistenResync.then((unlisten) => unlisten?.()).catch(() => {});
     };
   });
 
   async function loadCustomPresets() {
+    const seq = ++loadSeq;
     try {
       const dbPresets: any = await call('get_eq_presets');
+      if (seq !== loadSeq) return;
       if (Array.isArray(dbPresets)) {
         const mapped: Record<string, { id: string, gains: number[] }> = {};
         dbPresets.forEach((p: any) => {
           mapped[p.name] = { id: p.id, gains: p.gains };
         });
         customPresets = mapped;
+        if (
+          audioState.activePreset &&
+          !builtInPresets[audioState.activePreset] &&
+          !mapped[audioState.activePreset]
+        ) {
+          audioState.setActivePreset(null);
+        }
       }
     } catch (e) {
       console.warn("Failed to fetch eq presets", e);

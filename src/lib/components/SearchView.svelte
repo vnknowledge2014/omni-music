@@ -260,12 +260,69 @@
   }
 
   onMount(() => {
+    let mounted = true
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null
+    const runLibraryRefresh = async () => {
+      await loadGenres()
+      if (!mounted) return
+      if (activeGenre) {
+        await searchByGenre(activeGenre)
+        return
+      }
+      const q = search.trim()
+      if (q && searchSource !== 'youtube' && !isComposing) {
+        const reqSeq = searchReqSeq
+        try {
+          const raw = (await call('search_tracks', { query: q })) as any[]
+          if (!mounted || reqSeq !== searchReqSeq) return
+          filteredTracks = raw.map(mapRustTrack)
+        } catch (err) {
+          console.error('Failed to refresh library search results:', err)
+        }
+      }
+    }
+    const scheduleLibraryRefresh = () => {
+      if (refreshTimer) return
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        if (mounted) void runLibraryRefresh()
+      }, 100)
+    }
+    const refreshOpenPlaylists = async () => {
+      if (!showPlaylistModal) return
+      try {
+        availablePlaylists = await call('get_playlists')
+      } catch (err) {
+        console.error('Failed to refresh playlists:', err)
+      }
+    }
+    const track = (ev: string, fn: () => void) =>
+      subscribe(ev, fn).then((u) => {
+        if (!mounted) {
+          try { u?.() } catch {}
+          return undefined
+        }
+        return u
+      })
+
     loadGenres()
-    const unlisten = subscribe('metadata_fixed', () => {
-      loadGenres()
-    })
+    const unlisteners = [
+      track('metadata_fixed', scheduleLibraryRefresh),
+      track('library-updated', scheduleLibraryRefresh),
+      track('audio-library-updated', scheduleLibraryRefresh),
+      track('sse-resync', scheduleLibraryRefresh),
+      track('playlists_changed', () => { void refreshOpenPlaylists() }),
+      track('playlist-updated', () => { void refreshOpenPlaylists() }),
+    ]
     return () => {
-      unlisten.then((f) => f?.()).catch(() => {})
+      mounted = false
+      if (refreshTimer) {
+        clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+      for (const p of unlisteners) {
+        p.then((f) => f?.()).catch(() => {})
+      }
     }
   })
 

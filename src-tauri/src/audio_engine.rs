@@ -29,6 +29,29 @@ use crate::eq::EqChain;
 
 const TICK_MS: u64 = 50;
 const IDLE_STREAM_RELEASE_DURATION: Duration = Duration::from_secs(5);
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+fn current_default_output_device_id() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let name = device.name().ok()?;
+    let rate = device
+        .default_output_config()
+        .map(|c| c.sample_rate().0)
+        .unwrap_or(0);
+    Some(format!("{name}@{rate}"))
+}
+
+fn has_output_device_changed(
+    active_device: &Option<String>,
+    current_device: &Option<String>,
+) -> bool {
+    match (active_device, current_device) {
+        (Some(active), Some(current)) => active != current,
+        _ => false,
+    }
+}
 
 // ────────────────────────── Duration Sanity ─────────────────────────────────
 
@@ -1273,6 +1296,59 @@ impl ChannelSlot {
         }
     }
 
+    /// Tear down active/paused sinks before reopening `OutputStream` on a newly
+    /// selected default output device. Preserves exact position for both active
+    /// and paused tracks and returns `true` if the channel was actively playing
+    /// and should be rehydrated immediately on the new device.
+    fn suspend_for_device_switch<F: FnOnce()>(
+        &mut self,
+        shared: &Arc<SharedAudioState>,
+        on_unreported_ended: F,
+    ) -> bool {
+        for fs in self.fading_out_sinks.drain(..) {
+            fs.sink.stop();
+        }
+        self.sink_fader = None;
+
+        if let Some(s) = self.sink.take() {
+            let ch_state = shared.channel_state(self.channel);
+            let was_empty_now = s.empty();
+            let is_paused = s.is_paused();
+            let desired_paused = ch_state.desired_paused.load(Ordering::Acquire);
+            if was_empty_now && !self.was_empty && !is_paused {
+                self.was_empty = true;
+                on_unreported_ended();
+            }
+            let was_actively_playing = !is_paused && !was_empty_now && !desired_paused;
+            s.stop();
+
+            if !was_empty_now {
+                if let Some(path) = self.current_playing_path.clone() {
+                    let sr = self.sample_rate.max(1);
+                    let frames = ch_state.position_frames.load(Ordering::Acquire);
+                    let resume_secs = (frames as f64 / sr as f64).max(self.stream_base_offset);
+                    self.suspended = Some(SuspendedTrack {
+                        path,
+                        resume_secs,
+                        stream_base_offset: self.stream_base_offset,
+                        play_gen: self.play_gen,
+                        cmd_seq: self.active_cmd_seq,
+                        duration_secs: self.duration_secs,
+                        sample_rate: sr,
+                    });
+                }
+            } else {
+                self.suspended = None;
+                self.current_playing_path = None;
+            }
+            self.rehydrating = false;
+            return was_actively_playing;
+        }
+
+        // Preserve `self.rehydrating` and `self.suspended` when no sink is open yet.
+        false
+    }
+
     fn begin_rehydrate(
         &mut self,
         shared: &Arc<SharedAudioState>,
@@ -1435,6 +1511,8 @@ fn should_release_idle_stream(
 
 fn create_sink_with_recovery(
     active_stream: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
+    active_device: &mut Option<String>,
+    last_device_poll: &mut Instant,
     channel: AudioChannel,
     app_handle: &tauri::AppHandle,
 ) -> Option<Sink> {
@@ -1447,15 +1525,19 @@ fn create_sink_with_recovery(
             channel
         );
         *active_stream = None;
+        *active_device = None;
     }
 
     match OutputStream::try_default() {
         Ok((stream, handle)) => match Sink::try_new(&handle) {
             Ok(sink) => {
+                *active_device = current_default_output_device_id();
+                *last_device_poll = Instant::now();
                 *active_stream = Some((stream, handle));
                 Some(sink)
             }
             Err(e) => {
+                *active_device = None;
                 log::error!("Play Sink error after stream init on {:?}: {e}", channel);
                 crate::emit_all(
                     app_handle,
@@ -1466,6 +1548,7 @@ fn create_sink_with_recovery(
             }
         },
         Err(e) => {
+            *active_device = None;
             log::error!("Audio output init failed on {:?}: {e}", channel);
             crate::emit_all(
                 app_handle,
@@ -1484,6 +1567,8 @@ fn engine_loop(
     app_handle: tauri::AppHandle,
 ) {
     let mut active_stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
+    let mut active_device: Option<String> = None;
+    let mut last_device_poll = Instant::now();
     let mut personal_slot = ChannelSlot::new(AudioChannel::Personal);
     let mut room_slot = ChannelSlot::new(AudioChannel::Room);
     let tick_ms: f32 = TICK_MS as f32;
@@ -1571,22 +1656,23 @@ fn engine_loop(
             match cmd {
                 EngineCommand::InstallPrepared(ch, prepared) => {
                     let ch_state = shared.channel_state(ch);
-                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
                     let current_seq = ch_state.cmd_seq.load(Ordering::Acquire);
-                    if prepared.cmd_seq != current_seq {
-                        if target_slot
-                            .suspended
-                            .as_ref()
-                            .is_some_and(|s| s.cmd_seq == prepared.cmd_seq || s.cmd_seq != current_seq)
-                        {
-                            target_slot.suspended = None;
-                            target_slot.rehydrating = false;
+                    let should_pause = {
+                        let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                        if prepared.cmd_seq != current_seq {
+                            if target_slot.suspended.as_ref().is_some_and(|s| {
+                                s.cmd_seq == prepared.cmd_seq || s.cmd_seq != current_seq
+                            }) {
+                                target_slot.suspended = None;
+                                target_slot.rehydrating = false;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
+                        target_slot.should_pause_on_install(&prepared, ch_state)
+                    };
 
-                    let should_pause = target_slot.should_pause_on_install(&prepared, ch_state);
                     if active_stream.is_none() && should_pause {
+                        let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
                         if let Some((dur, pos, play_gen)) =
                             target_slot.install_prepared_while_hibernated(*prepared, &shared)
                         {
@@ -1600,9 +1686,55 @@ fn engine_loop(
                         continue;
                     }
 
-                    if let Some(new_sink) =
-                        create_sink_with_recovery(&mut active_stream, ch, &app_handle)
-                    {
+                    if active_stream.is_some() {
+                        let current_device = current_default_output_device_id();
+                        if has_output_device_changed(&active_device, &current_device) {
+                            log::info!(
+                                "Default audio output changed before install ({:?} -> {:?}); migrating OutputStream",
+                                active_device,
+                                current_device
+                            );
+                            let other_ch = match ch {
+                                AudioChannel::Personal => AudioChannel::Room,
+                                AudioChannel::Room => AudioChannel::Personal,
+                            };
+                            let rehydrate_other = {
+                                let other_slot = slot(other_ch, &mut personal_slot, &mut room_slot);
+                                other_slot.suspend_for_device_switch(&shared, || {
+                                    crate::emit_all(&app_handle, other_ch.ended_event(), ());
+                                })
+                            };
+                            {
+                                let installing_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                                for fs in installing_slot.fading_out_sinks.drain(..) {
+                                    fs.sink.stop();
+                                }
+                                installing_slot.sink_fader = None;
+                                if let Some(stale) = installing_slot.sink.take() {
+                                    stale.stop();
+                                }
+                            }
+                            active_stream = None;
+                            active_device = None;
+                            idle_since = None;
+                            last_device_poll = Instant::now();
+                            if rehydrate_other {
+                                let other_slot = slot(other_ch, &mut personal_slot, &mut room_slot);
+                                if let Err(e) = other_slot.begin_rehydrate(&shared, &cmd_tx) {
+                                    crate::emit_all(&app_handle, other_ch.error_event(), e);
+                                }
+                            }
+                        }
+                    }
+
+                    let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
+                    if let Some(new_sink) = create_sink_with_recovery(
+                        &mut active_stream,
+                        &mut active_device,
+                        &mut last_device_poll,
+                        ch,
+                        &app_handle,
+                    ) {
                         target_slot.install_prepared(
                             *prepared,
                             tick_ms,
@@ -1618,6 +1750,47 @@ fn engine_loop(
                     slot(ch, &mut personal_slot, &mut room_slot).pause();
                 }
                 EngineCommand::Resume(ch) => {
+                    let has_live_sink = slot(ch, &mut personal_slot, &mut room_slot).sink.is_some();
+                    if has_live_sink && active_stream.is_some() {
+                        let current_device = current_default_output_device_id();
+                        if has_output_device_changed(&active_device, &current_device) {
+                            log::info!(
+                                "Default audio output changed on Resume({:?}) ({:?} -> {:?}); migrating OutputStream",
+                                ch,
+                                active_device,
+                                current_device
+                            );
+                            let other_ch = match ch {
+                                AudioChannel::Personal => AudioChannel::Room,
+                                AudioChannel::Room => AudioChannel::Personal,
+                            };
+                            let _ = slot(ch, &mut personal_slot, &mut room_slot)
+                                .suspend_for_device_switch(&shared, || {
+                                    crate::emit_all(&app_handle, ch.ended_event(), ());
+                                });
+                            let rehydrate_other = slot(other_ch, &mut personal_slot, &mut room_slot)
+                                .suspend_for_device_switch(&shared, || {
+                                    crate::emit_all(&app_handle, other_ch.ended_event(), ());
+                                });
+                            active_stream = None;
+                            active_device = None;
+                            idle_since = None;
+                            last_device_poll = Instant::now();
+                            if let Err(e) = slot(ch, &mut personal_slot, &mut room_slot)
+                                .begin_rehydrate(&shared, &cmd_tx)
+                            {
+                                crate::emit_all(&app_handle, ch.error_event(), e);
+                            }
+                            if rehydrate_other {
+                                if let Err(e) = slot(other_ch, &mut personal_slot, &mut room_slot)
+                                    .begin_rehydrate(&shared, &cmd_tx)
+                                {
+                                    crate::emit_all(&app_handle, other_ch.error_event(), e);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let target_slot = slot(ch, &mut personal_slot, &mut room_slot);
                     if target_slot.sink.is_some() {
                         target_slot.resume();
@@ -1678,8 +1851,53 @@ fn engine_loop(
         let now = Instant::now();
         if now >= next_tick {
             if active_stream.is_some() {
-                personal_slot.tick(&shared, &app_handle);
-                room_slot.tick(&shared, &app_handle);
+                if now.saturating_duration_since(last_device_poll) >= DEVICE_POLL_INTERVAL {
+                    last_device_poll = now;
+                    let current_device = current_default_output_device_id();
+                    if has_output_device_changed(&active_device, &current_device) {
+                        log::info!(
+                            "Default audio output changed ({:?} -> {:?}); migrating active channels",
+                            active_device,
+                            current_device
+                        );
+                        let rehydrate_personal =
+                            personal_slot.suspend_for_device_switch(&shared, || {
+                                crate::emit_all(
+                                    &app_handle,
+                                    AudioChannel::Personal.ended_event(),
+                                    (),
+                                );
+                            });
+                        let rehydrate_room = room_slot.suspend_for_device_switch(&shared, || {
+                            crate::emit_all(&app_handle, AudioChannel::Room.ended_event(), ());
+                        });
+                        active_stream = None;
+                        active_device = None;
+                        idle_since = None;
+                        if rehydrate_personal {
+                            if let Err(e) = personal_slot.begin_rehydrate(&shared, &cmd_tx) {
+                                crate::emit_all(
+                                    &app_handle,
+                                    AudioChannel::Personal.error_event(),
+                                    e,
+                                );
+                            }
+                        }
+                        if rehydrate_room {
+                            if let Err(e) = room_slot.begin_rehydrate(&shared, &cmd_tx) {
+                                crate::emit_all(
+                                    &app_handle,
+                                    AudioChannel::Room.error_event(),
+                                    e,
+                                );
+                            }
+                        }
+                    }
+                }
+                if active_stream.is_some() {
+                    personal_slot.tick(&shared, &app_handle);
+                    room_slot.tick(&shared, &app_handle);
+                }
             }
             next_tick += tick_duration;
             if next_tick <= now {
@@ -1704,6 +1922,7 @@ fn engine_loop(
                 });
             }
             active_stream = None;
+            active_device = None;
             idle_since = None;
         }
     }
@@ -2080,5 +2299,51 @@ mod tests {
         assert!(!slot.rehydrating);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_output_device_changed_detects_device_and_sample_rate_switches() {
+        let speakers = Some("MacBook Pro Speakers@48000".to_string());
+        let edifier_a2dp = Some("EDIFIER W820NB@44100".to_string());
+        let edifier_hfp = Some("EDIFIER W820NB@16000".to_string());
+
+        assert!(!has_output_device_changed(&speakers, &speakers));
+        assert!(has_output_device_changed(&speakers, &edifier_a2dp));
+        assert!(has_output_device_changed(&edifier_hfp, &edifier_a2dp));
+        // Transient `None` from CoreAudio query must not tear down active playback.
+        assert!(!has_output_device_changed(&speakers, &None));
+        assert!(!has_output_device_changed(&None, &edifier_a2dp));
+        assert!(!has_output_device_changed(&None, &None));
+    }
+
+    #[test]
+    fn test_suspend_for_device_switch_preserves_existing_suspended_and_rehydrating() {
+        let shared = Arc::new(SharedAudioState::new());
+        let mut slot = ChannelSlot::new(AudioChannel::Room);
+        slot.rehydrating = true;
+        slot.suspended = Some(SuspendedTrack {
+            path: "/tmp/room_track.mp3".to_string(),
+            resume_secs: 44.25,
+            stream_base_offset: 0.0,
+            play_gen: 12,
+            cmd_seq: 5,
+            duration_secs: 229.0,
+            sample_rate: 44_100,
+        });
+
+        let mut ended_called = false;
+        let should_rehydrate = slot.suspend_for_device_switch(&shared, || ended_called = true);
+        assert!(!should_rehydrate);
+        assert!(!ended_called);
+        // With no sink open yet, an in-flight rehydrate must stay intact.
+        assert!(slot.rehydrating);
+        let susp = slot
+            .suspended
+            .as_ref()
+            .expect("existing suspended track must remain preserved");
+        assert_eq!(susp.path, "/tmp/room_track.mp3");
+        assert!((susp.resume_secs - 44.25).abs() < 1e-6);
+        assert_eq!(susp.play_gen, 12);
+        assert_eq!(susp.cmd_seq, 5);
     }
 }

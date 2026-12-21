@@ -13,7 +13,168 @@ use tokio::sync::Mutex;
 use lofty::file::AudioFile;
 
 use crate::db::{self, SourceType, Track};
-use crate::downloader::find_command;
+use crate::downloader::{configure_ytdlp_tokio_command, find_command};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamExtractStrategy {
+    name: &'static str,
+    player_client: Option<&'static str>,
+    browser_cookies: Option<&'static str>,
+}
+
+const STREAM_EXTRACT_STRATEGIES: &[StreamExtractStrategy] = &[
+    StreamExtractStrategy {
+        name: "default",
+        player_client: None,
+        browser_cookies: None,
+    },
+    StreamExtractStrategy {
+        name: "web_embedded",
+        player_client: Some("web_embedded"),
+        browser_cookies: None,
+    },
+    StreamExtractStrategy {
+        name: "mweb",
+        player_client: Some("mweb"),
+        browser_cookies: None,
+    },
+    StreamExtractStrategy {
+        name: "android",
+        player_client: Some("android"),
+        browser_cookies: None,
+    },
+    StreamExtractStrategy {
+        name: "chrome",
+        player_client: None,
+        browser_cookies: Some("chrome"),
+    },
+    StreamExtractStrategy {
+        name: "brave",
+        player_client: None,
+        browser_cookies: Some("brave"),
+    },
+    StreamExtractStrategy {
+        name: "edge",
+        player_client: None,
+        browser_cookies: Some("edge"),
+    },
+    StreamExtractStrategy {
+        name: "firefox",
+        player_client: None,
+        browser_cookies: Some("firefox"),
+    },
+    StreamExtractStrategy {
+        name: "safari",
+        player_client: None,
+        browser_cookies: Some("safari"),
+    },
+];
+
+const STREAM_FORMAT_NORMAL: &str =
+    "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/18/best[protocol^=http]/best";
+const STREAM_FORMAT_SLOW: &str =
+    "bestaudio[ext=m4a][protocol^=http][abr<=96]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/18/best[protocol^=http]/best";
+
+fn is_browser_cookies_accessible(browser: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(home) = std::env::var("HOME") else {
+            return false;
+        };
+        let home_path = std::path::Path::new(&home);
+        match browser {
+            "safari" => {
+                let candidates = [
+                    home_path.join(
+                        "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                    ),
+                    home_path.join("Library/Cookies/Cookies.binarycookies"),
+                ];
+                candidates
+                    .iter()
+                    .any(|p| std::fs::File::open(p).is_ok())
+            }
+            "chrome" => home_path.join("Library/Application Support/Google/Chrome").exists(),
+            "brave" => home_path
+                .join("Library/Application Support/BraveSoftware/Brave-Browser")
+                .exists(),
+            "edge" => home_path
+                .join("Library/Application Support/Microsoft Edge")
+                .exists(),
+            "firefox" => home_path.join("Library/Application Support/Firefox/Profiles").exists(),
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = browser;
+        true
+    }
+}
+
+pub(crate) fn is_retryable_ytdlp_error(stderr: &str, reason: &str) -> bool {
+    let combined = format!("{stderr}\n{reason}").to_ascii_lowercase();
+
+    let has_auth_or_rate_hint = combined.contains("sign in")
+        || combined.contains("cookie")
+        || combined.contains("429")
+        || combined.contains("bot");
+
+    if !has_auth_or_rate_hint
+        && (combined.contains("this video has been removed")
+            || combined.contains("video has been removed")
+            || combined.contains("copyright claim")
+            || combined.contains("account associated with this video has been terminated")
+            || combined.contains("video is unavailable"))
+    {
+        return false;
+    }
+
+    const RETRYABLE_PATTERNS: &[&str] = &[
+        "http error 429",
+        "too many requests",
+        "http error 403",
+        "forbidden",
+        "requested format is not available",
+        "format is not available",
+        "not available on this app",
+        "unable to extract",
+        "nsig",
+        "player response",
+        "sabr",
+        "timed out",
+        "sign in",
+        "confirm your age",
+        "not a bot",
+        "bot",
+        "page needs to be reloaded",
+        "po token",
+        "operation not permitted",
+        "permission denied",
+        "errno 1",
+        "errno 13",
+        "could not find",
+        "cookie",
+        "keychain",
+        "failed to decrypt",
+        "database is locked",
+        "browser",
+    ];
+
+    RETRYABLE_PATTERNS
+        .iter()
+        .any(|needle| combined.contains(needle))
+}
+
+fn extract_ytdlp_error_reason(stderr: &str) -> String {
+    stderr
+        .lines()
+        .find(|l| l.contains("ERROR:"))
+        .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("Unknown error")
+        .trim()
+        .to_string()
+}
 
 /// Metadata describing a streamable YouTube video.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -443,65 +604,119 @@ pub async fn resolve_stream_url(video_id: &str) -> Result<String, String> {
     // manifests because browser `<audio>` elements cannot play `.m3u8` natively.
     let throughput = measured_throughput();
     let format_selector = if throughput > 0.0 && throughput < 40_000.0 {
-        "bestaudio[ext=m4a][protocol^=http][abr<=96]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio"
+        STREAM_FORMAT_SLOW
     } else {
-        "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio"
+        STREAM_FORMAT_NORMAL
     };
+    let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
+    let mut last_error = String::new();
 
-    let mut resolve_cmd = tokio::process::Command::new(&ytdlp_bin);
-    resolve_cmd
-        .arg("-f")
-        .arg(format_selector)
-        .arg("--get-url")
-        .arg("--no-playlist")
-        .arg("--no-warnings")
-        .arg("--socket-timeout")
-        .arg("15")
-        .arg(format!("https://www.youtube.com/watch?v={}", video_id))
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null());
-
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(25),
-        resolve_cmd.output(),
-    )
-    .await
-    .map_err(|_| "yt-dlp timed out while resolving stream URL".to_string())?
-    .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "yt-dlp could not resolve the stream: {}",
-            stderr.lines().last().unwrap_or("unknown error").trim()
-        ));
-    }
-    let url = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find(|l| l.starts_with("http"))
-        .map(|l| l.to_string())
-        .ok_or_else(|| "yt-dlp returned no URL".to_string())?;
-
-    if let Ok(mut cache) = url_cache().lock() {
-        cache.insert(video_id.to_string(), (url.clone(), url_expiry(&url)));
-        if cache.len() > 256 {
-            let now = std::time::SystemTime::now();
-            cache.retain(|_, (_, exp)| *exp > now);
-            while cache.len() > 256 {
-                if let Some(oldest_key) = cache
-                    .iter()
-                    .min_by_key(|(_, (_, exp))| *exp)
-                    .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest_key);
-                } else {
-                    break;
-                }
+    for (attempt, strategy) in STREAM_EXTRACT_STRATEGIES.iter().enumerate() {
+        if let Some(browser) = strategy.browser_cookies {
+            if !is_browser_cookies_accessible(browser) {
+                log::debug!(
+                    "Skipping yt-dlp resolve strategy '{}' (cookies inaccessible)",
+                    strategy.name
+                );
+                continue;
             }
         }
+
+        let mut resolve_cmd = tokio::process::Command::new(&ytdlp_bin);
+        configure_ytdlp_tokio_command(&mut resolve_cmd, &ytdlp_bin);
+        resolve_cmd
+            .arg("-f")
+            .arg(format_selector)
+            .arg("--get-url")
+            .arg("--no-playlist")
+            .arg("--no-warnings")
+            .arg("--socket-timeout")
+            .arg("15");
+
+        if let Some(client) = strategy.player_client {
+            resolve_cmd
+                .arg("--extractor-args")
+                .arg(format!("youtube:player_client={client}"));
+        }
+        if let Some(browser) = strategy.browser_cookies {
+            resolve_cmd.arg("--cookies-from-browser").arg(browser);
+        }
+
+        resolve_cmd
+            .arg(&watch_url)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null());
+
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            resolve_cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Err(format!("Failed to run yt-dlp: {}", e));
+            }
+            Err(_) => {
+                log::warn!(
+                    "yt-dlp resolve attempt #{attempt} ({}) timed out for {}",
+                    strategy.name,
+                    video_id
+                );
+                last_error = format!("timed out on strategy {}", strategy.name);
+                continue;
+            }
+        };
+
+        if output.status.success() {
+            if let Some(url) = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find(|l| l.starts_with("http"))
+                .map(|l| l.to_string())
+            {
+                if let Ok(mut cache) = url_cache().lock() {
+                    cache.insert(video_id.to_string(), (url.clone(), url_expiry(&url)));
+                    if cache.len() > 256 {
+                        let now = std::time::SystemTime::now();
+                        cache.retain(|_, (_, exp)| *exp > now);
+                        while cache.len() > 256 {
+                            if let Some(oldest_key) = cache
+                                .iter()
+                                .min_by_key(|(_, (_, exp))| *exp)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest_key);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                save_url_cache();
+                return Ok(url);
+            }
+            last_error = format!("yt-dlp returned no URL on strategy {}", strategy.name);
+            continue;
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = extract_ytdlp_error_reason(&stderr);
+        log::warn!(
+            "yt-dlp resolve attempt #{attempt} ({}) failed for {}: {}",
+            strategy.name,
+            video_id,
+            reason
+        );
+        last_error = reason.clone();
+        if !is_retryable_ytdlp_error(&stderr, &reason) {
+            break;
+        }
     }
-    save_url_cache();
-    Ok(url)
+
+    if last_error.is_empty() {
+        last_error = "all extraction strategies were skipped or unavailable".to_string();
+    }
+    Err(format!("yt-dlp could not resolve the stream: {}", last_error))
 }
 
 /// Resolve a URL in the background so the next track starts instantly.
@@ -602,22 +817,22 @@ pub async fn download_temp_stream_for_channel(
             .to_string()
     });
 
-    // Try downloading with multiple fallback strategies:
-    // Attempt 0: default (no cookies, default client)
-    // Attempt 1: android client (bypasses 429 Too Many Requests)
-    // Attempt 2: safari cookies
-    // Attempt 3: chrome cookies
-    // Attempt 4: firefox cookies
-    let strategies = [
-        ("default", ""),
-        ("android", ""),
-        ("safari", "safari"),
-        ("chrome", "chrome"),
-        ("firefox", "firefox"),
-    ];
+    // Try cookie-less clients first (fast and free of TCC/Keychain prompts),
+    // then accessible browser cookie profiles with Safari last.
     let mut last_error = String::new();
+    let mut succeeded = false;
 
-    for (attempt, (strat_name, browser)) in strategies.iter().enumerate() {
+    for (attempt, strategy) in STREAM_EXTRACT_STRATEGIES.iter().enumerate() {
+        if let Some(browser) = strategy.browser_cookies {
+            if !is_browser_cookies_accessible(browser) {
+                log::debug!(
+                    "Skipping yt-dlp download strategy '{}' (cookies inaccessible)",
+                    strategy.name
+                );
+                continue;
+            }
+        }
+
         // Clean up any partial file from previous attempt
         if attempt > 0 {
             cleanup_channel_temp_stream(video_id, is_room);
@@ -625,17 +840,12 @@ pub async fn download_temp_stream_for_channel(
 
         let mut rx = streamer.subscribe_cancel(is_room);
         let mut cmd = tokio::process::Command::new(&ytdlp_bin);
+        configure_ytdlp_tokio_command(&mut cmd, &ytdlp_bin);
 
-        // For android client, bestaudio might not exist (only format 18 mp4),
-        // so we allow 'best' which contains aac audio, which ffmpeg extracts.
-        if *strat_name == "android" {
-            cmd.arg("-f")
-                .arg("bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/18/best");
+        cmd.arg("-f").arg(STREAM_FORMAT_NORMAL);
+        if let Some(client) = strategy.player_client {
             cmd.arg("--extractor-args")
-                .arg("youtube:player_client=android");
-        } else {
-            cmd.arg("-f")
-                .arg("bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio");
+                .arg(format!("youtube:player_client={client}"));
         }
 
         // mp3, not the m4a YouTube serves: rodio panics inside Symphonia's
@@ -679,7 +889,7 @@ pub async fn download_temp_stream_for_channel(
         // Hold `_cookie_guard` across the entire `yt-dlp` execution so the
         // `0600` temp cookie file is guaranteed to be deleted on exit/drop.
         let mut _cookie_guard: Option<TempCookieGuard> = None;
-        if !browser.is_empty() {
+        if let Some(browser) = strategy.browser_cookies {
             log::info!("yt-dlp retry #{attempt} with cookies from {browser}");
 
             let cookies_file = std::env::temp_dir().join(format!(
@@ -692,6 +902,7 @@ pub async fn download_temp_stream_for_channel(
             _cookie_guard = Some(TempCookieGuard(cookies_file.clone()));
 
             let mut export_cmd = tokio::process::Command::new(&ytdlp_bin);
+            configure_ytdlp_tokio_command(&mut export_cmd, &ytdlp_bin);
             export_cmd
                 .arg("--cookies-from-browser")
                 .arg(browser)
@@ -704,7 +915,7 @@ pub async fn download_temp_stream_for_channel(
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
+                .stderr(std::process::Stdio::piped());
 
             let export_res = tokio::select! {
                 res = export_cmd.output() => res,
@@ -715,7 +926,12 @@ pub async fn download_temp_stream_for_channel(
             };
 
             match export_res {
-                Ok(out) if out.status.success() && cookies_file.exists() => {
+                Ok(out)
+                    if out.status.success()
+                        && std::fs::metadata(&cookies_file)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false) =>
+                {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -728,15 +944,34 @@ pub async fn download_temp_stream_for_channel(
                     cmd.arg("--cookies")
                         .arg(cookies_file.to_string_lossy().as_ref());
                 }
-                _ => {
-                    cmd.arg("--cookies-from-browser").arg(browser);
+                Ok(out) => {
+                    let export_stderr = String::from_utf8_lossy(&out.stderr);
+                    let reason = extract_ytdlp_error_reason(&export_stderr);
+                    log::warn!(
+                        "Cookie export failed for strategy '{}' ({}): {}",
+                        strategy.name,
+                        browser,
+                        reason
+                    );
+                    last_error = format!("yt-dlp cookie export ({browser}) failed: {reason}");
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Cookie export spawn failed for strategy '{}' ({}): {}",
+                        strategy.name,
+                        browser,
+                        e
+                    );
+                    last_error = format!("yt-dlp cookie export ({browser}) spawn failed: {e}");
+                    continue;
                 }
             }
         }
 
         let mut child = match cmd.spawn() {
             Ok(c) => {
-                log::info!("yt-dlp attempt #{attempt} ({strat_name}) spawned");
+                log::info!("yt-dlp attempt #{attempt} ({}) spawned", strategy.name);
                 c
             }
             Err(e) => {
@@ -836,38 +1071,29 @@ pub async fn download_temp_stream_for_channel(
         );
 
         if output.status.success() {
-            log::info!("yt-dlp attempt #{attempt} succeeded!");
+            log::info!("yt-dlp attempt #{attempt} ({}) succeeded!", strategy.name);
             last_error.clear();
+            succeeded = true;
             break; // Success!
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr
-            .lines()
-            .find(|l| l.contains("ERROR:"))
-            .unwrap_or("Unknown error")
-            .trim()
-            .to_string();
+        let reason = extract_ytdlp_error_reason(&stderr);
+        let is_retryable = is_retryable_ytdlp_error(&stderr, &reason);
 
-        let is_429 = stderr.contains("HTTP Error 429") || reason.contains("not available");
-
-        // Only retry if it's an auth error or rate limit error
-        let is_retryable = is_429
-            || reason.contains("Sign in")
-            || reason.contains("sign in")
-            || reason.contains("confirm your age")
-            || reason.contains("bot");
-
-        if !is_retryable || attempt >= strategies.len() - 1 {
+        if !is_retryable || attempt >= STREAM_EXTRACT_STRATEGIES.len() - 1 {
             last_error = format!("yt-dlp failed to download stream audio: {}", reason);
             break;
         }
 
-        last_error = reason;
+        last_error = format!("yt-dlp failed to download stream audio: {}", reason);
     }
 
-    if !last_error.is_empty() {
+    if !succeeded {
         cleanup_channel_temp_stream(video_id, is_room);
+        if last_error.is_empty() {
+            last_error = "yt-dlp failed to download stream audio: no strategy succeeded".to_string();
+        }
         return Err(last_error);
     }
 
@@ -1324,5 +1550,72 @@ mod tests {
                 pid
             );
         }
+    }
+
+    #[test]
+    fn test_stream_extract_strategies_try_cookieless_before_browsers_and_safari_last() {
+        let names: Vec<&str> = STREAM_EXTRACT_STRATEGIES.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "default",
+                "web_embedded",
+                "mweb",
+                "android",
+                "chrome",
+                "brave",
+                "edge",
+                "firefox",
+                "safari",
+            ]
+        );
+        for strat in &STREAM_EXTRACT_STRATEGIES[..4] {
+            assert!(strat.browser_cookies.is_none());
+        }
+        assert_eq!(
+            STREAM_EXTRACT_STRATEGIES.last().and_then(|s| s.browser_cookies),
+            Some("safari")
+        );
+    }
+
+    #[test]
+    fn test_is_retryable_ytdlp_error_retries_tcc_cookie_429_sabr_and_stops_on_removed_video() {
+        assert!(is_retryable_ytdlp_error(
+            "",
+            "ERROR: [Errno 1] Operation not permitted: '/Users/x/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'"
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "WARNING: SABR-only streaming experiment",
+            "ERROR: Requested format is not available."
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "HTTP Error 429: Too Many Requests",
+            "ERROR: [youtube] OT5msu-dap8: Sign in to confirm you're not a bot."
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "",
+            "ERROR: Failed to decrypt chrome cookie via Keychain"
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "",
+            "ERROR: [youtube] xyz: This video is not available on this app."
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "WARNING: unable to extract nsig function",
+            "ERROR: Failed to parse player response"
+        ));
+        assert!(!is_retryable_ytdlp_error(
+            "ERROR: [youtube] abc: Video is unavailable. This video has been removed by the uploader.",
+            "ERROR: [youtube] abc: Video is unavailable."
+        ));
+        assert!(!is_retryable_ytdlp_error(
+            "ERROR: [youtube] abc: This video is no longer available due to a copyright claim.",
+            "ERROR: [youtube] abc: copyright claim"
+        ));
+        // Removed/unavailable wording paired with auth/rate-limit hint must still retry.
+        assert!(is_retryable_ytdlp_error(
+            "ERROR: [youtube] abc: Video is unavailable. Sign in to confirm you're not a bot.",
+            "ERROR: [youtube] abc: Video is unavailable."
+        ));
     }
 }

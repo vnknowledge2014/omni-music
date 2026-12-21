@@ -232,6 +232,20 @@ export interface RoomAudioCallbacks {
   onEnded?: () => void
   onAutoplayBlockedChange?: (blocked: boolean) => void
   onPlaybackReady?: (trackId: string | null) => void
+  onError?: (message: string, trackId: string | null) => void
+}
+
+function formatAudioErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err.trim()
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message
+    if (typeof msg === 'string') return msg.trim()
+  }
+  return String(err ?? '').trim()
+}
+
+function isAbortLikeAudioError(message: string): boolean {
+  return /cancel|abort/i.test(message)
 }
 
 const MEDIA_ERROR_RETRY_COOLDOWN_MS = 5000
@@ -339,6 +353,10 @@ export class RoomAudioEngine {
           this.isLocallyPlaying = false
           this.lastFailedTrackId = this.currentTrackId
           this.lastFailureAt = Date.now()
+          const msg = formatAudioErrorMessage(event.payload)
+          if (msg && !isAbortLikeAudioError(msg)) {
+            this.callbacks?.onError?.(msg, this.currentTrackId)
+          }
         })
       } catch (e) {
         console.warn('[room-audio] failed to subscribe to room-audio-error:', e)
@@ -569,6 +587,10 @@ export class RoomAudioEngine {
           this.lastFailedTrackId = this.currentTrackId
           this.lastFailureAt = Date.now()
           console.warn('[room-audio] webAudio play error:', e)
+          const msg = formatAudioErrorMessage(e)
+          if (msg && !isAbortLikeAudioError(msg)) {
+            this.callbacks?.onError?.(msg, this.currentTrackId)
+          }
         }
         return
       }
@@ -605,6 +627,10 @@ export class RoomAudioEngine {
         this.lastFailedTrackId = this.currentTrackId
         this.lastFailureAt = Date.now()
         console.warn('[room-audio] desktop audio_play error:', e)
+        const msg = formatAudioErrorMessage(e)
+        if (msg && !isAbortLikeAudioError(msg)) {
+          this.callbacks?.onError?.(msg, this.currentTrackId)
+        }
       }
     } else {
       // Headless / non-DOM unit test environment with no WebAudioPlayer
@@ -886,6 +912,7 @@ export class RoomSyncService {
   localHeadphoneVolume = $state<number>(100)
   localRoomAudioMuted = $state<boolean>(false)
   autoplayBlocked = $state<boolean>(false)
+  lastAudioError = $state<string | null>(null)
   playbackSource = $state<'room' | 'personal'>('room')
   savedPresets = $state<SavedRoomPreset[]>([])
 
@@ -955,6 +982,8 @@ export class RoomSyncService {
   private lastRoomTickAt = 0
   private lastOsTrackId: string | null = null
   private lastOsPlaying: boolean | null = null
+  private lastAudioErrorToastAt = 0
+  private lastAudioErrorKey = ''
   private cleanupGestureUnlock: (() => void) | null = null
   private unlockingAudioInFlight: Promise<boolean> | null = null
   private audioEngine = new RoomAudioEngine({
@@ -965,6 +994,7 @@ export class RoomSyncService {
       }
     },
     onPlaybackReady: (trackId) => {
+      this.lastAudioError = null
       if (!this.currentRoom) return
       Promise.resolve(
         call('room_playback_ready', {
@@ -985,6 +1015,17 @@ export class RoomSyncService {
         this.armGestureAudioUnlock()
       } else if (!blocked) {
         this.disarmGestureAudioUnlock()
+      }
+    },
+    onError: (msg, trackId) => {
+      if (!this.currentRoom || this.playbackSource !== 'room' || this.localRoomAudioMuted) return
+      this.lastAudioError = msg
+      const key = `${trackId ?? ''}:${msg}`
+      const now = Date.now()
+      if (key !== this.lastAudioErrorKey || now - this.lastAudioErrorToastAt >= 15000) {
+        this.lastAudioErrorKey = key
+        this.lastAudioErrorToastAt = now
+        toasts.error(msg)
       }
     },
   })
@@ -1545,6 +1586,7 @@ export class RoomSyncService {
     if (source === 'personal') {
       this.playbackSource = 'personal'
       this.localRoomAudioMuted = true
+      this.lastAudioError = null
       setRoomSyncActive(false)
       setRoomMembershipFlag(true)
       this.lastOsTrackId = null
@@ -1666,6 +1708,7 @@ export class RoomSyncService {
   setRoomAudioMuted(muted: boolean) {
     if (muted) {
       this.localRoomAudioMuted = true
+      this.lastAudioError = null
       setRoomSyncActive(false)
       if (this.isInRoom) {
         setRoomMembershipFlag(true)
@@ -1716,6 +1759,11 @@ export class RoomSyncService {
     subscribe<RoomPlayback & { room_id: string }>('room-state', async (e) => {
       if (!this.currentRoom || this.currentRoom.meta.id !== e.payload.room_id) return
       const p = e.payload
+      const prevTrackId = this.currentRoom.playback?.track?.id ?? null
+      const nextTrackId = p.track?.id ?? null
+      if (prevTrackId !== nextTrackId) {
+        this.lastAudioError = null
+      }
       this.currentRoom.playback = {
         track: p.track,
         position_seconds: p.position_seconds,
@@ -2100,6 +2148,9 @@ export class RoomSyncService {
     this.stopHeartbeat()
     this.disarmGestureAudioUnlock()
     this.autoplayBlocked = false
+    this.lastAudioError = null
+    this.lastAudioErrorKey = ''
+    this.lastAudioErrorToastAt = 0
     this.roomActionGen++
     this.pendingJoinRoomId = null
     this.activeMemberDeviceId = null

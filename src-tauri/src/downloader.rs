@@ -796,6 +796,7 @@ pub fn search_youtube(
     let search_query = format!("ytsearch{}:{}", n, query);
 
     let output = Command::new(&ytdlp_bin)
+        .env("PATH", build_ytdlp_env_path())
         .arg(&search_query)
         .arg("--flat-playlist")
         .arg("--dump-json")
@@ -964,6 +965,7 @@ pub fn fetch_youtube_mix(
     );
 
     let output = Command::new(&ytdlp_bin)
+        .env("PATH", build_ytdlp_env_path())
         .arg(&url)
         .arg("--flat-playlist")
         // Without this yt-dlp walks the whole ~840-entry mix.
@@ -1018,6 +1020,7 @@ pub fn fetch_youtube_playlist(
 
     let n = limit.unwrap_or(10).clamp(1, 30);
     let output = Command::new(&ytdlp_bin)
+        .env("PATH", build_ytdlp_env_path())
         .arg(&normalized_url)
         .arg("--flat-playlist")
         .arg("--playlist-end")
@@ -1075,6 +1078,7 @@ pub fn search_youtube_playlist_tracks(
 
     let mut collected: Vec<YouTubeSearchResult> = Vec::new();
     if let Ok(output) = Command::new(&ytdlp_bin)
+        .env("PATH", build_ytdlp_env_path())
         .arg(&search_q)
         .arg("--flat-playlist")
         .arg("--dump-json")
@@ -1175,6 +1179,176 @@ pub fn path_finder(windows: bool) -> &'static str {
     } else {
         "which"
     }
+}
+
+/// Enriched `PATH` for `yt-dlp` child processes so macOS GUI bundles find
+/// user-managed JS runtimes (`node`, `bun`, `deno`) and `ffmpeg`.
+pub fn build_ytdlp_env_path_for(
+    windows: bool,
+    home: &str,
+    local_appdata: &str,
+    program_files: &str,
+    current_path: &str,
+) -> String {
+    let sep = if windows { ';' } else { ':' };
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_unique = |dir: &str| {
+        let trimmed = dir.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return;
+        }
+        if !dirs.iter().any(|existing| existing == trimmed) {
+            dirs.push(trimmed.to_string());
+        }
+    };
+
+    if windows {
+        if !local_appdata.is_empty() {
+            push_unique(&format!("{}\\Microsoft\\WinGet\\Links", local_appdata));
+            push_unique(&format!("{}\\Programs", local_appdata));
+        }
+        if !program_files.is_empty() {
+            push_unique(program_files);
+        }
+        if !home.is_empty() {
+            push_unique(&format!("{}\\.cargo\\bin", home));
+            push_unique(&format!("{}\\bin", home));
+        }
+    } else {
+        if !home.is_empty() {
+            push_unique(&format!("{}/.local/bin", home));
+        }
+        push_unique("/opt/homebrew/bin");
+        push_unique("/usr/local/bin");
+        if !home.is_empty() {
+            push_unique(&format!("{}/.asdf/shims", home));
+            push_unique(&format!("{}/.bun/bin", home));
+            push_unique(&format!("{}/.deno/bin", home));
+            push_unique(&format!("{}/.cargo/bin", home));
+            push_unique(&format!("{}/bin", home));
+        }
+    }
+
+    for part in current_path.split(sep) {
+        push_unique(part);
+    }
+
+    dirs.join(&sep.to_string())
+}
+
+pub fn build_ytdlp_env_path() -> String {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let program_files = std::env::var("ProgramFiles").unwrap_or_default();
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    build_ytdlp_env_path_for(
+        cfg!(target_os = "windows"),
+        &home,
+        &local_appdata,
+        &program_files,
+        &current_path,
+    )
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path_string(name: &str, env_path: &str, windows: bool) -> Option<String> {
+    let sep = if windows { ';' } else { ':' };
+    for dir in env_path.split(sep) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir_path = std::path::Path::new(trimmed);
+        for cand in command_filenames(windows, name) {
+            let full = dir_path.join(cand);
+            if is_executable_file(&full) {
+                return Some(full.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Detect supported `--js-runtimes` arguments for `ytdlp_bin` (cached per binary path).
+///
+/// Prefers `node` first (~8s YouTube EJS challenge solve) with `bun` and `deno`
+/// retained as backups. Returns empty if `yt-dlp` does not advertise `--js-runtimes`.
+pub fn ytdlp_js_runtime_args(ytdlp_bin: &str) -> Vec<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(test)]
+    if TEST_YTDLP_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|ov| ov == ytdlp_bin)
+    {
+        return Vec::new();
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(ytdlp_bin) {
+            return cached.clone();
+        }
+    }
+
+    let env_path = build_ytdlp_env_path();
+    let supports_js_runtimes = Command::new(ytdlp_bin)
+        .arg("--help")
+        .env("PATH", &env_path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("--js-runtimes"))
+        .unwrap_or(false);
+
+    let mut args = Vec::new();
+    if supports_js_runtimes {
+        let windows = cfg!(target_os = "windows");
+        for runtime in ["node", "bun", "deno"] {
+            if let Some(path) = find_in_path_string(runtime, &env_path, windows) {
+                args.push("--js-runtimes".to_string());
+                args.push(format!("{runtime}:{path}"));
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(ytdlp_bin.to_string(), args.clone());
+    }
+    args
+}
+
+pub fn configure_ytdlp_std_command(cmd: &mut std::process::Command, ytdlp_bin: &str) {
+    cmd.env("PATH", build_ytdlp_env_path())
+        .args(ytdlp_js_runtime_args(ytdlp_bin));
+}
+
+pub fn configure_ytdlp_tokio_command(cmd: &mut tokio::process::Command, ytdlp_bin: &str) {
+    cmd.env("PATH", build_ytdlp_env_path())
+        .args(ytdlp_js_runtime_args(ytdlp_bin));
 }
 
 /// Resolves `name` to an absolute path, checking well-known directories first
@@ -1357,6 +1531,7 @@ pub(crate) async fn download_youtube_svc_with_cancel(
         .and_then(|g| g.clone());
     #[cfg(not(test))]
     let ytdlp_override: Option<String> = None;
+    let is_test_override = ytdlp_override.is_some();
 
     let ytdlp_bin = match ytdlp_override {
         Some(bin) => bin,
@@ -1403,331 +1578,376 @@ pub(crate) async fn download_youtube_svc_with_cancel(
                 .to_string()
         });
 
-        let mut cmd = Command::new(&ytdlp_bin);
-        cmd.arg("-x")
-            .arg("--audio-format")
-            .arg("mp3")
-            // Honour the Settings > Download Quality choice. `0` is yt-dlp's
-            // "best VBR"; explicit bitrates are passed through as e.g. 192K.
-            .arg("--audio-quality")
-            .arg(&ytdlp_quality)
-            .arg("--write-info-json")
-            // Same weak-network settings as the streaming path: keep a flaky
-            // link limping to the end instead of failing the whole download.
-            .arg("--retries")
-            .arg("10")
-            .arg("--fragment-retries")
-            .arg("10")
-            .arg("--socket-timeout")
-            .arg("20")
-            .arg("--concurrent-fragments")
-            .arg("4")
-            .arg("--newline"); // force one-line-per-update progress
-
-        if !is_playlist {
-            cmd.arg("--no-playlist"); // Prevent downloading entire playlist if URL has &list=
-        } else if let Some(limit) = playlist_limit {
-            cmd.arg("--max-downloads").arg(limit.to_string());
-        }
-
-        cmd.arg("-P")
-            .arg(&task_dir)
-            .arg("-o")
-            .arg("%(id)s.%(ext)s")
-            .arg("--print")
-            .arg("after_move:FILE_READY:%(id)s");
-
-        if let Some(ref dir) = ffmpeg_dir {
-            cmd.arg("--ffmpeg-location").arg(dir);
-        }
-
-        let mut child = match cmd
-            // `--` marks the end of options so the URL can never be parsed as one.
-            .arg("--")
-            .arg(&url)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &format!("yt-dlp error: {}", e));
-                return;
-            }
+        let client_strategies: &[Option<&str>] = if is_test_override {
+            &[None]
+        } else {
+            &[None, Some("web_embedded"), Some("mweb"), Some("android")]
         };
 
-        let (tx, rx) = mpsc::channel::<String>();
-        let app_worker = app.clone();
-        let sink_worker = sink.clone();
-        let task_dir_worker = task_dir.clone();
-        let agent_model_worker = agent_model.clone();
-        let api_key_worker = api_key.clone();
-        let api_base_url_worker = api_base_url.clone();
-        let library_dir_worker = library_dir.clone();
-        let db_path_worker = db_path.clone();
-        let url_worker = url.clone();
-        let auto_fix_worker = auto_fix;
-
-        let worker_handle = std::thread::spawn(move || {
-            let mut success_count = 0;
-            let mut success_tracks: Vec<String> = Vec::new();
-            let mut errors = Vec::new();
-            let mut count = 0;
-            while let Ok(video_id) = rx.recv() {
-                count += 1;
-                let progress_msg = format!("Processing downloaded track #{}", count);
-                let res = process_single_video(
-                    app_worker.as_ref(),
-                    sink_worker.as_ref(),
-                    &task_dir_worker,
-                    &video_id,
-                    &agent_model_worker,
-                    &api_key_worker,
-                    &api_base_url_worker,
-                    &library_dir_worker,
-                    &db_path_worker,
-                    &url_worker,
-                    &progress_msg,
-                    auto_fix_worker,
-                );
-                match res {
-                    Ok(track_name) => {
-                        success_count += 1;
-                        success_tracks.push(track_name);
+        for (attempt_idx, player_client) in client_strategies.iter().enumerate() {
+            if attempt_idx > 0 {
+                // Clear leftover `.part` fragments from the failed attempt before retrying.
+                if let Ok(entries) = std::fs::read_dir(&task_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.ends_with(".part") || name.ends_with(".ytdl") {
+                            let _ = std::fs::remove_file(p);
+                        }
                     }
-                    Err(e) => errors.push(e),
                 }
-                // After processing one video, emit an event so the UI updates
-                emit_download_event(
-                    app_worker.as_ref(),
-                    sink_worker.as_ref(),
-                    "metadata_fixed",
-                    serde_json::json!("single_track_processed"),
-                );
             }
-            (success_count, success_tracks, errors)
-        });
 
-        // Drain stderr on a dedicated thread. Reading it only *after* stdout
-        // hits EOF deadlocks as soon as yt-dlp fills the ~64 KB stderr pipe
-        // buffer (it blocks writing, we block reading stdout, nobody moves).
-        let stderr_handle = child.stderr.take().map(|stderr| {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                reader
-                    .lines()
-                    .map_while(Result::ok)
-                    .collect::<Vec<String>>()
-                    .join("\n")
-            })
-        });
+            let mut cmd = Command::new(&ytdlp_bin);
+            configure_ytdlp_std_command(&mut cmd, &ytdlp_bin);
+            if let Some(client) = player_client {
+                cmd.arg("-f")
+                    .arg("bestaudio[ext=m4a]/bestaudio/18/best")
+                    .arg("--extractor-args")
+                    .arg(format!("youtube:player_client={client}"));
+            }
+            cmd.arg("-x")
+                .arg("--audio-format")
+                .arg("mp3")
+                // Honour the Settings > Download Quality choice. `0` is yt-dlp's
+                // "best VBR"; explicit bitrates are passed through as e.g. 192K.
+                .arg("--audio-quality")
+                .arg(&ytdlp_quality)
+                .arg("--write-info-json")
+                // Same weak-network settings as the streaming path: keep a flaky
+                // link limping to the end instead of failing the whole download.
+                .arg("--retries")
+                .arg("10")
+                .arg("--fragment-retries")
+                .arg("10")
+                .arg("--socket-timeout")
+                .arg("20")
+                .arg("--concurrent-fragments")
+                .arg("4")
+                .arg("--newline"); // force one-line-per-update progress
 
-        // Read stdout line-by-line on a dedicated thread so wait polling can respond to cancellation.
-        let app_stdout = app.clone();
-        let sink_stdout = sink.clone();
-        let url_stdout = url.clone();
-        let stdout_handle = child.stdout.take().map(|stdout| {
-            let tx_out = tx.clone();
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    // yt-dlp progress lines look like:
-                    //   [download]  45.2% of   5.23MiB at  1.20MiB/s ETA 00:02
-                    if line.contains("[download]") && line.contains('%') {
-                        if let Some(pct_str) = line.split('%').next() {
-                            let pct_str = pct_str
-                                .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
-                            if let Ok(pct) = pct_str.trim().parse::<f64>() {
-                                emit_progress_ctx(
-                                    app_stdout.as_ref(),
-                                    sink_stdout.as_ref(),
-                                    "downloading",
-                                    pct.min(100.0),
-                                    &url_stdout,
-                                    "",
-                                );
+            if !is_playlist {
+                cmd.arg("--no-playlist"); // Prevent downloading entire playlist if URL has &list=
+            } else if let Some(limit) = playlist_limit {
+                cmd.arg("--max-downloads").arg(limit.to_string());
+            }
+
+            cmd.arg("-P")
+                .arg(&task_dir)
+                .arg("-o")
+                .arg("%(id)s.%(ext)s")
+                .arg("--print")
+                .arg("after_move:FILE_READY:%(id)s");
+
+            if let Some(ref dir) = ffmpeg_dir {
+                cmd.arg("--ffmpeg-location").arg(dir);
+            }
+
+            let mut child = match cmd
+                // `--` marks the end of options so the URL can never be parsed as one.
+                .arg("--")
+                .arg(&url)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &format!("yt-dlp error: {}", e));
+                    return;
+                }
+            };
+
+            let (tx, rx) = mpsc::channel::<String>();
+            let app_worker = app.clone();
+            let sink_worker = sink.clone();
+            let task_dir_worker = task_dir.clone();
+            let agent_model_worker = agent_model.clone();
+            let api_key_worker = api_key.clone();
+            let api_base_url_worker = api_base_url.clone();
+            let library_dir_worker = library_dir.clone();
+            let db_path_worker = db_path.clone();
+            let url_worker = url.clone();
+            let auto_fix_worker = auto_fix;
+
+            let worker_handle = std::thread::spawn(move || {
+                let mut success_count = 0;
+                let mut success_tracks: Vec<String> = Vec::new();
+                let mut errors = Vec::new();
+                let mut count = 0;
+                while let Ok(video_id) = rx.recv() {
+                    count += 1;
+                    let progress_msg = format!("Processing downloaded track #{}", count);
+                    let res = process_single_video(
+                        app_worker.as_ref(),
+                        sink_worker.as_ref(),
+                        &task_dir_worker,
+                        &video_id,
+                        &agent_model_worker,
+                        &api_key_worker,
+                        &api_base_url_worker,
+                        &library_dir_worker,
+                        &db_path_worker,
+                        &url_worker,
+                        &progress_msg,
+                        auto_fix_worker,
+                    );
+                    match res {
+                        Ok(track_name) => {
+                            success_count += 1;
+                            success_tracks.push(track_name);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                    // After processing one video, emit an event so the UI updates
+                    emit_download_event(
+                        app_worker.as_ref(),
+                        sink_worker.as_ref(),
+                        "metadata_fixed",
+                        serde_json::json!("single_track_processed"),
+                    );
+                }
+                (success_count, success_tracks, errors)
+            });
+
+            // Drain stderr on a dedicated thread. Reading it only *after* stdout
+            // hits EOF deadlocks as soon as yt-dlp fills the ~64 KB stderr pipe
+            // buffer (it blocks writing, we block reading stdout, nobody moves).
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    reader
+                        .lines()
+                        .map_while(Result::ok)
+                        .collect::<Vec<String>>()
+                        .join("\n")
+                })
+            });
+
+            // Read stdout line-by-line on a dedicated thread so wait polling can respond to cancellation.
+            let app_stdout = app.clone();
+            let sink_stdout = sink.clone();
+            let url_stdout = url.clone();
+            let stdout_handle = child.stdout.take().map(|stdout| {
+                let tx_out = tx.clone();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        // yt-dlp progress lines look like:
+                        //   [download]  45.2% of   5.23MiB at  1.20MiB/s ETA 00:02
+                        if line.contains("[download]") && line.contains('%') {
+                            if let Some(pct_str) = line.split('%').next() {
+                                let pct_str = pct_str
+                                    .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                                if let Ok(pct) = pct_str.trim().parse::<f64>() {
+                                    emit_progress_ctx(
+                                        app_stdout.as_ref(),
+                                        sink_stdout.as_ref(),
+                                        "downloading",
+                                        pct.min(100.0),
+                                        &url_stdout,
+                                        "",
+                                    );
+                                }
+                            }
+                        }
+                        // Detect conversion phase
+                        if line.contains("[ExtractAudio]") || line.contains("[ffmpeg]") {
+                            emit_progress_ctx(
+                                app_stdout.as_ref(),
+                                sink_stdout.as_ref(),
+                                "converting",
+                                95.0,
+                                &url_stdout,
+                                "",
+                            );
+                        }
+                        // Detect completion of a file via --exec
+                        if line.starts_with("FILE_READY:") {
+                            let video_id = line.trim_start_matches("FILE_READY:").trim().to_string();
+                            if !video_id.is_empty() {
+                                let _ = tx_out.send(video_id);
                             }
                         }
                     }
-                    // Detect conversion phase
-                    if line.contains("[ExtractAudio]") || line.contains("[ffmpeg]") {
-                        emit_progress_ctx(
-                            app_stdout.as_ref(),
-                            sink_stdout.as_ref(),
-                            "converting",
-                            95.0,
-                            &url_stdout,
-                            "",
-                        );
-                    }
-                    // Detect completion of a file via --exec
-                    if line.starts_with("FILE_READY:") {
-                        let video_id = line.trim_start_matches("FILE_READY:").trim().to_string();
-                        if !video_id.is_empty() {
-                            let _ = tx_out.send(video_id);
-                        }
-                    }
+                })
+            });
+
+            let mut was_canceled = false;
+            let status = loop {
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    was_canceled = true;
+                    let _ = child.kill();
+                    break child.wait();
                 }
-            })
-        });
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+                    Err(e) => break Err(e),
+                }
+            };
 
-        let mut was_canceled = false;
-        let status = loop {
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                was_canceled = true;
-                let _ = child.kill();
-                break child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
             }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
-                Err(e) => break Err(e),
+            // Collect the stderr text produced by the drain thread above.
+            let stderr_output = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+
+            // Close the channel so the worker thread can finish
+            drop(tx);
+            // Wait for the worker thread to finish processing all files
+            let worker_res = worker_handle.join().unwrap_or((0, Vec::new(), Vec::new()));
+            let mut success_count = worker_res.0;
+            let mut success_tracks = worker_res.1;
+            let mut errors = worker_res.2;
+
+            if was_canceled {
+                let _ = std::fs::remove_dir_all(&task_dir);
+                emit_progress_ctx(
+                    app.as_ref(),
+                    sink.as_ref(),
+                    "canceled",
+                    0.0,
+                    &url,
+                    "Download canceled",
+                );
+                return;
             }
-        };
 
-        if let Some(h) = stdout_handle {
-            let _ = h.join();
-        }
-        // Collect the stderr text produced by the drain thread above.
-        let stderr_output = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-
-        // Close the channel so the worker thread can finish
-        drop(tx);
-        // Wait for the worker thread to finish processing all files
-        let worker_res = worker_handle.join().unwrap_or((0, Vec::new(), Vec::new()));
-        let mut success_count = worker_res.0;
-        let mut success_tracks = worker_res.1;
-        let mut errors = worker_res.2;
-
-        if was_canceled {
-            let _ = std::fs::remove_dir_all(&task_dir);
-            emit_progress_ctx(
-                app.as_ref(),
-                sink.as_ref(),
-                "canceled",
-                0.0,
-                &url,
-                "Download canceled",
-            );
-            return;
-        }
-
-        match status {
-            Ok(s) if s.success() || s.code() == Some(101) => {
-                // Code 101 means --max-downloads limit reached, which is expected success.
-                // Any lingering files in task_dir that somehow missed FILE_READY event?
-                // For safety, let's process anything remaining.
-                if let Ok(entries) = std::fs::read_dir(&task_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                let video_id =
-                                    stem.strip_suffix(".info").unwrap_or(stem).to_string();
-                                let res = process_single_video(
-                                    app.as_ref(),
-                                    sink.as_ref(),
-                                    &task_dir,
-                                    &video_id,
-                                    &agent_model,
-                                    &api_key,
-                                    &api_base_url,
-                                    &library_dir,
-                                    &db_path,
-                                    &url,
-                                    "Processing remaining tracks...",
-                                    auto_fix,
-                                );
-                                match res {
-                                    Ok(track_name) => {
-                                        success_count += 1;
-                                        success_tracks.push(track_name);
+            match status {
+                Ok(s) if s.success() || s.code() == Some(101) => {
+                    // Code 101 means --max-downloads limit reached, which is expected success.
+                    // Any lingering files in task_dir that somehow missed FILE_READY event?
+                    // For safety, let's process anything remaining.
+                    if let Ok(entries) = std::fs::read_dir(&task_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                    let video_id =
+                                        stem.strip_suffix(".info").unwrap_or(stem).to_string();
+                                    let res = process_single_video(
+                                        app.as_ref(),
+                                        sink.as_ref(),
+                                        &task_dir,
+                                        &video_id,
+                                        &agent_model,
+                                        &api_key,
+                                        &api_base_url,
+                                        &library_dir,
+                                        &db_path,
+                                        &url,
+                                        "Processing remaining tracks...",
+                                        auto_fix,
+                                    );
+                                    match res {
+                                        Ok(track_name) => {
+                                            success_count += 1;
+                                            success_tracks.push(track_name);
+                                        }
+                                        Err(e) => errors.push(e),
                                     }
-                                    Err(e) => errors.push(e),
                                 }
                             }
                         }
                     }
+
+                    // Cleanup task directory
+                    let _ = std::fs::remove_dir_all(&task_dir);
+
+                    emit_progress_ctx(app.as_ref(), sink.as_ref(), "done", 100.0, &url, "");
+                    emit_download_event(
+                        app.as_ref(),
+                        sink.as_ref(),
+                        "metadata_fixed",
+                        serde_json::json!("download_youtube_finished"),
+                    );
+                    emit_download_event(
+                        app.as_ref(),
+                        sink.as_ref(),
+                        "agent-download-finished",
+                        serde_json::json!({
+                            "url": url,
+                            "successCount": success_count,
+                            "successTracks": success_tracks,
+                            "errors": errors,
+                            "targetPlaylist": target_playlist,
+                            "agent_session_id": agent_session_id.clone(),
+                            "agentSessionId": agent_session_id.clone(),
+                        }),
+                    );
+                    return;
                 }
-
-                // Cleanup task directory
-                let _ = std::fs::remove_dir_all(&task_dir);
-
-                emit_progress_ctx(app.as_ref(), sink.as_ref(), "done", 100.0, &url, "");
-                emit_download_event(
-                    app.as_ref(),
-                    sink.as_ref(),
-                    "metadata_fixed",
-                    serde_json::json!("download_youtube_finished"),
-                );
-                emit_download_event(
-                    app.as_ref(),
-                    sink.as_ref(),
-                    "agent-download-finished",
-                    serde_json::json!({
-                        "url": url,
-                        "successCount": success_count,
-                        "successTracks": success_tracks,
-                        "errors": errors,
-                        "targetPlaylist": target_playlist,
-                        "agent_session_id": agent_session_id.clone(),
-                        "agentSessionId": agent_session_id.clone(),
-                    }),
-                );
-            }
-            Ok(o) => {
-                let code = o.code().unwrap_or(-1);
-                // Extract the most useful error line from stderr
-                let detail = stderr_output
-                    .lines()
-                    .rfind(|l| l.contains("ERROR") || l.contains("error") || l.contains("Sign in"))
-                    .unwrap_or("Không rõ lỗi")
-                    .to_string();
-                let msg = format!("yt-dlp lỗi (code {}): {}", code, detail);
-                eprintln!("yt-dlp stderr:\n{}", stderr_output);
-                errors.push(msg.clone());
-                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
-                let _ = std::fs::remove_dir_all(&task_dir);
-                emit_download_event(
-                    app.as_ref(),
-                    sink.as_ref(),
-                    "agent-download-finished",
-                    serde_json::json!({
-                        "url": url,
-                        "successCount": success_count,
-                        "successTracks": success_tracks,
-                        "errors": errors,
-                        "targetPlaylist": target_playlist,
-                        "agent_session_id": agent_session_id.clone(),
-                        "agentSessionId": agent_session_id.clone(),
-                    }),
-                );
-            }
-            Err(e) => {
-                let msg = format!("Failed to wait on yt-dlp: {}", e);
-                eprintln!("{}", msg);
-                errors.push(msg.clone());
-                emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
-                let _ = std::fs::remove_dir_all(&task_dir);
-                emit_download_event(
-                    app.as_ref(),
-                    sink.as_ref(),
-                    "agent-download-finished",
-                    serde_json::json!({
-                        "url": url,
-                        "successCount": success_count,
-                        "successTracks": success_tracks,
-                        "errors": errors,
-                        "targetPlaylist": target_playlist,
-                        "agent_session_id": agent_session_id.clone(),
-                        "agentSessionId": agent_session_id.clone(),
-                    }),
-                );
+                Ok(o) => {
+                    let code = o.code().unwrap_or(-1);
+                    // Extract the most useful error line from stderr
+                    let detail = stderr_output
+                        .lines()
+                        .rfind(|l| l.contains("ERROR") || l.contains("error") || l.contains("Sign in"))
+                        .unwrap_or("Không rõ lỗi")
+                        .to_string();
+                    let has_next_client = attempt_idx + 1 < client_strategies.len();
+                    if has_next_client
+                        && !is_test_override
+                        && success_count == 0
+                        && crate::streamer::is_retryable_ytdlp_error(&stderr_output, &detail)
+                    {
+                        log::warn!(
+                            "yt-dlp download failed on client {:?} (code {}): {}; retrying fallback client",
+                            player_client,
+                            code,
+                            detail
+                        );
+                        continue;
+                    }
+                    let msg = format!("yt-dlp lỗi (code {}): {}", code, detail);
+                    eprintln!("yt-dlp stderr:\n{}", stderr_output);
+                    errors.push(msg.clone());
+                    emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
+                    let _ = std::fs::remove_dir_all(&task_dir);
+                    emit_download_event(
+                        app.as_ref(),
+                        sink.as_ref(),
+                        "agent-download-finished",
+                        serde_json::json!({
+                            "url": url,
+                            "successCount": success_count,
+                            "successTracks": success_tracks,
+                            "errors": errors,
+                            "targetPlaylist": target_playlist,
+                            "agent_session_id": agent_session_id.clone(),
+                            "agentSessionId": agent_session_id.clone(),
+                        }),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!("Failed to wait on yt-dlp: {}", e);
+                    eprintln!("{}", msg);
+                    errors.push(msg.clone());
+                    emit_progress_ctx(app.as_ref(), sink.as_ref(), "error", 0.0, &url, &msg);
+                    let _ = std::fs::remove_dir_all(&task_dir);
+                    emit_download_event(
+                        app.as_ref(),
+                        sink.as_ref(),
+                        "agent-download-finished",
+                        serde_json::json!({
+                            "url": url,
+                            "successCount": success_count,
+                            "successTracks": success_tracks,
+                            "errors": errors,
+                            "targetPlaylist": target_playlist,
+                            "agent_session_id": agent_session_id.clone(),
+                            "agentSessionId": agent_session_id.clone(),
+                        }),
+                    );
+                    return;
+                }
             }
         }
     });
@@ -2888,5 +3108,53 @@ mod tests {
         assert_eq!(filter_https_cover_url("javascript:alert(1)"), "");
         assert_eq!(filter_https_cover_url("file:///etc/passwd"), "");
         assert_eq!(filter_https_cover_url(""), "");
+    }
+
+    #[test]
+    fn test_build_ytdlp_env_path_for_dedups_and_orders_js_runtime_dirs() {
+        let unix = build_ytdlp_env_path_for(
+            false,
+            "/Users/alice",
+            "",
+            "",
+            "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/custom/bin:",
+        );
+        let parts: Vec<&str> = unix.split(':').collect();
+        assert_eq!(
+            parts,
+            vec![
+                "/Users/alice/.local/bin",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/Users/alice/.asdf/shims",
+                "/Users/alice/.bun/bin",
+                "/Users/alice/.deno/bin",
+                "/Users/alice/.cargo/bin",
+                "/Users/alice/bin",
+                "/usr/bin",
+                "/bin",
+                "/custom/bin",
+            ]
+        );
+
+        let win = build_ytdlp_env_path_for(
+            true,
+            r"C:\Users\alice",
+            r"C:\Users\alice\AppData\Local",
+            r"C:\Program Files",
+            r"C:\Windows\System32;C:\Program Files;",
+        );
+        let win_parts: Vec<&str> = win.split(';').collect();
+        assert_eq!(
+            win_parts,
+            vec![
+                r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links",
+                r"C:\Users\alice\AppData\Local\Programs",
+                r"C:\Program Files",
+                r"C:\Users\alice\.cargo\bin",
+                r"C:\Users\alice\bin",
+                r"C:\Windows\System32",
+            ]
+        );
     }
 }

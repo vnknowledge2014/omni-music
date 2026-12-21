@@ -306,4 +306,81 @@ describe('shared GAP subscription stream leader coordination and background susp
     tabBg.__resetTransport()
     tabFg.__resetTransport()
   })
+
+  it('routes custom_presets_changed and library-folders-changed to library branch, and agent/system events to sync branch', async () => {
+    const env = createWindowAndDocStub('visible')
+    vi.stubGlobal('window', env.winStub)
+    vi.stubGlobal('document', env.docStub)
+    vi.resetModules()
+
+    const backend = await import('../lib/backend')
+    backend.setAuthToken('rt-token')
+
+    const seen: Record<string, unknown[]> = {}
+    const record = (ev: string) => (e: { payload: unknown }) => {
+      seen[ev] ??= []
+      seen[ev].push(e.payload)
+    }
+
+    const unlisteners = await Promise.all([
+      backend.subscribe('custom_presets_changed', record('custom_presets_changed')),
+      backend.subscribe('library-folders-changed', record('library-folders-changed')),
+      backend.subscribe('agent-memories-changed', record('agent-memories-changed')),
+      backend.subscribe('agent-chat-sessions-changed', record('agent-chat-sessions-changed')),
+      backend.subscribe('system-settings-changed', record('system-settings-changed')),
+    ])
+
+    await flushAsyncFrames()
+    // Exactly two GAP subscription streams should open: LibraryEvents and SyncEvents.
+    expect(createdStreams).toHaveLength(2)
+
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>
+    const bodies = fetchMock.mock.calls
+      .filter(([u]) => String(u).includes('/graphql/stream'))
+      .map(([, init]) => JSON.parse(String(init?.body ?? '{}')).operationName)
+    expect([...bodies].sort()).toEqual(['LibraryEvents', 'SyncEvents'])
+
+    const libIdx = bodies.indexOf('LibraryEvents')
+    const syncIdx = bodies.indexOf('SyncEvents')
+    const streamCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/graphql/stream'))
+    const libOp = JSON.parse(String(streamCalls[libIdx][1]?.body ?? '{}')).operationName
+    expect(libOp).toBe('LibraryEvents')
+    const libStream = createdStreams[libIdx]
+    const syncStream = createdStreams[syncIdx]
+
+    libStream.emitNext({
+      event: 'custom_presets_changed',
+      detail: JSON.stringify({ action: 'save', id: 'p1', name: 'Warm' }),
+    })
+    await flushAsyncFrames()
+    libStream.emitNext({
+      event: 'library-folders-changed',
+      detail: JSON.stringify({ action: 'add' }),
+    })
+    await flushAsyncFrames()
+    syncStream.emitNext({
+      event: 'agent-memories-changed',
+      payload_json: JSON.stringify({ action: 'add' }),
+    })
+    await flushAsyncFrames()
+    syncStream.emitNext({
+      event: 'agent-chat-sessions-changed',
+      payload_json: JSON.stringify({ action: 'delete' }),
+    })
+    await flushAsyncFrames()
+    syncStream.emitNext({
+      event: 'system-settings-changed',
+      payload_json: JSON.stringify({ section: 'agent_settings' }),
+    })
+    await flushAsyncFrames()
+
+    expect(seen.custom_presets_changed).toEqual([{ action: 'save', id: 'p1', name: 'Warm' }])
+    expect(seen['library-folders-changed']).toEqual([{ action: 'add' }])
+    expect(seen['agent-memories-changed']).toEqual([{ action: 'add' }])
+    expect(seen['agent-chat-sessions-changed']).toEqual([{ action: 'delete' }])
+    expect(seen['system-settings-changed']).toEqual([{ section: 'agent_settings' }])
+
+    for (const u of unlisteners) u()
+    backend.__resetTransport()
+  })
 })

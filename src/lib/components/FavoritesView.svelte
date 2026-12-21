@@ -24,18 +24,43 @@
   }
 
   onMount(() => {
+    let mounted = true;
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        if (mounted) void loadFavorites();
+      }, 80);
+    };
+    const track = (ev: string) =>
+      subscribe(ev, scheduleReload).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+
     loadFavorites();
     // A heart tapped on the phone, in the browser, or by the assistant has to
     // show up here too — this list used to refresh only for whoever tapped it.
-    const unlistenFav = subscribe('favorites-updated', () => {
-      loadFavorites();
-    });
-    const unlistenMeta = subscribe('metadata_fixed', async () => {
-      await loadFavorites();
-    });
+    const unlisteners = [
+      track('favorites-updated'),
+      track('metadata_fixed'),
+      track('library-updated'),
+      track('audio-library-updated'),
+      track('sse-resync'),
+    ];
     return () => {
-      unlistenFav.then((f) => f?.()).catch(() => {});
-      unlistenMeta.then((f) => f?.()).catch(() => {});
+      mounted = false;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
+      for (const p of unlisteners) {
+        p.then((f) => f?.()).catch(() => {});
+      }
     };
   });
 

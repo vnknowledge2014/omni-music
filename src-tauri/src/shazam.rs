@@ -348,33 +348,276 @@ fn recording_duration_secs() -> f32 {
         .unwrap_or(8.0)
 }
 
+/// True when `name` looks like a Bluetooth headset/earbuds mic (or matches the
+/// active default output device name, which forces HFP/SCO downgrade and ENC).
+fn is_likely_headset_or_bt_mic(name: &str, default_output_name: Option<&str>) -> bool {
+    if default_output_name.is_some_and(|out| out.eq_ignore_ascii_case(name.trim())) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    [
+        "airpods",
+        "bluetooth",
+        "hands-free",
+        "headset",
+        "earbuds",
+        "buds",
+        "wh-1000",
+        "wf-1000",
+        "w820",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_likely_virtual_input(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "blackhole",
+        "soundflower",
+        "loopback",
+        "virtual",
+        "vb-cable",
+        "teams audio",
+        "zoomaudio",
+        "iphone",
+        "continuity",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_likely_builtin_mic(name: &str) -> bool {
+    if is_likely_virtual_input(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    [
+        "macbook",
+        "built-in",
+        "internal",
+        "mac mini",
+        "imac",
+        "studio display",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Order input devices for Shazam recognition.
+///
+/// - When `preferred` matches an available device (case-insensitive), it goes first.
+/// - Otherwise (auto), avoids Bluetooth headsets sharing the active output device
+///   name and virtual audio devices, preferring built-in / physical mics first while
+///   retaining every available device as fallback.
+fn rank_input_device_names(
+    available: &[String],
+    default_input: Option<&str>,
+    default_output: Option<&str>,
+    preferred: Option<&str>,
+) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in available {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !unique.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            unique.push(trimmed.to_string());
+        }
+    }
+
+    let mut ranked: Vec<String> = Vec::with_capacity(unique.len());
+    let push_if_new = |out: &mut Vec<String>, cand: &str| {
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(cand)) {
+            out.push(cand.to_string());
+        }
+    };
+
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = unique.iter().find(|n| n.eq_ignore_ascii_case(pref)) {
+            push_if_new(&mut ranked, matched);
+        }
+    } else if let Some(def_in) = default_input.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = unique.iter().find(|n| n.eq_ignore_ascii_case(def_in)) {
+            if !is_likely_headset_or_bt_mic(matched, default_output)
+                && !is_likely_virtual_input(matched)
+            {
+                push_if_new(&mut ranked, matched);
+            }
+        }
+    }
+
+    for name in &unique {
+        if is_likely_builtin_mic(name) {
+            push_if_new(&mut ranked, name);
+        }
+    }
+    for name in &unique {
+        if !is_likely_virtual_input(name) && !is_likely_headset_or_bt_mic(name, default_output) {
+            push_if_new(&mut ranked, name);
+        }
+    }
+    if let Some(def_in) = default_input.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = unique.iter().find(|n| n.eq_ignore_ascii_case(def_in)) {
+            push_if_new(&mut ranked, matched);
+        }
+    }
+    for name in &unique {
+        push_if_new(&mut ranked, name);
+    }
+    ranked
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SignalMetrics {
+    mean_abs: f64,
+    peak: i16,
+    best_window_mean_abs: f64,
+    is_all_zero: bool,
+}
+
+fn analyze_signal(samples: &[i16], sample_rate: u32) -> SignalMetrics {
+    if samples.is_empty() {
+        return SignalMetrics {
+            mean_abs: 0.0,
+            peak: 0,
+            best_window_mean_abs: 0.0,
+            is_all_zero: true,
+        };
+    }
+
+    let mut sum_abs: u64 = 0;
+    let mut peak: i16 = 0;
+    for &s in samples {
+        let abs_val = i32::from(s).abs().min(i32::from(i16::MAX)) as i16;
+        if abs_val > peak {
+            peak = abs_val;
+        }
+        sum_abs = sum_abs.saturating_add(abs_val as u64);
+    }
+
+    let window_len = (sample_rate / 2).max(1) as usize;
+    let mut best_window_mean_abs = 0.0f64;
+    for chunk in samples.chunks(window_len) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let win_sum: u64 = chunk
+            .iter()
+            .map(|&s| i32::from(s).abs().min(i32::from(i16::MAX)) as u64)
+            .sum();
+        let win_mean = win_sum as f64 / chunk.len() as f64;
+        if win_mean > best_window_mean_abs {
+            best_window_mean_abs = win_mean;
+        }
+    }
+
+    SignalMetrics {
+        mean_abs: sum_abs as f64 / samples.len() as f64,
+        peak,
+        best_window_mean_abs,
+        is_all_zero: peak == 0,
+    }
+}
+
+fn has_audible_signal_metrics(m: &SignalMetrics) -> bool {
+    m.peak >= 120 && (m.mean_abs > 35.0 || m.best_window_mean_abs > 55.0)
+}
+
 /// Returns true if the recorded samples contain a non-silent signal.
 /// A completely flat / near-zero recording cannot be recognized and should
 /// be reported to the user instead of wasting a network round-trip.
 fn has_audible_signal(samples: &[i16]) -> bool {
-    if samples.is_empty() {
-        return false;
-    }
-    let sum_abs: i64 = samples.iter().map(|s| s.abs() as i64).sum();
-    let mean = sum_abs as f64 / samples.len() as f64;
-    // ~ -40 dBFS average is enough to contain music/speech.
-    mean > 50.0
+    has_audible_signal_metrics(&analyze_signal(samples, 16_000))
 }
 
-/// Record audio from the default input device for `duration_secs`.
-/// Returns mono i16 samples at the device's native sample rate.
-fn record_from_microphone(
-    duration_secs: f32,
-    cancel: Arc<AtomicBool>,
-) -> Result<(Vec<i16>, u32), String> {
-    let host = cpal::default_host();
+fn format_silent_recording_error(tried_devices: &[String], metrics: &SignalMetrics) -> String {
+    let device_label = if tried_devices.is_empty() {
+        "default microphone".to_string()
+    } else {
+        tried_devices
+            .iter()
+            .map(|d| format!("\"{d}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if metrics.is_all_zero {
+        format!(
+            "No audio samples received from {device_label} (all zeros). Please check macOS Microphone permission, hardware mute, or switch to a different input device."
+        )
+    } else {
+        format!(
+            "Recording from {device_label} was too quiet (peak {}/32767). Check Input Volume, move closer to the external speaker, or switch microphone (audio inside closed headphones cannot be picked up by an external mic).",
+            metrics.peak
+        )
+    }
+}
+
+fn resolve_input_device(
+    host: &cpal::Host,
+    preferred_name: Option<&str>,
+) -> Result<(cpal::Device, String), String> {
+    if let Some(target) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    if name.eq_ignore_ascii_case(target) {
+                        return Ok((dev, name));
+                    }
+                }
+            }
+        }
+        return Err(format!("Microphone \"{target}\" is no longer available."));
+    }
+
     let device = host
         .default_input_device()
-        .ok_or("No microphone detected. Please connect a microphone.")?;
+        .ok_or_else(|| "No microphone detected. Please connect a microphone.".to_string())?;
+    let name = device
+        .name()
+        .unwrap_or_else(|_| "Default Microphone".to_string());
+    Ok((device, name))
+}
+
+fn emit_shazam_level(
+    app: &tauri::AppHandle,
+    level: f32,
+    peak: i16,
+    device: &str,
+    devices: &[String],
+    duration_secs: f32,
+) {
+    crate::emit_all(
+        app,
+        "shazam-level",
+        serde_json::json!({
+            "level": level.clamp(0.0, 1.0),
+            "peak": peak,
+            "device": device,
+            "devices": devices,
+            "duration_secs": duration_secs,
+        }),
+    );
+}
+
+/// Record audio from the chosen input device for `duration_secs`.
+/// Returns `(mono_i16_samples, sample_rate, device_name)`.
+fn record_from_microphone(
+    app: &tauri::AppHandle,
+    device_name: Option<&str>,
+    available_names: &[String],
+    duration_secs: f32,
+    cancel: Arc<AtomicBool>,
+    allow_early_zero_bail: bool,
+) -> Result<(Vec<i16>, u32, String), String> {
+    let host = cpal::default_host();
+    let (device, chosen_name) = resolve_input_device(&host, device_name)?;
 
     let config = device
         .default_input_config()
-        .map_err(|e| format!("Failed to get microphone config: {}", e))?;
+        .map_err(|e| format!("Failed to get microphone config for \"{chosen_name}\": {e}"))?;
 
     let sample_rate = config.sample_rate().0;
     let channels = config.channels() as usize;
@@ -486,20 +729,73 @@ fn record_from_microphone(
             return Err(format!("Unsupported sample format: {:?}", other));
         }
     }
-    .map_err(|e| format!("Failed to build input stream: {}", e))?;
+    .map_err(|e| format!("Failed to build input stream for \"{chosen_name}\": {e}"))?;
 
     stream
         .play()
-        .map_err(|e| format!("Failed to start recording: {}", e))?;
+        .map_err(|e| format!("Failed to start recording from \"{chosen_name}\": {e}"))?;
 
-    // Wait for recording to complete or cancel
+    emit_shazam_level(app, 0.0, 0, &chosen_name, available_names, duration_secs);
+
+    // Wait for recording to complete or cancel, emitting live level snapshots ~10Hz.
     let start = std::time::Instant::now();
+    let mut last_level_emit = start;
     let duration = std::time::Duration::from_secs_f32(duration_secs + 0.5); // small buffer
+    let meter_window = (sample_rate / 10).max(1) as usize;
     while start.elapsed() < duration {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let current_len = samples.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let now = std::time::Instant::now();
+        let should_emit = now.saturating_duration_since(last_level_emit)
+            >= std::time::Duration::from_millis(100);
+        let (current_len, recent_rms, recent_peak, all_zero_so_far) = {
+            let buf = samples.lock().unwrap_or_else(|e| e.into_inner());
+            let len = buf.len();
+            if should_emit || (allow_early_zero_bail && start.elapsed() >= std::time::Duration::from_secs(2) && len >= sample_rate as usize) {
+                let tail_start = len.saturating_sub(meter_window);
+                let tail = &buf[tail_start..];
+                let mut sum_sq = 0.0f64;
+                let mut pk: i16 = 0;
+                for &s in tail {
+                    let abs_val = i32::from(s).abs().min(i32::from(i16::MAX)) as i16;
+                    if abs_val > pk {
+                        pk = abs_val;
+                    }
+                    let sf = s as f64;
+                    sum_sq += sf * sf;
+                }
+                let rms = if tail.is_empty() {
+                    0.0
+                } else {
+                    (sum_sq / tail.len() as f64).sqrt()
+                };
+                let all_zero = allow_early_zero_bail
+                    && start.elapsed() >= std::time::Duration::from_secs(2)
+                    && len >= sample_rate as usize
+                    && buf.iter().all(|&s| s == 0);
+                (len, rms, pk, all_zero)
+            } else {
+                (len, 0.0, 0, false)
+            }
+        };
+
+        if should_emit {
+            last_level_emit = now;
+            let level = ((recent_rms / 6000.0).sqrt() as f32).clamp(0.0, 1.0);
+            emit_shazam_level(
+                app,
+                level,
+                recent_peak,
+                &chosen_name,
+                available_names,
+                duration_secs,
+            );
+        }
+
+        if all_zero_so_far {
+            break;
+        }
         if current_len >= total_samples {
             break;
         }
@@ -514,10 +810,12 @@ fn record_from_microphone(
     };
 
     if recorded.len() < (sample_rate as usize) {
-        return Err("Recording too short. Please try again.".to_string());
+        return Err(format!(
+            "Recording from \"{chosen_name}\" was too short. Please try again."
+        ));
     }
 
-    Ok((recorded, sample_rate))
+    Ok((recorded, sample_rate, chosen_name))
 }
 
 // ────────────────── Tauri commands ─────────────────────────────────
@@ -540,7 +838,10 @@ impl Drop for ActiveRecognitionGuard {
 
 /// Record from microphone, generate fingerprint, and recognize the song.
 #[tauri::command]
-pub async fn shazam_recognize(app: tauri::AppHandle) -> Result<Option<ShazamResult>, String> {
+pub async fn shazam_recognize(
+    app: tauri::AppHandle,
+    device_name: Option<String>,
+) -> Result<Option<ShazamResult>, String> {
     if IS_RECORDING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -557,26 +858,96 @@ pub async fn shazam_recognize(app: tauri::AppHandle) -> Result<Option<ShazamResu
             eprintln!("[shazam] recording for {} seconds", duration);
         }
 
+        let host = cpal::default_host();
+        let available_names: Vec<String> = host
+            .input_devices()
+            .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default();
+        let default_input = host.default_input_device().and_then(|d| d.name().ok());
+        let default_output = host.default_output_device().and_then(|d| d.name().ok());
+        let candidates = rank_input_device_names(
+            &available_names,
+            default_input.as_deref(),
+            default_output.as_deref(),
+            device_name.as_deref(),
+        );
+        let max_attempts = candidates.len().clamp(1, 2);
+
         // Emit listening state
         crate::emit_all(&app, "shazam-state", "listening");
 
+        let mut last_active_device = String::new();
         let outcome: Result<Option<ShazamResult>, String> = (|| {
-            // Record from microphone (default 8s, override via OMNI_SHAZAM_DURATION)
-            let (raw_samples, device_rate) =
-                record_from_microphone(duration, Arc::clone(&*CANCEL_FLAG))?;
+            let mut tried_devices: Vec<String> = Vec::new();
+            let mut last_open_error: Option<String> = None;
+            let mut last_metrics: Option<SignalMetrics> = None;
+            let mut chosen_recording: Option<(Vec<i16>, u32)> = None;
 
-            if CANCEL_FLAG.load(Ordering::Acquire) {
-                return Err("Recognition cancelled".to_string());
+            for attempt_idx in 0..max_attempts {
+                if CANCEL_FLAG.load(Ordering::Acquire) {
+                    return Err("Recognition cancelled".to_string());
+                }
+                let target_name = candidates.get(attempt_idx).map(String::as_str);
+                let has_fallback = attempt_idx + 1 < max_attempts;
+                match record_from_microphone(
+                    &app,
+                    target_name,
+                    &available_names,
+                    duration,
+                    Arc::clone(&*CANCEL_FLAG),
+                    has_fallback,
+                ) {
+                    Ok((raw_samples, device_rate, used_name)) => {
+                        if CANCEL_FLAG.load(Ordering::Acquire) {
+                            return Err("Recognition cancelled".to_string());
+                        }
+                        last_active_device = used_name.clone();
+                        tried_devices.push(used_name);
+                        let metrics = analyze_signal(&raw_samples, device_rate);
+                        if has_audible_signal_metrics(&metrics) {
+                            chosen_recording = Some((raw_samples, device_rate));
+                            break;
+                        }
+                        if shazam_debug_enabled() {
+                            eprintln!(
+                                "[shazam] silent recording on {:?}: {:?}",
+                                tried_devices.last(),
+                                metrics
+                            );
+                        }
+                        last_metrics = Some(metrics);
+                    }
+                    Err(e) => {
+                        if CANCEL_FLAG.load(Ordering::Acquire) {
+                            return Err("Recognition cancelled".to_string());
+                        }
+                        if let Some(name) = target_name {
+                            tried_devices.push(name.to_string());
+                        }
+                        last_open_error = Some(e);
+                    }
+                }
             }
 
-            if !has_audible_signal(&raw_samples) {
-                return Err(
-                    "Recording appears to be silent. Please check your microphone permission and try again in a quieter environment or closer to the speaker.".to_string(),
-                );
-            }
+            let Some((raw_samples, device_rate)) = chosen_recording else {
+                if let Some(metrics) = last_metrics {
+                    return Err(format_silent_recording_error(&tried_devices, &metrics));
+                }
+                return Err(last_open_error.unwrap_or_else(|| {
+                    "No microphone detected. Please connect a microphone.".to_string()
+                }));
+            };
 
             // Emit processing state
             crate::emit_all(&app, "shazam-state", "processing");
+            emit_shazam_level(
+                &app,
+                0.0,
+                0,
+                &last_active_device,
+                &available_names,
+                duration,
+            );
 
             // Resample to 16kHz because songrec-lib FFT expects it
             let samples_16k = resample_to_16k(&raw_samples, device_rate);
@@ -592,7 +963,15 @@ pub async fn shazam_recognize(app: tauri::AppHandle) -> Result<Option<ShazamResu
                 .map_err(|e| format!("Worker thread panicked: {}", e))?
         })();
 
-        // Always emit a terminal state so no listener stays stuck in "listening" / "processing".
+        // Always settle the live meter and emit a terminal state so no listener stays stuck.
+        emit_shazam_level(
+            &app,
+            0.0,
+            0,
+            &last_active_device,
+            &available_names,
+            duration,
+        );
         match &outcome {
             Ok(Some(_)) => crate::emit_all(&app, "shazam-state", "done"),
             Ok(None) => crate::emit_all(&app, "shazam-state", "idle"),
@@ -699,5 +1078,111 @@ mod tests {
 
         let empty = json!({ "tagid": "abc" });
         assert!(extract_track(&empty).is_none());
+    }
+
+    #[test]
+    fn rank_input_devices_prefers_builtin_over_active_bluetooth_headset() {
+        let available = vec![
+            "EDIFIER W820NB".to_string(),
+            "MacBook Pro Microphone".to_string(),
+        ];
+        assert_eq!(
+            rank_input_device_names(
+                &available,
+                Some("EDIFIER W820NB"),
+                Some("EDIFIER W820NB"),
+                None
+            ),
+            vec![
+                "MacBook Pro Microphone".to_string(),
+                "EDIFIER W820NB".to_string()
+            ]
+        );
+
+        // Explicit user selection overrides auto heuristic.
+        assert_eq!(
+            rank_input_device_names(
+                &available,
+                Some("MacBook Pro Microphone"),
+                Some("EDIFIER W820NB"),
+                Some("edifier w820nb")
+            ),
+            vec![
+                "EDIFIER W820NB".to_string(),
+                "MacBook Pro Microphone".to_string()
+            ]
+        );
+
+        // Non-BT external USB mic set as default stays first in auto mode.
+        let with_usb = vec![
+            "MacBook Pro Microphone".to_string(),
+            "Blue Yeti".to_string(),
+            "BlackHole 2ch".to_string(),
+        ];
+        assert_eq!(
+            rank_input_device_names(
+                &with_usb,
+                Some("Blue Yeti"),
+                Some("MacBook Pro Speakers"),
+                None
+            )
+            .first()
+            .map(String::as_str),
+            Some("Blue Yeti")
+        );
+    }
+
+    #[test]
+    fn analyze_signal_distinguishes_all_zero_warmup_and_audible_audio() {
+        let all_zero = vec![0i16; 16_000];
+        let zero_metrics = analyze_signal(&all_zero, 16_000);
+        assert!(zero_metrics.is_all_zero);
+        assert!(!has_audible_signal_metrics(&zero_metrics));
+
+        // 1.5s of zeros (e.g. Bluetooth SCO warmup) followed by 0.5s of audible signal
+        let mut with_warmup = vec![0i16; 24_000];
+        with_warmup.extend(std::iter::repeat_n(200i16, 8_000));
+        let warmup_metrics = analyze_signal(&with_warmup, 16_000);
+        assert!(!warmup_metrics.is_all_zero);
+        assert_eq!(warmup_metrics.peak, 200);
+        assert!(warmup_metrics.best_window_mean_abs >= 200.0);
+        assert!(has_audible_signal_metrics(&warmup_metrics));
+
+        // Quiet hiss below peak threshold stays non-audible.
+        let quiet = vec![40i16; 16_000];
+        assert!(!has_audible_signal_metrics(&analyze_signal(&quiet, 16_000)));
+    }
+
+    #[test]
+    fn format_silent_recording_error_names_device_and_zero_vs_low_signal() {
+        let devices = vec![
+            "MacBook Pro Microphone".to_string(),
+            "EDIFIER W820NB".to_string(),
+        ];
+        let zero_err = format_silent_recording_error(
+            &devices,
+            &SignalMetrics {
+                mean_abs: 0.0,
+                peak: 0,
+                best_window_mean_abs: 0.0,
+                is_all_zero: true,
+            },
+        );
+        assert!(zero_err.contains("MacBook Pro Microphone"));
+        assert!(zero_err.contains("EDIFIER W820NB"));
+        assert!(zero_err.contains("all zeros"));
+
+        let quiet_err = format_silent_recording_error(
+            &["EDIFIER W820NB".to_string()],
+            &SignalMetrics {
+                mean_abs: 12.0,
+                peak: 95,
+                best_window_mean_abs: 20.0,
+                is_all_zero: false,
+            },
+        );
+        assert!(quiet_err.contains("EDIFIER W820NB"));
+        assert!(quiet_err.contains("95/32767"));
+        assert!(quiet_err.contains("headphones"));
     }
 }

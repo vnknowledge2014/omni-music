@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from 'svelte'
   import { portalToBody } from '../actions/portal'
   import { safeLocalGet, safeLocalRemove } from '../storage'
-  import { call, isTauri } from '../backend'
+  import { call, isTauri, subscribe } from '../backend'
   import {
     Settings,
     Folder,
@@ -112,6 +112,26 @@
   }
 
   onMount(() => {
+    let mounted = true
+    const track = <T,>(ev: string, fn: (e: { payload: T }) => void) =>
+      subscribe<T>(ev, fn).then((u) => {
+        if (!mounted) {
+          try { u?.() } catch {}
+          return undefined
+        }
+        return u
+      })
+
+    const refreshAllSettings = () => {
+      void loadAgentMemories()
+      void loadLibraryFolders()
+      void loadServerInfo()
+      void loadPairedDevices()
+      void loadFederationStatus()
+      void loadSystemOneStatus()
+      if (!saveDebounceTimer) void loadAgentSettings()
+    }
+
     loadLibraryFolders()
     loadAgentMemories()
     refreshCacheSize()
@@ -121,6 +141,51 @@
     loadSystemOneStatus()
     loadPairedDevices()
     loadFederationStatus()
+
+    const unlisteners = [
+      track('agent-memories-changed', () => {
+        void loadAgentMemories()
+      }),
+      track('library-folders-changed', () => {
+        void loadLibraryFolders()
+      }),
+      track<{ section?: string }>('system-settings-changed', (e) => {
+        switch (e.payload?.section) {
+          case 'agent_settings':
+            if (!saveDebounceTimer) void loadAgentSettings()
+            break
+          case 'system_one':
+            if (!saveDebounceTimer) void loadAgentSettings()
+            void loadSystemOneStatus()
+            break
+          case 'server_access':
+            void loadServerInfo()
+            break
+          case 'paired_devices':
+            void loadPairedDevices()
+            break
+          case 'api_key':
+            void syncApiKeyState()
+            break
+          case 'federation':
+            void loadFederationStatus()
+            break
+          default:
+            refreshAllSettings()
+            break
+        }
+      }),
+      track('sse-resync', () => {
+        refreshAllSettings()
+      }),
+    ]
+
+    return () => {
+      mounted = false
+      for (const p of unlisteners) {
+        p.then((u) => u?.()).catch(() => {})
+      }
+    }
   })
 
   let cacheSize = $state('—')

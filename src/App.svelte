@@ -473,8 +473,12 @@
       if (!authState.loaded) {
         void authState.refreshAuthInfo()
       }
-      if ((Boolean(tracksError) || !hasLoadedTracksOnce) && !tracksLoading) {
-        void loadTracks()
+      if (!tracksLoading) {
+        if (Boolean(tracksError) || !hasLoadedTracksOnce) {
+          void loadTracks()
+        } else {
+          scheduleReloadTracks(200)
+        }
       }
       if (peekPendingRoomId() && (inviteJoinError || !roomSync.isInRoom)) {
         void processPendingRoomInvite()
@@ -557,12 +561,14 @@
     })
 
     // Agent mini player toggle
-    trackSub<{ enabled: boolean }>('agent-mini-player', async (event) => {
+    trackSub<{ enabled: boolean; already_applied?: boolean }>('agent-mini-player', async (event) => {
       if (!isTauri()) return;
       const shouldBeMini = event.payload.enabled;
       if (shouldBeMini !== isMiniPlayer) {
         isMiniPlayer = shouldBeMini;
-        await call('set_mini_player', { mini: isMiniPlayer });
+        if (!event.payload.already_applied) {
+          await call('set_mini_player', { mini: isMiniPlayer });
+        }
       }
     })
 

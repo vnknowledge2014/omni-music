@@ -242,36 +242,67 @@
   }
 
   onMount(() => {
+    let mounted = true
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleLoadRooms = (delay = 120) => {
+      if (reloadTimer) return
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null
+        if (mounted) void loadRooms()
+      }, delay)
+    }
+    const track = <T,>(ev: string, fn: (e: { payload: T }) => void) =>
+      subscribe<T>(ev, fn).then((u) => {
+        if (!mounted) {
+          try { u?.() } catch {}
+          return undefined
+        }
+        return u
+      })
+
     loadRooms()
-    const unlistenCreated = subscribe('room-created', () => {
-      loadRooms()
-    })
-    const unlistenMetaChanged = subscribe<{ room_id: string; meta: RoomMeta }>('room-meta-changed', (e) => {
-      if (e.payload?.room_id && e.payload?.meta) {
-        rooms = rooms.map((r) => (r.id === e.payload.room_id ? { ...r, ...e.payload.meta } : r))
-      }
-    })
-    const unlistenDeleted = subscribe('room-deleted', () => {
-      loadRooms()
-    })
-    const unlistenReported = subscribe('room-reported', () => {
-      loadRooms()
-    })
-    const unlistenReportsChanged = subscribe('room-reports-changed', () => {
-      loadRooms()
-    })
-    const unlistenResync = subscribe('sse-resync', () => {
-      if (!roomSync.isInRoom && (error || rooms.length === 0) && !loading) {
+    const unlisteners = [
+      track('room-created', () => {
         loadRooms()
-      }
-    })
+      }),
+      track<{ room_id: string; meta: RoomMeta }>('room-meta-changed', (e) => {
+        if (e.payload?.room_id && e.payload?.meta) {
+          rooms = rooms.map((r) => (r.id === e.payload.room_id ? { ...r, ...e.payload.meta } : r))
+        }
+      }),
+      track('room-deleted', () => {
+        loadRooms()
+      }),
+      track('room-reported', () => {
+        loadRooms()
+      }),
+      track('room-reports-changed', () => {
+        loadRooms()
+      }),
+      track('room-member-joined', () => {
+        scheduleLoadRooms(120)
+      }),
+      track('room-member-left', () => {
+        scheduleLoadRooms(120)
+      }),
+      track('room-owner-changed', () => {
+        scheduleLoadRooms(120)
+      }),
+      track('sse-resync', () => {
+        if (!roomSync.isInRoom && !loading) {
+          scheduleLoadRooms(120)
+        }
+      }),
+    ]
     return () => {
-      unlistenCreated.then((u) => u?.()).catch(() => {})
-      unlistenMetaChanged.then((u) => u?.()).catch(() => {})
-      unlistenDeleted.then((u) => u?.()).catch(() => {})
-      unlistenReported.then((u) => u?.()).catch(() => {})
-      unlistenReportsChanged.then((u) => u?.()).catch(() => {})
-      unlistenResync.then((u) => u?.()).catch(() => {})
+      mounted = false
+      if (reloadTimer) {
+        clearTimeout(reloadTimer)
+        reloadTimer = null
+      }
+      for (const p of unlisteners) {
+        p.then((u) => u?.()).catch(() => {})
+      }
     }
   })
 </script>

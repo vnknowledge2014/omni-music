@@ -59,15 +59,50 @@
   }
 
   onMount(() => {
-    loadArtists();
-    const unlistenMeta = subscribe('metadata_fixed', async () => {
+    let mounted = true;
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const runReload = async () => {
       await loadArtists();
-      if (selectedArtist) {
-        await openArtist(selectedArtist);
+      if (!mounted || !selectedArtist) return;
+      const fresh = artists.find((a) => a.id === selectedArtist?.id);
+      if (!fresh) {
+        backToArtists();
+      } else {
+        await openArtist(fresh);
       }
-    });
+    };
+    const scheduleReload = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        if (mounted) void runReload();
+      }, 100);
+    };
+    const track = (ev: string) =>
+      subscribe(ev, scheduleReload).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+
+    loadArtists();
+    const unlisteners = [
+      track('metadata_fixed'),
+      track('library-updated'),
+      track('audio-library-updated'),
+      track('sse-resync'),
+    ];
     return () => {
-      unlistenMeta.then((f) => f?.()).catch(() => {});
+      mounted = false;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
+      for (const p of unlisteners) {
+        p.then((f) => f?.()).catch(() => {});
+      }
     };
   });
 </script>

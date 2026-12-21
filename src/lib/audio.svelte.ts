@@ -2125,6 +2125,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     if (preset && matchedKey) {
       preset.forEach((val, i) => setEqBand(i, val));
       activePreset = matchedKey;
+      persistState();
     }
   }
 
@@ -2188,6 +2189,7 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
             if (p && p.gains) {
                p.gains.forEach((val: number, i: number) => setEqBand(i, val));
                activePreset = p.name;
+               persistState();
             }
           }
         }).catch(reportAudioError("tải preset tuỳ chỉnh"));

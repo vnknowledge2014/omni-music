@@ -4,7 +4,12 @@
   import { Download, RefreshCw, Check, Music, Mic } from '@lucide/svelte'
   import { downloadState } from '../downloadState.svelte.ts'
   import { getDownloadQuality, getAutoFixMetadata } from '../settingsState.svelte.ts'
-  import { isAlreadyDownloaded, type ShazamResult, type ShazamState } from '../shazamUtils'
+  import {
+    formatShazamError,
+    isAlreadyDownloaded,
+    type ShazamResult,
+    type ShazamState,
+  } from '../shazamUtils'
   import { resolveCoverUrl } from '../audio.svelte.ts'
   import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
   import { safeExternalHref } from '../security'
@@ -16,7 +21,12 @@
   let recState: ShazamState = $state('idle')
   let result: ShazamResult | null = $state(null)
   let errorMsg = $state('')
-  let countdown = $state(5)
+  let recordingDurationSecs = $state(8)
+  let countdown = $state(8)
+  let inputLevel = $state(0)
+  let activeMicName = $state('')
+  let availableMics: string[] = $state([])
+  let selectedMic = $state(safeLocalGet('omni_shazam_input_device') || '')
   let history: ShazamResult[] = $state([])
   let countdownInterval: ReturnType<typeof setInterval> | null = null
   let isDownloading = $state(false)
@@ -26,17 +36,28 @@
 
   let downloaded = $derived(isAlreadyDownloaded(result, allTracks))
 
+  async function refreshTracks() {
+    try {
+      // `get_all_tracks` is not a registered command; the silent catch meant
+      // the "already in library" check never worked.
+      allTracks = await call('get_tracks')
+    } catch (e) {
+      console.error('Failed to load library tracks:', e)
+      allTracks = []
+    }
+  }
+
+  function selectMic(name: string) {
+    selectedMic = name
+    if (name) {
+      safeLocalSet('omni_shazam_input_device', name)
+    } else {
+      safeLocalRemove('omni_shazam_input_device')
+    }
+  }
+
   onMount(() => {
-    (async () => {
-      try {
-        // `get_all_tracks` is not a registered command; the silent catch meant
-        // the "already in library" check never worked.
-        allTracks = await call('get_tracks')
-      } catch (e) {
-        console.error('Failed to load library tracks:', e)
-        allTracks = []
-      }
-    })()
+    void refreshTracks()
 
     // Load history from localStorage
     try {
@@ -45,11 +66,47 @@
     } catch {}
 
     // Listen for state changes from backend
-    const unlisten = subscribe<string>('shazam-state', (event: any) => {
+    const unlistenState = subscribe<string>('shazam-state', (event: any) => {
       if (event.payload === 'processing' && recState === 'listening') {
         recState = 'processing'
+        inputLevel = 0
         stopCountdown()
       }
+    })
+
+    const unlistenLevel = subscribe<{
+      level?: number
+      peak?: number
+      device?: string
+      devices?: string[]
+      duration_secs?: number
+    }>('shazam-level', (event: any) => {
+      const p = event.payload || {}
+      if (typeof p.level === 'number' && Number.isFinite(p.level)) {
+        inputLevel = Math.max(0, Math.min(1, p.level))
+      }
+      if (typeof p.device === 'string' && p.device.trim()) {
+        activeMicName = p.device.trim()
+      }
+      if (Array.isArray(p.devices)) {
+        availableMics = p.devices.filter((d: unknown): d is string => typeof d === 'string' && d.trim().length > 0)
+      }
+      if (typeof p.duration_secs === 'number' && Number.isFinite(p.duration_secs) && p.duration_secs >= 3) {
+        const rounded = Math.ceil(p.duration_secs)
+        if (rounded !== recordingDurationSecs) {
+          recordingDurationSecs = rounded
+          if (recState === 'listening' && countdown > rounded) {
+            countdown = rounded
+          }
+        }
+      }
+    })
+
+    const unlistenMeta = subscribe('metadata_fixed', () => {
+      void refreshTracks()
+    })
+    const unlistenLib = subscribe('library-updated', () => {
+      void refreshTracks()
     })
 
     const triggerHandler = (e: Event) => {
@@ -62,16 +119,27 @@
 
     return () => {
       window.removeEventListener('shazam-start', triggerHandler)
-      unlisten.then((fn: any) => fn?.()).catch(() => {})
+      unlistenState.then((fn: any) => fn?.()).catch(() => {})
+      unlistenLevel.then((fn: any) => fn?.()).catch(() => {})
+      unlistenMeta.then((fn: any) => fn?.()).catch(() => {})
+      unlistenLib.then((fn: any) => fn?.()).catch(() => {})
       stopCountdown()
+      if (recState === 'listening' && !currentAgentSessionId) {
+        call('shazam_stop').catch(() => {})
+      }
     }
   })
 
   function startCountdown() {
-    countdown = 5
+    stopCountdown()
+    countdown = recordingDurationSecs
     countdownInterval = setInterval(() => {
+      if (countdown <= 1) {
+        countdown = 0
+        stopCountdown()
+        return
+      }
       countdown -= 1
-      if (countdown <= 0) stopCountdown()
     }, 1000)
   }
 
@@ -88,12 +156,16 @@
     recState = 'listening'
     result = null
     errorMsg = ''
+    inputLevel = 0
     startCountdown()
 
     try {
-      const res = await call('shazam_recognize') as ShazamResult | null
+      const res = (selectedMic
+        ? await call('shazam_recognize', { deviceName: selectedMic })
+        : await call('shazam_recognize')) as ShazamResult | null
       if (seq !== recognitionSeq) return
       stopCountdown()
+      inputLevel = 0
 
       if (res) {
         result = res
@@ -123,9 +195,11 @@
       stopCountdown()
       if (e?.toString().includes('cancelled')) {
         currentAgentSessionId = null
+        inputLevel = 0
         recState = 'idle'
       } else {
-        errorMsg = e?.toString() || 'Unknown error'
+        errorMsg = formatShazamError(e)
+        inputLevel = 0
         recState = 'error'
         const agentSessionIdToReport = currentAgentSessionId
         currentAgentSessionId = null
@@ -180,7 +254,7 @@
       } catch {}
       
     } catch (e: any) {
-      errorMsg = e?.toString() || i18n.t('shazam.download_failed')
+      errorMsg = formatShazamError(e, i18n.t('shazam.download_failed'))
       recState = 'error'
     } finally {
       isDownloading = false
@@ -256,6 +330,46 @@
           {i18n.t('shazam.error')}
         {/if}
       </p>
+
+      {#if recState === 'listening' || activeMicName || availableMics.length > 1}
+        <div class="mic-status">
+          {#if recState === 'listening'}
+            <div class="mic-meter" aria-hidden="true">
+              <div class="mic-meter-fill" style={`width: ${Math.round(inputLevel * 100)}%`}></div>
+            </div>
+          {/if}
+          {#if activeMicName}
+            <span class="mic-active-pill">
+              <Mic size={12} aria-hidden="true" />
+              <span>{activeMicName}</span>
+            </span>
+          {/if}
+          {#if availableMics.length > 1}
+            <div class="mic-chips" role="group">
+              <button
+                type="button"
+                class="mic-chip"
+                class:active={!selectedMic}
+                disabled={recState === 'listening' || recState === 'processing'}
+                onclick={() => selectMic('')}
+              >
+                Auto
+              </button>
+              {#each availableMics as mic (mic)}
+                <button
+                  type="button"
+                  class="mic-chip"
+                  class:active={selectedMic === mic}
+                  disabled={recState === 'listening' || recState === 'processing'}
+                  onclick={() => selectMic(mic)}
+                >
+                  {mic}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <!-- Result card -->
@@ -529,6 +643,78 @@
     color: var(--text-secondary);
     text-align: center;
     min-height: 22px;
+  }
+
+  .mic-status {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    max-width: 480px;
+    width: 100%;
+  }
+
+  .mic-meter {
+    width: min(220px, 70vw);
+    height: 6px;
+    border-radius: 999px;
+    background: var(--glass-raised);
+    border: 1px solid var(--glass-border);
+    overflow: hidden;
+  }
+
+  .mic-meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 90ms linear;
+  }
+
+  .mic-active-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+  }
+
+  .mic-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .mic-chip {
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--glass-raised);
+    color: var(--text-muted);
+    border: 1px solid var(--glass-border);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .mic-chip:hover:not(:disabled) {
+    color: var(--text-h);
+    background: var(--glass-hover);
+  }
+
+  .mic-chip.active {
+    background: rgba(var(--accent-rgb), 0.18);
+    color: var(--accent);
+    border-color: rgba(var(--accent-rgb), 0.45);
+  }
+
+  .mic-chip:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   /* ── Result card ── */

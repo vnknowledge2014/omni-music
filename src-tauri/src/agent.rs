@@ -543,32 +543,46 @@ pub fn undo_last_action_with_conn(
     conn: &rusqlite::Connection,
     app_handle: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
+    undo_last_action_with_emitter(conn, app_handle, |ev, val| {
+        if let Some(app) = app_handle {
+            crate::emit_all(app, ev, val);
+        }
+    })
+}
+
+pub(crate) fn undo_last_action_with_emitter(
+    conn: &rusqlite::Connection,
+    app_handle: Option<&tauri::AppHandle>,
+    emit: impl FnMut(&str, Value),
+) -> Result<String, String> {
     let entry = crate::db::peek_latest_undo_entry(conn)
         .map_err(|e| format!("Lỗi đọc lịch sử hoàn tác: {}", e))?;
     let Some(entry) = entry else {
         return Ok("Không có thao tác nào gần đây để hoàn tác.".to_string());
     };
-    undo_entry_with_conn(conn, &entry, app_handle)
+    undo_entry_with_emitter(conn, &entry, app_handle, emit)
 }
 
 /// Compensate a specific `agent_undo_log` entry by id (used by Cordis 2-Phase Saga `@compensate`).
-pub(crate) fn undo_entry_by_id_with_conn(
+pub(crate) fn undo_entry_by_id_with_emitter(
     conn: &rusqlite::Connection,
     entry_id: i64,
     app_handle: Option<&tauri::AppHandle>,
+    emit: impl FnMut(&str, Value),
 ) -> Result<String, String> {
     let entry = crate::db::get_undo_entry_by_id(conn, entry_id)
         .map_err(|e| format!("Lỗi đọc lịch sử hoàn tác: {}", e))?;
     let Some(entry) = entry else {
         return Err(format!("Không tìm thấy bản ghi hoàn tác id={entry_id} (hoặc đã hoàn tác)"));
     };
-    undo_entry_with_conn(conn, &entry, app_handle)
+    undo_entry_with_emitter(conn, &entry, app_handle, emit)
 }
 
-fn undo_entry_with_conn(
+fn undo_entry_with_emitter(
     conn: &rusqlite::Connection,
     entry: &crate::db::UndoLogEntry,
     app_handle: Option<&tauri::AppHandle>,
+    mut emit: impl FnMut(&str, Value),
 ) -> Result<String, String> {
     let payload: Value =
         serde_json::from_str(&entry.undo_payload_json).unwrap_or_else(|_| json!({}));
@@ -584,14 +598,9 @@ fn undo_entry_with_conn(
             }
             crate::db::toggle_favorite(conn, track_id)
                 .map_err(|e| format!("Không thể hoàn tác yêu thích: {}", e))?;
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "metadata_fixed", "favorite_toggled");
-                crate::emit_all(
-                    app,
-                    "agent-favorite-toggled",
-                    json!({ "track_id": track_id }),
-                );
-            }
+            emit("favorites-updated", json!(track_id));
+            emit("metadata_fixed", json!("favorite_toggled"));
+            emit("agent-favorite-toggled", json!({ "track_id": track_id }));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "update_metadata" => {
@@ -624,9 +633,7 @@ fn undo_entry_with_conn(
                 .map(|y| y as u32);
             crate::scanner::single_edit_metadata(conn, track_id, title, artist, album, genre, year)
                 .map_err(|e| format!("Không thể hoàn tác metadata: {}", e))?;
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "metadata_fixed", "agent_undo_metadata");
-            }
+            emit("metadata_fixed", json!("agent_undo_metadata"));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "playlist_create" => {
@@ -639,9 +646,8 @@ fn undo_entry_with_conn(
             }
             crate::db::delete_playlist(conn, playlist_id)
                 .map_err(|e| format!("Không thể hoàn tác tạo playlist: {}", e))?;
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "playlists_changed", ());
-            }
+            emit("playlists_changed", Value::Null);
+            emit("playlist-updated", json!(playlist_id));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "playlist_update" => {
@@ -663,9 +669,8 @@ fn undo_entry_with_conn(
                 .unwrap_or("");
             crate::db::update_playlist(conn, playlist_id, name, description, cover_url)
                 .map_err(|e| format!("Không thể hoàn tác cập nhật playlist: {}", e))?;
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "playlists_changed", ());
-            }
+            emit("playlists_changed", Value::Null);
+            emit("playlist-updated", json!(playlist_id));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "playlist_add_track" => {
@@ -706,10 +711,8 @@ fn undo_entry_with_conn(
                     }
                 }
             }
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "playlists_changed", ());
-                crate::emit_all(app, "playlist-updated", playlist_id.to_string());
-            }
+            emit("playlists_changed", Value::Null);
+            emit("playlist-updated", json!(playlist_id));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "playlist_remove_track" => {
@@ -743,10 +746,8 @@ fn undo_entry_with_conn(
                 crate::db::add_track_to_playlist(conn, playlist_id, track_id)
                     .map_err(|e| format!("Không thể khôi phục bài vào playlist: {}", e))?;
             }
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "playlists_changed", ());
-                crate::emit_all(app, "playlist-updated", playlist_id.to_string());
-            }
+            emit("playlists_changed", Value::Null);
+            emit("playlist-updated", json!(playlist_id));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "audio_eq" | "eq_change" => {
@@ -765,21 +766,20 @@ fn undo_entry_with_conn(
                         engine.set_eq_band(idx, g);
                     }
                 }
-                let gains_csv = gains
-                    .iter()
-                    .map(|g| format!("{:.1}", g))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                crate::emit_all(
-                    app,
-                    "agent-audio-eq",
-                    json!({
-                        "action": "restore_gains",
-                        "gains": gains,
-                        "target": gains_csv,
-                    }),
-                );
             }
+            let gains_csv = gains
+                .iter()
+                .map(|g| format!("{:.1}", g))
+                .collect::<Vec<_>>()
+                .join(", ");
+            emit(
+                "agent-audio-eq",
+                json!({
+                    "action": "restore_gains",
+                    "gains": gains,
+                    "target": gains_csv,
+                }),
+            );
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         "batch_update_metadata" => {
@@ -801,9 +801,7 @@ fn undo_entry_with_conn(
                 crate::scanner::single_edit_metadata(conn, track_id, title, artist, album, genre, year)
                     .map_err(|e| format!("Không thể hoàn tác batch metadata: {}", e))?;
             }
-            if let Some(app) = app_handle {
-                crate::emit_all(app, "metadata_fixed", "agent_undo_batch_metadata");
-            }
+            emit("metadata_fixed", json!("agent_undo_batch_metadata"));
             Ok(format!("Đã hoàn tác: {}", entry.description))
         }
         other => Err(format!(

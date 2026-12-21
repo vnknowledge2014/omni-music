@@ -3428,6 +3428,365 @@ async fn lyrics_v2_save_metadata_fetch_and_clear_over_graphql() {
     assert!(gone.is_none(), "saveTrackLyrics(clear: true) must delete row from track_lyrics");
 }
 
+#[tokio::test]
+async fn audio_save_and_delete_eq_preset_emit_custom_presets_changed_and_stream_via_library_updated() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let lib_conn = super::library::LibraryConnector::new(Arc::clone(&handles));
+    let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+    let cancel = scope.cancel.clone();
+    let mut rx = handles.subscribe_events();
+    let mut stream = lib_conn
+        .subscribe(
+            gap_proto::ngc::v1::SubscribeRequest {
+                operation: "library.libraryUpdated".to_owned(),
+                ..Default::default()
+            },
+            scope,
+        )
+        .await
+        .unwrap();
+
+    let saved = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { saveEqPreset(name: "RT-Test-Preset", gains: [2,1,0,0,0,0,0,0,1,2]) }"#,
+        None,
+    )
+    .await;
+    assert_eq!(saved["saveEqPreset"], true);
+
+    let (ev_name, ev_payload) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_name, "custom_presets_changed");
+    assert_eq!(ev_payload["action"], "save");
+    let preset_id = ev_payload["id"].as_str().expect("preset id").to_owned();
+
+    let streamed_save = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let sm_save = super::prost_struct_to_map(streamed_save.payload.as_ref());
+    assert_eq!(
+        sm_save.get("event").and_then(Value::as_str),
+        Some("custom_presets_changed")
+    );
+
+    let deleted = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($id: ID!) { deleteEqPreset(id: $id) }"#,
+        Some(json!({ "id": preset_id })),
+    )
+    .await;
+    assert_eq!(deleted["deleteEqPreset"], true);
+
+    let (del_ev, del_payload) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(del_ev, "custom_presets_changed");
+    assert_eq!(del_payload["action"], "delete");
+
+    let streamed_del = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let sm_del = super::prost_struct_to_map(streamed_del.payload.as_ref());
+    assert_eq!(
+        sm_del.get("event").and_then(Value::as_str),
+        Some("custom_presets_changed")
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn media_insert_stream_track_emits_library_updated_and_invalidates_library_cache() {
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = TempDir::new().expect("create TempDir");
+    let handles = OmniRuntimeHandles::for_test(dir.path()).expect("init headless runtime");
+    let stores = OmniGapStores::open_default(dir.path().join("gap")).expect("open gap stores");
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch OmniGapEngine");
+    engine
+        .set_response_cache_config(gap_transport::ResponseCacheConfig::enabled_default())
+        .expect("enable response cache");
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let mut rx = handles.subscribe_events();
+
+    // Warm library.searchTracks cache (initially empty)
+    let before = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { searchTracks(query: "Realtime") { id title } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(before["searchTracks"].as_array().unwrap().len(), 0);
+
+    let inserted = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation {
+            insertStreamTrack(track: {
+                video_id: "rt-vid-001",
+                title: "Realtime Track",
+                artist: "Test Artist",
+                duration: 180,
+                thumbnail_url: ""
+            }) {
+                id
+                video_id
+            }
+        }"#,
+        None,
+    )
+    .await;
+    assert!(inserted["insertStreamTrack"]["id"].is_string());
+
+    let (ev_name, ev_payload) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_name, "library-updated");
+    assert_eq!(ev_payload["reason"], "stream_track_inserted");
+    assert_eq!(ev_payload["video_id"], "rt-vid-001");
+
+    // Cross-branch invalidation must prevent stale cached empty search results.
+    let after = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query { searchTracks(query: "Realtime") { id title } }"#,
+        None,
+    )
+    .await;
+    let rows = after["searchTracks"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"], "Realtime Track");
+}
+
+#[tokio::test]
+async fn rooms_create_emits_room_created_over_room_events() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let rooms_conn = super::rooms::RoomsConnector::new(Arc::clone(&handles));
+    let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+    let cancel = scope.cancel.clone();
+    let mut stream = rooms_conn
+        .subscribe(
+            gap_proto::ngc::v1::SubscribeRequest {
+                operation: "rooms.roomEvents".to_owned(),
+                ..Default::default()
+            },
+            scope,
+        )
+        .await
+        .unwrap();
+
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "RT Lobby Room") { roomId } }"#,
+        None,
+    )
+    .await;
+    let rid = created["roomCreate"]["roomId"].as_str().expect("roomId");
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let map = super::prost_struct_to_map(ev.payload.as_ref());
+    assert_eq!(map.get("event").and_then(Value::as_str), Some("room-created"));
+    assert_eq!(map.get("roomId").and_then(Value::as_str), Some(rid));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn librarian_memory_chat_and_undo_emit_sanitized_realtime_events() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let sync_conn = super::sync::SyncConnector::new(Arc::clone(&handles));
+    let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+    let cancel = scope.cancel.clone();
+    let mut rx = handles.subscribe_events();
+    let mut stream = sync_conn
+        .subscribe(
+            gap_proto::ngc::v1::SubscribeRequest {
+                operation: "sync.playbackStateChanged".to_owned(),
+                ..Default::default()
+            },
+            scope,
+        )
+        .await
+        .unwrap();
+
+    let mem = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { addAgentMemory(memoryType: "preference", content: "top-secret-memory-text") { ok id } }"#,
+        None,
+    )
+    .await;
+    let mem_id = mem["addAgentMemory"]["id"].as_str().unwrap().to_owned();
+
+    let (ev1, p1) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ev1, "agent-memories-changed");
+    assert_eq!(p1, json!({ "action": "add" }));
+    assert!(!p1.to_string().contains("top-secret-memory-text"));
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation($id: ID!) { deleteAgentMemory(id: $id) { ok } }"#,
+        Some(json!({ "id": mem_id })),
+    )
+    .await;
+    let (ev2, p2) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ev2, "agent-memories-changed");
+    assert_eq!(p2, json!({ "action": "delete" }));
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { learnReasoning(problem: "p", solution: "s") { ok } }"#,
+        None,
+    )
+    .await;
+    let (ev3, p3) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ev3, "agent-memories-changed");
+    assert_eq!(p3, json!({ "action": "learn" }));
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { saveAgentMessage(sessionId: "priv-sess-99", content: "hello-secret-msg") { ok } }"#,
+        None,
+    )
+    .await;
+    let (ev4, p4) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ev4, "agent-chat-sessions-changed");
+    assert_eq!(p4, json!({ "action": "message" }));
+    assert!(!p4.to_string().contains("priv-sess-99"));
+    assert!(!p4.to_string().contains("hello-secret-msg"));
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { deleteChatSession(sessionId: "priv-sess-99") { ok } }"#,
+        None,
+    )
+    .await;
+    let (ev5, p5) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ev5, "agent-chat-sessions-changed");
+    assert_eq!(p5, json!({ "action": "delete" }));
+    assert!(!p5.to_string().contains("priv-sess-99"));
+
+    // Confirm first 5 events all streamed through sync.playbackStateChanged
+    for expected in [
+        "agent-memories-changed",
+        "agent-memories-changed",
+        "agent-memories-changed",
+        "agent-chat-sessions-changed",
+        "agent-chat-sessions-changed",
+    ] {
+        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let map = super::prost_struct_to_map(ev.payload.as_ref());
+        assert_eq!(map.get("event").and_then(Value::as_str), Some(expected));
+    }
+
+    // Create a playlist so undo_log has a playlist_create entry, then undo via librarian.undoLastAgentAction
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "Undoable RT Playlist") { id } }"#,
+        None,
+    )
+    .await;
+    // Drain playlist-updated + playlists_changed from createPlaylist
+    let _ = rx.recv().await.unwrap();
+    let _ = rx.recv().await.unwrap();
+
+    let _ = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { undoLastAgentAction { message } }"#,
+        None,
+    )
+    .await;
+    let mut saw_events = Vec::new();
+    for _ in 0..4 {
+        let (ev, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        saw_events.push(ev);
+    }
+    assert!(saw_events.contains(&"playlists_changed".to_owned()), "got {saw_events:?}");
+    assert!(saw_events.contains(&"playlist-updated".to_owned()), "got {saw_events:?}");
+    assert!(saw_events.contains(&"library-updated".to_owned()), "got {saw_events:?}");
+    assert!(saw_events.contains(&"metadata_fixed".to_owned()), "got {saw_events:?}");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn system_settings_mutations_emit_section_only_without_secrets() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let sync_conn = super::sync::SyncConnector::new(Arc::clone(&handles));
+    let scope = CallScope::for_test(tokio::time::Instant::now() + Duration::from_secs(5));
+    let cancel = scope.cancel.clone();
+    let mut stream = sync_conn
+        .subscribe(
+            gap_proto::ngc::v1::SubscribeRequest {
+                operation: "sync.playbackStateChanged".to_owned(),
+                ..Default::default()
+            },
+            scope,
+        )
+        .await
+        .unwrap();
+
+    let updated = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { setAgentSettings(agentModel: "ollama/gemma4:31b-cloud") { agent_model } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(updated["setAgentSettings"]["agent_model"], "ollama/gemma4:31b-cloud");
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let map = super::prost_struct_to_map(ev.payload.as_ref());
+    assert_eq!(
+        map.get("event").and_then(Value::as_str),
+        Some("system-settings-changed")
+    );
+    let raw_payload = map.get("payload_json").and_then(Value::as_str).unwrap();
+    let parsed: Value = serde_json::from_str(raw_payload).unwrap();
+    assert_eq!(parsed, json!({ "section": "agent_settings" }));
+    assert!(!raw_payload.contains("gemma4"));
+    cancel.cancel();
+}
+
 
 
 

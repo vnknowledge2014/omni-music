@@ -184,43 +184,92 @@
     }
   }
 
+  function extractPlaylistId(payload: unknown): string {
+    if (typeof payload === 'string') return payload;
+    if (payload && typeof payload === 'object') {
+      const obj = payload as { playlistId?: unknown; playlist_id?: unknown };
+      if (typeof obj.playlistId === 'string') return obj.playlistId;
+      if (typeof obj.playlist_id === 'string') return obj.playlist_id;
+    }
+    return '';
+  }
+
   onMount(() => {
-    loadPlaylists();
-    
-    const unlistenPlaylist = subscribe('playlist-updated', async (e) => {
-      const updatedId = e.payload as string;
+    let mounted = true;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingWildcard = false;
+    const pendingIds = new Set<string>();
+
+    const runRefresh = async () => {
+      const wildcard = pendingWildcard;
+      const ids = Array.from(pendingIds);
+      pendingWildcard = false;
+      pendingIds.clear();
+
       await loadPlaylists();
-      // If we are currently viewing the updated playlist, update selectedPlaylist and reload its tracks
-      if (selectedPlaylist && (!updatedId || selectedPlaylist.id === updatedId)) {
-        const currentId = selectedPlaylist.id;
-        const updated = playlists.find(p => p.id === currentId);
-        if (updated) {
-          selectedPlaylist = updated;
-        }
+      if (!mounted || !selectedPlaylist) return;
+
+      const currentId = selectedPlaylist.id;
+      const updated = playlists.find((p) => p.id === currentId);
+      if (!updated) {
+        selectedPlaylist = null;
+        playlistTracks = [];
+        isEditingPlaylist = false;
+        return;
+      }
+      selectedPlaylist = updated;
+      if (wildcard || ids.includes(currentId)) {
         try {
           const raw = (await call('get_playlist_tracks', { playlistId: currentId })) as any[];
-          if (selectedPlaylist?.id === currentId) {
+          if (mounted && selectedPlaylist?.id === currentId) {
             playlistTracks = raw.map(mapRustTrack);
           }
         } catch (err) {
           console.error('Failed to reload playlist tracks:', err);
         }
       }
-    });
+    };
 
-    const unlistenMeta = subscribe('metadata_fixed', async () => {
-      await loadPlaylists();
-      if (selectedPlaylist) {
-        await openPlaylist(selectedPlaylist);
+    const scheduleRefresh = (targetId = '') => {
+      if (!targetId) pendingWildcard = true;
+      else pendingIds.add(targetId);
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void runRefresh();
+      }, 60);
+    };
+
+    loadPlaylists();
+
+    const track = <T,>(ev: string, fn: (e: { payload: T }) => void) =>
+      subscribe<T>(ev, fn).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+
+    const unlisteners = [
+      track('playlist-updated', (e) => scheduleRefresh(extractPlaylistId(e.payload))),
+      track('playlists_changed', () => scheduleRefresh('')),
+      track('metadata_fixed', () => scheduleRefresh('')),
+      track('library-updated', () => scheduleRefresh('')),
+      track('audio-library-updated', () => scheduleRefresh('')),
+      track('sse-resync', () => scheduleRefresh('')),
+    ];
+
+    return () => {
+      mounted = false;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
       }
-    });
-
-      return () => {
-        // Return the inner promise so a rejected unlisten() is caught here
-        // instead of escaping as an unhandled rejection.
-        unlistenPlaylist.then((f) => f?.()).catch(() => {});
-        unlistenMeta.then((f) => f?.()).catch(() => {});
-      };
+      for (const p of unlisteners) {
+        p.then((f) => f?.()).catch(() => {});
+      }
+    };
   });
 </script>
 

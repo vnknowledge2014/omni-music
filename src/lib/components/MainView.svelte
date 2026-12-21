@@ -296,8 +296,31 @@
     }
     document.addEventListener('fixMetadataStarted', handleCtxFix)
 
+    let unlistenPlaylistsChanged: (() => void) | undefined
+    let unlistenPlaylistUpdated: (() => void) | undefined
+    let disposed = false
+    const refreshOpenPlaylists = async () => {
+      if (!showPlaylistModal) return
+      try {
+        availablePlaylists = await call('get_playlists')
+      } catch (err) {
+        console.error('Failed to refresh playlists:', err)
+      }
+    }
+    subscribe('playlists_changed', () => { void refreshOpenPlaylists() }).then((fn) => {
+      if (disposed) stopListening(fn)
+      else unlistenPlaylistsChanged = fn
+    }).catch(() => {})
+    subscribe('playlist-updated', () => { void refreshOpenPlaylists() }).then((fn) => {
+      if (disposed) stopListening(fn)
+      else unlistenPlaylistUpdated = fn
+    }).catch(() => {})
+
       return () => {
+        disposed = true
         stopListening(unlisten)
+        stopListening(unlistenPlaylistsChanged)
+        stopListening(unlistenPlaylistUpdated)
       document.removeEventListener('fixMetadataStarted', handleCtxFix)
       if (fixAutoHideTimer) clearTimeout(fixAutoHideTimer)
     }

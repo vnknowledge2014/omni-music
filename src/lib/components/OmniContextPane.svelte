@@ -548,6 +548,47 @@
         .catch(() => {});
     });
 
+    const unlistenChatSessions = safeSubscribe<{ action?: string }>(
+      'agent-chat-sessions-changed',
+      () => {
+        refreshChatSessions();
+        if (!isLocalTurnInFlight && !isChatting && (isTauri() || authToken())) {
+          const targetSid = sessionId;
+          const devId = chatDeviceId();
+          call('get_chat_session', {
+            sessionId: targetSid,
+            session_id: targetSid,
+            deviceId: devId,
+            device_id: devId,
+          })
+            .then((history: any) => {
+              if (sessionId !== targetSid || isLocalTurnInFlight || isChatting) return;
+              if (Array.isArray(history)) {
+                chatMessages = history
+                  .filter(
+                    (h) =>
+                      !(
+                        h.role === 'user' &&
+                        typeof h.content === 'string' &&
+                        h.content.trimStart().startsWith('[SYSTEM_EVENT]')
+                      ),
+                  )
+                  .map((h) => {
+                    const parsedMeta = parseMessageMetadata(h.metadata_json);
+                    return {
+                      role: h.role,
+                      content: h.content,
+                      source: h.source || parsedMeta.source,
+                      ...(parsedMeta.clarification ? { clarification: parsedMeta.clarification } : {}),
+                    };
+                  });
+              }
+            })
+            .catch(() => {});
+        }
+      },
+    );
+
     return () => {
       mounted = false;
       if (pendingCommandTimer) {
@@ -563,6 +604,7 @@
       unlistenToolStatus.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
       unlistenChatDelta.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
       unlistenExternalTurn.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
+      unlistenChatSessions.then((fn) => { try { fn?.(); } catch {} }).catch(() => {});
     };
   });
 

@@ -1830,6 +1830,14 @@ pub(crate) async fn room_create_ctx(
         );
     });
 
+    ctx.emit_all(
+        "room-created",
+        json!({
+            "room_id": room_id,
+            "meta": room_data.meta,
+        }),
+    );
+
     ctx.emit_all( "room-state", json!({
         "room_id": room_id,
         "track": null,
@@ -3790,6 +3798,7 @@ pub(crate) async fn room_save_as_playlist_ctx(
     }
 
     ctx.emit_all( "playlist-updated", json!({ "playlistId": playlist_id }));
+    ctx.emit_all("playlists_changed", serde_json::Value::Null);
 
     Ok(json!({
         "ok": true,
@@ -4280,6 +4289,7 @@ pub(crate) async fn room_request_approve_ctx(
 
     if let Some(pl_id) = updated_playlist_id {
         ctx.emit_all( "playlist-updated", json!({ "playlistId": pl_id }));
+        ctx.emit_all("playlists_changed", serde_json::Value::Null);
     }
     emit_requests_changed_ctx(ctx, &room_id, &req_clone);
     emit_room_state_ctx(ctx, &room_id, &pb_clone);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import {
     ArrowLeft,
     Crown,
@@ -41,7 +41,7 @@
     Pencil,
     AlertTriangle,
   } from '@lucide/svelte'
-  import { call, isTauri } from '../backend'
+  import { call, isTauri, subscribe } from '../backend'
   import {
     roomSync,
     type QueueEntry,
@@ -72,6 +72,33 @@
   }
 
   const { onLeave }: Props = $props()
+
+  onMount(() => {
+    let mounted = true
+    const refreshOpenPlaylists = async () => {
+      if (!showAddPlaylistModal) return
+      try {
+        libraryPlaylists = ((await call('get_playlists')) as any[]) || []
+      } catch (e) {
+        console.error(e)
+      }
+    }
+    const track = (ev: string) =>
+      subscribe(ev, () => { void refreshOpenPlaylists() }).then((u) => {
+        if (!mounted) {
+          try { u?.() } catch {}
+          return undefined
+        }
+        return u
+      })
+    const unlisteners = [track('playlists_changed'), track('playlist-updated')]
+    return () => {
+      mounted = false
+      for (const p of unlisteners) {
+        p.then((u) => u?.()).catch(() => {})
+      }
+    }
+  })
 
   // Navigation tab
   let activeTab = $state<'queue' | 'requests' | 'members'>('queue')
@@ -1118,7 +1145,8 @@
           class="sync-status"
           class:personal-detached={
             roomSync.playbackSource === 'personal' ||
-            (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted)
+            (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted) ||
+            Boolean(roomSync.lastAudioError && !roomSync.localRoomAudioMuted)
           }
         >
           <span
@@ -1126,7 +1154,8 @@
             class:paused={
               !isPlaying ||
               roomSync.playbackSource === 'personal' ||
-              (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted)
+              (roomSync.autoplayBlocked && !roomSync.localRoomAudioMuted) ||
+              Boolean(roomSync.lastAudioError && !roomSync.localRoomAudioMuted)
             }
           ></span>
           {#if roomSync.playbackSource === 'personal'}
@@ -1149,6 +1178,8 @@
               <Volume2 size={13} aria-hidden="true" />
               <span>{i18n.t('rooms.tap_to_enable_audio')}</span>
             </button>
+          {:else if roomSync.lastAudioError && !roomSync.localRoomAudioMuted}
+            <span title={roomSync.lastAudioError}>{roomSync.lastAudioError}</span>
           {:else}
             <span>{i18n.t('rooms.syncing')}</span>
           {/if}

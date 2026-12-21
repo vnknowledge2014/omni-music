@@ -67,7 +67,7 @@ type Mutation {
     audioSetEqBand(index: Int, gain: Float): Boolean!
     audioSwitchSource(filePath: String, file_path: String, offsetSeconds: Float, offset_seconds: Float, streamVideoId: String, stream_video_id: String, channel: String): Boolean!
     fingerprintStream(videoId: ID, video_id: ID): Boolean!
-    shazamRecognize: ShazamMatchResult
+    shazamRecognize(deviceName: String, device_name: String): ShazamMatchResult
     shazamStop: Boolean!
 }
 "#;
@@ -282,6 +282,10 @@ impl Connector for AudioConnector {
                         Ok(id)
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "custom_presets_changed",
+                    json!({ "action": "save", "id": preset_id, "name": name }),
+                );
                 mutate_ok(Value::Bool(true), format!("eq:{preset_id}"))
             }
             "deleteEqPreset" => {
@@ -309,6 +313,10 @@ impl Connector for AudioConnector {
                         crate::db::delete_eq_preset(conn, &id).map_err(|e| e.to_string())
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "custom_presets_changed",
+                    json!({ "action": "delete", "id": id }),
+                );
                 mutate_ok(Value::Bool(true), "")
             }
             "cacheTrackEq" => {
@@ -573,7 +581,9 @@ impl Connector for AudioConnector {
                 let Some(ref app) = self.handles.app_handle else {
                     return Err(ngc_invalid("shazamRecognize requires desktop runtime"));
                 };
-                let res = crate::shazam::shazam_recognize(app.clone())
+                let device_name = arg_str(&args, &["deviceName", "device_name"])
+                    .filter(|s| !s.trim().is_empty());
+                let res = crate::shazam::shazam_recognize(app.clone(), device_name)
                     .await
                     .map_err(ngc_from_domain_err)?;
                 let val = res

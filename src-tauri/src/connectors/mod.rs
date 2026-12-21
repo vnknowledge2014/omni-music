@@ -147,10 +147,20 @@ impl OmniRuntimeHandles {
             events: sse_tx,
         };
         let headless_server_handle = Arc::new(Mutex::new(Some(mock_server)));
+        let gap_engine: Arc<RwLock<Option<std::sync::Weak<OmniGapEngine>>>> =
+            Arc::new(RwLock::new(None));
         let srv_clone = Arc::clone(&headless_server_handle);
         let tx_clone = events_tx.clone();
+        let eng_clone = Arc::clone(&gap_engine);
         let headless_emitter: HeadlessEventEmitter =
             Arc::new(move |ev, payload| {
+                if let Some(eng) = eng_clone
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade))
+                {
+                    Self::invalidate_engine_cache_for_event(&eng, ev);
+                }
                 if !crate::is_host_local_event(ev) {
                     if let Ok(guard) = srv_clone.lock() {
                         if let Some(ref h) = *guard {
@@ -188,7 +198,7 @@ impl OmniRuntimeHandles {
             events_tx,
             context_store: Arc::new(RwLock::new(None)),
             task_engine: Arc::new(RwLock::new(None)),
-            gap_engine: Arc::new(RwLock::new(None)),
+            gap_engine,
             media_cancel_hook: Arc::new(RwLock::new(None)),
             federation_inbound_enabled: Arc::new(AtomicBool::new(false)),
             federation_inbound_initialized: Arc::new(AtomicBool::new(false)),
@@ -328,7 +338,39 @@ impl OmniRuntimeHandles {
         self.headless_db_config.db_path.clone()
     }
 
+    pub(crate) fn invalidate_engine_cache_for_event(eng: &OmniGapEngine, event: &str) {
+        let branches: &[&str] = match event {
+            "library-updated"
+            | "audio-library-updated"
+            | "metadata_fixed"
+            | "playlists_changed"
+            | "playlist-updated"
+            | "favorites-updated"
+            | "agent-favorite-toggled"
+            | "lyrics-updated"
+            | "apply-lyrics"
+            | "library-folders-changed" => &["library"],
+            "custom_presets_changed" | "agent-audio-eq" => &["audio"],
+            "agent-memories-changed" | "agent-chat-sessions-changed" => &["librarian"],
+            "system-settings-changed" => &["system"],
+            ev if ev.starts_with("room-") || ev == "agent-room-action" => &["rooms"],
+            _ => &[],
+        };
+        for branch in branches {
+            if let Ok(bid) = BranchId::new(*branch) {
+                eng.invalidate_response_cache_branch(&bid);
+            }
+        }
+    }
+
+    pub fn invalidate_cache_for_event(&self, event: &str) {
+        if let Some(eng) = self.gap_engine() {
+            Self::invalidate_engine_cache_for_event(&eng, event);
+        }
+    }
+
     pub fn emit_event(&self, event: &str, payload: Value) {
+        self.invalidate_cache_for_event(event);
         if let Some(ref app) = self.app_handle {
             use tauri::Emitter as _;
             let _ = app.emit(event, payload.clone());

@@ -46,6 +46,8 @@
   let activeLoadSeq = 0;
   let aiSyncSeq = 0;
   let pickerSearchSeq = 0;
+  let selfSavedTrackId = '';
+  let selfSavedAt = 0;
   const autoSyncedAttemptedIds = new Set<string>();
 
   // For synced lyrics
@@ -194,12 +196,24 @@
     let disposed = false;
     subscribe<{ track_id?: string; deleted?: boolean }>('lyrics-updated', (ev) => {
       const p = ev?.payload;
-      if (!p?.track_id || p.track_id !== currentTrackId) return;
+      if (!p?.track_id) return;
+      if (p.track_id !== currentTrackId) {
+        safeLocalRemove(`lyricsCache_${p.track_id}`);
+        return;
+      }
       if (p.deleted) {
         safeLocalRemove(`lyricsCache_${currentTrackId}`);
         clearDisplayState();
         isLoading = false;
+        return;
       }
+      if (selfSavedTrackId === currentTrackId && Date.now() - selfSavedAt < 1500) {
+        selfSavedTrackId = '';
+        selfSavedAt = 0;
+        return;
+      }
+      safeLocalRemove(`lyricsCache_${currentTrackId}`);
+      void loadLyrics();
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -410,6 +424,8 @@
         }
 
         if (authState.canWrite) {
+          selfSavedTrackId = targetTrackId;
+          selfSavedAt = Date.now();
           try {
             await call('save_track_lyrics', {
               trackId: targetTrackId,
@@ -423,6 +439,10 @@
               matchedArtist: res.artistName,
             });
           } catch (saveErr) {
+            if (selfSavedTrackId === targetTrackId) {
+              selfSavedTrackId = '';
+              selfSavedAt = 0;
+            }
             console.warn('Failed to persist AI synced lyrics to SQLite:', saveErr);
           }
         }
@@ -473,17 +493,27 @@
         if (syncSeq === aiSyncSeq && currentTrackId === targetTrackId) {
           applyLyricsObject(res, targetTitle, targetArtist);
         }
-        await call('save_track_lyrics', {
-          trackId: targetTrackId,
-          track_id: targetTrackId,
-          title: targetTitle,
-          artist: targetArtist,
-          lrcContent: lrc,
-          lrc_content: lrc,
-          source: 'ai_transcribe',
-          matchedTitle: targetTitle,
-          matchedArtist: targetArtist,
-        });
+        selfSavedTrackId = targetTrackId;
+        selfSavedAt = Date.now();
+        try {
+          await call('save_track_lyrics', {
+            trackId: targetTrackId,
+            track_id: targetTrackId,
+            title: targetTitle,
+            artist: targetArtist,
+            lrcContent: lrc,
+            lrc_content: lrc,
+            source: 'ai_transcribe',
+            matchedTitle: targetTitle,
+            matchedArtist: targetArtist,
+          });
+        } catch (saveErr) {
+          if (selfSavedTrackId === targetTrackId) {
+            selfSavedTrackId = '';
+            selfSavedAt = 0;
+          }
+          throw saveErr;
+        }
       }
     } catch (e: any) {
       if (syncSeq === aiSyncSeq && currentTrackId === targetTrackId) {
@@ -548,6 +578,8 @@
     pickerApplyingId = candidate.id;
     pickerError = '';
     try {
+      selfSavedTrackId = currentTrackId;
+      selfSavedAt = Date.now();
       const res: any = await call('fetch_lyrics', {
         title: track.title || '',
         artist: track.artist || '',
@@ -563,6 +595,8 @@
         pickerError = i18n.t('lyrics.picker_no_results');
       }
     } catch (e: any) {
+      selfSavedTrackId = '';
+      selfSavedAt = 0;
       pickerError = typeof e === 'string' ? e : (e instanceof Error ? e.message : String(e));
     } finally {
       pickerApplyingId = null;
@@ -577,6 +611,8 @@
     pasteSaving = true;
     pickerError = '';
     try {
+      selfSavedTrackId = currentTrackId;
+      selfSavedAt = Date.now();
       await call('save_track_lyrics', {
         trackId: currentTrackId,
         track_id: currentTrackId,
@@ -606,6 +642,8 @@
         void triggerAiSync({ plainOverride: trimmed });
       }
     } catch (e: any) {
+      selfSavedTrackId = '';
+      selfSavedAt = 0;
       pickerError = typeof e === 'string' ? e : (e instanceof Error ? e.message : String(e));
     } finally {
       pasteSaving = false;

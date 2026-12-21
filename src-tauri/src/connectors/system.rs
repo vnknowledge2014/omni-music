@@ -596,6 +596,10 @@ impl Connector for SystemConnector {
                     .unwrap_or_else(|| {
                         crate::app_settings::resolve_gap_response_cache_enabled(&updated)
                     });
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "agent_settings" }),
+                );
                 mutate_ok(
                     serde_json::to_value(updated).map_err(|e| ngc_invalid(e.to_string()))?,
                     "",
@@ -611,6 +615,10 @@ impl Connector for SystemConnector {
                         crate::db::delete_paired_device(conn, &id).map_err(|e| e.to_string())
                     })
                     .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "paired_devices" }),
+                );
                 mutate_ok(json!({ "ok": true, "id": id }), "")
             }
             "openWebUi" => {
@@ -653,6 +661,10 @@ impl Connector for SystemConnector {
                     crate::app_settings::set_lan_access_in_dir(&self.handles.app_data_dir(), enabled)
                 }
                 .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "server_access" }),
+                );
                 mutate_ok(Value::Bool(out), "")
             }
             "setGuestAccess" => {
@@ -670,6 +682,10 @@ impl Connector for SystemConnector {
                     )
                 }
                 .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "server_access" }),
+                );
                 mutate_ok(Value::Bool(out), "")
             }
             "rotateGuestToken" => {
@@ -685,6 +701,10 @@ impl Connector for SystemConnector {
                     crate::server::rotate_guest_token_in_dir(&self.handles.app_data_dir(), &handle)
                         .map_err(ngc_from_domain_err)?;
                 self.register_gap_secret(&token);
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "server_access" }),
+                );
                 mutate_ok(Value::String(token), "")
             }
             "startPairingCmd" => {
@@ -719,6 +739,8 @@ impl Connector for SystemConnector {
                 }
                 crate::secrets::set_api_key(key.clone()).map_err(ngc_from_domain_err)?;
                 self.register_gap_secret(&key);
+                self.handles
+                    .emit_event("system-settings-changed", json!({ "section": "api_key" }));
                 mutate_ok(json!({ "ok": true }), "")
             }
             "clearApiKey" => {
@@ -727,6 +749,8 @@ impl Connector for SystemConnector {
                     return mutate_dry_run_ok(json!({ "wouldClearApiKey": true }));
                 }
                 crate::secrets::clear_api_key().map_err(ngc_from_domain_err)?;
+                self.handles
+                    .emit_event("system-settings-changed", json!({ "section": "api_key" }));
                 mutate_ok(json!({ "ok": true }), "")
             }
             "setSystemOneEnabled" => {
@@ -761,6 +785,10 @@ impl Connector for SystemConnector {
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "system_one" }),
+                );
                 mutate_ok(Value::Bool(res.use_system_one), "")
             }
             "setMiniPlayer" => {
@@ -772,6 +800,10 @@ impl Connector for SystemConnector {
                 if let Some(ref app) = self.handles.app_handle {
                     crate::commands::window::set_mini_player_on_app(app, mini)
                         .map_err(ngc_from_domain_err)?;
+                    self.handles.emit_event(
+                        "agent-mini-player",
+                        json!({ "enabled": mini, "already_applied": true }),
+                    );
                 } else {
                     self.handles
                         .emit_event("agent-mini-player", json!({ "enabled": mini }));
@@ -847,6 +879,10 @@ impl Connector for SystemConnector {
                     self.handles.set_federation_peer_token(Some(token));
                 }
                 self.handles.set_federation_inbound_enabled(effective);
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "federation" }),
+                );
                 mutate_ok(self.federation_status_value(&meta), "")
             }
             "rotateFederationPeerToken" => {
@@ -859,6 +895,10 @@ impl Connector for SystemConnector {
                     .map_err(ngc_from_domain_err)?;
                 self.register_gap_secret(&token);
                 self.handles.set_federation_peer_token(Some(token));
+                self.handles.emit_event(
+                    "system-settings-changed",
+                    json!({ "section": "federation" }),
+                );
                 mutate_ok(self.federation_status_value(&meta), "")
             }
             other => Err(ngc_invalid(format!("unknown system mutation `{other}`"))),

@@ -211,6 +211,7 @@ pub fn is_host_local_event(event: &str) -> bool {
             | "agent-confirm-destructive"
             | "agent-chat-delta"
             | "fix-metadata-progress"
+            | "shazam-level"
     ) || event.starts_with("os-media-")
 }
 
@@ -222,6 +223,7 @@ pub fn emit_all<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str
     let _ = app.emit(event, payload.clone());
     let mut forwarded_to_handles = false;
     if let Some(handles) = app.try_state::<std::sync::Arc<connectors::OmniRuntimeHandles>>() {
+        handles.invalidate_cache_for_event(event);
         if let Ok(val) = serde_json::to_value(&payload) {
             let _ = handles.events_tx.send((event.to_owned(), val));
             forwarded_to_handles = true;
@@ -761,6 +763,7 @@ mod host_local_event_tests {
         assert!(is_host_local_event("agent-confirm-destructive"));
         assert!(is_host_local_event("agent-chat-delta"));
         assert!(is_host_local_event("fix-metadata-progress"));
+        assert!(is_host_local_event("shazam-level"));
     }
 
     /// Cross-device state must still reach every browser, or mirroring stops
@@ -777,6 +780,12 @@ mod host_local_event_tests {
             "playlist-updated",
             "favorites-updated",
             "metadata_fixed",
+            "custom_presets_changed",
+            "library-folders-changed",
+            "agent-memories-changed",
+            "agent-chat-sessions-changed",
+            "system-settings-changed",
+            "room-created",
         ] {
             assert!(!is_host_local_event(event), "{} must reach browsers", event);
         }

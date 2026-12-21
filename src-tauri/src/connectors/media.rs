@@ -1022,6 +1022,14 @@ impl Connector for MediaConnector {
                     .handles
                     .with_db_conn(|conn| crate::streamer::insert_stream_track_with_conn(conn, &st))
                     .map_err(ngc_from_domain_err)?;
+                self.handles.emit_event(
+                    "library-updated",
+                    json!({
+                        "reason": "stream_track_inserted",
+                        "track_id": id,
+                        "video_id": st.video_id,
+                    }),
+                );
                 mutate_ok(json!({ "id": id, "video_id": st.video_id }), "")
             }
             "downloadYoutube" => {

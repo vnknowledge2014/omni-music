@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { call } from '../backend'
+  import { call, subscribe } from '../backend'
   import { onMount } from 'svelte';
   import { Download, Link2, RefreshCw, CircleCheck, CircleAlert, Music, Search, Check } from '@lucide/svelte';
   import { downloadState } from '../downloadState.svelte.ts';
@@ -56,15 +56,47 @@
   }
 
   onMount(() => {
+    let mounted = true;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        if (mounted) void refreshAllTracks();
+      }, 100);
+    };
+    const track = (ev: string) =>
+      subscribe(ev, scheduleRefresh).then((u) => {
+        if (!mounted) {
+          try { u?.(); } catch {}
+          return undefined;
+        }
+        return u;
+      });
+
     refreshAllTracks()
     
     const reloadListener = () => {
       refreshAllTracks()
     }
     window.addEventListener('reloadTracks', reloadListener)
+    const unlisteners = [
+      track('metadata_fixed'),
+      track('library-updated'),
+      track('audio-library-updated'),
+      track('sse-resync'),
+    ];
     
     return () => {
+      mounted = false;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
       window.removeEventListener('reloadTracks', reloadListener)
+      for (const p of unlisteners) {
+        p.then((u) => u?.()).catch(() => {});
+      }
     }
   })
 
