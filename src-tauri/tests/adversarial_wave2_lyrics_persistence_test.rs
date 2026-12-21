@@ -374,7 +374,7 @@ fn test_metadata_preservation_remix_live_acoustic_and_extra_tags() {
     );
     assert_eq!(
         clean_title_smart("【MV】Lemon", "米津玄師"),
-        "【MV】Lemon"
+        "Lemon"
     );
 }
 
@@ -384,7 +384,7 @@ fn test_metadata_preservation_adversarial_inputs_never_panic() {
     assert_eq!(clean_title_smart("", ""), "");
     assert_eq!(clean_title_smart("   ", "   "), "");
     assert_eq!(clean_title_smart(" - ", " - "), "-");
-    assert_eq!(clean_title_smart("(((", ")))"), "(");
+    assert_eq!(clean_title_smart("(((", ")))"), "(((");
     assert_eq!(clean_title_smart("|||", "///"), "|||");
     assert_eq!(clean_title_smart("🎵🎶🔥", "🎤"), "🎵🎶🔥");
 

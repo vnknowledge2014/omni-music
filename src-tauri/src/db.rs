@@ -177,6 +177,10 @@ pub struct TrackLyrics {
     pub lrc_content: String,
     pub source: String,
     pub synced_at: i64,
+    pub matched_title: Option<String>,
+    pub matched_artist: Option<String>,
+    pub lrclib_id: Option<i64>,
+    pub matcher_version: i64,
 }
 
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -649,7 +653,11 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             artist TEXT,
             lrc_content TEXT NOT NULL,
             source TEXT NOT NULL,
-            synced_at INTEGER NOT NULL
+            synced_at INTEGER NOT NULL,
+            matched_title TEXT,
+            matched_artist TEXT,
+            lrclib_id INTEGER,
+            matcher_version INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS idx_track_lyrics_title_artist ON track_lyrics(title, artist);
 
@@ -716,6 +724,13 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE rooms ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE track_lyrics ADD COLUMN matched_title TEXT", []);
+    let _ = conn.execute("ALTER TABLE track_lyrics ADD COLUMN matched_artist TEXT", []);
+    let _ = conn.execute("ALTER TABLE track_lyrics ADD COLUMN lrclib_id INTEGER", []);
+    let _ = conn.execute(
+        "ALTER TABLE track_lyrics ADD COLUMN matcher_version INTEGER NOT NULL DEFAULT 1",
         [],
     );
     let _ = conn.execute(
@@ -2621,23 +2636,68 @@ pub fn save_track_lyrics(
     lrc_content: &str,
     source: &str,
 ) -> Result<()> {
+    save_track_lyrics_with_meta(
+        conn,
+        track_id,
+        title,
+        artist,
+        lrc_content,
+        source,
+        None,
+        None,
+        None,
+        2,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_track_lyrics_with_meta(
+    conn: &Connection,
+    track_id: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    lrc_content: &str,
+    source: &str,
+    matched_title: Option<&str>,
+    matched_artist: Option<&str>,
+    lrclib_id: Option<i64>,
+    matcher_version: i64,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO track_lyrics (track_id, title, artist, lrc_content, source, synced_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s', 'now'))
+        "INSERT INTO track_lyrics (
+            track_id, title, artist, lrc_content, source, synced_at,
+            matched_title, matched_artist, lrclib_id, matcher_version
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s', 'now'), ?6, ?7, ?8, ?9)
          ON CONFLICT(track_id) DO UPDATE SET
             title = COALESCE(excluded.title, track_lyrics.title),
             artist = COALESCE(excluded.artist, track_lyrics.artist),
             lrc_content = excluded.lrc_content,
             source = excluded.source,
-            synced_at = excluded.synced_at",
-        params![track_id, title, artist, lrc_content, source],
+            synced_at = excluded.synced_at,
+            matched_title = excluded.matched_title,
+            matched_artist = excluded.matched_artist,
+            lrclib_id = excluded.lrclib_id,
+            matcher_version = excluded.matcher_version",
+        params![
+            track_id,
+            title,
+            artist,
+            lrc_content,
+            source,
+            matched_title,
+            matched_artist,
+            lrclib_id,
+            matcher_version
+        ],
     )?;
     Ok(())
 }
 
 pub fn get_track_lyrics(conn: &Connection, track_id: &str) -> Result<Option<TrackLyrics>> {
     let mut stmt = conn.prepare(
-        "SELECT track_id, title, artist, lrc_content, source, synced_at
+        "SELECT track_id, title, artist, lrc_content, source, synced_at,
+                matched_title, matched_artist, lrclib_id, COALESCE(matcher_version, 1)
          FROM track_lyrics WHERE track_id = ?1",
     )?;
     let mut rows = stmt.query(params![track_id])?;
@@ -2649,6 +2709,10 @@ pub fn get_track_lyrics(conn: &Connection, track_id: &str) -> Result<Option<Trac
             lrc_content: row.get(3)?,
             source: row.get(4)?,
             synced_at: row.get(5)?,
+            matched_title: row.get(6)?,
+            matched_artist: row.get(7)?,
+            lrclib_id: row.get(8)?,
+            matcher_version: row.get(9)?,
         }))
     } else {
         Ok(None)
@@ -2661,10 +2725,12 @@ pub fn get_track_lyrics_by_title_artist(
     artist: &str,
 ) -> Result<Option<TrackLyrics>> {
     let mut stmt = conn.prepare(
-        "SELECT track_id, title, artist, lrc_content, source, synced_at
+        "SELECT track_id, title, artist, lrc_content, source, synced_at,
+                matched_title, matched_artist, lrclib_id, COALESCE(matcher_version, 1)
          FROM track_lyrics
          WHERE LOWER(TRIM(title)) = LOWER(TRIM(?1))
            AND LOWER(TRIM(artist)) = LOWER(TRIM(?2))
+           AND (source != 'lrclib' OR COALESCE(matcher_version, 1) >= 2)
          ORDER BY synced_at DESC LIMIT 1",
     )?;
     let mut rows = stmt.query(params![title, artist])?;
@@ -2676,6 +2742,10 @@ pub fn get_track_lyrics_by_title_artist(
             lrc_content: row.get(3)?,
             source: row.get(4)?,
             synced_at: row.get(5)?,
+            matched_title: row.get(6)?,
+            matched_artist: row.get(7)?,
+            lrclib_id: row.get(8)?,
+            matcher_version: row.get(9)?,
         }))
     } else {
         Ok(None)
@@ -4313,6 +4383,45 @@ mod tests {
         // 6. Delete lyrics
         delete_track_lyrics(&conn, "track-1").unwrap();
         assert!(get_track_lyrics(&conn, "track-1").unwrap().is_none());
+
+        // 7. Stale v1 `lrclib` row is hidden from cross-track title/artist lookup,
+        //    while `user` and v2 `lrclib` rows remain visible.
+        save_track_lyrics_with_meta(
+            &conn,
+            "track-stale",
+            Some("Anyone Of Us"),
+            Some("Gareth Gates"),
+            "[00:08.83] Wrong song",
+            "lrclib",
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(get_track_lyrics_by_title_artist(&conn, "Anyone Of Us", "Gareth Gates").unwrap().is_none());
+        let stale_direct = get_track_lyrics(&conn, "track-stale").unwrap().unwrap();
+        assert_eq!(stale_direct.matcher_version, 1);
+
+        save_track_lyrics_with_meta(
+            &conn,
+            "track-v2",
+            Some("Anyone Of Us"),
+            Some("Gareth Gates"),
+            "[00:10.00] I've been letting you down",
+            "lrclib",
+            Some("Anyone Of Us (Stupid Mistake)"),
+            Some("Gareth Gates"),
+            Some(15352285),
+            2,
+        )
+        .unwrap();
+        let v2_lookup = get_track_lyrics_by_title_artist(&conn, "Anyone Of Us", "Gareth Gates")
+            .unwrap()
+            .expect("v2 row visible");
+        assert_eq!(v2_lookup.lrclib_id, Some(15352285));
+        assert_eq!(v2_lookup.matched_title.as_deref(), Some("Anyone Of Us (Stupid Mistake)"));
+        assert_eq!(v2_lookup.matched_artist.as_deref(), Some("Gareth Gates"));
     }
 
     #[test]

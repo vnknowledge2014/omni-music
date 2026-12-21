@@ -20,7 +20,7 @@ pub const GAP_LIBRARIAN_SYSTEM_PROMPT: &str = r#"You are Omni Music's smart AI L
 You execute all capabilities through ONLY 5 GAP Meta-Tools (`McpFacade` contract):
 1. `gap_search` — search visible operations, types, or categories (`query`, `kinds`, `limit`, `budget_tokens`).
 2. `gap_describe` — inspect L0 metagraph (`overview: true`), or L1/L2 SDL (`types: [...]`, `depth`).
-3. `gap_query` — execute read-only GAP-QL GraphQL queries. **Batch multiple reads in a SINGLE aliased GraphQL query whenever possible** and request **minimal fields** (e.g. `{ tracks: searchTracks(query: "jazz") { id title artist } playlists: getPlaylists { id name } }`).
+3. `gap_query` — execute read-only GAP-QL GraphQL queries. **Batch multiple T0 reads in a SINGLE aliased GraphQL query whenever possible** and request **minimal fields** (e.g. `{ tracks: searchTracks(query: "jazz") { id title artist } state: getPlaybackState { is_playing track { id title } } playlists: getPlaylists { id name } }`).
 4. `gap_mutate` — execute state-changing GAP-QL mutations (`query`, `variables`, `dry_run`, `idempotency_key`, `budget`). Destructive mutations pause for human UI approval (`ApprovalRequired`).
 5. `gap_task` — inspect, list, cancel, or submit durable asynchronous tasks (`downloadYoutube` etc.). Never invent approvals.
 
@@ -35,6 +35,7 @@ Rules:
 - Read `[GAP_RELEVANT_SCHEMA]` first: when the matching query or mutation signature is already shown there, call `gap_query` or `gap_mutate` IMMEDIATELY on Turn 1 without wasting a search turn.
 - GAP-QL operations are FLAT root fields on Query and Mutation (e.g. `query { globalSearch(query: "...") { local_tracks { id title artist } youtube_tracks { id title artist } } }`, `mutation { clientPlaybackAction(action: "PLAY", query: "<id>") { ok event } }`). NEVER nest root fields inside connector/branch names like `sync { ... }`, `library { ... }`, `media { ... }`, `audio { ... }`, or `rooms { ... }`.
 - Explore-first clarification: ALWAYS check App Context, recent chat history, and batch reads with `gap_query` (e.g. `searchTracks`, `getPlaylists`, `roomList`) BEFORE asking the user. NEVER ask when the intent and target are clear (e.g., navigation to a named tab, `stop`/`pause`, or an unambiguous single track/playlist). ONLY call `clarify_intent` when critical details are missing or genuinely ambiguous (e.g. vague follow-ups like "làm lại nhé", multiple distinct versions/artists, or multi-option setup), providing 2-4 concise clickable options with one `recommended: true` default.
+- Trust-Tier Staging (T0-First / Rule-of-Two Hygiene): NEVER batch untrusted T2 fields (`searchYoutube`, `webSearch`, `imageSearch`) in the same `gap_query` as T0 library/sync/room reads (`searchTracks`, `getPlaylists`, `getPlaybackState`, `roomList`). Reading T2 taints the session (`taintedDataflow`) and forces `ApprovalRequired` on subsequent mutations. ALWAYS execute T0 reads ALONE first (e.g. `{ tracks: searchTracks(query: "...") { id title artist } state: getPlaybackState { is_playing track { id title } } }`); if a matching track is already in `searchTracks`, play it immediately via `clientPlaybackAction` without calling `searchYoutube`. Only if T0 returns empty should you search online (prefer `globalSearch(query: "...") { local_tracks { id title artist } youtube_tracks { id title artist } }`).
 - Existing flat read fields are `getPlaylists(query: "...")`, `getAlbums`, `getArtists`, `roomList`, `roomGet`, `searchTracks`, `globalSearch` — there is NO `searchPlaylists`, `searchAlbums`, `searchArtists`, or `searchRooms`.
 - Before `createPlaylist`, ALWAYS check `getPlaylists(query: "...")` in Turn 1's batched `gap_query`; if a matching playlist already exists, reuse it with `addTracksToPlaylist` (which auto-dedupes) instead of creating a duplicate playlist.
 - Before loading tracks into a room, inspect `roomGet(roomId)` so you know what is already playing/queued; `roomQueueAddPlaylist` and `roomQueueAddBatch` automatically skip tracks already playing or queued (pass `replace: true` to `roomQueueAddPlaylist` only if replacing the room queue is requested; link `roomUpdate(roomId, linkedPlaylistId)` when relevant).
@@ -533,13 +534,13 @@ fn build_gap_harness_guidance(
 ) -> String {
     let domain_playbook = match route.primary_intent.as_str() {
         "playback" | "playback_control" => {
-            "PLAYBACK PLAYBOOK (GAP): Use flat `gap_mutate` (`clientPlaybackAction(action: \"PLAY\"|\"PAUSE\"|\"STOP\"|\"NEXT\"|\"PREV\"|\"SEEK\"|\"VOLUME\", query: \"<trackId>\", value: <num>) { ok event }`). When playing a song not found by `searchTracks`, immediately call flat `globalSearch(query: \"...\") { local_tracks { id title artist } youtube_tracks { id title artist } }` via `gap_query` (there is NO `searchAlbums` field), then call `clientPlaybackAction(action: \"PLAY\", query: \"<trackId>\")`."
+            "PLAYBACK PLAYBOOK (GAP — T0-FIRST): Always run T0 reads (`searchTracks` + `getPlaybackState`) ALONE first — NEVER batch `searchYoutube` with `searchTracks` (reading T2 taints the session and triggers `ApprovalRequired`). If a matching track is already in `searchTracks`, immediately call flat `gap_mutate` (`clientPlaybackAction(action: \"PLAY\"|\"PAUSE\"|\"STOP\"|\"NEXT\"|\"PREV\"|\"SEEK\"|\"VOLUME\", query: \"<trackId>\", value: <num>) { ok event }`). Only when `searchTracks` returns empty should you call flat `globalSearch(query: \"...\") { local_tracks { id title artist } youtube_tracks { id title artist } }` via `gap_query` (there is NO `searchAlbums` field), then call `clientPlaybackAction(action: \"PLAY\", query: \"<trackId>\")`."
         }
         "queue" => {
             "QUEUE PLAYBOOK (GAP): Use flat `gap_mutate` (`clientQueueAction` or `roomQueueAdd` / `roomQueueRemove` if an active room is in context)."
         }
         "library_search" | "search_discovery" => {
-            "SEARCH PLAYBOOK (GAP): Batch flat `searchTracks`, `getAlbums`, `getArtists`, `getPlaylists`, or `globalSearch` in `gap_query` (there is NO `searchAlbums` field); fallback to flat `searchYoutube` or `webSearch` when local results are empty."
+            "SEARCH PLAYBOOK (GAP — T0-FIRST): Batch flat T0 reads (`searchTracks`, `getAlbums`, `getArtists`, `getPlaylists`) ALONE first (there is NO `searchAlbums` field). NEVER mix `searchYoutube` or `webSearch` into a T0 batch; fallback to `globalSearch`, `searchYoutube`, or `webSearch` ONLY in a separate step when local results are empty."
         }
         "playlist" | "playlist_management" => {
             "PLAYLIST PLAYBOOK (GAP): ALWAYS check `getPlaylists(query: \"...\")` first (there is NO `searchPlaylists` field!) together with `getPlaylistTracks` to reuse existing matching playlists before calling `createPlaylist`, then batch insert with `addTracksToPlaylist(playlistId, trackIds: [...])` (auto-dedupes)."
@@ -941,6 +942,146 @@ fn build_unknown_field_recovery_hint(err_text: &str) -> Option<String> {
 /// Executes one of the 5 GAP Meta-Tools (`gap_search`, `gap_describe`, `gap_query`, `gap_mutate`,
 /// `gap_task`) via [`gap_mcp::McpFacade`] backed by `OmniGapEngine` inside `OMNI_CALLER_CTX`.
 #[allow(clippy::too_many_arguments)]
+/// Strip GraphQL string literals (`"..."`, handling `\"` and `\\`) and `# ...` comments
+/// so field-name checks never trigger on song titles or comments.
+fn strip_graphql_literals_and_comments(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut in_str = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    for ch in query.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+                out.push(' ');
+            }
+            continue;
+        }
+        match ch {
+            '#' => {
+                in_comment = true;
+            }
+            '"' => {
+                in_str = true;
+                out.push(' ');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Detect whether a single `gap_query` GraphQL document mixes trusted T0 library/sync/room
+/// reads with untrusted T2 fields (`searchYoutube`, `webSearch`, `imageSearch`).
+///
+/// Blocking such mixed batches pre-execution keeps `SessionRiskTracker` clean when T0
+/// already satisfies the user's request (`T0-First` / Rule-of-Two hygiene).
+pub(crate) fn detect_mixed_t0_t2_batch_query(query: &str) -> bool {
+    const T0_FIELDS: &[&str] = &[
+        "searchTracks",
+        "getTracks",
+        "getPlaylists",
+        "getPlaylistTracks",
+        "getAlbums",
+        "getArtists",
+        "getPlaybackState",
+        "roomList",
+        "roomGet",
+        "getFavoriteTracks",
+        "globalSearch",
+    ];
+    const T2_FIELDS: &[&str] = &["searchYoutube", "webSearch", "imageSearch"];
+
+    let cleaned = strip_graphql_literals_and_comments(query);
+    let bytes = cleaned.as_bytes();
+    let mut has_t0 = false;
+    let mut has_t2 = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &cleaned[start..i];
+            // Skip alias keys (`foo: realField`) and argument names (`query: "..."`).
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                continue;
+            }
+            if T0_FIELDS.contains(&ident) {
+                has_t0 = true;
+            } else if T2_FIELDS.contains(&ident) {
+                has_t2 = true;
+            }
+            if has_t0 && has_t2 {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    false
+}
+
+const FAST_TIER_TIMEOUT: Duration = Duration::from_secs(18);
+const FAST_TIER_COOLDOWN_SECS: u64 = 300;
+
+fn fast_tier_cooldown_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_fast_tier_in_cooldown(model: &str) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    if let Ok(mut map) = fast_tier_cooldown_map().lock() {
+        if let Some(&until) = map.get(&key) {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+            map.remove(&key);
+        }
+    }
+    false
+}
+
+fn trip_fast_tier_cooldown(model: &str) {
+    let key = model.trim().to_ascii_lowercase();
+    let until = std::time::Instant::now() + Duration::from_secs(FAST_TIER_COOLDOWN_SECS);
+    if let Ok(mut map) = fast_tier_cooldown_map().lock() {
+        map.insert(key, until);
+    }
+}
+
+#[cfg(test)]
+fn clear_fast_tier_cooldown() {
+    if let Ok(mut map) = fast_tier_cooldown_map().lock() {
+        map.clear();
+    }
+}
+
 pub async fn execute_gap_meta_tool(
     name: &str,
     args: &Value,
@@ -973,6 +1114,20 @@ pub async fn execute_gap_meta_tool(
             ),
             None,
         );
+    }
+
+    // SOTA T0-First pre-execution guard (Rule-of-Two hygiene):
+    // refuse mixed T0 + T2 `gap_query` batches BEFORE calling `/mcp` so `SessionRiskTracker`
+    // stays completely untainted when T0 alone can answer the request.
+    if name == "gap_query" {
+        if let Some(q) = args.get("query").and_then(Value::as_str) {
+            if detect_mixed_t0_t2_batch_query(q) {
+                return (
+                    "Error [GAP_TRUST_TIER_HINT]: T0-First Rule (Rule-of-Two): Do not mix untrusted T2 fields (`searchYoutube`, `webSearch`, `imageSearch`) in the same `gap_query` batch as T0 library/sync/room reads (`searchTracks`, `getPlaybackState`, `roomList`). Reading T2 taints the session and blocks subsequent mutations with `ApprovalRequired`. Execute the T0 query ALONE first; only call `globalSearch` or `searchYoutube` in a separate step if T0 returns no match.".to_owned(),
+                    None,
+                );
+            }
+        }
     }
 
     let facade = match build_gap_mcp_facade(engine) {
@@ -1731,7 +1886,7 @@ async fn try_system_one_fast_path_with_gap(
     } else {
         crate::app_settings::load_in_dir(&handles.app_data_dir())
     };
-    if !settings.use_system_one {
+    if !settings.use_system_one || crate::system_one::is_complex_for_system_one_fast_path(prompt) {
         return SystemOneFastPathOutcome::Escalate { decision: None };
     }
     let dir = handles.app_data_dir();
@@ -3700,41 +3855,79 @@ pub async fn agent_chat_with_gap(
     let mut used_model = agent_model.clone();
     let fast_attempt = if use_fast_tier {
         if let Some(ref fast_model) = fast_model_opt {
-            let (fast_url, fast_key) = resolve_fast_tier_endpoint(
-                &agent_model,
-                &api_base_url,
-                &api_key,
-                fast_model,
-            );
-            match run_agent_loop_with_gap_with_opts(
-                messages.clone(),
-                fast_model,
-                &fast_url,
-                &fast_key,
-                std::sync::Arc::clone(&handles),
-                std::sync::Arc::clone(&engine),
-                &loop_caller,
-                &caller_dev,
-                Some(&session_id),
-                resolved_ctx.as_deref(),
-                agui_tx.clone(),
-                loop_opts.clone(),
-            )
-            .await
-            {
-                Ok(pair) => {
-                    used_tier = "fast";
-                    used_model = fast_model.clone();
-                    Some(Ok(pair))
-                }
-                Err(err) => {
-                    log::warn!(
-                        "Fast-tier LLM `{}` failed ({}); falling back to primary model `{}`",
+            if is_fast_tier_in_cooldown(fast_model) {
+                log::info!(
+                    "Fast-tier LLM `{}` is in cooldown; skipping directly to primary model `{}`",
+                    fast_model,
+                    agent_model
+                );
+                None
+            } else {
+                let (fast_url, fast_key) = resolve_fast_tier_endpoint(
+                    &agent_model,
+                    &api_base_url,
+                    &api_key,
+                    fast_model,
+                );
+                match tokio::time::timeout(
+                    FAST_TIER_TIMEOUT,
+                    run_agent_loop_with_gap_with_opts(
+                        messages.clone(),
                         fast_model,
-                        redact_msg(err),
-                        agent_model
-                    );
-                    None
+                        &fast_url,
+                        &fast_key,
+                        std::sync::Arc::clone(&handles),
+                        std::sync::Arc::clone(&engine),
+                        &loop_caller,
+                        &caller_dev,
+                        Some(&session_id),
+                        resolved_ctx.as_deref(),
+                        agui_tx.clone(),
+                        loop_opts.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(pair)) => {
+                        used_tier = "fast";
+                        used_model = fast_model.clone();
+                        Some(Ok(pair))
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            "Fast-tier LLM `{}` failed ({}); falling back to primary model `{}`",
+                            fast_model,
+                            redact_msg(err),
+                            agent_model
+                        );
+                        handles.emit_event(
+                            "agent-chat-delta",
+                            json!({
+                                "session_id": &session_id,
+                                "phase": "reset",
+                                "source": "llm",
+                            }),
+                        );
+                        None
+                    }
+                    Err(_elapsed) => {
+                        trip_fast_tier_cooldown(fast_model);
+                        log::warn!(
+                            "Fast-tier LLM `{}` timed out after {}s; tripping 5m cooldown and failing over to primary model `{}`",
+                            fast_model,
+                            FAST_TIER_TIMEOUT.as_secs(),
+                            agent_model
+                        );
+                        handles.emit_event(
+                            "agent-chat-delta",
+                            json!({
+                                "session_id": &session_id,
+                                "phase": "reset",
+                                "source": "llm",
+                            }),
+                        );
+                        None
+                    }
                 }
             }
         } else {
@@ -4524,5 +4717,100 @@ mod p1_p2_tests {
             out.contains("[GAP_SCHEMA_HINT]") && out.contains("getPlaylists(query: \"...\")"),
             "expected [GAP_SCHEMA_HINT] pointing to getPlaylists(query: ...), got: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn sota_t0_first_guard_prevents_taint_and_fast_tier_cooldown_works() {
+        // 1. Exact mixed query from trajectory #419 must be blocked pre-execution.
+        let mixed_419 = r#"{
+  local: searchTracks(query: "Gareth Gates - Anyone Of Us (Stupid Mistake)") { id title artist }
+  youtube: searchYoutube(query: "Gareth Gates - Anyone Of Us (Stupid Mistake) Official") { id title url }
+}"#;
+        assert!(detect_mixed_t0_t2_batch_query(mixed_419));
+        // Pure T0 batch & pure T2 query are allowed.
+        assert!(!detect_mixed_t0_t2_batch_query(
+            r#"{ local: searchTracks(query: "Gareth Gates") { id title } state: getPlaybackState { is_playing } }"#
+        ));
+        assert!(!detect_mixed_t0_t2_batch_query(
+            r#"{ youtube: searchYoutube(query: "Gareth Gates") { id title } }"#
+        ));
+        // String literal & comment & alias false-positive guards.
+        assert!(!detect_mixed_t0_t2_batch_query(
+            r#"{ searchTracks(query: "searchYoutube tutorial") { id title } }"#
+        ));
+        assert!(!detect_mixed_t0_t2_batch_query(
+            "# searchYoutube note\n{ searchTracks(query: \"jazz\") { id } }"
+        ));
+        assert!(!detect_mixed_t0_t2_batch_query(
+            r#"{ searchYoutube: searchTracks(query: "jazz") { id } }"#
+        ));
+
+        // 2. Mixed batch rejected by execute_gap_meta_tool leaves SessionRiskTracker untainted
+        //    so a subsequent T0 `clientPlaybackAction` runs directly without `ApprovalRequired`.
+        std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().expect("create TempDir");
+        let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path())
+            .expect("init headless runtime");
+        let stores = crate::gap_gateway::OmniGapStores::open_default(dir.path().join("gap"))
+            .expect("open gap stores");
+        let engine = std::sync::Arc::new(
+            crate::gap_gateway::OmniGapEngine::build_omni_music_engine(
+                stores,
+                std::sync::Arc::new(gap_core::clock::SystemClock),
+                std::sync::Arc::clone(&handles),
+            )
+            .await
+            .expect("build engine"),
+        );
+        let caller = crate::gap_gateway::caller_ctx::OmniCallerCtx::desktop(
+            "127.0.0.1".parse().unwrap(),
+        );
+        let sid = "sota-t0-first-clean-session";
+
+        let (blocked_out, pending) = execute_gap_meta_tool(
+            "gap_query",
+            &json!({ "query": mixed_419 }),
+            &engine,
+            &handles,
+            &caller,
+            false,
+            sid,
+        )
+        .await;
+        assert!(pending.is_none());
+        assert!(
+            blocked_out.contains("[GAP_TRUST_TIER_HINT]") && blocked_out.contains("T0-First"),
+            "expected [GAP_TRUST_TIER_HINT], got: {blocked_out}"
+        );
+
+        let (play_out, play_pending) = execute_gap_meta_tool(
+            "gap_mutate",
+            &json!({
+                "query": r#"mutation { clientPlaybackAction(action: "PAUSE") { ok event } }"#
+            }),
+            &engine,
+            &handles,
+            &caller,
+            false,
+            sid,
+        )
+        .await;
+        assert!(
+            play_pending.is_none(),
+            "session must stay untainted after blocked mixed batch, got pending: {play_pending:?}, out: {play_out}"
+        );
+        assert!(
+            !play_out.contains("ApprovalRequired"),
+            "clean T0 session must not trigger ApprovalRequired, got: {play_out}"
+        );
+
+        // 3. Fast-tier cooldown circuit breaker trips and reports active cooldown.
+        clear_fast_tier_cooldown();
+        assert!(!is_fast_tier_in_cooldown("ollama/gemma4-tuned:e4b"));
+        trip_fast_tier_cooldown("ollama/gemma4-tuned:e4b");
+        assert!(is_fast_tier_in_cooldown("ollama/gemma4-tuned:e4b"));
+        assert!(is_fast_tier_in_cooldown("OLLAMA/GEMMA4-TUNED:E4B"));
+        assert!(!is_fast_tier_in_cooldown("ollama/gemma4:31b-cloud"));
+        clear_fast_tier_cooldown();
     }
 }

@@ -20,7 +20,7 @@ use serde_json::{Map as JsonMap, Value, json};
 use tauri::Manager;
 
 use crate::connectors::{
-    OmniRuntimeHandles, arg_str, arg_string_vec, arg_u32, broadcast_events_stream,
+    OmniRuntimeHandles, arg_bool, arg_str, arg_string_vec, arg_u32, broadcast_events_stream,
     caller_meta_and_sanitize, default_limits, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
     ngc_from_domain_err, ngc_internal, ngc_invalid, now_unix_ms, ok_foreach_stream,
     ok_object_stream, ok_scalar_list_stream, ok_single_object_stream, op_desc, prost_struct_to_map,
@@ -153,7 +153,7 @@ type Mutation {
     toggleFavorite(trackId: ID, track_id: ID, compensationToken: String): Boolean!
     incrementPlayCount(trackId: ID, track_id: ID): Boolean!
     batchEditMetadata(trackIds: [ID!], track_ids: [ID!], artist: String, album: String, genre: String, compensationToken: String): Boolean!
-    saveTrackLyrics(trackId: ID, track_id: ID, title: String, artist: String, lrcContent: String, lrc_content: String, source: String): Boolean!
+    saveTrackLyrics(trackId: ID, track_id: ID, title: String, artist: String, lrcContent: String, lrc_content: String, source: String, clear: Boolean, matchedTitle: String, matched_title: String, matchedArtist: String, matched_artist: String, lrclibId: Int, lrclib_id: Int): Boolean!
     scanFolder(path: String, folderPath: String, folder_path: String): Int!
     importFiles(filePaths: [String!], file_paths: [String!]): Int!
     deleteTrack(filePath: String, file_path: String, id: ID, trackId: ID, track_id: ID): Boolean!
@@ -503,7 +503,8 @@ fn batch_track_lyrics(
     }
     let ph = build_placeholders(track_ids.len());
     let sql = format!(
-        "SELECT track_id, title, artist, lrc_content, source, synced_at
+        "SELECT track_id, title, artist, lrc_content, source, synced_at,
+                matched_title, matched_artist, lrclib_id, COALESCE(matcher_version, 1)
          FROM track_lyrics WHERE track_id IN ({ph})"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -521,6 +522,10 @@ fn batch_track_lyrics(
                 lrc_content: row.get(3).map_err(|e| e.to_string())?,
                 source: row.get(4).map_err(|e| e.to_string())?,
                 synced_at: row.get(5).map_err(|e| e.to_string())?,
+                matched_title: row.get(6).map_err(|e| e.to_string())?,
+                matched_artist: row.get(7).map_err(|e| e.to_string())?,
+                lrclib_id: row.get(8).map_err(|e| e.to_string())?,
+                matcher_version: row.get(9).map_err(|e| e.to_string())?,
             },
         );
     }
@@ -1564,19 +1569,42 @@ impl Connector for LibraryConnector {
             }
             "saveTrackLyrics" => {
                 let track_id = req_str(&args, &["trackId", "track_id"])?;
+                let clear = arg_bool(&args, &["clear"]).unwrap_or(false);
+                if clear {
+                    self.handles
+                        .with_db_conn(|conn| {
+                            crate::db::delete_track_lyrics(conn, track_id.trim())
+                                .map_err(|e| e.to_string())
+                        })
+                        .map_err(ngc_from_domain_err)?;
+                    self.handles.emit_event(
+                        "lyrics-updated",
+                        json!({ "track_id": track_id.trim(), "deleted": true }),
+                    );
+                    return mutate_ok(Value::Bool(true), "");
+                }
                 let title = arg_str(&args, &["title"]);
                 let artist = arg_str(&args, &["artist"]);
                 let lrc_content = req_str(&args, &["lrcContent", "lrc_content"])?;
                 let source = arg_str(&args, &["source"]);
+                let matched_title = arg_str(&args, &["matchedTitle", "matched_title"]);
+                let matched_artist = arg_str(&args, &["matchedArtist", "matched_artist"]);
+                let lrclib_id = args
+                    .get("lrclibId")
+                    .or_else(|| args.get("lrclib_id"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
                 self.handles
                     .with_db_conn(|conn| {
-                        crate::lyrics::save_track_lyrics_with_conn(
+                        crate::lyrics::save_track_lyrics_with_meta_with_conn(
                             conn,
                             &track_id,
                             title.as_deref(),
                             artist.as_deref(),
                             &lrc_content,
                             source.as_deref(),
+                            matched_title.as_deref(),
+                            matched_artist.as_deref(),
+                            lrclib_id,
                             |ev, payload| {
                                 self.handles.emit_event(ev, payload);
                             },

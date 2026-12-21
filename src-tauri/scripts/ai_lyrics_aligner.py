@@ -4,7 +4,8 @@ Yêu cầu cài đặt:
   pip install stable-ts torch
 
 Usage:
-  python ai_lyrics_aligner.py <audio_path> <text_path> [language]
+  Forced alignment: python ai_lyrics_aligner.py <audio_path> <text_path> [language]
+  Transcribe mode:  python ai_lyrics_aligner.py <audio_path> --transcribe [language]
 
   language: ISO-639-1 code (e.g. 'vi', 'en', 'ja').
             Omit or pass 'auto' to let Whisper detect automatically.
@@ -47,7 +48,37 @@ def format_timestamp(seconds):
         ms = 99
     return f"[{m:02d}:{s:02d}.{ms:02d}]"
 
-def align_lyrics(audio_path, text_path):
+def _is_noise_segment(text):
+    stripped = text.strip()
+    if not stripped:
+        return True
+    # Filter punctuation-only or hallucinated silence artifacts.
+    if not any(ch.isalnum() for ch in stripped):
+        return True
+    return False
+
+
+def _detect_language(model, audio_path):
+    print("Language not provided. Auto-detecting language...", file=sys.stderr)
+    try:
+        import whisper
+        audio_tensor = whisper.load_audio(audio_path)
+        audio_tensor = whisper.pad_or_trim(audio_tensor)
+
+        # tiny/base models use 80 n_mels
+        n_mels = getattr(model.dims, 'n_mels', 80) if hasattr(model, 'dims') else 80
+        mel = whisper.log_mel_spectrogram(audio_tensor, n_mels=n_mels).to(model.device)
+
+        _, probs = model.detect_language(mel)
+        lang = max(probs, key=probs.get)
+        print(f"Detected language: {lang}", file=sys.stderr)
+        return lang
+    except Exception as e:
+        print(f"WARNING: Failed to detect language ({e}). Defaulting to 'en'.", file=sys.stderr)
+        return "en"
+
+
+def align_lyrics(audio_path, text_path, transcribe_mode=False):
     # Redirect stdout to stderr for the entire heavy-lifting phase.
     # This ensures model download progress, tqdm bars, and any stray
     # print() calls from stable-ts / whisper / torch never pollute
@@ -63,27 +94,37 @@ def align_lyrics(audio_path, text_path):
         if not os.path.exists(audio_path):
             print(f"ERROR: Audio file not found at {audio_path}", file=sys.stderr)
             sys.exit(1)
-            
-        with open(text_path, 'r', encoding='utf-8') as f:
-            # Read lines, keeping only non-empty ones
-            lines = [line.strip() for line in f if line.strip()]
-            
-        if not lines:
-            print("ERROR: Lyrics text is empty.", file=sys.stderr)
-            sys.exit(1)
+
+        lines = []
+        if not transcribe_mode:
+            with open(text_path, 'r', encoding='utf-8') as f:
+                # Read lines, keeping only non-empty ones
+                lines = [line.strip() for line in f if line.strip()]
+
+            if not lines:
+                print("ERROR: Lyrics text is empty.", file=sys.stderr)
+                sys.exit(1)
 
         # Use CUDA if available (Windows/Linux with NVIDIA GPU).
         # Fallback to CPU for universally reliable cross-platform execution (Intel/ARM/Mac).
-        # We explicitly avoid MPS (Apple Silicon GPU) due to lack of SparseTensor support 
+        # We explicitly avoid MPS (Apple Silicon GPU) due to lack of SparseTensor support
         # in PyTorch which causes stable-ts to crash.
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        # Load the highly optimized 'tiny' model. Downloads automatically if missing.
+        model_name = 'base' if transcribe_mode else 'tiny'
         try:
-            model = stable_whisper.load_model('tiny', device=device)
+            model = stable_whisper.load_model(model_name, device=device)
         except Exception as e:
-            print(f"ERROR loading model: {e}", file=sys.stderr)
-            sys.exit(1)
+            if transcribe_mode:
+                print(f"WARNING: Failed to load 'base' model ({e}); falling back to 'tiny'.", file=sys.stderr)
+                try:
+                    model = stable_whisper.load_model('tiny', device=device)
+                except Exception as e2:
+                    print(f"ERROR loading model: {e2}", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                print(f"ERROR loading model: {e}", file=sys.stderr)
+                sys.exit(1)
 
         # BUG-12: language is now passed as optional argv[3].
         # None means Whisper auto-detects (works for any language).
@@ -93,45 +134,34 @@ def align_lyrics(audio_path, text_path):
             if lang and lang.lower() != 'auto':
                 language_arg = lang
 
-        # Run forced alignment using the text lines
         if language_arg is None:
-            print("Language not provided. Auto-detecting language...", file=sys.stderr)
-            try:
-                import whisper
-                audio_tensor = whisper.load_audio(audio_path)
-                audio_tensor = whisper.pad_or_trim(audio_tensor)
-                
-                # tiny model uses 80 n_mels
-                n_mels = getattr(model.dims, 'n_mels', 80) if hasattr(model, 'dims') else 80
-                mel = whisper.log_mel_spectrogram(audio_tensor, n_mels=n_mels).to(model.device)
-                
-                _, probs = model.detect_language(mel)
-                language_arg = max(probs, key=probs.get)
-                print(f"Detected language: {language_arg}", file=sys.stderr)
-            except Exception as e:
-                print(f"WARNING: Failed to detect language ({e}). Defaulting to 'en'.", file=sys.stderr)
-                language_arg = "en"
+            language_arg = _detect_language(model, audio_path)
 
         try:
-            text_input = '\n'.join(lines)
-            result = model.align(audio_path, text_input, language=language_arg, original_split=True)
+            if transcribe_mode:
+                result = model.transcribe(audio_path, language=language_arg, vad=True)
+            else:
+                text_input = '\n'.join(lines)
+                result = model.align(audio_path, text_input, language=language_arg, original_split=True)
         except Exception as e:
-            print(f"ERROR during alignment: {e}", file=sys.stderr)
+            print(f"ERROR during {'transcription' if transcribe_mode else 'alignment'}: {e}", file=sys.stderr)
             sys.exit(1)
-    
-    # Output the aligned lyrics in LRC format
+
+    # Output the aligned/transcribed lyrics in LRC format
     for segment in result.segments:
-        start_time = segment.start
         text = segment.text.strip()
+        if _is_noise_segment(text):
+            continue
+        start_time = segment.start
         print(f"{format_timestamp(start_time)} {text}")
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python ai_lyrics_aligner.py <audio_path> <text_path> [language]", file=sys.stderr)
+        print("Usage: python ai_lyrics_aligner.py <audio_path> (<text_path> | --transcribe) [language]", file=sys.stderr)
         sys.exit(1)
 
     audio_path = sys.argv[1]
-    text_path = sys.argv[2]
+    second_arg = sys.argv[2]
     # language is handled inside align_lyrics via sys.argv[3]
-
-    align_lyrics(audio_path, text_path)
+    align_lyrics(audio_path, second_arg, transcribe_mode=(second_arg == "--transcribe"))

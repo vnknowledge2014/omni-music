@@ -179,6 +179,43 @@ pub fn check_ai_sync_available() -> Result<(), String> {
     Err(err_msg)
 }
 
+pub const CURRENT_LYRICS_MATCHER_VERSION: i64 = 2;
+const MAX_CONCURRENT_AI_SYNC: usize = 1;
+
+static AI_SYNC_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_AI_SYNC);
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchLyricsOptions {
+    pub force_refresh: bool,
+    pub lrclib_id: Option<i64>,
+    pub search_query: Option<String>,
+    pub include_web_fallback: bool,
+}
+
+impl FetchLyricsOptions {
+    pub fn auto_default() -> Self {
+        Self {
+            force_refresh: false,
+            lrclib_id: None,
+            search_query: None,
+            include_web_fallback: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLyricsQuery {
+    pub raw_title: String,
+    pub raw_artist: String,
+    pub primary_title: String,
+    pub title_variants: Vec<String>,
+    pub artist_candidates: Vec<String>,
+    pub effective_artist: String,
+    pub raw_title_has_variant: Vec<String>,
+    pub is_non_single: bool,
+}
+
 // ── Lyrics candidate structures ────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -218,56 +255,818 @@ impl LrcCandidate {
     }
 }
 
-// ── Smart title cleaner ────────────────────────────────────────────────
+// ── Smart YouTube / Local metadata parser & verification gate ──────────
 
-/// Improved title cleaning that handles both "Song - Extra" and "Artist - Song" patterns.
-/// When the left side of " - " matches the artist, we take the right side (the actual song title).
-pub fn clean_title_smart(title: &str, artist: &str) -> String {
-    let mut clean = title.to_string();
-    let lower_artist = artist.to_lowercase();
+const VARIANT_KEYWORDS: &[&str] = &[
+    "remix",
+    "live",
+    "acoustic",
+    "karaoke",
+    "instrumental",
+    "sped up",
+    "slowed",
+    "nightcore",
+];
 
-    // Step 1: Handle " - " separator smartly
-    if let Some(dash_idx) = clean.find(" - ") {
-        if dash_idx > 0 {
-            let left = clean[..dash_idx].trim();
-            let right = clean[dash_idx + 3..].trim();
+const HARD_REJECT_VARIANTS: &[&str] = &[
+    "karaoke",
+    "instrumental",
+    "sped up",
+    "slowed",
+    "nightcore",
+    "tribute",
+    "ringtone",
+];
 
-            // If the left part matches the artist → title is the right part
-            // e.g. "DJ Snake - Let Me Love You (Official Video) ft. Justin Bieber"
-            //       left="DJ Snake" ≈ artist → take right="Let Me Love You (Official Video) ft. Justin Bieber"
-            let left_lower = left.to_lowercase();
-            let artist_matches = !lower_artist.is_empty()
-                && (left_lower == lower_artist
-                    || lower_artist.contains(&left_lower)
-                    || left_lower.contains(&lower_artist));
+const NON_SINGLE_KEYWORDS: &[&str] = &[
+    "full album",
+    "complete album",
+    "megamix",
+    "1 hour",
+    "2 hours",
+    "10 hours",
+    "nonstop",
+    "playlist",
+    "compilation",
+    "dj set",
+    "mixtape",
+];
 
-            if artist_matches && !right.is_empty() {
-                clean = right.to_string();
-            } else {
-                // Normal case: "Song Title - Extra Info" → keep left
-                clean = left.to_string();
+const AGGREGATOR_CHANNELS: &[&str] = &[
+    "7clouds",
+    "syrebralvibes",
+    "uniqode",
+    "cloudkid",
+    "proximity",
+    "trapnation",
+    "republicrecords",
+    "sonyanimation",
+    "sonypicturesanimation",
+    "netflix",
+    "lyrics",
+    "lyricvideo",
+    "vibemusic",
+    "chilltracks",
+    "karaoke",
+    "musiclyrics",
+    "poplyrics",
+];
+
+const ALLOWED_WEB_LYRICS_HOSTS: &[&str] = &[
+    "genius.com",
+    "www.azlyrics.com",
+    "azlyrics.com",
+    "www.lyrics.com",
+    "www.nhaccuatui.com",
+    "nhaccuatui.com",
+    "loibaihat.biz",
+    "loibaihat.mobi",
+];
+
+/// Fold Vietnamese and common Latin diacritics into ASCII lowercase.
+fn fold_diacritics_lower(input: &str) -> String {
+    let lower = input.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    let mut out = String::with_capacity(lower.len());
+    for ch in lower.chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
+            | 'ẩ' | 'ẫ' | 'ậ' | 'ä' | 'å' | 'ā' => 'a',
+            'đ' => 'd',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' | 'ē' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' | 'ī' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' | 'ū' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
+            'ñ' => 'n',
+            'ç' => 'c',
+            'ß' => 's',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn compact_alnum(input: &str) -> String {
+    fold_diacritics_lower(input)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn strip_channel_suffixes(raw_artist: &str) -> String {
+    let trimmed = raw_artist.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut s = trimmed.to_string();
+    // Strip space-separated trailing channel labels first.
+    let word_suffixes = [
+        "official channel",
+        "official music",
+        "official",
+        "vevo",
+        "topic",
+        "music",
+        "channel",
+        "singer",
+        "records",
+        "entertainment",
+        "tv",
+    ];
+    loop {
+        let lower = s.trim().to_lowercase();
+        let mut changed = false;
+        for suf in word_suffixes {
+            let pattern = format!(" {suf}");
+            if lower.ends_with(&pattern) && s.trim().len() > pattern.len() + 1 {
+                let keep = s.trim().chars().count() - pattern.chars().count();
+                s = s.trim().chars().take(keep).collect::<String>().trim().to_string();
+                changed = true;
+                break;
+            }
+            if lower.ends_with(&format!("-{suf}")) && s.trim().len() > suf.len() + 2 {
+                let keep = s.trim().chars().count() - (suf.len() + 1);
+                s = s.trim().chars().take(keep).collect::<String>().trim().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Strip handle-concatenated suffixes (`GarethGatesOfficial`, `ronankeatingofficial`).
+    let compact_suffixes = [
+        "officialchannel",
+        "officialmusic",
+        "official",
+        "vevo",
+        "topic",
+        "records",
+        "entertainment",
+        "channel",
+        "singer",
+        "music",
+    ];
+    let lower_no_space = s.to_lowercase();
+    if !s.contains(' ') {
+        for suf in compact_suffixes {
+            if lower_no_space.ends_with(suf) && s.chars().count() > suf.len() + 3 {
+                let keep = s.chars().count() - suf.len();
+                s = s.chars().take(keep).collect();
+                break;
             }
         }
     }
+    s.trim().to_string()
+}
 
-    // Step 2: Strip other separators — "(", "[", "ft.", "feat.", "|", etc.
-    let separators = [
-        " | ", " / ", "「", "【", "(", "[", " ft.", " ft ", " feat.", " feat ",
+fn is_aggregator_channel(artist: &str) -> bool {
+    let compact = compact_alnum(artist);
+    if compact.is_empty() {
+        return false;
+    }
+    AGGREGATOR_CHANNELS.contains(&compact.as_str())
+}
+
+fn is_unknown_artist(artist: &str) -> bool {
+    let lower = artist.trim().to_lowercase();
+    lower.is_empty()
+        || lower == "unknown artist"
+        || lower == "unknown"
+        || lower == "various artists"
+        || lower == "va"
+}
+
+fn artists_compact_match(a: &str, b: &str) -> bool {
+    let ca = compact_alnum(&strip_channel_suffixes(a));
+    let cb = compact_alnum(&strip_channel_suffixes(b));
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    let min_len = ca.len().min(cb.len());
+    min_len >= 4 && (ca.contains(&cb) || cb.contains(&ca))
+}
+
+fn is_pure_noise_tag(raw: &str) -> bool {
+    let folded = fold_diacritics_lower(raw.trim());
+    let cleaned: String = folded
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return true;
+    }
+    // Year-only tag like "2022" or "1999"
+    if cleaned.len() == 4 && cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    const EXACT_NOISE: &[&str] = &[
+        "mv",
+        "hd",
+        "4k",
+        "hq",
+        "audio",
+        "video",
+        "lyrics",
+        "lyric",
+        "lyric video",
+        "lyrics video",
+        "official",
+        "official mv",
+        "official video",
+        "official hd video",
+        "official 4k video",
+        "official music video",
+        "official audio",
+        "official lyric video",
+        "official lyrics",
+        "music video",
+        "visualizer",
+        "full album",
+        "complete album",
+        "radio edit",
+        "edit",
+        "extended",
+        "extended mix",
+        "mix",
+        "remix",
+        "live",
+        "acoustic",
+        "instrumental",
+        "karaoke",
+        "cover",
+        "slowed",
+        "sped up",
+        "nightcore",
+        "remastered",
+        "remaster",
+        "explicit",
+        "clean",
+        "version",
+        "original",
+        "original mix",
+        "soundtrack",
+        "ost",
+        "netflix",
+        "sony animation",
+        "sony pictures animation",
     ];
-    clean = truncate_at_first_marker(&clean, &separators);
+    if EXACT_NOISE.contains(&cleaned.as_str()) {
+        return true;
+    }
+    const NOISE_PREFIXES: &[&str] = &[
+        "official ",
+        "lyric video",
+        "lyrics ",
+        "full album",
+        "soundtrack from",
+        "from the netflix",
+        "ft ",
+        "feat ",
+        "featuring ",
+        "prod ",
+        "prod by ",
+        "remastered ",
+    ];
+    if NOISE_PREFIXES.iter().any(|p| cleaned.starts_with(p)) {
+        return true;
+    }
+    const NOISE_CONTAINS: &[&str] = &[
+        "official video",
+        "official mv",
+        "official audio",
+        "music video",
+        "lyric video",
+        "soundtrack from",
+        "full album",
+        "netflix film",
+        "hd video",
+        "4k video",
+        "remastered",
+        "visualizer",
+        "karaoke",
+        "instrumental",
+    ];
+    NOISE_CONTAINS.iter().any(|p| cleaned.contains(p))
+}
 
-    // Step 3: Strip trailing noise words
+fn strip_smart_quotes(s: &str) -> String {
+    s.replace(['“', '”', '"', '「', '」'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Process parenthetical `(...)`, `[...]`, and `【...】` groups:
+/// drops noise groups (`Official Video`, `Lyrics`, `HD`, `Full Album 2022`, `【MV】`, etc.)
+/// while optionally keeping genuine subtitles (`(Stupid Mistake)`).
+fn strip_parentheticals(input: &str, keep_subtitles: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' || ch == '【' {
+            let close = match ch {
+                '(' => ')',
+                '[' => ']',
+                _ => '】',
+            };
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == ch {
+                    depth += 1;
+                } else if chars[j] == close {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                let inner_trim = inner.trim();
+                let inner_lower = fold_diacritics_lower(inner_trim);
+                let drop = !keep_subtitles
+                    || inner_trim.is_empty()
+                    || is_pure_noise_tag(inner_trim)
+                    || [
+                        "cover",
+                        "lyrics",
+                        "official",
+                        "video",
+                        "audio",
+                        "album",
+                        "soundtrack",
+                        "netflix",
+                        "ft.",
+                        "feat.",
+                        "remix",
+                        "acoustic",
+                        "club mix",
+                        "radio edit",
+                    ]
+                    .iter()
+                    .any(|kw| inner_lower.contains(kw))
+                    || inner_lower.starts_with("live ")
+                    || inner_lower == "live";
+                if !drop {
+                    if !out.ends_with(' ') && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push(ch);
+                    out.push_str(inner_trim);
+                    out.push(close);
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_feat_and_trailing_noise(input: &str) -> String {
+    let separators = [" / ", "「", "【", " ft.", " ft ", " feat.", " feat ", " featuring "];
+    let s = truncate_at_first_marker(input, &separators);
     let trailing_markers = [
         " remix",
         " audio",
         " lyrics",
+        " lyric",
         " video",
         " official",
+        " mv",
         " mp3",
         " 320kbps",
         " lossless",
     ];
-    truncate_at_first_marker(&clean, &trailing_markers)
+    let s = truncate_at_first_marker(&s, &trailing_markers);
+    s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '|' | '–' | '—'))
+        .to_string()
+}
+
+fn find_dash_separator(s: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for sep in [" - ", " – ", " — "] {
+        if let Some(pos) = s.find(sep) {
+            if pos > 0 && best.is_none_or(|(bp, _)| pos < bp) {
+                best = Some((pos, sep.len()));
+            }
+        }
+    }
+    best
+}
+
+fn push_unique_nonempty(vec: &mut Vec<String>, item: String) {
+    let trimmed = item.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = compact_alnum(&trimmed);
+    if key.is_empty() {
+        return;
+    }
+    if !vec.iter().any(|existing| compact_alnum(existing) == key) {
+        vec.push(trimmed);
+    }
+}
+
+fn push_unique_title_variant(vec: &mut Vec<String>, item: String) {
+    let trimmed = item.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = fold_diacritics_lower(&trimmed)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !vec.iter().any(|existing| {
+        fold_diacritics_lower(existing)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            == key
+    }) {
+        vec.push(trimmed);
+    }
+}
+
+/// Extract quoted song title if surrounded by `“...”` or `"..."` (e.g. `“Takedown” KPop Demon Hunters`).
+fn extract_quoted_title(raw: &str) -> Option<String> {
+    for (open, close) in [('“', '”'), ('"', '"')] {
+        if let Some(start) = raw.find(open) {
+            let after = &raw[start + open.len_utf8()..];
+            if let Some(end) = after.find(close) {
+                let inner = after[..end].trim();
+                if inner.len() >= 2 && inner.split_whitespace().count() <= 8 {
+                    return Some(inner.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse YouTube or local track metadata into clean title variants, candidate artists,
+/// variant flags, and non-single detection (`Full Album`, `1 hour`, `> 12 min`).
+pub fn parse_track_metadata(title: &str, artist: &str, duration: Option<f64>) -> ParsedLyricsQuery {
+    let raw_title_trim = title.trim().to_string();
+    let raw_artist_trim = artist.trim().to_string();
+    let folded_full = fold_diacritics_lower(&raw_title_trim);
+
+    let raw_title_has_variant: Vec<String> = VARIANT_KEYWORDS
+        .iter()
+        .filter(|kw| folded_full.contains(**kw))
+        .map(|kw| (*kw).to_string())
+        .collect();
+
+    let is_non_single = NON_SINGLE_KEYWORDS.iter().any(|kw| folded_full.contains(kw))
+        || duration.is_some_and(|d| d > 720.0);
+
+    let raw_artist_usable = !is_unknown_artist(&raw_artist_trim) && !is_aggregator_channel(&raw_artist_trim);
+    let stripped_channel_artist = if raw_artist_usable {
+        strip_channel_suffixes(&raw_artist_trim)
+    } else {
+        String::new()
+    };
+
+    let mut artist_candidates: Vec<String> = Vec::new();
+    let mut song_segment = raw_title_trim.clone();
+    let mut quoted_title_hint: Option<String> = None;
+
+    // Step 1: Pipe-delimited titles (`||`, `|`, `｜`)
+    if raw_title_trim.contains('|') || raw_title_trim.contains('｜') {
+        let normalized_pipes = raw_title_trim.replace("||", "|").replace('｜', "|");
+        let segments: Vec<String> = normalized_pipes
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut remaining: Vec<String> = Vec::new();
+        let mut cover_artists: Vec<String> = Vec::new();
+        for seg in segments {
+            let seg_lower = fold_diacritics_lower(&seg);
+            if is_pure_noise_tag(&seg) {
+                continue;
+            }
+            if seg_lower.ends_with(" cover") {
+                let maybe_artist = seg
+                    .chars()
+                    .take(seg.chars().count().saturating_sub(" cover".len()))
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if !maybe_artist.is_empty() {
+                    push_unique_nonempty(&mut cover_artists, maybe_artist);
+                }
+                continue;
+            }
+            if raw_artist_usable && artists_compact_match(&seg, &raw_artist_trim) {
+                push_unique_nonempty(&mut artist_candidates, seg);
+                continue;
+            }
+            remaining.push(seg);
+        }
+
+        if remaining.len() >= 2 {
+            // e.g. `["KHÔNG MÔN ĐĂNG HỘ ĐỐI REMIX", "Nguyên Vĩ"]` or `["“Takedown” KPop Demon Hunters", "HUNTR/X"]`
+            song_segment = remaining[0].clone();
+            quoted_title_hint = extract_quoted_title(&song_segment);
+            for extra in remaining.into_iter().skip(1) {
+                if extra.split_whitespace().count() <= 4 && !is_pure_noise_tag(&extra) {
+                    push_unique_nonempty(&mut artist_candidates, extra);
+                }
+            }
+        } else if let Some(only) = remaining.into_iter().next() {
+            song_segment = only;
+            quoted_title_hint = extract_quoted_title(&song_segment);
+        }
+        for ca in cover_artists {
+            push_unique_nonempty(&mut artist_candidates, ca);
+        }
+    } else if let Some((dash_pos, sep_len)) = find_dash_separator(&raw_title_trim) {
+        // Step 2: Dash-delimited titles (`Artist - Song` vs `Song - Radio Edit`)
+        let left = raw_title_trim[..dash_pos].trim();
+        let right = raw_title_trim[dash_pos + sep_len..].trim();
+        let right_core_check = strip_feat_and_trailing_noise(&strip_parentheticals(right, false));
+        let right_is_noise = right_core_check.is_empty()
+            || (is_pure_noise_tag(&right_core_check) && right_core_check.split_whitespace().count() <= 4);
+        let left_matches_artist =
+            raw_artist_usable && artists_compact_match(left, &raw_artist_trim);
+        let right_matches_artist =
+            raw_artist_usable && artists_compact_match(right, &raw_artist_trim);
+        let left_word_count = left.split_whitespace().count();
+        let unknown_or_agg =
+            is_unknown_artist(&raw_artist_trim) || is_aggregator_channel(&raw_artist_trim);
+
+        let take_left_as_artist = !right_is_noise
+            && !right.is_empty()
+            && (left_matches_artist
+                || unknown_or_agg
+                || (left_word_count <= 5 && !right_matches_artist));
+        if take_left_as_artist {
+            push_unique_nonempty(&mut artist_candidates, left.to_string());
+            song_segment = right.to_string();
+        } else if right_matches_artist && !left.is_empty() {
+            push_unique_nonempty(&mut artist_candidates, right.to_string());
+            song_segment = left.to_string();
+        } else {
+            song_segment = left.to_string();
+        }
+    } else {
+        quoted_title_hint = extract_quoted_title(&song_segment);
+    }
+
+    // Add usable channel/tag artist as fallback candidate if not an aggregator.
+    if raw_artist_usable && !stripped_channel_artist.is_empty() {
+        push_unique_nonempty(&mut artist_candidates, stripped_channel_artist);
+    }
+
+    // Step 3: Clean song segment & build title variants (keep subtitle variant + core variant).
+    let unquoted = strip_smart_quotes(&song_segment);
+    let with_subtitles = strip_feat_and_trailing_noise(&strip_parentheticals(&unquoted, true));
+    let core_only = strip_feat_and_trailing_noise(&strip_parentheticals(&unquoted, false));
+
+    let mut title_variants = Vec::new();
+    push_unique_title_variant(&mut title_variants, with_subtitles);
+    push_unique_title_variant(&mut title_variants, core_only);
+    if let Some(hint) = quoted_title_hint {
+        push_unique_title_variant(&mut title_variants, hint);
+    }
+    if title_variants.is_empty() {
+        push_unique_title_variant(&mut title_variants, raw_title_trim.clone());
+    }
+
+    let primary_title = title_variants
+        .first()
+        .cloned()
+        .unwrap_or_else(|| raw_title_trim.clone());
+    let effective_artist = artist_candidates.first().cloned().unwrap_or_default();
+
+    ParsedLyricsQuery {
+        raw_title: raw_title_trim,
+        raw_artist: raw_artist_trim,
+        primary_title,
+        title_variants,
+        artist_candidates,
+        effective_artist,
+        raw_title_has_variant,
+        is_non_single,
+    }
+}
+
+/// Improved title cleaning returning the primary cleaned title from [`parse_track_metadata`].
+pub fn clean_title_smart(title: &str, artist: &str) -> String {
+    parse_track_metadata(title, artist, None).primary_title
+}
+
+fn lyrics_tokens(input: &str) -> Vec<String> {
+    fold_diacritics_lower(input)
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "official" | "music" | "video" | "lyric" | "lyrics" | "mv" | "hd" | "4k"
+            )
+        })
+        .map(String::from)
+        .collect()
+}
+
+fn token_overlap_metrics(query_toks: &[String], cand_toks: &[String]) -> (f64, f64, bool) {
+    if query_toks.is_empty() || cand_toks.is_empty() {
+        return (0.0, 0.0, false);
+    }
+    let mut inter = 0usize;
+    let mut unique_q: Vec<&String> = Vec::new();
+    for q in query_toks {
+        if !unique_q.contains(&q) {
+            unique_q.push(q);
+        }
+    }
+    for q in &unique_q {
+        if cand_toks.contains(q) {
+            inter += 1;
+        }
+    }
+    let mut unique_c_len = 0usize;
+    let mut seen_c: Vec<&String> = Vec::new();
+    for c in cand_toks {
+        if !seen_c.contains(&c) {
+            seen_c.push(c);
+            unique_c_len += 1;
+        }
+    }
+    let recall = (inter as f64) / (unique_q.len().max(1) as f64);
+    let union = (unique_q.len() + unique_c_len).saturating_sub(inter).max(1);
+    let jaccard = (inter as f64) / (union as f64);
+    let exact = unique_q.len() == unique_c_len && inter == unique_q.len();
+    (jaccard, recall, exact)
+}
+
+fn artist_similarity(cand_artist: &str, artist_candidates: &[String]) -> f64 {
+    if artist_candidates.is_empty() {
+        return 0.7;
+    }
+    let cand_toks = lyrics_tokens(cand_artist);
+    let cand_compact = compact_alnum(cand_artist);
+    let mut best = 0.0f64;
+    for a in artist_candidates {
+        let a_compact = compact_alnum(&strip_channel_suffixes(a));
+        if !a_compact.is_empty() && !cand_compact.is_empty() {
+            if a_compact == cand_compact {
+                return 1.0;
+            }
+            if a_compact.len() >= 4
+                && cand_compact.len() >= 4
+                && (cand_compact.contains(&a_compact) || a_compact.contains(&cand_compact))
+            {
+                best = best.max(0.85);
+            }
+        }
+        let a_toks = lyrics_tokens(a);
+        let (jac, rec, _) = token_overlap_metrics(&a_toks, &cand_toks);
+        best = best.max(jac.max(rec * 0.9));
+    }
+    best
+}
+
+/// Hard fail-closed verification gate for LRCLIB candidates.
+/// Returns `Some(score)` when the candidate genuinely matches the parsed track,
+/// or `None` when it must be rejected.
+pub fn verify_lyrics_candidate(
+    candidate: &LrcCandidate,
+    query: &ParsedLyricsQuery,
+    duration: Option<f64>,
+) -> Option<f64> {
+    if !candidate.has_synced && !candidate.has_plain {
+        return None;
+    }
+
+    let cand_core = strip_parentheticals(&strip_smart_quotes(&candidate.track_name), false);
+    let cand_full = strip_parentheticals(&strip_smart_quotes(&candidate.track_name), true);
+    let cand_core_toks = lyrics_tokens(&cand_core);
+    let cand_full_toks = lyrics_tokens(&cand_full);
+
+    // Gate 1: Mandatory title match against at least one cleaned title variant.
+    let mut best_jaccard = 0.0f64;
+    let mut best_recall = 0.0f64;
+    let mut best_exact = false;
+    let mut title_ok = false;
+
+    for variant in &query.title_variants {
+        let v_toks = lyrics_tokens(variant);
+        if v_toks.is_empty() {
+            continue;
+        }
+        for c_toks in [&cand_core_toks, &cand_full_toks] {
+            let (jac, rec, exact) = token_overlap_metrics(&v_toks, c_toks);
+            let ok = if v_toks.len() == 1 {
+                exact || (jac >= 0.50 && c_toks.contains(&v_toks[0]))
+            } else {
+                rec >= 0.60 || jac >= 0.45
+            };
+            if ok {
+                title_ok = true;
+            }
+            if jac > best_jaccard || (jac == best_jaccard && rec > best_recall) {
+                best_jaccard = jac;
+                best_recall = rec;
+                best_exact = exact;
+            } else if exact {
+                best_exact = true;
+            }
+        }
+    }
+    if !title_ok {
+        return None;
+    }
+
+    let best_artist_sim = artist_similarity(&candidate.artist_name, &query.artist_candidates);
+
+    // Gate 2: Reject swapped LRCLIB records (`trackName == artist`, `artistName != artist`),
+    // e.g. ID 16354769 (`trackName: "gareth gates"`, `artistName: "with you all the time"`).
+    if !query.effective_artist.is_empty() {
+        let cand_title_vs_artist = artist_similarity(&candidate.track_name, &query.artist_candidates);
+        if cand_title_vs_artist >= 0.70 && best_artist_sim < 0.25 {
+            return None;
+        }
+    }
+
+    // Gate 3: Artist gate (allow unknown artist only if title is nearly exact AND duration <= 4s).
+    let dur_diff_opt = match duration {
+        Some(local_d) if local_d > 10.0 && candidate.duration > 10.0 => {
+            Some(((candidate.duration - local_d).abs(), local_d))
+        }
+        _ => None,
+    };
+    if !query.artist_candidates.is_empty() && best_artist_sim < 0.25 {
+        let close_exact = best_jaccard >= 0.85 && dur_diff_opt.is_some_and(|(diff, _)| diff <= 4.0);
+        if !close_exact {
+            return None;
+        }
+    }
+
+    // Gate 4: Duration gate.
+    let duration_bonus = if let Some((diff, local_d)) = dur_diff_opt {
+        if diff > 35.0 && (diff / local_d) > 0.25 {
+            return None;
+        }
+        if diff <= 2.5 {
+            2.5
+        } else if diff <= 6.0 {
+            1.8
+        } else if diff <= 12.0 {
+            0.9
+        } else if diff <= 25.0 {
+            0.0
+        } else {
+            -1.2
+        }
+    } else {
+        0.0
+    };
+
+    // Gate 5: Version mismatch gate.
+    let cand_lower = fold_diacritics_lower(&format!("{} {}", candidate.track_name, candidate.album_name));
+    for hard in HARD_REJECT_VARIANTS {
+        if cand_lower.contains(hard) && !query.raw_title_has_variant.iter().any(|v| v == hard) {
+            return None;
+        }
+    }
+    let mut version_adj = 0.0f64;
+    for soft in ["remix", "live", "acoustic"] {
+        if cand_lower.contains(soft) && !query.raw_title_has_variant.iter().any(|v| v == soft) {
+            version_adj -= 3.0;
+        }
+    }
+
+    let synced_bonus = if candidate.has_synced { 1.1 } else { 0.2 };
+    let exact_bonus = if best_exact { 0.6 } else { 0.0 };
+    let best_title_sim = (0.65 * best_jaccard + 0.35 * best_recall).min(1.0);
+
+    Some(4.0 * best_title_sim + 2.2 * best_artist_sim + duration_bonus + synced_bonus + exact_bonus + version_adj)
 }
 
 /// Return `input` truncated just before the earliest case-insensitive match of
@@ -381,34 +1180,52 @@ pub fn ai_pick_lyrics(
     if candidates.is_empty() {
         return Ok(None);
     }
-    // If only one candidate, just return it
-    if candidates.len() == 1 {
-        return Ok(Some(candidates[0].id));
+    let parsed_query = parse_track_metadata(local_title, local_artist, Some(local_duration));
+    let verified: Vec<(LrcCandidate, f64)> = candidates
+        .iter()
+        .filter_map(|c| {
+            verify_lyrics_candidate(c, &parsed_query, Some(local_duration)).map(|s| (c.clone(), s))
+        })
+        .collect();
+    if verified.is_empty() {
+        return Ok(None);
     }
+    // Single candidate is only accepted after passing verify_lyrics_candidate.
+    if verified.len() == 1 {
+        return Ok(Some(verified[0].0.id));
+    }
+    let verified_candidates: Vec<LrcCandidate> = verified.iter().map(|(c, _)| c.clone()).collect();
+    let best_verified_id = verified
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(c, _)| c.id);
 
     // Fast Path: System-1 Decision Model (`OmniS1Backend` / calibrated estimator)
-    // Evaluates all candidates in a single forward pass with calibrated probabilities and entropy confidence.
+    // Evaluates verified candidates in a single forward pass with calibrated probabilities and entropy confidence.
     let active_s1 = crate::app_settings::cached_active_s1_backend();
     let sys1 = crate::system_one::pick_best_lyrics_candidate_with_backend(
-        candidates,
-        local_title,
-        local_artist,
+        &verified_candidates,
+        &parsed_query.primary_title,
+        &parsed_query.effective_artist,
         local_duration,
         active_s1.as_deref(),
         None,
     );
     if sys1.valid_match_probability >= 0.68 && sys1.choice_confidence >= 0.35 {
         if let Some(picked_id) = sys1.picked_id {
-            log::info!(
-                "System-1 lyrics picker selected candidate {} (conf={:.3}, valid_prob={:.3}, backend={})",
-                picked_id,
-                sys1.choice_confidence,
-                sys1.valid_match_probability,
-                sys1.backend
-            );
-            return Ok(Some(picked_id));
+            if verified_candidates.iter().any(|c| c.id == picked_id) {
+                log::info!(
+                    "System-1 lyrics picker selected verified candidate {} (conf={:.3}, valid_prob={:.3}, backend={})",
+                    picked_id,
+                    sys1.choice_confidence,
+                    sys1.valid_match_probability,
+                    sys1.backend
+                );
+                return Ok(Some(picked_id));
+            }
         }
     }
+    let candidates = verified_candidates.as_slice();
 
     let mut list = String::new();
     for (i, c) in candidates.iter().enumerate() {
@@ -516,30 +1333,21 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
 
     let res = req_builder.send().map_err(|e| e.to_string())?;
     if !res.status().is_success() {
-        // LLM unavailable → fall back to System-1 / heuristic
-        log::warn!("AI lyrics picker unavailable, falling back to System-1 / heuristic");
-        return Ok(sys1
-            .picked_id
-            .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
+        // LLM unavailable → fall back to highest-scoring verified System-1 / gate candidate
+        log::warn!("AI lyrics picker unavailable, falling back to verified System-1 candidate");
+        return Ok(sys1.picked_id.or(best_verified_id));
     }
 
     let raw_body = res.text().map_err(|e| e.to_string())?;
-    // Previously only the Ollama shape (`message.content`) was read, so with an
-    // OpenAI-compatible model the picker always saw "none" and gave up.
-    // `parse_response_body` covers Ollama, OpenAI, Anthropic and SSE bodies.
     let response_text = match crate::llm_client::parse_response_body(&raw_body) {
         Ok((_, content)) => content.trim().to_string(),
         Err(e) => {
             log::warn!("AI lyrics picker returned an unparseable body: {}", e);
-            return Ok(sys1
-                .picked_id
-                .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
+            return Ok(sys1.picked_id.or(best_verified_id));
         }
     };
     if response_text.is_empty() {
-        return Ok(sys1
-            .picked_id
-            .or_else(|| heuristic_pick(candidates, local_title, local_duration)));
+        return Ok(sys1.picked_id.or(best_verified_id));
     }
 
     if response_text.to_lowercase() == "none" {
@@ -560,14 +1368,13 @@ Return ONLY the candidate ID number (e.g. "12345"), or "none". No explanation."#
         }
     }
 
-    // If AI returned garbage, fall back to System-1 / heuristic
-    Ok(sys1
-        .picked_id
-        .or_else(|| heuristic_pick(candidates, local_title, local_duration)))
+    // If AI returned garbage, fall back to verified System-1 / gate candidate
+    Ok(sys1.picked_id.or(best_verified_id))
 }
 
 /// Simple heuristic: pick candidate with synced lyrics + closest duration.
 /// Filters out remix/live/acoustic unless title contains those words.
+#[cfg_attr(not(test), allow(dead_code))]
 fn heuristic_pick(
     candidates: &[LrcCandidate],
     local_title: &str,
@@ -720,7 +1527,388 @@ pub fn parse_lrc_content(content: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-// ── Main fetch_lyrics (3-Tier Priority Waterfall) ───────────────────────
+// ── Tier 4: Web Lyrics Fallback (lyrics.ovh + allowlisted lyrics sites) ──
+
+pub fn parse_lyrics_ovh_body(raw_body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw_body).ok()?;
+    let raw = val.get("lyrics").and_then(Value::as_str)?;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lower = normalized.to_lowercase();
+    if lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<script") {
+        return None;
+    }
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    if let Some(first) = lines.first() {
+        let fl = first.trim().to_lowercase();
+        if fl.starts_with("paroles de la chanson ") {
+            lines.remove(0);
+        }
+    }
+    let cleaned = lines.join("\n").trim().to_string();
+    let non_empty_lines = cleaned.lines().filter(|l| !l.trim().is_empty()).count();
+    if cleaned.chars().count() < 40 || non_empty_lines < 3 || cleaned.chars().count() > 20_000 {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Validate that a web lyrics URL uses HTTPS, has no credentials or custom port,
+/// is not an IP literal / loopback, and belongs to `ALLOWED_WEB_LYRICS_HOSTS`.
+pub fn is_allowed_web_lyrics_url(raw_url: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if !ALLOWED_WEB_LYRICS_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Extract allowlisted HTTPS lyrics page URLs from DuckDuckGo HTML search output.
+pub fn extract_ddg_allowlisted_lyrics_urls(html: &str, max_urls: usize) -> Vec<String> {
+    lazy_static::lazy_static! {
+        static ref DDG_HREF_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<a[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*href="([^"]+)""#
+        ).unwrap();
+    }
+    let mut out = Vec::new();
+    for cap in DDG_HREF_RE.captures_iter(html) {
+        if out.len() >= max_urls {
+            break;
+        }
+        let raw_href = cap
+            .get(1)
+            .map(|m| m.as_str().replace("&amp;", "&"))
+            .unwrap_or_default();
+        let target = if let Some(idx) = raw_href.find("uddg=") {
+            let enc = raw_href[idx + 5..]
+                .split('&')
+                .next()
+                .unwrap_or("");
+            urlencoding::decode(enc)
+                .map(|c| c.into_owned())
+                .unwrap_or_default()
+        } else {
+            raw_href
+        };
+        if let Some(valid) = is_allowed_web_lyrics_url(&target) {
+            let s = valid.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn html_fragment_to_lines(fragment: &str) -> String {
+    lazy_static::lazy_static! {
+        static ref SCRIPT_STYLE_RE: regex::Regex =
+            regex::Regex::new(r"(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>")
+                .unwrap();
+        static ref BR_RE: regex::Regex = regex::Regex::new(r"(?is)<br\s*/?>").unwrap();
+        static ref BLOCK_END_RE: regex::Regex =
+            regex::Regex::new(r"(?is)</(p|div|li|h[1-6])>").unwrap();
+        static ref TAG_RE: regex::Regex = regex::Regex::new(r"(?is)<[^>]+>").unwrap();
+    }
+    let s = SCRIPT_STYLE_RE.replace_all(fragment, "");
+    let s = BR_RE.replace_all(&s, "\n");
+    let s = BLOCK_END_RE.replace_all(&s, "\n");
+    let s = TAG_RE.replace_all(&s, "");
+    let decoded = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_empty = false;
+    for raw_line in decoded.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_empty && !lines.is_empty() {
+                lines.push(String::new());
+                prev_empty = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_empty = false;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// Verify that a scraped lyrics page `<title>` matches the requested track title & artist.
+pub fn verify_lyrics_page_title(page_title: &str, query: &ParsedLyricsQuery) -> bool {
+    let cleaned_page = fold_diacritics_lower(
+        &crate::agent::strip_html_and_entities(page_title)
+            .replace("Lyrics | Genius Lyrics", "")
+            .replace("| Genius Lyrics", "")
+            .replace(" - AZLyrics.com", "")
+            .replace("Lyrics - ", " ")
+            .replace("Lời bài hát ", " ")
+            .replace("Loi bai hat ", " ")
+            .replace(" - NhacCuaTui", "")
+            .replace(" - Lyrics.com", ""),
+    );
+    let page_toks = lyrics_tokens(&cleaned_page);
+    if page_toks.is_empty() {
+        return false;
+    }
+
+    let mut title_ok = false;
+    for variant in &query.title_variants {
+        let v_toks = lyrics_tokens(variant);
+        if v_toks.is_empty() {
+            continue;
+        }
+        let (_, rec, exact) = token_overlap_metrics(&v_toks, &page_toks);
+        if exact || rec >= 0.70 {
+            title_ok = true;
+            break;
+        }
+    }
+    if !title_ok {
+        return false;
+    }
+
+    if !query.artist_candidates.is_empty() {
+        let page_compact = compact_alnum(&cleaned_page);
+        let artist_ok = query.artist_candidates.iter().any(|a| {
+            let a_comp = compact_alnum(&strip_channel_suffixes(a));
+            if a_comp.len() >= 3 && page_compact.contains(&a_comp) {
+                return true;
+            }
+            let a_toks = lyrics_tokens(a);
+            let (_, rec, _) = token_overlap_metrics(&a_toks, &page_toks);
+            rec >= 0.65
+        });
+        if !artist_ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract clean verified plain lyrics from an allowlisted lyrics HTML page.
+pub fn extract_web_lyrics_from_html(
+    host: &str,
+    html: &str,
+    query: &ParsedLyricsQuery,
+) -> Option<(String, String)> {
+    lazy_static::lazy_static! {
+        static ref TITLE_RE: regex::Regex =
+            regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap();
+        static ref GENIUS_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<div[^>]*data-lyrics-container="true"[^>]*>(.*?)</div>"#
+        ).unwrap();
+        static ref AZ_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<!--\s*Usage of azlyrics\.com content.*?-->(.*?)</div>"#
+        ).unwrap();
+        static ref LYRICS_COM_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<pre[^>]*id="lyric-body-text"[^>]*>(.*?)</pre>"#
+        ).unwrap();
+        static ref NCT_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<p[^>]*id="divLyric"[^>]*>(.*?)</p>"#
+        ).unwrap();
+        static ref LBH_RE: regex::Regex = regex::Regex::new(
+            r#"(?is)<div[^>]*class="[^"]*\b(?:lyric|lyrics-content|entry-content)\b[^"]*"[^>]*>(.*?)</div>"#
+        ).unwrap();
+    }
+
+    let page_title = TITLE_RE
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| crate::agent::strip_html_and_entities(m.as_str()))
+        .unwrap_or_default();
+    if page_title.is_empty() || !verify_lyrics_page_title(&page_title, query) {
+        return None;
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    let raw_text = if host_lower.contains("genius.com") {
+        let parts: Vec<String> = GENIUS_RE
+            .captures_iter(html)
+            .filter_map(|c| c.get(1).map(|m| html_fragment_to_lines(m.as_str())))
+            .filter(|s| !s.is_empty())
+            .collect();
+        parts.join("\n\n")
+    } else if host_lower.contains("azlyrics.com") {
+        AZ_RE
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_fragment_to_lines(m.as_str()))
+            .unwrap_or_default()
+    } else if host_lower.contains("lyrics.com") {
+        LYRICS_COM_RE
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_fragment_to_lines(m.as_str()))
+            .unwrap_or_default()
+    } else if host_lower.contains("nhaccuatui.com") {
+        NCT_RE
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_fragment_to_lines(m.as_str()))
+            .unwrap_or_default()
+    } else {
+        LBH_RE
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_fragment_to_lines(m.as_str()))
+            .unwrap_or_default()
+    };
+
+    let cleaned = raw_text.trim().to_string();
+    let non_empty_lines = cleaned.lines().filter(|l| !l.trim().is_empty()).count();
+    if cleaned.chars().count() < 60 || non_empty_lines < 4 || cleaned.chars().count() >= 15_000 {
+        return None;
+    }
+    Some((page_title, cleaned))
+}
+
+async fn try_lyrics_ovh_fallback(
+    client: &reqwest::Client,
+    parsed: &ParsedLyricsQuery,
+) -> Option<Value> {
+    let mut pairs = Vec::new();
+    let artists: Vec<&str> = parsed
+        .artist_candidates
+        .iter()
+        .take(2)
+        .map(String::as_str)
+        .collect();
+    if artists.is_empty() {
+        return None;
+    }
+    for title_v in parsed.title_variants.iter().take(2) {
+        for artist_v in &artists {
+            if pairs.len() >= 2 {
+                break;
+            }
+            pairs.push((title_v.as_str(), *artist_v));
+        }
+    }
+    for (title_v, artist_v) in pairs {
+        let url = format!(
+            "https://api.lyrics.ovh/v1/{}/{}",
+            urlencoding::encode(artist_v),
+            urlencoding::encode(title_v)
+        );
+        let Ok(res) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .header("User-Agent", LRCLIB_USER_AGENT)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        let Ok(body) = res.text().await else {
+            continue;
+        };
+        if let Some(plain) = parse_lyrics_ovh_body(&body) {
+            return Some(serde_json::json!({
+                "id": 0,
+                "trackName": title_v,
+                "artistName": artist_v,
+                "plainLyrics": plain,
+                "source": "web_lyrics",
+                "matcherVersion": CURRENT_LYRICS_MATCHER_VERSION
+            }));
+        }
+    }
+    None
+}
+
+async fn search_web_lyrics_verified(
+    client: &reqwest::Client,
+    parsed: &ParsedLyricsQuery,
+) -> Option<Value> {
+    let q = if parsed.effective_artist.is_empty() {
+        format!("{} lyrics", parsed.primary_title)
+    } else {
+        format!("{} {} lyrics", parsed.primary_title, parsed.effective_artist)
+    };
+    let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(&q));
+    let browser_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+    let res = client
+        .get(&ddg_url)
+        .timeout(std::time::Duration::from_secs(5))
+        .header("User-Agent", browser_ua)
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let ddg_html = res.text().await.ok()?;
+    let urls = extract_ddg_allowlisted_lyrics_urls(&ddg_html, 2);
+
+    let safe_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 2 {
+                attempt.stop()
+            } else if is_allowed_web_lyrics_url(attempt.url().as_str()).is_some() {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .ok()?;
+
+    for raw_url in urls {
+        let Some(parsed_url) = is_allowed_web_lyrics_url(&raw_url) else {
+            continue;
+        };
+        let host = parsed_url.host_str().unwrap_or("").to_string();
+        let Ok(page_res) = safe_client
+            .get(parsed_url)
+            .header("User-Agent", browser_ua)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !page_res.status().is_success() {
+            continue;
+        }
+        let Ok(page_html) = page_res.text().await else {
+            continue;
+        };
+        if let Some((_page_title, plain)) = extract_web_lyrics_from_html(&host, &page_html, parsed)
+        {
+            return Some(serde_json::json!({
+                "id": 0,
+                "trackName": parsed.primary_title,
+                "artistName": parsed.effective_artist,
+                "plainLyrics": plain,
+                "source": "web_search",
+                "matcherVersion": CURRENT_LYRICS_MATCHER_VERSION
+            }));
+        }
+    }
+    None
+}
+
+// ── Main fetch_lyrics (6-Tier Priority Waterfall) ───────────────────────
 
 fn strip_local_media_uri_prefix(raw_path: &str) -> Option<String> {
     let trimmed = raw_path.trim();
@@ -810,13 +1998,214 @@ pub(crate) async fn fetch_lyrics_with_opt_app(
     track_id: Option<String>,
     file_path: Option<String>,
 ) -> Result<Option<Value>, String> {
-    let clean_title = clean_title_smart(&title, &artist);
+    fetch_lyrics_with_options(
+        app,
+        db_state,
+        title,
+        artist,
+        duration,
+        track_id,
+        file_path,
+        FetchLyricsOptions::auto_default(),
+    )
+    .await
+}
 
-    let clean_artist = if artist.to_lowercase() == "unknown artist" {
-        ""
-    } else {
-        artist.trim()
-    };
+fn candidate_to_graphql_json(c: &LrcCandidate) -> Value {
+    serde_json::json!({
+        "id": c.id,
+        "trackName": c.track_name,
+        "artistName": c.artist_name,
+        "albumName": c.album_name,
+        "duration": c.duration,
+        "hasSynced": c.has_synced,
+        "hasPlain": c.has_plain,
+    })
+}
+
+fn value_has_lyrics(v: &Value) -> bool {
+    v.get("syncedLyrics")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || v.get("plainLyrics")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_lyrics_with_options(
+    app: Option<&tauri::AppHandle>,
+    db_state: Option<&crate::db::DbState>,
+    title: String,
+    artist: String,
+    duration: Option<f64>,
+    track_id: Option<String>,
+    file_path: Option<String>,
+    opts: FetchLyricsOptions,
+) -> Result<Option<Value>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let parsed = parse_track_metadata(&title, &artist, duration);
+
+    // ── Mode A: Manual candidate search (does NOT write to DB) ──────────
+    if let Some(ref raw_q) = opts.search_query {
+        let trimmed_q = raw_q.trim();
+        let mut raw_hits: Vec<Value> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        let search_urls = if !trimmed_q.is_empty() {
+            vec![format!(
+                "https://lrclib.net/api/search?q={}",
+                urlencoding::encode(trimmed_q)
+            )]
+        } else {
+            let mut u = Vec::new();
+            if !parsed.effective_artist.is_empty() {
+                u.push(format!(
+                    "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                    urlencoding::encode(&parsed.primary_title),
+                    urlencoding::encode(&parsed.effective_artist)
+                ));
+            }
+            let fallback_q = if parsed.effective_artist.is_empty() {
+                parsed.primary_title.clone()
+            } else {
+                format!("{} {}", parsed.primary_title, parsed.effective_artist)
+            };
+            u.push(format!(
+                "https://lrclib.net/api/search?q={}",
+                urlencoding::encode(&fallback_q)
+            ));
+            u
+        };
+
+        for url in search_urls {
+            if let Ok(res) = client
+                .get(&url)
+                .header("User-Agent", LRCLIB_USER_AGENT)
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(arr) = res.json::<Vec<Value>>().await {
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(Value::as_i64) {
+                                if seen_ids.insert(id) {
+                                    raw_hits.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut scored: Vec<(LrcCandidate, f64)> = raw_hits
+            .iter()
+            .filter_map(LrcCandidate::from_value)
+            .filter(|c| c.has_synced || c.has_plain)
+            .map(|c| {
+                let s = verify_lyrics_candidate(&c, &parsed, duration).unwrap_or(-100.0);
+                (c, s)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.has_synced.cmp(&a.0.has_synced))
+                .then_with(|| match duration {
+                    Some(d) => (a.0.duration - d)
+                        .abs()
+                        .total_cmp(&(b.0.duration - d).abs()),
+                    None => std::cmp::Ordering::Equal,
+                })
+        });
+        let cand_json: Vec<Value> = scored
+            .iter()
+            .take(15)
+            .map(|(c, _)| candidate_to_graphql_json(c))
+            .collect();
+        return Ok(Some(serde_json::json!({
+            "id": 0,
+            "trackName": parsed.primary_title,
+            "artistName": parsed.effective_artist,
+            "source": "search_candidates",
+            "matcherVersion": CURRENT_LYRICS_MATCHER_VERSION,
+            "candidates": cand_json,
+        })));
+    }
+
+    // ── Mode B: Explicit LRCLIB ID selection (persisted as `user`) ──────
+    if let Some(chosen_id) = opts.lrclib_id {
+        if chosen_id <= 0 {
+            return Err("lrclib_id must be positive".to_string());
+        }
+        let url = format!("https://lrclib.net/api/get/{chosen_id}");
+        let res = client
+            .get(&url)
+            .header("User-Agent", LRCLIB_USER_AGENT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Ok(None);
+        }
+        let mut lyrics: Value = res.json().await.map_err(|e| e.to_string())?;
+        if !value_has_lyrics(&lyrics) {
+            return Ok(None);
+        }
+        let matched_title = lyrics
+            .get("trackName")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let matched_artist = lyrics
+            .get("artistName")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let lrc_content = lyrics
+            .get("syncedLyrics")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                lyrics
+                    .get("plainLyrics")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let (Some(content), Some(tid), Some(db_state)) = (
+            lrc_content,
+            track_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            db_state,
+        ) {
+            if let Ok(conn) = db_state.writer() {
+                let _ = crate::db::save_track_lyrics_with_meta(
+                    &conn,
+                    tid,
+                    Some(&title),
+                    Some(&artist),
+                    content,
+                    "user",
+                    matched_title.as_deref(),
+                    matched_artist.as_deref(),
+                    Some(chosen_id),
+                    CURRENT_LYRICS_MATCHER_VERSION,
+                );
+            }
+            if let Some(app_h) = app {
+                crate::emit_all(app_h, "lyrics-updated", serde_json::json!({ "track_id": tid }));
+            }
+        }
+        if let Some(obj) = lyrics.as_object_mut() {
+            obj.insert("source".to_string(), Value::String("user".to_string()));
+            obj.insert(
+                "matcherVersion".to_string(),
+                Value::Number(CURRENT_LYRICS_MATCHER_VERSION.into()),
+            );
+        }
+        return Ok(Some(lyrics));
+    }
 
     // Only trust caller-supplied `file_path` if it canonicalizes inside allowed library/app roots;
     // otherwise resolve strictly from SQLite `tracks` via `track_id`.
@@ -865,76 +2254,124 @@ pub(crate) async fn fetch_lyrics_with_opt_app(
                 "artistName": artist,
                 "syncedLyrics": synced,
                 "plainLyrics": plain,
-                "source": "local_sidecar"
+                "source": "local_sidecar",
+                "matcherVersion": CURRENT_LYRICS_MATCHER_VERSION
             })));
         }
     }
 
-    // ── Tier 2: SQLite track_lyrics table ───────────────────────────────
-    if let Some(db_state) = db_state {
-        if let Ok(conn) = db_state.reader() {
-            let db_lyrics = if let Some(ref tid) = track_id {
-                let tid_clean = tid.trim();
-                if !tid_clean.is_empty() {
-                    crate::db::get_track_lyrics(&conn, tid_clean).ok().flatten()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let db_lyrics = match db_lyrics {
-                Some(rec) => Some(rec),
-                None => {
-                    if !clean_title.is_empty() && !clean_artist.is_empty() {
-                        crate::db::get_track_lyrics_by_title_artist(&conn, &clean_title, clean_artist)
-                            .ok()
-                            .flatten()
+    // ── Tier 2: SQLite track_lyrics table (stale v1 `lrclib` invalidated) ───
+    let mut had_stale_v1 = false;
+    if !opts.force_refresh {
+        if let Some(db_state) = db_state {
+            if let Ok(conn) = db_state.reader() {
+                let db_lyrics = if let Some(ref tid) = track_id {
+                    let tid_clean = tid.trim();
+                    if !tid_clean.is_empty() {
+                        crate::db::get_track_lyrics(&conn, tid_clean).ok().flatten()
                     } else {
                         None
                     }
-                }
-            };
+                } else {
+                    None
+                };
 
-            if let Some(rec) = db_lyrics {
-                let (synced, plain) = parse_lrc_content(&rec.lrc_content);
-                return Ok(Some(serde_json::json!({
-                    "id": 0,
-                    "trackName": rec.title.unwrap_or_else(|| title.clone()),
-                    "artistName": rec.artist.unwrap_or_else(|| artist.clone()),
-                    "syncedLyrics": synced,
-                    "plainLyrics": plain,
-                    "source": rec.source
-                })));
+                if let Some(ref rec) = db_lyrics {
+                    if rec.source == "lrclib" && rec.matcher_version < CURRENT_LYRICS_MATCHER_VERSION {
+                        had_stale_v1 = true;
+                    }
+                }
+
+                let db_lyrics = if had_stale_v1 {
+                    None
+                } else {
+                    match db_lyrics {
+                        Some(rec) => Some(rec),
+                        None => {
+                            if !parsed.primary_title.is_empty() && !parsed.effective_artist.is_empty() {
+                                crate::db::get_track_lyrics_by_title_artist(
+                                    &conn,
+                                    &parsed.primary_title,
+                                    &parsed.effective_artist,
+                                )
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+
+                if let Some(rec) = db_lyrics {
+                    let (synced, plain) = parse_lrc_content(&rec.lrc_content);
+                    return Ok(Some(serde_json::json!({
+                        "id": rec.lrclib_id.unwrap_or(0),
+                        "trackName": rec.matched_title.or(rec.title).unwrap_or_else(|| title.clone()),
+                        "artistName": rec.matched_artist.or(rec.artist).unwrap_or_else(|| artist.clone()),
+                        "syncedLyrics": synced,
+                        "plainLyrics": plain,
+                        "source": rec.source,
+                        "matcherVersion": rec.matcher_version
+                    })));
+                }
             }
         }
     }
 
-    // ── Tier 3: LRCLIB API fetch with Auto-Caching into SQLite ──────────
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let purge_stale_if_needed = || {
+        if had_stale_v1 {
+            if let (Some(tid), Some(db_state)) = (
+                track_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                db_state,
+            ) {
+                if let Ok(conn) = db_state.writer() {
+                    let _ = crate::db::delete_track_lyrics(&conn, tid);
+                }
+            }
+        }
+    };
 
-    let cache_to_db = |lyrics_val: &Value| {
+    // Never auto-fetch single-song lyrics for Full Album / 1-Hour / >12 min tracks.
+    if parsed.is_non_single && !opts.force_refresh {
+        purge_stale_if_needed();
+        return Ok(None);
+    }
+
+    let cache_to_db = |lyrics_val: &Value, source_tag: &str| {
         if let Some(ref tid) = track_id {
             let tid_clean = tid.trim();
             if !tid_clean.is_empty() {
                 let lrc_content = lyrics_val
                     .get("syncedLyrics")
                     .and_then(|v| v.as_str())
-                    .or_else(|| lyrics_val.get("plainLyrics").and_then(|v| v.as_str()));
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        lyrics_val
+                            .get("plainLyrics")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let matched_title = lyrics_val.get("trackName").and_then(Value::as_str);
+                let matched_artist = lyrics_val.get("artistName").and_then(Value::as_str);
+                let lrclib_id = lyrics_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .filter(|&id| id > 0);
                 if let Some(content) = lrc_content {
                     if let Some(db_state) = db_state {
                         if let Ok(conn) = db_state.writer() {
-                            let _ = crate::db::save_track_lyrics(
+                            let _ = crate::db::save_track_lyrics_with_meta(
                                 &conn,
                                 tid_clean,
                                 Some(&title),
                                 Some(&artist),
                                 content,
-                                "lrclib",
+                                source_tag,
+                                matched_title,
+                                matched_artist,
+                                lrclib_id,
+                                CURRENT_LYRICS_MATCHER_VERSION,
                             );
                         }
                     }
@@ -943,136 +2380,49 @@ pub(crate) async fn fetch_lyrics_with_opt_app(
         }
     };
 
-    // 1. Exact match with duration (most accurate — lrclib matches ±2s)
-    if !clean_artist.is_empty() {
+    // ── Tier 3: LRCLIB Structured Queries + Hard Verification Gate + System-1 (Fail-Closed) ─
+    let mut query_pairs: Vec<(&str, &str)> = Vec::new();
+    for title_v in parsed.title_variants.iter().take(2) {
+        if let Some(artist_v) = parsed.artist_candidates.first() {
+            if query_pairs.len() < 2 {
+                query_pairs.push((title_v.as_str(), artist_v.as_str()));
+            }
+        }
+    }
+
+    // 3a. Exact `/api/get` verified through Hard Verification Gate.
+    for (title_v, artist_v) in &query_pairs {
         let mut url_get = format!(
             "https://lrclib.net/api/get?track_name={}&artist_name={}",
-            urlencoding::encode(&clean_title),
-            urlencoding::encode(clean_artist)
+            urlencoding::encode(title_v),
+            urlencoding::encode(artist_v)
         );
         if let Some(dur) = duration {
-            url_get.push_str(&format!("&duration={}", dur.round() as i64));
+            if dur > 1.0 {
+                url_get.push_str(&format!("&duration={}", dur.round() as i64));
+            }
         }
-
         if let Ok(res) = client
             .get(&url_get)
             .header("User-Agent", LRCLIB_USER_AGENT)
             .send()
             .await
         {
-            if res.status() == 200 {
-                if let Ok(lyrics) = res.json::<Value>().await {
-                    if lyrics
-                        .get("syncedLyrics")
-                        .and_then(|v| v.as_str())
-                        .is_some()
-                        || lyrics.get("plainLyrics").and_then(|v| v.as_str()).is_some()
-                    {
-                        cache_to_db(&lyrics);
-                        return Ok(Some(lyrics));
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fuzzy search + System-1 / heuristic selection (duration-aware)
-    let search_query = if clean_artist.is_empty() {
-        clean_title.clone()
-    } else {
-        format!("{} {}", clean_title, clean_artist)
-    };
-
-    let url_search = format!(
-        "https://lrclib.net/api/search?q={}",
-        urlencoding::encode(&search_query)
-    );
-
-    if let Ok(res) = client
-        .get(&url_search)
-        .header("User-Agent", LRCLIB_USER_AGENT)
-        .send()
-        .await
-    {
-        if res.status() == 200 {
-            if let Ok(results) = res.json::<Vec<Value>>().await {
-                let candidates: Vec<LrcCandidate> = results
-                    .iter()
-                    .filter_map(LrcCandidate::from_value)
-                    .filter(|c| c.has_synced || c.has_plain)
-                    .collect();
-
-                if let Some(dur) = duration {
-                    // Use System-1 calibrated decision first, falling back to heuristic.
-                    // Offload onto blocking pool because System-1 remote probing uses a
-                    // synchronous client that must not park tokio HTTP workers.
-                    let sys1_candidates = candidates.clone();
-                    let sys1_title = clean_title.clone();
-                    let sys1_artist = clean_artist.to_string();
-                    let best_id = tokio::task::spawn_blocking(move || {
-                        let active_s1 = crate::app_settings::cached_active_s1_backend();
-                        crate::system_one::pick_best_lyrics_candidate_with_backend(
-                            &sys1_candidates,
-                            &sys1_title,
-                            &sys1_artist,
-                            dur,
-                            active_s1.as_deref(),
-                            None,
-                        )
-                        .picked_id
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| heuristic_pick(&candidates, &title, dur));
-
-                    if let Some(best_id) = best_id {
-                        // Find the original Value for this ID
-                        for v in &results {
-                            if v.get("id").and_then(|i| i.as_i64()) == Some(best_id) {
-                                cache_to_db(v);
-                                return Ok(Some(v.clone()));
+            if res.status().is_success() {
+                if let Ok(mut lyrics) = res.json::<Value>().await {
+                    if value_has_lyrics(&lyrics) {
+                        let passes = LrcCandidate::from_value(&lyrics)
+                            .and_then(|c| verify_lyrics_candidate(&c, &parsed, duration))
+                            .is_some();
+                        if passes {
+                            if let Some(obj) = lyrics.as_object_mut() {
+                                obj.insert("source".to_string(), Value::String("lrclib".to_string()));
+                                obj.insert(
+                                    "matcherVersion".to_string(),
+                                    Value::Number(CURRENT_LYRICS_MATCHER_VERSION.into()),
+                                );
                             }
-                        }
-                    }
-                }
-
-                // Heuristic failed or no duration → return first result with lyrics
-                for v in &results {
-                    if v.get("syncedLyrics").and_then(|s| s.as_str()).is_some()
-                        || v.get("plainLyrics").and_then(|s| s.as_str()).is_some()
-                    {
-                        cache_to_db(v);
-                        return Ok(Some(v.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Title-only fallback
-    if !clean_artist.is_empty() {
-        let title_only_url = format!(
-            "https://lrclib.net/api/search?q={}",
-            urlencoding::encode(&clean_title)
-        );
-
-        if let Ok(res) = client
-            .get(&title_only_url)
-            .header("User-Agent", LRCLIB_USER_AGENT)
-            .send()
-            .await
-        {
-            if res.status() == 200 {
-                if let Ok(results) = res.json::<Vec<Value>>().await {
-                    for lyrics in results {
-                        if lyrics
-                            .get("syncedLyrics")
-                            .and_then(|v| v.as_str())
-                            .is_some()
-                            || lyrics.get("plainLyrics").and_then(|v| v.as_str()).is_some()
-                        {
-                            cache_to_db(&lyrics);
+                            cache_to_db(&lyrics, "lrclib");
                             return Ok(Some(lyrics));
                         }
                     }
@@ -1081,6 +2431,150 @@ pub(crate) async fn fetch_lyrics_with_opt_app(
         }
     }
 
+    // 3b. Gather deduplicated candidate pool via structured `track_name` + `artist_name` search.
+    let mut raw_results: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut search_urls: Vec<String> = Vec::new();
+
+    for (title_v, artist_v) in &query_pairs {
+        search_urls.push(format!(
+            "https://lrclib.net/api/search?track_name={}&artist_name={}",
+            urlencoding::encode(title_v),
+            urlencoding::encode(artist_v)
+        ));
+    }
+    let combined_q = if parsed.effective_artist.is_empty() {
+        parsed.primary_title.clone()
+    } else {
+        format!("{} {}", parsed.primary_title, parsed.effective_artist)
+    };
+    search_urls.push(format!(
+        "https://lrclib.net/api/search?q={}",
+        urlencoding::encode(&combined_q)
+    ));
+
+    for url in search_urls {
+        if let Ok(res) = client
+            .get(&url)
+            .header("User-Agent", LRCLIB_USER_AGENT)
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                if let Ok(arr) = res.json::<Vec<Value>>().await {
+                    for v in arr {
+                        if let Some(id) = v.get("id").and_then(Value::as_i64) {
+                            if seen_ids.insert(id) {
+                                raw_results.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Only search by title alone when pool is empty AND artist is absent/weak.
+    if raw_results.is_empty() && parsed.effective_artist.is_empty() {
+        let url_title = format!(
+            "https://lrclib.net/api/search?track_name={}",
+            urlencoding::encode(&parsed.primary_title)
+        );
+        if let Ok(res) = client
+            .get(&url_title)
+            .header("User-Agent", LRCLIB_USER_AGENT)
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                if let Ok(arr) = res.json::<Vec<Value>>().await {
+                    for v in arr {
+                        if let Some(id) = v.get("id").and_then(Value::as_i64) {
+                            if seen_ids.insert(id) {
+                                raw_results.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut verified: Vec<(LrcCandidate, f64)> = raw_results
+        .iter()
+        .filter_map(LrcCandidate::from_value)
+        .filter_map(|c| verify_lyrics_candidate(&c, &parsed, duration).map(|s| (c, s)))
+        .collect();
+    verified.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    if !verified.is_empty() {
+        let best_id = if verified.len() == 1 {
+            verified[0].0.id
+        } else {
+            let top_candidates: Vec<LrcCandidate> = verified
+                .iter()
+                .take(8)
+                .map(|(c, _)| c.clone())
+                .collect();
+            let fallback_id = top_candidates[0].id;
+            let sys1_cands = top_candidates.clone();
+            let sys1_title = parsed.primary_title.clone();
+            let sys1_artist = parsed.effective_artist.clone();
+            let sys1_dur = duration.unwrap_or(0.0);
+            let sys1_pick = tokio::task::spawn_blocking(move || {
+                let active_s1 = crate::app_settings::cached_active_s1_backend();
+                crate::system_one::pick_best_lyrics_candidate_with_backend(
+                    &sys1_cands,
+                    &sys1_title,
+                    &sys1_artist,
+                    sys1_dur,
+                    active_s1.as_deref(),
+                    None,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|dec| {
+                if dec.valid_match_probability >= 0.60 {
+                    dec.picked_id
+                        .filter(|id| top_candidates.iter().any(|c| c.id == *id))
+                } else {
+                    None
+                }
+            });
+            sys1_pick.unwrap_or(fallback_id)
+        };
+
+        if let Some(mut chosen) = raw_results
+            .into_iter()
+            .find(|v| v.get("id").and_then(Value::as_i64) == Some(best_id))
+        {
+            if let Some(obj) = chosen.as_object_mut() {
+                obj.insert("source".to_string(), Value::String("lrclib".to_string()));
+                obj.insert(
+                    "matcherVersion".to_string(),
+                    Value::Number(CURRENT_LYRICS_MATCHER_VERSION.into()),
+                );
+            }
+            cache_to_db(&chosen, "lrclib");
+            return Ok(Some(chosen));
+        }
+    }
+
+    // ── Tier 4: Web Lyrics Fallback (lyrics.ovh + allowlisted web pages) ────
+    if opts.include_web_fallback && !parsed.is_non_single {
+        if let Some(web_val) = try_lyrics_ovh_fallback(&client, &parsed).await {
+            cache_to_db(&web_val, "web_lyrics");
+            return Ok(Some(web_val));
+        }
+        if let Some(web_val) = search_web_lyrics_verified(&client, &parsed).await {
+            cache_to_db(&web_val, "web_search");
+            return Ok(Some(web_val));
+        }
+    }
+
+    // Nothing verified found — purge stale bad v1 `lrclib` row so wrong lyrics do not linger.
+    purge_stale_if_needed();
     Ok(None)
 }
 
@@ -1093,6 +2587,33 @@ pub(crate) fn save_track_lyrics_with_conn(
     source: Option<&str>,
     emit: impl FnOnce(&str, serde_json::Value),
 ) -> Result<(), String> {
+    save_track_lyrics_with_meta_with_conn(
+        conn,
+        track_id,
+        title,
+        artist,
+        lrc_content,
+        source,
+        None,
+        None,
+        None,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_track_lyrics_with_meta_with_conn(
+    conn: &rusqlite::Connection,
+    track_id: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    lrc_content: &str,
+    source: Option<&str>,
+    matched_title: Option<&str>,
+    matched_artist: Option<&str>,
+    lrclib_id: Option<i64>,
+    emit: impl FnOnce(&str, serde_json::Value),
+) -> Result<(), String> {
     let tid = track_id.trim();
     if tid.is_empty() {
         return Err("track_id cannot be empty".to_string());
@@ -1102,8 +2623,19 @@ pub(crate) fn save_track_lyrics_with_conn(
         return Err("lrc_content cannot be empty".to_string());
     }
     let src = source.unwrap_or("user");
-    crate::db::save_track_lyrics(conn, tid, title, artist, content, src)
-        .map_err(|e| e.to_string())?;
+    crate::db::save_track_lyrics_with_meta(
+        conn,
+        tid,
+        title,
+        artist,
+        content,
+        src,
+        matched_title,
+        matched_artist,
+        lrclib_id,
+        CURRENT_LYRICS_MATCHER_VERSION,
+    )
+    .map_err(|e| e.to_string())?;
     emit("lyrics-updated", serde_json::json!({ "track_id": tid }));
     Ok(())
 }
@@ -1227,12 +2759,35 @@ pub async fn align_lyrics_with_ai(
     audio_path: String,
     plain_lyrics: String,
 ) -> Result<String, String> {
+    align_or_transcribe_lyrics_with_ai(app, audio_path, Some(plain_lyrics), None, None).await
+}
+
+pub async fn align_or_transcribe_lyrics_with_ai(
+    app: tauri::AppHandle,
+    audio_path: String,
+    plain_lyrics: Option<String>,
+    mode: Option<String>,
+    language: Option<String>,
+) -> Result<String, String> {
     use std::io::Write;
     use std::process::Command;
     use tauri::Manager;
 
+    let is_transcribe = mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("transcribe"));
+    let lyrics_text = plain_lyrics.unwrap_or_default();
+    if !is_transcribe && lyrics_text.trim().is_empty() {
+        return Err("Thiếu lời bài hát dạng plain để đồng bộ AI.".to_string());
+    }
+
     // Fail fast with an actionable message instead of spawning the whole script.
     check_ai_sync_available()?;
+
+    let _permit = AI_SYNC_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| "Hàng đợi AI Auto-Sync đã đóng.".to_string())?;
 
     let resolved_audio_path = resolve_audio_path_for_alignment(&app, &audio_path).await?;
 
@@ -1259,15 +2814,29 @@ pub async fn align_lyrics_with_ai(
             "Khong tim thay script ai_lyrics_aligner.py trong goi ung dung.".to_string()
         })?;
 
-    // Run Whisper forced-alignment on a blocking thread so we never stall Tauri's async executor.
-    tokio::task::spawn_blocking(move || {
-        let mut temp_lyrics_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-        write!(temp_lyrics_file, "{}", plain_lyrics).map_err(|e| e.to_string())?;
+    let lang_arg = language
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty());
 
-        let output = Command::new(python_bin)
-            .arg(&script_path)
-            .arg(&resolved_audio_path)
-            .arg(temp_lyrics_file.path())
+    // Run Whisper forced-alignment / transcription on a blocking thread so we never stall Tauri's async executor.
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(python_bin);
+        cmd.arg(&script_path).arg(&resolved_audio_path);
+        let _temp_holder = if is_transcribe {
+            cmd.arg("--transcribe");
+            None
+        } else {
+            let mut temp_lyrics_file =
+                tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+            write!(temp_lyrics_file, "{}", lyrics_text).map_err(|e| e.to_string())?;
+            cmd.arg(temp_lyrics_file.path());
+            Some(temp_lyrics_file)
+        };
+        if let Some(ref lang) = lang_arg {
+            cmd.arg(lang);
+        }
+
+        let output = cmd
             .output()
             .map_err(|e| format!("Failed to execute python3: {}", e))?;
 
@@ -1278,7 +2847,8 @@ pub async fn align_lyrics_with_ai(
             let trimmed = stdout.trim().to_string();
             if trimmed.is_empty() {
                 return Err(format!(
-                    "AI Alignment thất bại: Kết quả trả về trống.\n{}",
+                    "AI {} thất bại: Kết quả trả về trống.\n{}",
+                    if is_transcribe { "Transcribe" } else { "Alignment" },
                     stderr
                 ));
             }
@@ -1289,7 +2859,12 @@ pub async fn align_lyrics_with_ai(
             return Err("Thiếu thư viện AI. Vui lòng mở Terminal và chạy lệnh: pip3.11 install stable-ts torch --break-system-packages".to_string());
         }
 
-        Err(format!("AI Alignment thất bại: {}\n{}", stdout, stderr))
+        Err(format!(
+            "AI {} thất bại: {}\n{}",
+            if is_transcribe { "Transcribe" } else { "Alignment" },
+            stdout,
+            stderr
+        ))
     })
     .await
     .map_err(|e| format!("AI Alignment task failed: {}", e))?
@@ -1440,8 +3015,198 @@ mod tests {
 
     #[test]
     fn test_clean_title_unknown_artist() {
-        // When artist is empty/unknown, don't try to match
-        assert_eq!(clean_title_smart("Artist - Song Title", ""), "Artist");
+        // When artist is empty/unknown and right side is not a pure noise tag, extract song title.
+        assert_eq!(clean_title_smart("Artist - Song Title", ""), "Song Title");
+    }
+
+    #[test]
+    fn test_parse_track_metadata_real_world_youtube_cases() {
+        // 1. Concatenated channel handle + parenthetical subtitle
+        let q1 = parse_track_metadata(
+            "Gareth Gates - Anyone Of Us (Stupid Mistake)",
+            "GarethGatesOfficial",
+            Some(231.0),
+        );
+        assert_eq!(q1.primary_title, "Anyone Of Us (Stupid Mistake)");
+        assert!(q1.title_variants.contains(&"Anyone Of Us".to_string()));
+        assert_eq!(q1.effective_artist, "Gareth Gates");
+        assert!(!q1.is_non_single);
+
+        // 2. Lowercase concatenated channel handle
+        let q2 = parse_track_metadata(
+            "Ronan Keating - When You Say Nothing At All",
+            "ronankeatingofficial",
+            Some(253.0),
+        );
+        assert_eq!(q2.primary_title, "When You Say Nothing At All");
+        assert_eq!(q2.effective_artist, "Ronan Keating");
+
+        // 3. Aggregator lyric channel (`7clouds`)
+        let q3 = parse_track_metadata("Wham! - Last Christmas (Lyrics)", "7clouds", Some(263.0));
+        assert_eq!(q3.primary_title, "Last Christmas");
+        assert_eq!(q3.effective_artist, "Wham!");
+
+        // 4. Pipe-delimited Vietnamese MV
+        let q4 = parse_track_metadata(
+            "Trúc Nhân | VẠN SỰ NHƯ Ý | Official MV",
+            "Trúc Nhân",
+            Some(245.0),
+        );
+        assert_eq!(q4.primary_title, "VẠN SỰ NHƯ Ý");
+        assert_eq!(q4.effective_artist, "Trúc Nhân");
+
+        // 5. Double-pipe remix / cover attribution
+        let q5 = parse_track_metadata(
+            "KHÔNG MÔN ĐĂNG HỘ ĐỐI REMIX || Nguyên Vĩ || Sha Băng Cover ",
+            "Sha Băng Singer",
+            Some(341.0),
+        );
+        assert_eq!(q5.primary_title, "KHÔNG MÔN ĐĂNG HỘ ĐỐI");
+        assert_eq!(q5.effective_artist, "Nguyên Vĩ");
+        assert!(q5.artist_candidates.contains(&"Nguyên Vĩ".to_string()));
+        assert!(q5.raw_title_has_variant.contains(&"remix".to_string()));
+
+        // 6. Full album mix must be rejected as non-single
+        let q6 = parse_track_metadata("Madis - Sail (Full Album 2022)", "Madis", Some(2500.0));
+        assert!(q6.is_non_single);
+
+        // 7. Artist names with hyphen/punctuation
+        let q7 = parse_track_metadata("Ne-Yo - Mad [Official Video]", "NE-YO", Some(254.0));
+        assert_eq!(q7.primary_title, "Mad");
+        assert!(q7.effective_artist.to_lowercase().contains("ne-yo") || q7.effective_artist.to_lowercase().contains("ne"));
+
+        let q8 = parse_track_metadata(
+            "*NSYNC - Bye Bye Bye (Official Video)",
+            "*NSYNC",
+            Some(239.0),
+        );
+        assert_eq!(q8.primary_title, "Bye Bye Bye");
+        assert_eq!(q8.effective_artist, "*NSYNC");
+    }
+
+    #[test]
+    fn test_verify_lyrics_candidate_hard_gates() {
+        let q_gareth = parse_track_metadata(
+            "Gareth Gates - Anyone Of Us (Stupid Mistake)",
+            "GarethGatesOfficial",
+            Some(231.0),
+        );
+        let swapped = LrcCandidate {
+            id: 16354769,
+            track_name: "gareth gates".into(),
+            artist_name: "with you all the time".into(),
+            album_name: "".into(),
+            duration: 260.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        assert_eq!(verify_lyrics_candidate(&swapped, &q_gareth, Some(231.0)), None);
+
+        let wrong_song_same_artist = LrcCandidate {
+            id: 99999,
+            track_name: "With You All The Time".into(),
+            artist_name: "Gareth Gates".into(),
+            album_name: "".into(),
+            duration: 232.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        assert_eq!(
+            verify_lyrics_candidate(&wrong_song_same_artist, &q_gareth, Some(231.0)),
+            None
+        );
+
+        let exact = LrcCandidate {
+            id: 15352285,
+            track_name: "Anyone Of Us (Stupid Mistake)".into(),
+            artist_name: "Gareth Gates".into(),
+            album_name: "What My Heart Wants To Say".into(),
+            duration: 231.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        let short = LrcCandidate {
+            id: 32735246,
+            track_name: "Anyone of Us".into(),
+            artist_name: "Gareth Gates".into(),
+            album_name: "".into(),
+            duration: 227.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        let s_exact = verify_lyrics_candidate(&exact, &q_gareth, Some(231.0)).expect("exact match");
+        let s_short = verify_lyrics_candidate(&short, &q_gareth, Some(231.0)).expect("core match");
+        assert!(s_exact > s_short, "exact subtitle + duration match must beat shorter variant");
+
+        // Vietnamese diacritic equivalence (`Nguyên Vĩ` == `Nguyễn Vĩ`)
+        let q_vi = parse_track_metadata(
+            "KHÔNG MÔN ĐĂNG HỘ ĐỐI REMIX || Nguyên Vĩ || Sha Băng Cover ",
+            "Sha Băng Singer",
+            Some(341.0),
+        );
+        let cand_vi = LrcCandidate {
+            id: 41374831,
+            track_name: "Không Môn Đăng Hộ Đối".into(),
+            artist_name: "Nguyễn Vĩ".into(),
+            album_name: "".into(),
+            duration: 341.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        assert!(verify_lyrics_candidate(&cand_vi, &q_vi, Some(341.0)).is_some());
+
+        // Karaoke rejected when local title is not karaoke
+        let karaoke = LrcCandidate {
+            id: 555,
+            track_name: "Anyone Of Us (Karaoke Version)".into(),
+            artist_name: "Gareth Gates".into(),
+            album_name: "".into(),
+            duration: 231.0,
+            has_synced: true,
+            has_plain: true,
+        };
+        assert_eq!(verify_lyrics_candidate(&karaoke, &q_gareth, Some(231.0)), None);
+    }
+
+    #[test]
+    fn test_web_lyrics_parsers_and_ssrf_allowlist() {
+        let ovh = serde_json::json!({
+            "lyrics": "Paroles de la chanson Anyone Of Us\r\nLine one of the song\r\nLine two of the song\r\nLine three of the song"
+        })
+        .to_string();
+        let parsed = parse_lyrics_ovh_body(&ovh).expect("valid lyrics.ovh");
+        assert!(!parsed.contains("Paroles de la chanson"));
+        assert!(parsed.contains("Line one of the song"));
+        assert_eq!(parse_lyrics_ovh_body(r#"{"lyrics":"<html>oops</html>"}"#), None);
+
+        assert!(is_allowed_web_lyrics_url("https://genius.com/Gareth-gates-anyone-of-us-lyrics").is_some());
+        assert!(is_allowed_web_lyrics_url("http://genius.com/test").is_none());
+        assert!(is_allowed_web_lyrics_url("https://127.0.0.1/lyrics").is_none());
+        assert!(is_allowed_web_lyrics_url("https://evil.example/lyrics").is_none());
+        assert!(is_allowed_web_lyrics_url("https://genius.com:8443/test").is_none());
+
+        let ddg = r#"
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2F127.0.0.1%2Fsecret">Bad</a>
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgenius.com%2FGareth-gates-anyone-of-us-lyrics">Genius</a>
+        "#;
+        assert_eq!(
+            extract_ddg_allowlisted_lyrics_urls(ddg, 3),
+            vec!["https://genius.com/Gareth-gates-anyone-of-us-lyrics".to_string()]
+        );
+
+        let q = parse_track_metadata("Gareth Gates - Anyone Of Us", "GarethGatesOfficial", None);
+        let good_html = r#"
+            <html><head><title>Gareth Gates – Anyone Of Us Lyrics | Genius Lyrics</title></head>
+            <body><div data-lyrics-container="true">I've been letting you down, down<br/>Girl I know I've been such a fool<br/>Giving into temptation<br/>When I should have played it cool</div></body></html>
+        "#;
+        let (_t, text) = extract_web_lyrics_from_html("genius.com", good_html, &q).expect("valid genius");
+        assert!(text.contains("I've been letting you down"));
+
+        let wrong_title_html = r#"
+            <html><head><title>Gareth Gates – With You All The Time Lyrics | Genius Lyrics</title></head>
+            <body><div data-lyrics-container="true">When you think you're alone<br/>When you cry cause someone's unfair<br/>You can rest assured<br/>I'm always there</div></body></html>
+        "#;
+        assert_eq!(extract_web_lyrics_from_html("genius.com", wrong_title_html, &q), None);
     }
 
     // ── Heuristic pick tests ──────────────────────────────────────────

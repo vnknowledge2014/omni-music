@@ -222,4 +222,65 @@ describe('Adversarial Challenge: Wave 2 Lyrics Engine & Persistence', () => {
     expect(isSynced).toBe(false)
     expect(errorMsg).toBe('')
   })
+
+  it('invalidates stale v1 lrclib cache entries while preserving user/ai_sync/v2 entries', () => {
+    const CURRENT_VER = 2
+    const isStale = (res: any): boolean => {
+      if (!res || typeof res !== 'object') return true
+      const src = typeof res.source === 'string' ? res.source : ''
+      const ver = typeof res.matcherVersion === 'number' ? res.matcherVersion : 0
+      return (!src || src === 'lrclib') && ver < CURRENT_VER
+    }
+
+    // Legacy raw LRCLIB cache (no source, no matcherVersion) -> stale
+    expect(isStale({ id: 16354769, syncedLyrics: '[00:08.83] Wrong song' })).toBe(true)
+    // Explicit v1 lrclib -> stale
+    expect(isStale({ source: 'lrclib', matcherVersion: 1, syncedLyrics: '[00:08.83] Wrong' })).toBe(true)
+    // v2 lrclib -> fresh
+    expect(isStale({ source: 'lrclib', matcherVersion: 2, syncedLyrics: '[00:10.00] Right' })).toBe(false)
+    // User / AI / sidecar / web sources are always preserved
+    expect(isStale({ source: 'user', syncedLyrics: '[00:01.00] Custom' })).toBe(false)
+    expect(isStale({ source: 'ai_sync', syncedLyrics: '[00:01.00] Aligned' })).toBe(false)
+    expect(isStale({ source: 'ai_transcribe', syncedLyrics: '[00:01.00] Transcribed' })).toBe(false)
+    expect(isStale({ source: 'local_sidecar', syncedLyrics: '[00:01.00] Local' })).toBe(false)
+    expect(isStale({ source: 'web_lyrics', plainLyrics: 'Plain lyrics' })).toBe(false)
+    expect(isStale({ source: 'web_search', plainLyrics: 'Plain web lyrics' })).toBe(false)
+  })
+
+  it('builds valid candidate search, lrclibId apply, clear lyrics, and transcribe payloads', async () => {
+    const { buildGapRequest } = await import('../lib/gapClient')
+
+    const searchReq = buildGapRequest('fetch_lyrics', {
+      title: 'Gareth Gates - Anyone Of Us (Stupid Mistake)',
+      artist: 'GarethGatesOfficial',
+      duration: 231,
+      trackId: '1ac67a08de492d07',
+      searchQuery: 'Anyone Of Us Gareth Gates',
+    })
+    expect(searchReq.query).toContain('searchQuery')
+    expect(searchReq.query).toContain('candidates')
+    expect(searchReq.query).toContain('matcherVersion')
+    expect(searchReq.variables.searchQuery).toBe('Anyone Of Us Gareth Gates')
+
+    const applyReq = buildGapRequest('fetch_lyrics', {
+      title: 'Gareth Gates - Anyone Of Us (Stupid Mistake)',
+      artist: 'GarethGatesOfficial',
+      trackId: '1ac67a08de492d07',
+      lrclibId: 15352285,
+    })
+    expect(applyReq.variables.lrclibId).toBe(15352285)
+
+    const clearReq = buildGapRequest('save_track_lyrics', {
+      trackId: '1ac67a08de492d07',
+      clear: true,
+    })
+    expect(clearReq.variables.clear).toBe(true)
+
+    const transcribeReq = buildGapRequest('align_lyrics_with_ai', {
+      audioPath: 'yt:iFa6I9KN63Q',
+      mode: 'transcribe',
+    })
+    expect(transcribeReq.variables.mode).toBe('transcribe')
+    expect(transcribeReq.variables.audioPath).toBe('yt:iFa6I9KN63Q')
+  })
 })

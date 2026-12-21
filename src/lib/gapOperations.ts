@@ -45,7 +45,7 @@ const YOUTUBE_SEARCH_SELECTION =
 const STREAM_TRACK_SELECTION = '{ video_id title artist duration thumbnail_url }'
 const YOUTUBE_MIX_SELECTION = TRACK_SELECTION
 const LYRICS_RESULT_SELECTION =
-  '{ id name trackName artistName albumName duration instrumental syncedLyrics plainLyrics source }'
+  '{ id name trackName artistName albumName duration instrumental syncedLyrics plainLyrics source matcherVersion candidates { id trackName artistName albumName duration hasSynced hasPlain } }'
 const WEB_SEARCH_SELECTION = '{ query results }'
 const IMAGE_SEARCH_SELECTION = '{ query urls }'
 const HEADPHONE_EQ_SELECTION = '{ found headphone gains }'
@@ -630,6 +630,10 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('artist', 'String'),
       a('lrcContent', 'String', camelAliases('lrcContent')),
       a('source', 'String'),
+      a('clear', 'Boolean'),
+      a('matchedTitle', 'String', camelAliases('matchedTitle')),
+      a('matchedArtist', 'String', camelAliases('matchedArtist')),
+      a('lrclibId', 'Int', camelAliases('lrclibId')),
     ],
   },
   {
@@ -826,6 +830,10 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('duration', 'Float'),
       a('trackId', 'ID', camelAliases('trackId')),
       a('filePath', 'String', camelAliases('filePath')),
+      a('forceRefresh', 'Boolean', camelAliases('forceRefresh')),
+      a('lrclibId', 'Int', camelAliases('lrclibId')),
+      a('searchQuery', 'String', camelAliases('searchQuery')),
+      a('includeWebFallback', 'Boolean', camelAliases('includeWebFallback')),
     ],
     selection: LYRICS_RESULT_SELECTION,
   },
@@ -903,6 +911,8 @@ const OPS_LIST: readonly GapOperationDef[] = [
     args: [
       a('audioPath', 'String', camelAliases('audioPath')),
       a('plainLyrics', 'String', camelAliases('plainLyrics')),
+      a('mode', 'String'),
+      a('language', 'String'),
     ],
     selection: ALIGN_LYRICS_SELECTION,
     normalizeResult: unwrapKey('lrc'),

@@ -3363,5 +3363,71 @@ async fn m19_get_playlists_query_filter_and_room_queue_dedupe_and_replace() {
     assert_eq!(allow_dup["roomQueueAddBatch"]["total_count"], 5);
 }
 
+#[tokio::test]
+async fn lyrics_v2_save_metadata_fetch_and_clear_over_graphql() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    // 1. Save lyrics with full matched metadata & lrclibId
+    let saved = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation {
+            saveTrackLyrics(
+                trackId: "trk-lyr-v2",
+                title: "Gareth Gates - Anyone Of Us (Stupid Mistake)",
+                artist: "GarethGatesOfficial",
+                lrcContent: "[00:10.00] I've been letting you down",
+                source: "lrclib",
+                matchedTitle: "Anyone Of Us (Stupid Mistake)",
+                matchedArtist: "Gareth Gates",
+                lrclibId: 15352285
+            )
+        }"#,
+        None,
+    )
+    .await;
+    assert_eq!(saved["saveTrackLyrics"], true);
+
+    // 2. Fetch back from Tier 2 SQLite with matched metadata + matcherVersion == 2
+    let fetched = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query {
+            fetchLyrics(
+                title: "Gareth Gates - Anyone Of Us (Stupid Mistake)",
+                artist: "GarethGatesOfficial",
+                trackId: "trk-lyr-v2"
+            ) {
+                id trackName artistName syncedLyrics source matcherVersion
+            }
+        }"#,
+        None,
+    )
+    .await;
+    assert_eq!(fetched["fetchLyrics"]["id"], 15352285);
+    assert_eq!(fetched["fetchLyrics"]["trackName"], "Anyone Of Us (Stupid Mistake)");
+    assert_eq!(fetched["fetchLyrics"]["artistName"], "Gareth Gates");
+    assert_eq!(fetched["fetchLyrics"]["source"], "lrclib");
+    assert_eq!(fetched["fetchLyrics"]["matcherVersion"], 2);
+
+    // 3. Clear lyrics via `saveTrackLyrics(clear: true)`
+    let cleared = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { saveTrackLyrics(trackId: "trk-lyr-v2", clear: true) }"#,
+        None,
+    )
+    .await;
+    assert_eq!(cleared["saveTrackLyrics"], true);
+
+    // 4. Confirm deleted from DB (no network call because includeWebFallback: false is tested with non-single)
+    let gone = _handles
+        .with_db_reader(|conn| crate::db::get_track_lyrics(conn, "trk-lyr-v2").map_err(|e| e.to_string()))
+        .unwrap();
+    assert!(gone.is_none(), "saveTrackLyrics(clear: true) must delete row from track_lyrics");
+}
+
+
 
 

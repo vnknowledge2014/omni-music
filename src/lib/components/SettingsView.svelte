@@ -54,6 +54,8 @@
     getDownloadQuality,
     setDownloadQuality,
     getAutoFixMetadata,
+    getAutoAiLyricsSync,
+    setAutoAiLyricsSync,
     setAutoFixMetadata,
     type DownloadQuality,
   } from '../settingsState.svelte.ts'
@@ -339,6 +341,7 @@
   }
   // Persisted and actually honoured by download_youtube (was a dead toggle).
   let autoDownload = $state(getAutoFixMetadata())
+  let autoAiLyricsSync = $state(getAutoAiLyricsSync())
   let siriStatus = $state('')
   let siriState = $state<'idle' | 'installing' | 'done' | 'error'>('idle')
   let siriTimer: ReturnType<typeof setTimeout> | null = null
@@ -1922,6 +1925,27 @@
           </label>
         </div>
       </div>
+      {#if isTauri()}
+        <div class="divider"></div>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">{i18n.t('settings.auto_ai_lyrics_sync')}</span>
+            <span class="description">{i18n.t('settings.auto_ai_lyrics_sync_desc')}</span>
+          </div>
+          <div class="setting-action">
+            <label class="toggle-switch" aria-label={i18n.t('settings.auto_ai_lyrics_sync')}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={i18n.t('settings.auto_ai_lyrics_sync')}
+                bind:checked={autoAiLyricsSync}
+                onchange={() => setAutoAiLyricsSync(autoAiLyricsSync)}
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+      {/if}
       <div class="divider"></div>
       {#if isTauri()}
         <div class="setting-item">

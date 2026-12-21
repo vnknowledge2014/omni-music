@@ -73,6 +73,16 @@ type YouTubeMixTrack {
     year: Int
 }
 
+type LyricsCandidate {
+    id: Int!
+    trackName: String!
+    artistName: String!
+    albumName: String!
+    duration: Float!
+    hasSynced: Boolean!
+    hasPlain: Boolean!
+}
+
 type LyricsResult {
     id: Int
     name: String
@@ -84,6 +94,8 @@ type LyricsResult {
     syncedLyrics: String
     plainLyrics: String
     source: String
+    matcherVersion: Int
+    candidates: [LyricsCandidate!]
 }
 
 type WebSearchResult {
@@ -175,7 +187,15 @@ type Query {
         trackId: ID,
         track_id: ID,
         filePath: String,
-        file_path: String
+        file_path: String,
+        forceRefresh: Boolean,
+        force_refresh: Boolean,
+        lrclibId: Int,
+        lrclib_id: Int,
+        searchQuery: String,
+        search_query: String,
+        includeWebFallback: Boolean,
+        include_web_fallback: Boolean
     ): LyricsResult
     webSearch(query: String!): WebSearchResult!
     imageSearch(query: String!): ImageSearchResult!
@@ -229,7 +249,9 @@ type Mutation {
         audioPath: String,
         audio_path: String,
         plainLyrics: String,
-        plain_lyrics: String
+        plain_lyrics: String,
+        mode: String,
+        language: String
     ): AlignLyricsResult!
 
     prefetchStream(
@@ -850,6 +872,14 @@ impl Connector for MediaConnector {
                 let duration = arg_f64(&args, &["duration"]);
                 let track_id = arg_str(&args, &["trackId", "track_id"]);
                 let file_path = arg_str(&args, &["filePath", "file_path"]);
+                let force_refresh = arg_bool(&args, &["forceRefresh", "force_refresh"]).unwrap_or(false);
+                let lrclib_id = args
+                    .get("lrclibId")
+                    .or_else(|| args.get("lrclib_id"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+                let search_query = arg_str(&args, &["searchQuery", "search_query"]);
+                let include_web_fallback =
+                    arg_bool(&args, &["includeWebFallback", "include_web_fallback"]).unwrap_or(true);
 
                 let app_opt = self.handles.app_handle.as_ref();
                 let db_guard = app_opt.and_then(|a| a.try_state::<crate::db::DbState>());
@@ -857,7 +887,7 @@ impl Connector for MediaConnector {
                     .as_deref()
                     .or(self.handles.headless_db.as_deref());
 
-                let res = crate::lyrics::fetch_lyrics_with_opt_app(
+                let res = crate::lyrics::fetch_lyrics_with_options(
                     app_opt,
                     db_ref,
                     title,
@@ -865,6 +895,12 @@ impl Connector for MediaConnector {
                     duration,
                     track_id,
                     file_path,
+                    crate::lyrics::FetchLyricsOptions {
+                        force_refresh,
+                        lrclib_id,
+                        search_query,
+                        include_web_fallback,
+                    },
                 )
                 .await
                 .map_err(ngc_from_domain_err)?;
@@ -1034,7 +1070,16 @@ impl Connector for MediaConnector {
             "alignLyricsWithAi" => {
                 Self::require_desktop(&meta, "alignLyricsWithAi")?;
                 let audio_path = req_str(&args, &["audioPath", "audio_path"])?;
-                let plain_lyrics = req_str(&args, &["plainLyrics", "plain_lyrics"])?;
+                let mode = arg_str(&args, &["mode"]);
+                let language = arg_str(&args, &["language"]);
+                let is_transcribe = mode
+                    .as_deref()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("transcribe"));
+                let plain_lyrics = if is_transcribe {
+                    arg_str(&args, &["plainLyrics", "plain_lyrics"])
+                } else {
+                    Some(req_str(&args, &["plainLyrics", "plain_lyrics"])?)
+                };
                 if request.dry_run {
                     crate::lyrics::check_ai_sync_available().map_err(ngc_from_domain_err)?;
                     return mutate_dry_run_ok(json!({ "wouldAlign": audio_path }));
@@ -1045,9 +1090,15 @@ impl Connector for MediaConnector {
                         ngc_from_domain_err,
                     )
                 })?;
-                let lrc = crate::lyrics::align_lyrics_with_ai(app, audio_path, plain_lyrics)
-                    .await
-                    .map_err(ngc_from_domain_err)?;
+                let lrc = crate::lyrics::align_or_transcribe_lyrics_with_ai(
+                    app,
+                    audio_path,
+                    plain_lyrics,
+                    mode,
+                    language,
+                )
+                .await
+                .map_err(ngc_from_domain_err)?;
                 mutate_ok(json!({ "lrc": lrc }), "")
             }
             "prefetchStream" => {

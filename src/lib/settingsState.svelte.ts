@@ -62,6 +62,15 @@ export function setAutoFixMetadata(value: boolean) {
   safeLocalSet('omni_auto_fix_metadata', String(value));
 }
 
+/** Whether plain lyrics trigger background Whisper forced-alignment automatically on desktop. */
+export function getAutoAiLyricsSync(): boolean {
+  return safeLocalGet('omni_auto_ai_lyrics_sync') === 'true';
+}
+
+export function setAutoAiLyricsSync(value: boolean) {
+  safeLocalSet('omni_auto_ai_lyrics_sync', String(value));
+}
+
 class SettingsState {
   sidebarOrder = $state<string[]>([]);
   federationStatus = $state<FederationStatus | null>(null);

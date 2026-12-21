@@ -163,7 +163,7 @@ pub struct LyricsSystemOneDecision {
 }
 
 fn normalize_tokens(s: &str) -> Vec<String> {
-    s.to_lowercase()
+    fold_vi_to_ascii(&s.to_lowercase())
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
@@ -355,48 +355,55 @@ pub fn pick_best_lyrics_candidate_with_backend(
             token_jaccard(&local_artist_tokens, &c_artist_tokens)
         };
 
-        let mut score = 2.6 * title_sim + 1.8 * artist_sim;
-
-        // Duration similarity kernel
-        if local_duration > 1.0 && c.duration > 1.0 {
-            let diff = (c.duration - local_duration).abs();
-            if diff <= 3.0 {
-                score += 2.2;
-            } else if diff <= 8.0 {
-                score += 1.4;
-            } else if diff <= 18.0 {
-                score += 0.4;
-            } else if diff <= 45.0 {
-                score -= 1.2;
-            } else {
-                score -= 4.5;
-            }
-        }
-
-        // Synced lyrics preference
-        if c.has_synced {
-            score += 1.1;
-        } else if c.has_plain {
-            score += 0.2;
+        let mut score = if title_sim < 0.35 {
+            // Hard floor: never let artist/duration/synced bonuses rescue a wrong song title.
+            -6.0
         } else {
-            score -= 3.0;
-        }
+            let mut s = 2.6 * title_sim + 1.8 * artist_sim;
 
-        // Version mismatch penalty (remix / live / acoustic / sped up / slowed / karaoke)
-        let c_lower = format!("{} {}", c.track_name, c.album_name).to_lowercase();
-        for variant in [
-            "remix",
-            "live",
-            "acoustic",
-            "karaoke",
-            "sped up",
-            "slowed",
-            "nightcore",
-        ] {
-            if c_lower.contains(variant) && !lower_local.contains(variant) {
-                score -= 3.2;
+            // Duration similarity kernel
+            if local_duration > 1.0 && c.duration > 1.0 {
+                let diff = (c.duration - local_duration).abs();
+                if diff <= 3.0 {
+                    s += 2.2;
+                } else if diff <= 8.0 {
+                    s += 1.4;
+                } else if diff <= 18.0 {
+                    s += 0.4;
+                } else if diff <= 45.0 {
+                    s -= 1.2;
+                } else {
+                    s -= 4.5;
+                }
             }
-        }
+
+            // Synced lyrics preference
+            if c.has_synced {
+                s += 1.1;
+            } else if c.has_plain {
+                s += 0.2;
+            } else {
+                s -= 3.0;
+            }
+
+            // Version mismatch penalty (remix / live / acoustic / sped up / slowed / karaoke)
+            let c_lower = format!("{} {}", c.track_name, c.album_name).to_lowercase();
+            for variant in [
+                "remix",
+                "live",
+                "acoustic",
+                "karaoke",
+                "sped up",
+                "slowed",
+                "nightcore",
+            ] {
+                if c_lower.contains(variant) && !lower_local.contains(variant) {
+                    s -= 3.2;
+                }
+            }
+            s
+        };
+        let _ = &mut score;
 
         if score > best_quality {
             best_quality = score;
@@ -420,7 +427,7 @@ pub fn pick_best_lyrics_candidate_with_backend(
 
     // Sigmoid calibration for `has_valid_match` (`noul` question)
     let valid_prob = round4(1.0 / (1.0 + (-(best_quality - 1.5)).exp()));
-    let picked_id = if valid_prob >= 0.45 {
+    let picked_id = if valid_prob >= 0.60 {
         Some(candidates[best_idx].id)
     } else {
         None
@@ -1293,6 +1300,9 @@ pub fn should_route_to_fast_llm(
     if trimmed.is_empty() || trimmed.chars().count() > 160 {
         return false;
     }
+    if is_complex_for_system_one_fast_path(trimmed) {
+        return false;
+    }
     if s1_decision
         .and_then(|d| d.needs_llm_score)
         .is_some_and(|s| s >= 0.85)
@@ -1347,6 +1357,114 @@ pub fn should_route_to_fast_llm(
         return true;
     }
     trimmed.chars().count() <= 60
+}
+
+/// Pre-gate determining whether a prompt is too complex, conditional, multi-step,
+/// or parameter-heavy for System-1 fast-path execution.
+///
+/// Returning `true` forces immediate escalation to System-2 (LLM), avoiding both
+/// misrouted fast-path actions (e.g. cross-clause `"chuyển sang nguồn cá nhân"` +
+/// `"phòng nghe"`) and wasted local System-1 inference latency.
+pub fn is_complex_for_system_one_fast_path(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() > 100 {
+        return true;
+    }
+    if trimmed.contains('\n') || trimmed.contains("; ") {
+        return true;
+    }
+
+    // Multiple sentences (ignoring decimal numbers like `0.5`, ellipses `...`, and abbreviations).
+    let chars: Vec<char> = trimmed.chars().collect();
+    let lower = trimmed.to_lowercase();
+    let folded = fold_vi_to_ascii(&lower);
+    let mut sentence_breaks = 0usize;
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let next = chars.get(i + 1).copied();
+        let next2 = chars.get(i + 2).copied();
+        // Ignore decimal points (`0.5`), ellipses (`...`), and trailing punctuation.
+        if ch == '.' && (prev.is_some_and(|c| c.is_ascii_digit() || c == '.') || next == Some('.')) {
+            continue;
+        }
+        if next.is_some_and(|c| c.is_whitespace()) && next2.is_some() {
+            if ch == '.' {
+                let prefix_lower = chars[..i].iter().collect::<String>().to_lowercase();
+                if ["ft", "feat", "vs", "mr", "mrs", "dr", "st"]
+                    .iter()
+                    .any(|abbr| {
+                        prefix_lower
+                            .rsplit(|c: char| !c.is_alphabetic())
+                            .next()
+                            .is_some_and(|w| w == *abbr)
+                    })
+                {
+                    continue;
+                }
+            }
+            sentence_breaks += 1;
+        }
+    }
+    if sentence_breaks >= 1 {
+        return true;
+    }
+
+    // Technical / A2A parameter cues.
+    const TECH_TOKENS: &[&str] = &[
+        "targetdeviceid",
+        "playbacksource",
+        "roomid",
+        "playlistid",
+        "trackid",
+        "membertoken",
+    ];
+    if TECH_TOKENS.iter().any(|tok| folded.contains(tok)) {
+        return true;
+    }
+    if (trimmed.contains('(') || trimmed.contains('{')) && trimmed.contains(": ") {
+        return true;
+    }
+
+    // Conditional, multi-step, or negative-filter clauses.
+    const COMPLEX_PHRASES: &[&str] = &[
+        "neu ",
+        " thi ",
+        "sau do",
+        "uu tien",
+        "khong lay",
+        "ngoai tru",
+        "chuyen sang nguon",
+        "nguon phong nghe",
+        "nguon ca nhan",
+        "va phat",
+        "roi phat",
+        "if ",
+        " then ",
+        "and then",
+        "unless",
+        "except",
+        "prefer ",
+        "do not play",
+        "don't play",
+        "instead of",
+        "switch source",
+        "personal source",
+        "room source",
+    ];
+    if COMPLEX_PHRASES.iter().any(|p| folded.contains(p)) {
+        return true;
+    }
+
+    // Quoted track title paired with a parenthetical filter/instruction clause.
+    let has_quote = trimmed.contains('"') || trimmed.contains('“') || trimmed.contains('”');
+    has_quote && trimmed.contains('(')
 }
 
 /// Valid UI tab IDs matching `src/App.svelte`'s `agent-navigate` listener.
@@ -1474,7 +1592,8 @@ pub fn query_gap_s1_for_intent(
         Some(gap_s1::DecisionAnswer::Noul { noul, .. }) => Some(round4(f64::from(*noul))),
         _ => None,
     };
-    let needs_llm = needs_llm_score.is_some_and(|s| s >= 0.75);
+    let needs_llm = needs_llm_score.is_some_and(|s| s >= 0.50);
+    let force_llm_complex = is_complex_for_system_one_fast_path(prompt);
 
     let s1_nav_tab = match batch.answers.get("navigate_tab") {
         Some(gap_s1::DecisionAnswer::Choice {
@@ -1508,7 +1627,7 @@ pub fn query_gap_s1_for_intent(
         tool,
         args,
         reply,
-        needs_llm: needs_llm || mapped_needs_llm,
+        needs_llm: force_llm_complex || needs_llm || mapped_needs_llm,
         needs_llm_score,
         is_injection_suspected: injection_route.is_injection_suspected,
         backend: backend_tag,
@@ -1910,13 +2029,23 @@ fn resolve_safe_navigate_tab(
     intent: &str,
     s1_nav_tab: Option<(&str, f32)>,
 ) -> Option<&'static str> {
-    if has_non_navigation_action_keywords(folded) {
+    if is_complex_for_system_one_fast_path(raw_prompt) {
+        return None;
+    }
+    if has_non_navigation_action_keywords(folded) || has_non_nav_intent_terms(folded) {
+        return None;
+    }
+    let trimmed_folded = folded.trim_start();
+    if ["phat ", "play ", "bat bai ", "mo bai "]
+        .iter()
+        .any(|p| trimmed_folded.starts_with(p))
+    {
         return None;
     }
     if let Some(tab) = extract_navigate_tab(folded, raw_prompt) {
         return Some(tab);
     }
-    if intent == "device_settings" && !has_non_nav_intent_terms(folded) {
+    if intent == "device_settings" {
         if let Some((tab, conf)) = s1_nav_tab {
             if conf >= 0.80 {
                 return VALID_NAV_TABS.iter().copied().find(|&t| t == tab);
@@ -1927,13 +2056,20 @@ fn resolve_safe_navigate_tab(
 }
 
 fn has_non_nav_intent_terms(folded: &str) -> bool {
+    let cleaned = folded
+        .replace("yeu thich", " ")
+        .replace("liked songs", " ")
+        .replace("danh sach phat", " ")
+        .replace("tim kiem", " ")
+        .replace("search page", " ")
+        .replace("search view", " ");
     let single_terms = [
         "phat", "play", "dung", "pause", "stop", "next", "prev", "previous", "volume", "thich",
         "like", "tim", "search", "skip", "shuffle", "repeat", "mute", "unmute", "seek",
     ];
     if single_terms
         .iter()
-        .any(|kw| is_word_boundary_match_lower(folded, kw))
+        .any(|kw| is_word_boundary_match_lower(&cleaned, kw))
     {
         return true;
     }
@@ -1945,6 +2081,14 @@ fn has_non_nav_intent_terms(folded: &str) -> bool {
         "tat nhac",
         "tiep theo",
         "bai truoc",
+        "nguon phong nghe",
+        "nguon ca nhan",
+        "chuyen sang nguon",
+        "phat bai",
+        "mo bai",
+        "targetdeviceid",
+        "uu tien",
+        "khong lay",
     ];
     phrase_terms.iter().any(|p| folded.contains(p))
 }
@@ -1984,8 +2128,8 @@ fn has_non_navigation_action_keywords(folded: &str) -> bool {
     false
 }
 
-fn has_navigation_trigger(folded: &str, raw_prompt: &str) -> bool {
-    let triggers = [
+fn find_navigation_trigger_span(folded: &str, raw_prompt: &str) -> Option<(usize, usize, bool)> {
+    const TRIGGERS: &[&str] = &[
         "dua toi den", "dua minh den", "cho toi den", "cho minh den", "dan toi den",
         "chuyen sang", "chuyen den", "chuyen qua", "chuyen toi", "di den", "di toi",
         "qua trang", "qua tab", "qua giao dien", "sang trang", "sang tab",
@@ -1994,23 +2138,82 @@ fn has_navigation_trigger(folded: &str, raw_prompt: &str) -> bool {
         "go to ", "goto ", "open ", "navigate ", "take me to ", "bring me to ",
         "switch to ", "show tab", "show page", "show screen",
     ];
-    if triggers.iter().any(|t| folded.contains(t)) {
-        return true;
-    }
-    if is_word_boundary_match_lower(folded, "mo") {
-        // Require `mo` to target UI/page words rather than song playback (`mở bài hát`).
-        if !folded.contains("mo bai") && !folded.contains("mo nhac") {
-            return true;
+    let mut best: Option<(usize, usize)> = None;
+    for t in TRIGGERS {
+        if let Some(pos) = folded.find(t) {
+            let end = pos + t.len();
+            if best.is_none_or(|(bp, _)| pos < bp) {
+                best = Some((pos, end));
+            }
         }
     }
+    if best.is_none()
+        && is_word_boundary_match_lower(folded, "mo")
+        && !folded.contains("mo bai")
+        && !folded.contains("mo nhac")
+    {
+        let mut offset = 0usize;
+        while let Some(rel) = folded[offset..].find("mo") {
+            let start = offset + rel;
+            let end = start + 2;
+            let prev_ok = start == 0
+                || !folded[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let next_ok = end == folded.len()
+                || !folded[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if prev_ok && next_ok {
+                best = Some((start, end));
+                break;
+            }
+            offset = end;
+        }
+    }
+    if let Some((s, e)) = best {
+        return Some((s, e, true));
+    }
     let zh_triggers = ["打开", "进入", "前往", "切换到"];
-    zh_triggers.iter().any(|t| raw_prompt.contains(t))
+    if zh_triggers.iter().any(|t| raw_prompt.contains(t)) {
+        return Some((0, 0, false));
+    }
+    None
+}
+
+fn find_word_boundary_span_from(hay: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
+    let mut offset = from.min(hay.len());
+    while let Some(rel) = hay[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let prev_ok = start == 0
+            || !hay[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let next_ok = end == hay.len()
+            || !hay[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if prev_ok && next_ok {
+            return Some((start, end));
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    None
 }
 
 fn extract_navigate_tab(folded: &str, raw_prompt: &str) -> Option<&'static str> {
-    if !has_navigation_trigger(folded, raw_prompt) {
+    if folded.split_whitespace().count() > 12 {
         return None;
     }
+    if [".", ";", "\n", "(", ")"].iter().any(|d| raw_prompt.contains(d)) {
+        return None;
+    }
+    let (trig_start, trig_end, is_ascii_trig) = find_navigation_trigger_span(folded, raw_prompt)?;
     const TAB_ALIASES: &[(&str, &[&str])] = &[
         ("rooms", &["phong nghe", "listening room", "rooms", "听歌房"]),
         ("settings", &["cai dat", "thiet lap", "settings", "preferences", "设置"]),
@@ -2029,12 +2232,28 @@ fn extract_navigate_tab(folded: &str, raw_prompt: &str) -> Option<&'static str> 
     ];
     for (tab, aliases) in TAB_ALIASES {
         for alias in *aliases {
-            let matched = if alias.is_ascii() {
-                is_word_boundary_match_lower(folded, alias)
-            } else {
-                raw_prompt.contains(alias)
-            };
-            if matched {
+            if alias.is_ascii() {
+                if is_ascii_trig {
+                    // Enforce trigger-before-alias proximity (allowing overlapping triggers like
+                    // `ve [trang] chu` and `vao [phong nghe]`, max 4 words between trigger and alias).
+                    let Some((alias_start, _alias_end)) =
+                        find_word_boundary_span_from(folded, alias, trig_start)
+                    else {
+                        continue;
+                    };
+                    if alias_start >= trig_end {
+                        let gap_words = folded[trig_end..alias_start].split_whitespace().count();
+                        if gap_words <= 4 {
+                            return Some(tab);
+                        }
+                    } else {
+                        // Alias starts inside the trigger span (e.g. `ve [trang] chu`, `vao [phong nghe]`).
+                        return Some(tab);
+                    }
+                } else if is_word_boundary_match_lower(folded, alias) {
+                    return Some(tab);
+                }
+            } else if raw_prompt.contains(alias) {
                 return Some(tab);
             }
         }
@@ -3118,6 +3337,7 @@ mod tests {
                     .unwrap_or_default();
                 let is_complex = state_str.contains("playlist");
                 let is_borderline = state_str.contains("bài hát");
+                let is_mid_noul = state_str.contains("I want it mid");
                 if is_complex {
                     Json(json!({
                         "model": "laya:322m-multilingual-bf16",
@@ -3131,7 +3351,7 @@ mod tests {
                             "needs_llm": { "type": "noul", "noul": 0.91 }
                         }
                     }))
-                } else if is_borderline {
+                } else if is_mid_noul {
                     Json(json!({
                         "model": "laya:322m-multilingual-bf16",
                         "answers": {
@@ -3142,6 +3362,19 @@ mod tests {
                                 "confidence": 0.99
                             },
                             "needs_llm": { "type": "noul", "noul": 0.54 }
+                        }
+                    }))
+                } else if is_borderline {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.99, "pause": 0.01},
+                                "confidence": 0.99
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.44 }
                         }
                     }))
                 } else {
@@ -3204,6 +3437,15 @@ mod tests {
         assert_eq!(borderline_fast.args["action"], "play");
         assert_eq!(borderline_fast.args["query"], "i want it that ways");
         assert!(!borderline_fast.needs_llm);
+
+        let be_mid = backend.clone();
+        let mid_escalate = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("play bài hát \"I want it mid\"", None, &be_mid)
+        })
+        .await
+        .unwrap()
+        .expect("mid noul escalation decision");
+        assert!(mid_escalate.needs_llm, "needs_llm=0.54 must now escalate (>= 0.50)");
 
         let be_complex = backend;
         let escalate = tokio::task::spawn_blocking(move || {
@@ -3648,6 +3890,13 @@ mod tests {
         let long_prompt = "a".repeat(165);
         assert!(!should_route_to_fast_llm(&long_prompt, &q_route, None, false, true));
 
+        let a2a_prompt = r#"Phát bài Gareth Gates - Anyone Of Us (Stupid Mistake) trên trình phát nhạc máy tính (targetDeviceId: "desktop")."#;
+        let a2a_route = route_agent_intent(a2a_prompt, None);
+        assert!(
+            !should_route_to_fast_llm(a2a_prompt, &a2a_route, None, false, true),
+            "A2A prompt with targetDeviceId must bypass fast_agent_model"
+        );
+
         let high_noul = LayaIntentDecision {
             primary_intent: "playback".into(),
             confidence: 0.9,
@@ -3815,6 +4064,106 @@ mod tests {
             ),
             Some("rooms")
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_s1_complexity_pregate_and_cross_clause_nav_guard() {
+        use axum::{Json, Router, routing::post};
+
+        let real_a2a_prompt = r#"Phát bài "Gareth Gates - Anyone Of Us (Stupid Mistake)" (ưu tiên bản Official của Gareth Gates, không lấy karaoke/cover) trên trình phát máy tính (targetDeviceId: "desktop"). Nếu trình phát đang ở nguồn phòng nghe thì chuyển sang nguồn cá nhân và phát luôn."#;
+        assert!(is_complex_for_system_one_fast_path(real_a2a_prompt));
+
+        let folded_real = fold_vi_to_ascii(&real_a2a_prompt.to_lowercase());
+        assert_eq!(
+            resolve_safe_navigate_tab(&folded_real, real_a2a_prompt, "device_settings", Some(("rooms", 0.95))),
+            None
+        );
+        let (_tool, _args, _reply, needs_llm) =
+            map_intent_to_tool_and_args_with_s1(real_a2a_prompt, "device_settings", Some(("rooms", 0.95)), None)
+                .expect("mapped decision");
+        assert!(needs_llm, "complex A2A prompt must always escalate to LLM");
+
+        // Cross-clause negation (`phòng nghe` before `chuyển sang nguồn cá nhân`) must never navigate to rooms.
+        let cross_clause = "Nếu đang ở nguồn phòng nghe thì chuyển sang nguồn cá nhân và phát bài Hello";
+        assert!(is_complex_for_system_one_fast_path(cross_clause));
+        assert_eq!(
+            resolve_safe_navigate_tab(
+                &fold_vi_to_ascii(&cross_clause.to_lowercase()),
+                cross_clause,
+                "device_settings",
+                Some(("rooms", 0.99))
+            ),
+            None
+        );
+
+        // Simple single-clause navigation prompts remain fast-path eligible.
+        for simple in [
+            "đưa tôi đến giao diện phòng nghe",
+            "chuyển sang phòng nghe",
+            "mở cài đặt",
+            "go to lyrics",
+            "về trang chủ",
+        ] {
+            assert!(
+                !is_complex_for_system_one_fast_path(simple),
+                "simple nav prompt must not be blocked: {simple}"
+            );
+            let (_t, _a, _r, nl) =
+                map_intent_to_tool_and_args(simple, "device_settings").expect("nav mapped");
+            assert!(!nl, "simple nav prompt must stay fast-path: {simple}");
+        }
+
+        // Mock Laya returning the exact real-world misroute (`device_settings` 0.8629 + `navigate_tab: rooms` 0.95).
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|| async move {
+                Json(json!({
+                    "model": "laya:322m-multilingual-bf16",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "device_settings",
+                            "probabilities": {"device_settings": 0.8629, "playback": 0.1371},
+                            "confidence": 0.8629
+                        },
+                        "needs_llm": { "type": "noul", "noul": 0.12 },
+                        "navigate_tab": {
+                            "type": "choice",
+                            "choice": "rooms",
+                            "probabilities": {"rooms": 0.95, "none": 0.05},
+                            "confidence": 0.95
+                        }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let be = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+        let prompt_owned = real_a2a_prompt.to_owned();
+        let dec = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent(&prompt_owned, None, &be)
+        })
+        .await
+        .unwrap()
+        .expect("decision");
+        assert!(dec.needs_llm, "query_gap_s1_for_intent must force needs_llm=true on complex A2A prompt");
+        assert_ne!(dec.args.get("tab").and_then(Value::as_str), Some("rooms"));
 
         srv.abort();
     }
