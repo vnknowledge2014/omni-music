@@ -25,7 +25,7 @@ pub fn omni_tenant_id() -> TenantId {
 }
 
 /// Verified caller identity propagated across async query & mutation boundaries (`Guardrail 5`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OmniCallerCtx {
     /// Verified permission tier: `"read"`, `"playback"`, or `"write"`.
     pub permission: String,
@@ -39,6 +39,25 @@ pub struct OmniCallerCtx {
     pub is_desktop_ipc: bool,
     /// Explicit caller taint/risk score propagated through `Principal.attrs["taint_risk_score"]`.
     pub taint_risk_score: i64,
+    /// Out-of-band room member token supplied via transport header/arg (never exposed to LLM or Cedar attrs).
+    pub room_member_token: Option<String>,
+}
+
+impl std::fmt::Debug for OmniCallerCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OmniCallerCtx")
+            .field("permission", &self.permission)
+            .field("is_guest", &self.is_guest)
+            .field("paired_device_id", &self.paired_device_id)
+            .field("client_ip", &self.client_ip)
+            .field("is_desktop_ipc", &self.is_desktop_ipc)
+            .field("taint_risk_score", &self.taint_risk_score)
+            .field(
+                "room_member_token",
+                &self.room_member_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl OmniCallerCtx {
@@ -52,6 +71,7 @@ impl OmniCallerCtx {
             client_ip,
             is_desktop_ipc: true,
             taint_risk_score: 0,
+            room_member_token: None,
         }
     }
 
@@ -65,6 +85,7 @@ impl OmniCallerCtx {
             client_ip,
             is_desktop_ipc: false,
             taint_risk_score: 0,
+            room_member_token: None,
         }
     }
 
@@ -78,6 +99,7 @@ impl OmniCallerCtx {
             client_ip,
             is_desktop_ipc: false,
             taint_risk_score: 0,
+            room_member_token: None,
         }
     }
 
@@ -91,6 +113,7 @@ impl OmniCallerCtx {
             client_ip,
             is_desktop_ipc: false,
             taint_risk_score: 0,
+            room_member_token: None,
         }
     }
 
@@ -354,6 +377,7 @@ pub fn caller_ctx_from_request(ctx: &RequestContext) -> OmniCallerCtx {
         client_ip,
         is_desktop_ipc,
         taint_risk_score,
+        room_member_token: None,
     }
 }
 

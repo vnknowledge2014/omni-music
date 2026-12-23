@@ -1043,7 +1043,7 @@ fn status_for_graphql_response(resp: &GraphqlResponse, media: NegotiatedMedia) -
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_graphql_http(
     gateway: Arc<GapHttpGateway>,
-    caller: OmniCallerCtx,
+    mut caller: OmniCallerCtx,
     headers: HeaderMap,
     body: Body,
     chat_limiter: &Mutex<crate::pairing::IpRateLimiter>,
@@ -1053,6 +1053,10 @@ pub async fn handle_graphql_http(
     let _in_flight = gateway.metrics.track_in_flight();
     let request_id = resolve_request_id(&headers);
     let trace = resolve_trace_context(&headers);
+    if let Some(tok) = extract_room_member_token(&headers, None) {
+        register_room_member_token(&gateway.redactor, &gateway.engine, &tok);
+        caller.room_member_token = Some(tok);
+    }
 
     let media = match negotiate_accept(&headers, RouteLabel::Graphql) {
         Ok(m) => m,
@@ -1588,6 +1592,38 @@ fn should_route_agui_to_librarian_chat(body: &JsonValue) -> bool {
     has_prompt_or_message || extract_agui_user_prompt(body).is_some()
 }
 
+fn extract_room_member_token(
+    headers: &HeaderMap,
+    body: Option<&JsonValue>,
+) -> Option<String> {
+    headers
+        .get("x-omni-room-member-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            body.and_then(|b| {
+                b.get("roomMemberToken")
+                    .or_else(|| b.get("room_member_token"))
+            })
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        })
+}
+
+fn register_room_member_token(redactor: &Redactor, engine: &OmniGapEngine, token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    redactor.register_secret(&gap_sec::vault::SecretString::from_slice(trimmed));
+    crate::secrets::register_redactor_secret(trimmed);
+    engine.register_secret(trimmed);
+}
+
 pub(crate) fn resolve_agui_chat_caller(
     mut caller: OmniCallerCtx,
     body: &JsonValue,
@@ -1737,7 +1773,7 @@ async fn execute_ag_ui_chat_sse(
             .and_then(JsonValue::as_str)
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("auto"));
 
-    let (caller, device_id) = match resolve_agui_chat_caller(caller, &body, &redactor) {
+    let (mut caller, device_id) = match resolve_agui_chat_caller(caller, &body, &redactor) {
         Ok(res) => res,
         Err(err) => {
             let resp = build_gap_error_http(
@@ -1750,6 +1786,10 @@ async fn execute_ag_ui_chat_sse(
             return resp;
         }
     };
+    if let Some(tok) = extract_room_member_token(headers, Some(&body)) {
+        register_room_member_token(&redactor, &engine, &tok);
+        caller.room_member_token = Some(tok);
+    }
 
     let (tx, rx) = mpsc::channel::<AgUiEvent>(64);
     let metrics_task = Arc::clone(&metrics);

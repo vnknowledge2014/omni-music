@@ -559,28 +559,32 @@ pub(crate) struct CallerMeta {
     pub is_desktop_ipc: bool,
     pub client_ip: String,
     pub paired_device_id: Option<String>,
+    pub room_member_token: Option<String>,
 }
 
 pub(crate) fn caller_meta_and_sanitize(
     args: &mut JsonMap<String, Value>,
 ) -> Result<CallerMeta, NgcErrorInfo> {
     let ctx = current_caller_ctx();
-    let (permission, is_guest, is_desktop_ipc, client_ip, paired_device_id) = match ctx {
-        Some(c) => (
-            c.permission,
-            c.is_guest,
-            c.is_desktop_ipc,
-            c.client_ip.to_string(),
-            c.paired_device_id,
-        ),
-        None => (
-            "read".to_owned(),
-            false,
-            false,
-            "127.0.0.1".to_owned(),
-            None,
-        ),
-    };
+    let (permission, is_guest, is_desktop_ipc, client_ip, paired_device_id, room_member_token) =
+        match ctx {
+            Some(c) => (
+                c.permission,
+                c.is_guest,
+                c.is_desktop_ipc,
+                c.client_ip.to_string(),
+                c.paired_device_id,
+                c.room_member_token,
+            ),
+            None => (
+                "read".to_owned(),
+                false,
+                false,
+                "127.0.0.1".to_owned(),
+                None,
+                None,
+            ),
+        };
 
     if !is_desktop_ipc {
         let body = Value::Object(args.clone());
@@ -613,6 +617,7 @@ pub(crate) fn caller_meta_and_sanitize(
         is_desktop_ipc,
         client_ip,
         paired_device_id,
+        room_member_token,
     })
 }
 

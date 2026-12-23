@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { GapClient } from '../lib/gapClient'
 import {
   A2A_DEFAULT_SESSION_ID,
   buildAgentContextPayload,
@@ -97,5 +98,37 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
     expect(shouldPersistExternalSessionId('')).toBe(false)
     expect(shouldPersistExternalSessionId('   ')).toBe(false)
     expect(shouldPersistExternalSessionId('user-uuid-1234')).toBe(true)
+  })
+
+  it('sends roomMemberToken via X-Omni-Room-Member-Token header and excludes it from JSON body', async () => {
+    let capturedHeaders: Record<string, string> = {}
+    let capturedBody = ''
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries())
+      capturedBody = String(init?.body ?? '')
+      return new Response('data: {"type":"RUN_FINISHED","timestamp":1}\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    })
+    const client = new GapClient({
+      baseUrl: 'http://127.0.0.1:37711',
+      token: 'tok-test',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    })
+
+    for await (const _ev of client.streamAgUi({
+      sessionId: 'sess-room',
+      deviceId: 'guest-dev-1',
+      prompt: 'Suggest Golden',
+      contextJson: '{"room":{"id":"r1","role":"listener"}}',
+      roomMemberToken: 'secret-room-member-token-123',
+    })) {
+      // consume SSE
+    }
+
+    expect(capturedHeaders['x-omni-room-member-token']).toBe('secret-room-member-token-123')
+    expect(capturedBody).not.toContain('secret-room-member-token-123')
+    expect(capturedBody).not.toContain('roomMemberToken')
   })
 })

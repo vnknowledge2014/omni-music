@@ -3871,6 +3871,224 @@ async fn playlist_update_preserves_omitted_fields_and_rejects_bad_cover_or_empty
     assert!(!missing_pl.errors.is_empty(), "missing playlist must be rejected");
 }
 
+#[tokio::test]
+async fn remote_guest_ai_room_request_add_uses_out_of_band_member_token_and_enforces_approval() {
+    let (_dir, handles, engine) = setup_test_engine().await;
+    let engine = Arc::new(engine);
+    handles
+        .with_db_conn(|conn| {
+            insert_sample_track(
+                conn,
+                "trk-golden-1",
+                "Golden",
+                "HUNTR/X",
+                "KPop Demon Hunters",
+                "/tmp/golden.mp3",
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { roomCreate(name: "Cosmos Station", isPinned: true, requestPolicy: "approval") { room_id } }"#,
+        None,
+    )
+    .await;
+    let room_id = created["roomCreate"]["room_id"]
+        .as_str()
+        .expect("room_id")
+        .to_owned();
+
+    let guest_human_ctx = ctx_for(
+        &engine,
+        &OmniCallerCtx::paired("guest-phone-1", "read", ip()),
+        false,
+    );
+    let joined = gql(
+        &engine,
+        &guest_human_ctx,
+        r#"mutation J($r: ID!) { roomJoin(roomId: $r, deviceId: "guest-phone-1", deviceName: "Phone") { role member_token } }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    let member_tok = joined["roomJoin"]["member_token"]
+        .as_str()
+        .expect("member_token")
+        .to_owned();
+
+    // Debug formatting MUST redact room_member_token.
+    let mut guest_with_tok = OmniCallerCtx::paired("guest-phone-1", "read", ip());
+    guest_with_tok.room_member_token = Some(member_tok.clone());
+    assert!(
+        !format!("{guest_with_tok:?}").contains(&member_tok),
+        "OmniCallerCtx Debug output must redact room_member_token"
+    );
+    assert!(format!("{guest_with_tok:?}").contains("[REDACTED]"));
+
+    // 1. Remote guest AI WITHOUT out-of-band member token -> GAP_FORBIDDEN.
+    let guest_ai_no_tok = OmniCallerCtx::paired("guest-phone-1", "read", ip());
+    let (no_tok_out, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomRequestAdd(roomId: "{room_id}", trackId: "trk-golden-1", note: "please") {{ status request_id }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &guest_ai_no_tok,
+        false,
+        "sess-guest-room-1",
+    )
+    .await;
+    assert!(
+        no_tok_out.contains("GAP_FORBIDDEN"),
+        "expected GAP_FORBIDDEN without member token, got: {no_tok_out}"
+    );
+
+    // 2. Remote guest AI WITH wrong out-of-band member token -> GAP_FORBIDDEN.
+    let mut guest_ai_bad_tok = OmniCallerCtx::paired("guest-phone-1", "read", ip());
+    guest_ai_bad_tok.room_member_token = Some("wrong-member-token".to_owned());
+    let (bad_tok_out, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomRequestAdd(roomId: "{room_id}", trackId: "trk-golden-1", note: "please") {{ status request_id }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &guest_ai_bad_tok,
+        false,
+        "sess-guest-room-2",
+    )
+    .await;
+    assert!(
+        bad_tok_out.contains("GAP_FORBIDDEN"),
+        "expected GAP_FORBIDDEN with wrong member token, got: {bad_tok_out}"
+    );
+
+    // 3. Remote guest AI WITH valid out-of-band member token -> pending request succeeds.
+    let (ok_out, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomRequestAdd(roomId: "{room_id}", trackId: "trk-golden-1", note: "Đề xuất bài Golden") {{ status request_id }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &guest_with_tok,
+        false,
+        "sess-guest-room-3",
+    )
+    .await;
+    let ok_val: Value = serde_json::from_str(&ok_out).expect("parse roomRequestAdd JSON");
+    assert_eq!(ok_val["data"]["roomRequestAdd"]["status"], "pending", "got: {ok_out}");
+    let req_id = ok_val["data"]["roomRequestAdd"]["request_id"]
+        .as_str()
+        .expect("request_id");
+    assert!(!req_id.is_empty());
+
+    let listed = gql(
+        &engine,
+        &desktop_ctx,
+        r#"query L($r: ID!) { roomRequestList(roomId: $r) { id track_id } }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    assert!(
+        listed["roomRequestList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == req_id && r["track_id"] == "trk-golden-1"),
+        "created request must appear in roomRequestList: {listed}"
+    );
+
+    // 4. `read` listener cannot see or call `roomQueueAdd` (hidden by Cedar or forbidden).
+    let (queue_denied, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomQueueAdd(roomId: "{room_id}", trackId: "trk-golden-1") {{ ok }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &guest_with_tok,
+        false,
+        "sess-guest-room-4",
+    )
+    .await;
+    assert!(
+        queue_denied.contains("GAP_FORBIDDEN") || queue_denied.contains("GAP_UNKNOWN_FIELD"),
+        "read listener MUST NOT bypass approval policy via roomQueueAdd, got: {queue_denied}"
+    );
+
+    // 5. `playback` listener with valid out-of-band token CAN submit `roomRequestAdd` (`pending`)
+    //    but STILL hits `GAP_FORBIDDEN` on `roomQueueAdd` in an `approval` room.
+    let pb_human_ctx = ctx_for(
+        &engine,
+        &OmniCallerCtx::paired("listener-pb-1", "playback", ip()),
+        false,
+    );
+    let pb_joined = gql(
+        &engine,
+        &pb_human_ctx,
+        r#"mutation J($r: ID!) { roomJoin(roomId: $r, deviceId: "listener-pb-1", deviceName: "Phone PB") { role member_token } }"#,
+        Some(json!({ "r": room_id })),
+    )
+    .await;
+    let pb_tok = pb_joined["roomJoin"]["member_token"]
+        .as_str()
+        .expect("pb member_token")
+        .to_owned();
+    let mut pb_ai = OmniCallerCtx::paired("listener-pb-1", "playback", ip());
+    pb_ai.room_member_token = Some(pb_tok);
+
+    let (pb_req_out, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomRequestAdd(roomId: "{room_id}", trackId: "trk-golden-1", note: "PB request") {{ status request_id }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &pb_ai,
+        false,
+        "sess-pb-room-1",
+    )
+    .await;
+    let pb_req_val: Value = serde_json::from_str(&pb_req_out).expect("parse pb roomRequestAdd");
+    assert_eq!(pb_req_val["data"]["roomRequestAdd"]["status"], "upvoted", "got: {pb_req_out}");
+    assert_eq!(pb_req_val["data"]["roomRequestAdd"]["request_id"], req_id);
+
+    let (pb_queue_denied, _) = crate::agent::execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ roomQueueAdd(roomId: "{room_id}", trackId: "trk-golden-1") {{ ok }} }}"#
+            )
+        }),
+        &engine,
+        &handles,
+        &pb_ai,
+        false,
+        "sess-pb-room-2",
+    )
+    .await;
+    assert!(
+        pb_queue_denied.contains("GAP_FORBIDDEN")
+            || pb_queue_denied.contains("Only owner or DJ can add to queue"),
+        "playback listener MUST NOT bypass approval policy on roomQueueAdd, got: {pb_queue_denied}"
+    );
+}
+
 
 
 

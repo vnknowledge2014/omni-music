@@ -357,6 +357,7 @@ fn derive_caller_ctx_from_call_ctx(call_ctx: Option<&CallContext>) -> Option<Omn
         client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         is_desktop_ipc: false,
         taint_risk_score: 0,
+        room_member_token: None,
     })
 }
 

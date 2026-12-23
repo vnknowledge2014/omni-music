@@ -199,7 +199,9 @@ type Mutation {
         apiKey: String,
         api_key: String,
         deviceId: ID,
-        device_id: ID
+        device_id: ID,
+        roomMemberToken: String,
+        room_member_token: String
     ): AgentChatResult!
 
     deleteChatSession(sessionId: ID, session_id: ID, deviceId: ID, device_id: ID): DeleteChatSessionResult!
@@ -1159,6 +1161,16 @@ impl Connector for LibrarianConnector {
                         {
                             caller.paired_device_id = Some(resolved_dev.clone());
                         }
+                        let room_member_token =
+                            arg_str(&args, &["roomMemberToken", "room_member_token"])
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| meta.room_member_token.clone());
+                        if let Some(ref tok) = room_member_token {
+                            crate::secrets::register_redactor_secret(tok);
+                            engine.register_secret(tok);
+                        }
+                        caller.room_member_token = room_member_token;
 
                         let reply = crate::agent::agent_chat_with_gap(
                             Arc::clone(&self.handles),

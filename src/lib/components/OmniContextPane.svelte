@@ -665,6 +665,10 @@
 
     try {
       const devId = chatDeviceId();
+      const activeRoomMemberToken =
+        roomSync.isInRoom && roomSync.currentRoom
+          ? roomSync.getMemberToken(roomSync.currentRoom.meta.id)
+          : undefined;
       let result = '';
       let streamSource: 'llm' | 'system_one' | undefined;
       let streamClarification: ChatClarification | undefined;
@@ -677,7 +681,8 @@
           contextJson: contextPayload,
           agentModel: model,
           apiBaseUrl: apiBaseUrl,
-          apiKey: apiKey
+          apiKey: apiKey,
+          ...(activeRoomMemberToken ? { roomMemberToken: activeRoomMemberToken } : {}),
         });
       } else {
         const streamed = await streamAgUiChat(
@@ -686,6 +691,7 @@
             deviceId: devId,
             prompt: msg,
             contextJson: contextPayload,
+            ...(activeRoomMemberToken ? { roomMemberToken: activeRoomMemberToken } : {}),
           },
           {
             onToolStart: (toolName) => {

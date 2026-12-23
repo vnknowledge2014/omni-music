@@ -1011,6 +1011,7 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('apiBaseUrl', 'String', camelAliases('apiBaseUrl')),
       a('apiKey', 'String', camelAliases('apiKey')),
       a('deviceId', 'ID', camelAliases('deviceId')),
+      a('roomMemberToken', 'String', camelAliases('roomMemberToken')),
     ],
     selection: AGENT_CHAT_SELECTION,
     normalizeResult: unwrapKey('reply'),

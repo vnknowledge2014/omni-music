@@ -226,6 +226,7 @@ export interface AgUiChatInput {
   prompt?: string
   message?: string
   contextJson?: string
+  roomMemberToken?: string
   agentModel?: string
   deviceId?: string
   messages?: Array<{ role: string; content: string }>
@@ -667,14 +668,20 @@ export class GapClient {
     input: AgUiChatInput,
     options?: ExecuteOptions,
   ): AsyncGenerator<AgUiChatEvent, void, void> {
+    const { roomMemberToken, ...bodyPayload } = input
+    const trimmedRoomToken =
+      typeof roomMemberToken === 'string' && roomMemberToken.trim()
+        ? roomMemberToken.trim()
+        : undefined
     const res = await this.fetchImpl(`${this.baseUrl}/ag-ui`, {
       method: 'POST',
       headers: this.buildHeaders({
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
+        ...(trimmedRoomToken ? { 'X-Omni-Room-Member-Token': trimmedRoomToken } : {}),
         ...(options?.headers ?? {}),
       }),
-      body: JSON.stringify(input),
+      body: JSON.stringify(bodyPayload),
       signal: options?.signal,
     })
     if (!res.ok) {

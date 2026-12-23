@@ -1110,7 +1110,8 @@ impl Connector for RoomsConnector {
         let room_state = self.handles.room_state();
         let caller_perm = meta.room_caller_perm.clone();
         let dev_id = Self::resolve_device_id(&args, &meta);
-        let member_token = Self::resolve_comp_member_token(&args);
+        let member_token =
+            Self::resolve_comp_member_token(&args).or_else(|| meta.room_member_token.clone());
 
         if request.dry_run {
             let room_id = arg_str(&args, &["roomId", "room_id"]);

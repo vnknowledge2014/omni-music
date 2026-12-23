@@ -33,6 +33,7 @@ Multi-Step Pipelines:
 - For non-reversible/read pipeline chains, `Query.gap.pipeline` or `Mutation.gap.runPipeline` works in one turn:
   `mutation { gap { runPipeline(input: { steps: [{ id: "s1", gapql: "..." }, { id: "s2", dependsOn: ["s1"], gapql: "mutation($v: ID!) { ... }", bindings: [{ fromStep: "s1", path: "/searchTracks/0/id", toVar: "v", mode: VALUE, onMissing: FAIL }] }] }) { state steps { id status data errors { code message } } } } }`
 - To make the Desktop player join a listening room, keep heartbeat active, switch source to `room`, and optionally auto-play, call flat `clientRoomAction(action: "join", roomId: "<id>", targetDeviceId: "desktop", autoPlay: true) { ok event action roomId targetDeviceId autoPlay }`. Do NOT expect `roomJoin` from an external peer alone to switch Desktop speakers.
+- When the user is in a listening room with `role == "listener"` and `request_policy == "approval"` (or asks to suggest/propose a song for admin approval), call flat `mutation { roomRequestAdd(roomId: "<id>", trackId: "<trackId>", note: "...") { status request_id } }` DIRECTLY instead of `roomQueueAdd` / `roomQueueAddBatch`. NEVER ask the user for a `memberToken` — the server attaches it automatically out-of-band.
 
 Rules:
 - Read `[GAP_RELEVANT_SCHEMA]` first: when the matching query or mutation signature is already shown there, call `gap_query` or `gap_mutate` IMMEDIATELY on Turn 1 without wasting a search turn.
@@ -540,7 +541,7 @@ fn build_gap_harness_guidance(
             "PLAYBACK PLAYBOOK (GAP — T0-FIRST): Always run T0 reads (`searchTracks` + `getPlaybackState`) ALONE first — NEVER batch `searchYoutube` with `searchTracks` (reading T2 taints the session and triggers `ApprovalRequired`). If a matching track is already in `searchTracks`, immediately call flat `gap_mutate` (`clientPlaybackAction(action: \"PLAY\"|\"PAUSE\"|\"STOP\"|\"NEXT\"|\"PREV\"|\"SEEK\"|\"VOLUME\", query: \"<trackId>\", value: <num>) { ok event }`). Only when `searchTracks` returns empty should you call flat `globalSearch(query: \"...\") { local_tracks { id title artist } youtube_tracks { id title artist } }` via `gap_query` (there is NO `searchAlbums` field), then call `clientPlaybackAction(action: \"PLAY\", query: \"<trackId>\")`."
         }
         "queue" => {
-            "QUEUE PLAYBOOK (GAP): Use flat `gap_mutate` (`clientQueueAction` or `roomQueueAdd` / `roomQueueRemove` if an active room is in context)."
+            "QUEUE PLAYBOOK (GAP): Use flat `gap_mutate` (`clientQueueAction` or `roomQueueAdd` / `roomQueueRemove` if an active room is in context). If the active room has `role == \"listener\"` and `request_policy == \"approval\"` (or the user asks to suggest/propose a song for admin approval), call `mutation { roomRequestAdd(roomId: \"<id>\", trackId: \"<trackId>\", note: \"...\") { status request_id } }` DIRECTLY instead of `roomQueueAdd`/`roomQueueAddBatch` — never ask for a `memberToken`."
         }
         "library_search" | "search_discovery" => {
             "SEARCH PLAYBOOK (GAP — T0-FIRST): Batch flat T0 reads (`searchTracks`, `getAlbums`, `getArtists`, `getPlaylists`) ALONE first (there is NO `searchAlbums` field). NEVER mix `searchYoutube` or `webSearch` into a T0 batch; fallback to `globalSearch`, `searchYoutube`, or `webSearch` ONLY in a separate step when local results are empty."
@@ -555,7 +556,7 @@ fn build_gap_harness_guidance(
             "EQ PLAYBOOK (GAP): Use flat `gap_query` (`searchHeadphoneEq`, `getEqPresets`) and `gap_mutate` (`cacheTrackEq`, `saveEqPreset`, `clientPlaybackAction(action: \"apply_preset\", preset: \"...\")`)."
         }
         "device_settings" | "system_settings" => {
-            "SYSTEM & ROOM PLAYBOOK (GAP): Inspect `roomList`, `roomGet(roomId)`, and `getPlaylists(query: \"...\")` (NO `searchPlaylists`!) in one batched `gap_query`. Reuse existing matching playlists with `mutation { addTracksToPlaylist(playlistId: \"<id>\", trackIds: [\"...\"]) { ok playlist_id added_count skipped_count total_count } }`; load room queue with `roomQueueAddPlaylist` (auto-deduplicates playing/queued tracks, supports `replace: true`); bring Desktop into the room with `clientRoomAction(action: \"join\", roomId: \"<id>\", targetDeviceId: \"desktop\", autoPlay: true, playbackSource: \"room\")`. Destructive flat mutations pause at `ApprovalRequired` and require UI confirmation."
+            "SYSTEM & ROOM PLAYBOOK (GAP): Inspect `roomList`, `roomGet(roomId)`, and `getPlaylists(query: \"...\")` (NO `searchPlaylists`!) in one batched `gap_query`. Reuse existing matching playlists with `mutation { addTracksToPlaylist(playlistId: \"<id>\", trackIds: [\"...\"]) { ok playlist_id added_count skipped_count total_count } }`; load room queue with `roomQueueAddPlaylist` (auto-deduplicates playing/queued tracks, supports `replace: true`); if `role == \"listener\"` and `request_policy == \"approval\"` (or asked to suggest/propose a song for admin approval), call `mutation { roomRequestAdd(roomId: \"<id>\", trackId: \"<trackId>\", note: \"...\") { status request_id } }` directly (never ask for a `memberToken`); bring Desktop into the room with `clientRoomAction(action: \"join\", roomId: \"<id>\", targetDeviceId: \"desktop\", autoPlay: true, playbackSource: \"room\")`. Destructive flat mutations pause at `ApprovalRequired` and require UI confirmation."
         }
         _ => "GENERAL PLAYBOOK (GAP): Batch multi-reads into one flat `gap_query`; verify tool outputs before answering.",
     };
@@ -1310,6 +1311,28 @@ pub async fn execute_gap_meta_tool(
     is_quarantined: bool,
     session_id: &str,
 ) -> (String, Vec<PendingGapApprovalRecord>) {
+    let (out, pending, _room_tok) = execute_gap_meta_tool_with_room_token(
+        name,
+        args,
+        engine,
+        handles,
+        caller,
+        is_quarantined,
+        session_id,
+    )
+    .await;
+    (out, pending)
+}
+
+async fn execute_gap_meta_tool_with_room_token(
+    name: &str,
+    args: &Value,
+    engine: &std::sync::Arc<crate::gap_gateway::engine::OmniGapEngine>,
+    handles: &std::sync::Arc<crate::connectors::OmniRuntimeHandles>,
+    caller: &crate::gap_gateway::caller_ctx::OmniCallerCtx,
+    is_quarantined: bool,
+    session_id: &str,
+) -> (String, Vec<PendingGapApprovalRecord>, Option<String>) {
     use gap_core::traits::{HttpExchangeRequest, HttpModule};
 
     if is_quarantined && matches!(name, "gap_mutate" | "gap_task") {
@@ -1319,6 +1342,7 @@ pub async fn execute_gap_meta_tool(
                 name
             ),
             Vec::new(),
+            None,
         );
     }
 
@@ -1332,6 +1356,7 @@ pub async fn execute_gap_meta_tool(
                 name
             ),
             Vec::new(),
+            None,
         );
     }
 
@@ -1344,6 +1369,7 @@ pub async fn execute_gap_meta_tool(
                 return (
                     "Error [GAP_TRUST_TIER_HINT]: T0-First Rule (Rule-of-Two): Do not mix untrusted T2 fields (`searchYoutube`, `webSearch`, `imageSearch`) in the same `gap_query` batch as T0 library/sync/room reads (`searchTracks`, `getPlaybackState`, `roomList`). Reading T2 taints the session and blocks subsequent mutations with `ApprovalRequired`. Execute the T0 query ALONE first; only call `globalSearch` or `searchYoutube` in a separate step if T0 returns no match.".to_owned(),
                     Vec::new(),
+                    None,
                 );
             }
         }
@@ -1351,7 +1377,7 @@ pub async fn execute_gap_meta_tool(
 
     let facade = match build_gap_mcp_facade(engine) {
         Ok(f) => f,
-        Err(e) => return (format!("Error: {e}"), Vec::new()),
+        Err(e) => return (format!("Error: {e}"), Vec::new(), None),
     };
 
     let raw_args = if args.is_object() {
@@ -1379,6 +1405,7 @@ pub async fn execute_gap_meta_tool(
                     err.message()
                 ),
                 Vec::new(),
+                None,
             );
         }
     };
@@ -1427,25 +1454,27 @@ pub async fn execute_gap_meta_tool(
             return (
                 format!("Error ({}): {}", err.code().as_str(), err.message()),
                 Vec::new(),
+                None,
             );
         }
     };
 
     let rpc_val: Value = match serde_json::from_slice(&resp.body) {
         Ok(v) => v,
-        Err(_) => return (String::from_utf8_lossy(&resp.body).into_owned(), Vec::new()),
+        Err(_) => return (String::from_utf8_lossy(&resp.body).into_owned(), Vec::new(), None),
     };
     if let Some(rpc_err) = rpc_val.get("error") {
         let msg = rpc_err
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("MCP RPC error");
-        return (format!("Error: {msg}"), Vec::new());
+        return (format!("Error: {msg}"), Vec::new(), None);
     }
 
     let result_obj = rpc_val.get("result").cloned().unwrap_or(Value::Null);
     let structured = result_obj.get("structuredContent");
     let mut captured_pending: Vec<PendingGapApprovalRecord> = Vec::new();
+    let mut captured_room_member_token: Option<String> = None;
 
     if name == "gap_mutate" {
         if let Some(pending_arr) = structured
@@ -1560,7 +1589,7 @@ pub async fn execute_gap_meta_tool(
                         details.join("; ")
                     )
                 };
-                return (msg, captured_pending);
+                return (msg, captured_pending, None);
             }
         }
     }
@@ -1608,6 +1637,7 @@ pub async fn execute_gap_meta_tool(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    captured_room_member_token = Some(member_tok.to_owned());
                     secrets_to_redact.push(member_tok.to_owned());
                     let room_id = val
                         .get("room")
@@ -1690,7 +1720,7 @@ pub async fn execute_gap_meta_tool(
         }
     }
 
-    (text_out, captured_pending)
+    (text_out, captured_pending, captured_room_member_token)
 }
 
 /// Resumes a paused `ApprovalRequired` mutation (`pendingApprovals[0]`) after Desktop UI approval
@@ -3063,6 +3093,10 @@ pub async fn run_agent_loop_with_gap_with_opts(
 ) -> Result<(String, Value), String> {
     engine.register_secret(api_key);
     let redactor = engine.redactor();
+    if let Some(ref tok) = caller.room_member_token {
+        crate::secrets::register_redactor_secret(tok);
+        engine.register_secret(tok);
+    }
     let redact_msg = |msg: String| -> String {
         let first = redactor.redact_error_message(&msg);
         crate::secrets::redact_secret_text(&first)
@@ -3199,6 +3233,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
     let mut pending_approvals_raised: Vec<PendingGapApprovalRecord> = Vec::new();
     let mut failed_tool_calls: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
+    let mut loop_room_member_token = caller.room_member_token.clone();
     let mut retried_unexecuted_action = false;
     attach_live_player_recency_anchor(&mut messages, live_player_context);
 
@@ -3319,6 +3354,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
 
                 let started = std::time::Instant::now();
                 let mut turn_caller = caller.clone();
+                turn_caller.room_member_token = loop_room_member_token.clone();
                 if is_quarantined {
                     turn_caller.taint_risk_score = turn_caller.taint_risk_score.max(100);
                 }
@@ -3585,13 +3621,14 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     tool_name.to_owned(),
                     serde_json::to_string(&parsed_args).unwrap_or_default(),
                 );
-                let (tool_result, pending_recs) = if failed_tool_calls.contains(&call_key) {
+                let (tool_result, pending_recs, new_room_tok) = if failed_tool_calls.contains(&call_key) {
                     (
                         "Error [DUPLICATE_FAILED_CALL]: You repeated the exact same failing call. Fix the GraphQL syntax/arguments per [GAP_SCHEMA_HINT] or call gap_describe/gap_search before retrying.".to_owned(),
                         Vec::new(),
+                        None,
                     )
                 } else {
-                    execute_gap_meta_tool(
+                    execute_gap_meta_tool_with_room_token(
                         tool_name,
                         &parsed_args,
                         &engine,
@@ -3602,6 +3639,11 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     )
                     .await
                 };
+                if let Some(tok) = new_room_tok {
+                    crate::secrets::register_redactor_secret(&tok);
+                    engine.register_secret(&tok);
+                    loop_room_member_token = Some(tok);
+                }
                 pending_approvals_raised.extend(pending_recs);
 
                 handles.emit_event(
@@ -3901,6 +3943,10 @@ pub async fn agent_chat_with_gap(
     .to_string();
     let api_key = crate::secrets::resolve_api_key(&input.api_key);
     engine.register_secret(&api_key);
+    if let Some(ref tok) = input.caller.room_member_token {
+        crate::secrets::register_redactor_secret(tok);
+        engine.register_secret(tok);
+    }
     let agent_model = if let Some(ref app) = handles.app_handle {
         crate::app_settings::resolve_model(app, &input.agent_model)
     } else {
