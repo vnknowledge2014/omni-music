@@ -19,7 +19,7 @@ use crate::connectors::{
     OmniRuntimeHandles, arg_f32_vec, arg_str, arg_u64, caller_meta_and_sanitize, default_limits,
     ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden, ngc_from_domain_err, ngc_internal,
     ngc_invalid, ok_object_stream, ok_single_object_stream, op_desc, prost_struct_to_map, req_f64,
-    req_str, strip_branch,
+    req_str, strip_branch, with_op_annotations,
 };
 
 const SDL: &str = r#"
@@ -121,11 +121,14 @@ impl Connector for AudioConnector {
                 ex("lưu cache eq cho bài hát", "mutation { cacheTrackEq(trackId: \"t1\", bands: [0,0,0,0,0,0,0,0,0,0]) }"),
                 ex("缓存歌曲均衡器配置", "mutation { cacheTrackEq(trackId: \"t1\", bands: [0,0,0,0,0,0,0,0,0,0]) }"),
             ], "", true, vec![]),
-            op_desc("audioStop", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Stop audio playback and cancel active stream buffer on channel.", vec![
-                ex("stop audio playback speaker", "mutation { audioStop(channel: \"personal\") }"),
-                ex("dừng hẳn phát nhạc trên loa", "mutation { audioStop(channel: \"personal\") }"),
-                ex("停止音频播放", "mutation { audioStop(channel: \"personal\") }"),
-            ], "", true, vec![]),
+            with_op_annotations(
+                op_desc("audioStop", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Stop audio playback and cancel active stream buffer on channel (personal | room).", vec![
+                    ex("stop audio playback speaker", "mutation { audioStop(channel: \"personal\") }"),
+                    ex("dừng hẳn phát nhạc trên loa", "mutation { audioStop(channel: \"personal\") }"),
+                    ex("停止音频播放", "mutation { audioStop(channel: \"personal\") }"),
+                ], "", true, vec![]),
+                &[("valid_values.channel", "personal,room")],
+            ),
             op_desc("audioPlay", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Desktop-only start audio playback on personal or room channel.", vec![
                 ex("play local or youtube track audio engine", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) { file_path local_track_id } }"),
                 ex("phát nhạc trực tiếp trên audio engine máy tính", "mutation { audioPlay(filePath: \"/music/a.mp3\", crossfadeDuration: 0.0) { file_path local_track_id } }"),
@@ -192,7 +195,7 @@ impl Connector for AudioConnector {
                     ..Capabilities::default()
                 }),
                 limits: Some(default_limits()),
-                schema_sdl: SDL.to_owned(),
+                schema_sdl: crate::connectors::inject_compensate_directives(SDL, &operations),
                 operations,
                 meta: Some(MetaSummary {
                     node_categories: vec!["EqPreset".to_owned(), "AudioChannel".to_owned()],

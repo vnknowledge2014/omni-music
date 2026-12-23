@@ -692,6 +692,7 @@ fn build_gap_mcp_facade(
     .config(crate::gap_gateway::visibility::omni_mcp_facade_config(
         Vec::new(),
     ))
+    .limits(engine.limits_config())
     .build()
     .map_err(|e| format!("Failed to build MCP facade: {e}"))
 }
@@ -702,7 +703,7 @@ fn extract_mutation_arg_fallback(
     mutation_query: &str,
     keys: &[&str],
 ) -> String {
-    for src in [variables, pending.get("arguments")].into_iter().flatten() {
+    for src in [pending.get("arguments"), variables].into_iter().flatten() {
         for &k in keys {
             if let Some(s) = src.get(k).and_then(Value::as_str) {
                 if !s.is_empty() {
@@ -1082,6 +1083,103 @@ fn clear_fast_tier_cooldown() {
     }
 }
 
+fn format_graphql_input_value(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(format_graphql_input_value).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::Object(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_graphql_input_value(v)))
+                .collect();
+            format!("{{ {} }}", inner.join(", "))
+        }
+    }
+}
+
+fn synthesize_single_pending_mutation(
+    snap: &gap_core::snapshot::Snapshot,
+    op_str: &str,
+    pending_args: &Value,
+) -> Option<String> {
+    use apollo_compiler::schema::ExtendedType;
+
+    let field_name = op_str.split_once('.').map_or(op_str, |(_, r)| r).trim();
+    if field_name.is_empty() {
+        return None;
+    }
+    let mut_ty = snap
+        .schema
+        .schema_definition
+        .mutation
+        .as_ref()
+        .map_or("Mutation", |n| n.as_str());
+    let field_def = snap
+        .schema
+        .get_object(mut_ty)
+        .and_then(|obj| obj.fields.get(field_name))?;
+    let ret_ty_name = field_def.ty.inner_named_type().as_str();
+    let sel = match snap.schema.types.get(ret_ty_name) {
+        Some(ExtendedType::Object(obj)) => {
+            if obj
+                .fields
+                .get("ok")
+                .is_some_and(|f| {
+                    matches!(
+                        snap.schema.types.get(f.ty.inner_named_type().as_str()),
+                        Some(ExtendedType::Scalar(_) | ExtendedType::Enum(_)) | None
+                    )
+                })
+            {
+                " { ok }".to_owned()
+            } else {
+                let scalars: Vec<String> = obj
+                    .fields
+                    .iter()
+                    .filter(|(n, f)| {
+                        !n.as_str().starts_with("__")
+                            && f.arguments
+                                .iter()
+                                .all(|a| !a.ty.is_non_null() || a.default_value.is_some())
+                            && matches!(
+                                snap.schema.types.get(f.ty.inner_named_type().as_str()),
+                                Some(ExtendedType::Scalar(_) | ExtendedType::Enum(_)) | None
+                            )
+                    })
+                    .map(|(n, _)| n.as_str().to_owned())
+                    .take(4)
+                    .collect();
+                if scalars.is_empty() {
+                    " { __typename }".to_owned()
+                } else {
+                    format!(" {{ {} }}", scalars.join(" "))
+                }
+            }
+        }
+        Some(ExtendedType::Interface(_) | ExtendedType::Union(_)) => " { __typename }".to_owned(),
+        _ => String::new(),
+    };
+
+    let args_str = match pending_args.as_object() {
+        Some(map) if !map.is_empty() => {
+            let mut pairs: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_graphql_input_value(v)))
+                .collect();
+            pairs.sort();
+            format!("({})", pairs.join(", "))
+        }
+        _ => String::new(),
+    };
+    Some(format!("mutation {{ {field_name}{args_str}{sel} }}"))
+}
+
 pub async fn execute_gap_meta_tool(
     name: &str,
     args: &Value,
@@ -1090,7 +1188,7 @@ pub async fn execute_gap_meta_tool(
     caller: &crate::gap_gateway::caller_ctx::OmniCallerCtx,
     is_quarantined: bool,
     session_id: &str,
-) -> (String, Option<PendingGapApprovalRecord>) {
+) -> (String, Vec<PendingGapApprovalRecord>) {
     use gap_core::traits::{HttpExchangeRequest, HttpModule};
 
     if is_quarantined && matches!(name, "gap_mutate" | "gap_task") {
@@ -1099,7 +1197,7 @@ pub async fn execute_gap_meta_tool(
                 "Permission denied: `{}` is blocked because prompt injection quarantine is active.",
                 name
             ),
-            None,
+            Vec::new(),
         );
     }
 
@@ -1112,7 +1210,7 @@ pub async fn execute_gap_meta_tool(
                 "Error: unknown tool `{}`. Use only the 5 GAP meta-tools (gap_search, gap_describe, gap_query, gap_mutate, gap_task).",
                 name
             ),
-            None,
+            Vec::new(),
         );
     }
 
@@ -1124,7 +1222,7 @@ pub async fn execute_gap_meta_tool(
             if detect_mixed_t0_t2_batch_query(q) {
                 return (
                     "Error [GAP_TRUST_TIER_HINT]: T0-First Rule (Rule-of-Two): Do not mix untrusted T2 fields (`searchYoutube`, `webSearch`, `imageSearch`) in the same `gap_query` batch as T0 library/sync/room reads (`searchTracks`, `getPlaybackState`, `roomList`). Reading T2 taints the session and blocks subsequent mutations with `ApprovalRequired`. Execute the T0 query ALONE first; only call `globalSearch` or `searchYoutube` in a separate step if T0 returns no match.".to_owned(),
-                    None,
+                    Vec::new(),
                 );
             }
         }
@@ -1132,7 +1230,7 @@ pub async fn execute_gap_meta_tool(
 
     let facade = match build_gap_mcp_facade(engine) {
         Ok(f) => f,
-        Err(e) => return (format!("Error: {e}"), None),
+        Err(e) => return (format!("Error: {e}"), Vec::new()),
     };
 
     let raw_args = if args.is_object() {
@@ -1159,7 +1257,7 @@ pub async fn execute_gap_meta_tool(
                     err.code().as_str(),
                     err.message()
                 ),
-                None,
+                Vec::new(),
             );
         }
     };
@@ -1207,26 +1305,26 @@ pub async fn execute_gap_meta_tool(
         Err(err) => {
             return (
                 format!("Error ({}): {}", err.code().as_str(), err.message()),
-                None,
+                Vec::new(),
             );
         }
     };
 
     let rpc_val: Value = match serde_json::from_slice(&resp.body) {
         Ok(v) => v,
-        Err(_) => return (String::from_utf8_lossy(&resp.body).into_owned(), None),
+        Err(_) => return (String::from_utf8_lossy(&resp.body).into_owned(), Vec::new()),
     };
     if let Some(rpc_err) = rpc_val.get("error") {
         let msg = rpc_err
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("MCP RPC error");
-        return (format!("Error: {msg}"), None);
+        return (format!("Error: {msg}"), Vec::new());
     }
 
     let result_obj = rpc_val.get("result").cloned().unwrap_or(Value::Null);
     let structured = result_obj.get("structuredContent");
-    let mut captured_pending: Option<PendingGapApprovalRecord> = None;
+    let mut captured_pending: Vec<PendingGapApprovalRecord> = Vec::new();
 
     if name == "gap_mutate" {
         if let Some(pending_arr) = structured
@@ -1235,73 +1333,113 @@ pub async fn execute_gap_meta_tool(
             .and_then(|g| g.get("pendingApprovals"))
             .and_then(Value::as_array)
         {
-            if let Some(first_pending) = pending_arr.first() {
-                let task_id = first_pending
+            let mutation_query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let mutation_variables = args
+                .get("variables")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let is_batch = pending_arr.len() > 1;
+            let snap_opt = is_batch.then(|| engine.pin_snapshot());
+
+            for pending_item in pending_arr {
+                let task_id = pending_item
                     .get("task_id")
-                    .or_else(|| first_pending.get("taskId"))
+                    .or_else(|| pending_item.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let approval_id = first_pending
+                let approval_id = pending_item
                     .get("approval_id")
-                    .or_else(|| first_pending.get("approvalId"))
+                    .or_else(|| pending_item.get("approvalId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let idempotency_key = first_pending
+                let idempotency_key = pending_item
                     .get("idempotency_key")
-                    .or_else(|| first_pending.get("idempotencyKey"))
+                    .or_else(|| pending_item.get("idempotencyKey"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let operation = first_pending
+                let operation = pending_item
                     .get("operation")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
 
-                if !task_id.is_empty() {
-                    let mutation_query = args
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let mutation_variables = args
-                        .get("variables")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-
-                    let rec = PendingGapApprovalRecord {
-                        session_id: session_id.to_owned(),
-                        task_id: task_id.clone(),
-                        approval_id: approval_id.clone(),
-                        idempotency_key: idempotency_key.clone(),
-                        operation: operation.clone(),
-                        mutation_query: mutation_query.clone(),
-                        mutation_variables,
-                        caller: caller.clone(),
-                    };
-                    record_pending_gap_approval(rec.clone());
-                    captured_pending = Some(rec);
-
-                    emit_destructive_confirm_from_pending(
-                        handles,
-                        first_pending,
-                        args.get("variables"),
-                        &mutation_query,
-                        session_id,
-                    );
-                    return (
-                        format!(
-                            "ApprovalRequired: destructive operation `{}` requires human UI confirmation \
-                             (task_id={}, approval_id={}, idempotency_key={}). Confirmation dialog sent to user; \
-                             do NOT retry autonomously until confirmed.",
-                            operation, task_id, approval_id, idempotency_key
-                        ),
-                        captured_pending,
-                    );
+                if task_id.is_empty() {
+                    continue;
                 }
+
+                let (rec_query, rec_vars) = if is_batch {
+                    if let Some(synth) = snap_opt.as_ref().and_then(|snap| {
+                        synthesize_single_pending_mutation(
+                            snap,
+                            &operation,
+                            pending_item.get("arguments").unwrap_or(&Value::Null),
+                        )
+                    }) {
+                        (synth, serde_json::Map::new())
+                    } else {
+                        (mutation_query.clone(), mutation_variables.clone())
+                    }
+                } else {
+                    (mutation_query.clone(), mutation_variables.clone())
+                };
+
+                let rec = PendingGapApprovalRecord {
+                    session_id: session_id.to_owned(),
+                    task_id: task_id.clone(),
+                    approval_id: approval_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    operation: operation.clone(),
+                    mutation_query: rec_query,
+                    mutation_variables: rec_vars,
+                    caller: caller.clone(),
+                };
+                record_pending_gap_approval(rec.clone());
+                captured_pending.push(rec);
+
+                emit_destructive_confirm_from_pending(
+                    handles,
+                    pending_item,
+                    args.get("variables"),
+                    &mutation_query,
+                    session_id,
+                );
+            }
+
+            if !captured_pending.is_empty() {
+                let msg = if captured_pending.len() == 1 {
+                    let p = &captured_pending[0];
+                    format!(
+                        "ApprovalRequired: destructive operation `{}` requires human UI confirmation \
+                         (task_id={}, approval_id={}, idempotency_key={}). Confirmation dialog sent to user; \
+                         do NOT retry autonomously until confirmed.",
+                        p.operation, p.task_id, p.approval_id, p.idempotency_key
+                    )
+                } else {
+                    let details: Vec<String> = captured_pending
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "`{}` (task_id={}, approval_id={}, idempotency_key={})",
+                                p.operation, p.task_id, p.approval_id, p.idempotency_key
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "ApprovalRequired: {} destructive operations require human UI confirmation: {}. \
+                         Confirmation dialogs queued for user; do NOT retry autonomously until confirmed.",
+                        captured_pending.len(),
+                        details.join("; ")
+                    )
+                };
+                return (msg, captured_pending);
             }
         }
     }
@@ -3277,7 +3415,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     }
                 }
 
-                let (tool_result, maybe_pending) = execute_gap_meta_tool(
+                let (tool_result, pending_recs) = execute_gap_meta_tool(
                     tool_name,
                     &parsed_args,
                     &engine,
@@ -3287,9 +3425,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     effective_sid,
                 )
                 .await;
-                if let Some(pending_rec) = maybe_pending {
-                    pending_approvals_raised.push(pending_rec);
-                }
+                pending_approvals_raised.extend(pending_recs);
 
                 handles.emit_event(
                     "agent-tool-status",
@@ -4777,7 +4913,7 @@ mod p1_p2_tests {
             sid,
         )
         .await;
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         assert!(
             blocked_out.contains("[GAP_TRUST_TIER_HINT]") && blocked_out.contains("T0-First"),
             "expected [GAP_TRUST_TIER_HINT], got: {blocked_out}"
@@ -4796,7 +4932,7 @@ mod p1_p2_tests {
         )
         .await;
         assert!(
-            play_pending.is_none(),
+            play_pending.is_empty(),
             "session must stay untainted after blocked mixed batch, got pending: {play_pending:?}, out: {play_out}"
         );
         assert!(

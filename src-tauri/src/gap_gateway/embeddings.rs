@@ -2,8 +2,9 @@
 //! (`RTE-007`..`009`, `ING-039`, `INV-17`).
 //!
 //! Configured strictly via optional environment variables:
-//! - `OMNI_GAP_EMBEDDING_PROVIDER`: `"ollama"` | `"openai"` / `"openai_compatible"` | `"gemini"` | `"cohere"`
-//! - `OMNI_GAP_EMBEDDING_MODEL`: model preset or custom model identifier
+//! - `OMNI_GAP_EMBEDDING_PROVIDER`: `"ollama"` | `"openai"` / `"openai_compatible"` | `"gemini"` | `"cohere"` | `"local_bert"`
+//! - `OMNI_GAP_EMBEDDING_MODEL`: model preset or custom model identifier (defaults to dir name for `local_bert`)
+//! - `OMNI_GAP_EMBEDDING_MODEL_DIR`: local directory containing `model.safetensors` and `tokenizer.json` for `local_bert`
 //! - `OMNI_GAP_EMBEDDING_ENDPOINT`: optional base endpoint URL
 //! - `OMNI_GAP_EMBEDDING_API_KEY`: optional bearer / `x-goog-api-key` credential
 //! - `OMNI_GAP_EMBEDDING_DIM`: optional explicit vector dimension for custom models
@@ -13,6 +14,7 @@
 //! deterministic `MultilingualElementSearch` BM25.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,10 +23,11 @@ use gap_core::net::{OutboundHttpError, OutboundHttpRequest, OutboundHttpTranspor
 use gap_core::snapshot::{BranchDescriptor, OperationDescriptor, Snapshot};
 use gap_core::traits::{BoxFuture, Embedder};
 use gap_models::{
-    CachedResilientEmbedder, CohereEmbedder, EmbeddingAuth, EmbeddingHttpRequest,
-    EmbeddingHttpResponse, EmbeddingHttpTransport, EmbeddingTransportError, EndpointLocality,
-    GeminiEmbedder, HttpEmbedderConfig, OllamaNativeEmbedder, OpenAiCompatEmbedder,
-    ResilientEmbedderConfig, resolve_model_profile,
+    BertEmbedderConfig, BertSafetensorsEmbedder, CachedResilientEmbedder, CohereEmbedder,
+    EmbeddingAuth, EmbeddingHttpRequest, EmbeddingHttpResponse, EmbeddingHttpTransport,
+    EmbeddingTransportError, EndpointLocality, GeminiEmbedder, HttpEmbedderConfig,
+    OllamaNativeEmbedder, OpenAiCompatEmbedder, PresetPooling, ResilientEmbedderConfig,
+    resolve_model_profile,
 };
 use gap_net::{GapNetHttpTransport, HttpClient, PqcTlsMode, TlsClientConfig};
 use gap_sec::egress::{
@@ -36,17 +39,18 @@ use gap_snapshot::{BoundedElementIndex, ElementIndexBuildConfig};
 
 use crate::gap_gateway::s1_transport::resolve_system_ca_bundle_pem;
 
-/// Supported M13 HTTP embedding provider dialects.
+/// Supported M13 embedding provider dialects (HTTP + offline local SafeTensors BERT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OmniEmbeddingProvider {
     Ollama,
     OpenAiCompatible,
     Gemini,
     Cohere,
+    LocalBert,
 }
 
 impl OmniEmbeddingProvider {
-    /// Parses a provider string case-insensitively (`ollama`, `openai`, `openai_compatible`, `gemini`, `cohere`).
+    /// Parses a provider string case-insensitively (`ollama`, `openai`, `openai_compatible`, `gemini`, `cohere`, `local_bert`).
     pub fn parse(raw: &str) -> Result<Option<Self>, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "disabled" | "none" | "off" => Ok(None),
@@ -56,6 +60,7 @@ impl OmniEmbeddingProvider {
             }
             "gemini" | "google" => Ok(Some(Self::Gemini)),
             "cohere" => Ok(Some(Self::Cohere)),
+            "local_bert" | "local-bert" | "safetensors" | "local" => Ok(Some(Self::LocalBert)),
             other => Err(format!("unsupported OMNI_GAP_EMBEDDING_PROVIDER `{other}`")),
         }
     }
@@ -67,6 +72,7 @@ impl OmniEmbeddingProvider {
             Self::OpenAiCompatible => "https://api.openai.com/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com",
             Self::Cohere => "https://api.cohere.com",
+            Self::LocalBert => "",
         }
     }
 }
@@ -76,6 +82,7 @@ impl OmniEmbeddingProvider {
 pub struct OmniEmbeddingConfig {
     pub provider: OmniEmbeddingProvider,
     pub model: String,
+    pub model_dir: Option<PathBuf>,
     pub endpoint: String,
     pub api_key: Option<String>,
     pub explicit_dimension: Option<usize>,
@@ -88,6 +95,7 @@ impl std::fmt::Debug for OmniEmbeddingConfig {
         f.debug_struct("OmniEmbeddingConfig")
             .field("provider", &self.provider)
             .field("model", &self.model)
+            .field("model_dir", &self.model_dir)
             .field("endpoint", &self.endpoint)
             .field("has_api_key", &self.api_key.is_some())
             .field("explicit_dimension", &self.explicit_dimension)
@@ -111,11 +119,29 @@ impl OmniEmbeddingConfig {
         let Some(provider) = OmniEmbeddingProvider::parse(&provider_raw)? else {
             return Ok(None);
         };
-        let model = get("OMNI_GAP_EMBEDDING_MODEL")
+        let model_dir = get("OMNI_GAP_EMBEDDING_MODEL_DIR")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut model = get("OMNI_GAP_EMBEDDING_MODEL")
             .unwrap_or_default()
             .trim()
             .to_owned();
-        if model.is_empty() {
+        if provider == OmniEmbeddingProvider::LocalBert {
+            let Some(ref dir) = model_dir else {
+                return Err(
+                    "OMNI_GAP_EMBEDDING_MODEL_DIR must be set when OMNI_GAP_EMBEDDING_PROVIDER=local_bert"
+                        .to_owned(),
+                );
+            };
+            if model.is_empty() {
+                model = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("local-bert")
+                    .to_owned();
+            }
+        } else if model.is_empty() {
             return Err(
                 "OMNI_GAP_EMBEDDING_MODEL must be set when OMNI_GAP_EMBEDDING_PROVIDER is enabled"
                     .to_owned(),
@@ -143,6 +169,7 @@ impl OmniEmbeddingConfig {
         Ok(Some(Self {
             provider,
             model,
+            model_dir,
             endpoint,
             api_key,
             explicit_dimension,
@@ -284,11 +311,62 @@ fn map_outbound_err(err: OutboundHttpError, redactor: &Redactor) -> EmbeddingTra
     }
 }
 
-/// Builds a [`CachedResilientEmbedder`] from [`OmniEmbeddingConfig`] using `gap_net::GapNetHttpTransport`.
+/// Builds a [`CachedResilientEmbedder`] from [`OmniEmbeddingConfig`] using offline local SafeTensors
+/// BERT (`local_bert`) or `gap_net::GapNetHttpTransport` (HTTP providers).
 pub fn build_embedder_from_config(
     cfg: &OmniEmbeddingConfig,
     redactor: Arc<Redactor>,
 ) -> Result<Arc<dyn Embedder>, String> {
+    if cfg.provider == OmniEmbeddingProvider::LocalBert {
+        let dir = cfg
+            .model_dir
+            .as_deref()
+            .ok_or_else(|| "missing OMNI_GAP_EMBEDDING_MODEL_DIR for local_bert".to_owned())?;
+        let weights_path = dir.join("model.safetensors");
+        let tokenizer_path = dir.join("tokenizer.json");
+        let weights = std::fs::read(&weights_path).map_err(|err| {
+            format!(
+                "failed to read local BERT weights `{}`: {err}",
+                weights_path.display()
+            )
+        })?;
+        let tokenizer = std::fs::read(&tokenizer_path).map_err(|err| {
+            format!(
+                "failed to read local BERT tokenizer `{}`: {err}",
+                tokenizer_path.display()
+            )
+        })?;
+        let bert_cfg = match resolve_model_profile(
+            &cfg.model,
+            cfg.explicit_dimension,
+            None,
+            None,
+            None,
+            true,
+        ) {
+            Ok(profile) => BertEmbedderConfig::from_profile(&profile),
+            Err(_) => BertEmbedderConfig {
+                model_id: cfg.model.clone(),
+                query_prefix: String::new(),
+                passage_prefix: String::new(),
+                pooling: PresetPooling::Mean,
+                truncate_dim: cfg.explicit_dimension,
+                normalize_l2: true,
+                max_seq_len: gap_models::DEFAULT_MAX_SEQ_LEN,
+                num_heads: None,
+                layer_norm_eps: gap_models::DEFAULT_LAYER_NORM_EPS,
+            },
+        };
+        let raw: Arc<dyn Embedder> = Arc::new(
+            BertSafetensorsEmbedder::from_bytes(&weights, &tokenizer, bert_cfg)
+                .map_err(|err| err.message().to_owned())?,
+        );
+        return Ok(Arc::new(CachedResilientEmbedder::new(
+            raw,
+            ResilientEmbedderConfig::default(),
+        )));
+    }
+
     let parsed = parse_target_url(cfg.endpoint.trim())
         .map_err(|err| format!("invalid embedding endpoint `{}`: {err}", cfg.endpoint))?;
     let is_explicit_loopback =
@@ -360,6 +438,9 @@ pub fn build_embedder_from_config(
         OmniEmbeddingProvider::Cohere => Arc::new(
             CohereEmbedder::new(http_cfg, transport).map_err(|err| err.message().to_owned())?,
         ),
+        OmniEmbeddingProvider::LocalBert => {
+            return Err("local_bert handled via offline SafeTensors loader".to_owned());
+        }
     };
 
     Ok(Arc::new(CachedResilientEmbedder::new(

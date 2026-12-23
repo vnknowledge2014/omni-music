@@ -4948,5 +4948,452 @@ async fn test_m17_gapb_wire_framing_and_tcp_listener_options() {
     assert!(listener.local_addr().unwrap().port() > 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_ipc_bearer_mutation_and_offline_lan_pqc_end_to_end() {
+    use bytes::Bytes;
+    use gap_core::clock::{Clock, SystemClock};
+    use gap_core::transport_mode::OfflineLanModeConfig;
+    use gap_net::{LanPeerRequest, LanPqcClient, LanPqcConfig};
+    use gap_proto::wire::{
+        DEFAULT_MAX_FRAME_BYTES, GapWireFrame, GapWireHeader, GapWireRequest, decode_frame,
+        encode_frame, gap_wire_frame::Payload,
+    };
+    use gap_sec::crypto::blake3_hash;
+    use gap_sec::pairing::{
+        HybridPeerKeypair, LanTrustStore, SasConfirmation, derive_sas, generate_pairing_nonce,
+    };
+    use gap_server::local_ipc::LocalIpcClient;
+    use serde_json::{Value, json};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::Builder::new()
+        .prefix("om")
+        .tempdir_in("/tmp")
+        .expect("create short /tmp dir for UDS sun_path");
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("g")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+    let master_token = "omni-local-ipc-test-token-0123456789";
+    engine.set_local_ipc_master_token(master_token);
+
+    let ipc_st = engine
+        .enable_default_local_ipc()
+        .await
+        .expect("enable default local_ipc");
+    assert!(ipc_st.local_ipc.enabled);
+    let sock_path = engine.default_local_ipc_socket_path();
+    assert!(sock_path.exists());
+
+    // 1. Unauthenticated same-UID local client is strictly read-only.
+    let mut ipc_ro = LocalIpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect unix");
+    let ro_read = ipc_ro
+        .execute_raw_json(r#"{"query":"{ getTracks { id } }"}"#)
+        .await
+        .expect("unauth getTracks");
+    assert!(ro_read.errors.is_empty(), "ro read errors: {:?}", ro_read.errors);
+    let ro_mut = ipc_ro
+        .execute_raw_json(r#"{"query":"mutation { createPlaylist(name: \"Denied\") { id } }"}"#)
+        .await
+        .expect("unauth createPlaylist");
+    assert!(!ro_mut.errors.is_empty(), "unauth local IPC mutation MUST be forbidden");
+
+    // 2. Authenticated local client over GAPB v1 binary framing executes a real mutation via
+    //    `SharedConnector::mutate` CallContext.principal bridging while `host:desktop` stays denied.
+    let mut stream = UnixStream::connect(&sock_path).await.expect("connect unix GAPB");
+    let gapb_mut = GapWireFrame {
+        payload: Some(Payload::Request(GapWireRequest {
+            stream_id: 1,
+            query: r#"mutation { createPlaylist(name: "GAPB Local IPC Mix") { id name } }"#
+                .to_owned(),
+            operation_name: String::new(),
+            variables_json: Bytes::new(),
+            extensions_json: Bytes::new(),
+            idempotency_key: "gapb-pl-1".to_owned(),
+            headers: vec![GapWireHeader {
+                key: "authorization".to_owned(),
+                value: format!("Bearer {master_token}"),
+            }],
+            media_type: "application/graphql-response+json".to_owned(),
+        })),
+    };
+    let req_bytes = encode_frame(&gapb_mut, DEFAULT_MAX_FRAME_BYTES).expect("encode GAPB mut");
+    stream.write_all(&req_bytes).await.expect("write GAPB mut");
+    stream.flush().await.expect("flush GAPB mut");
+
+    let mut hdr_buf = [0_u8; gap_proto::wire::GAPB_HEADER_LEN];
+    stream.read_exact(&mut hdr_buf).await.expect("read GAPB resp hdr");
+    let parsed_hdr =
+        gap_proto::wire::parse_frame_header(&hdr_buf, DEFAULT_MAX_FRAME_BYTES).expect("hdr parse");
+    let mut frame_buf = Vec::with_capacity(hdr_buf.len() + parsed_hdr.payload_len);
+    frame_buf.extend_from_slice(&hdr_buf);
+    let mut payload_buf = vec![0_u8; parsed_hdr.payload_len];
+    stream.read_exact(&mut payload_buf).await.expect("read GAPB resp body");
+    frame_buf.extend_from_slice(&payload_buf);
+    let (resp_frame, _) = decode_frame(&frame_buf, DEFAULT_MAX_FRAME_BYTES).expect("decode GAPB resp");
+    let Some(Payload::Response(wire_resp)) = resp_frame.payload else {
+        panic!("expected GAPB response frame, got {resp_frame:?}");
+    };
+    let body_text = String::from_utf8_lossy(&wire_resp.body_json);
+    assert_eq!(wire_resp.status_code, 200, "GAPB mutation failed: {body_text}");
+    let body_json: Value = serde_json::from_slice(&wire_resp.body_json).expect("json body");
+    assert_eq!(
+        body_json["data"]["createPlaylist"]["name"], "GAPB Local IPC Mix",
+        "unexpected GAPB mutation response: {body_json}"
+    );
+    drop(stream);
+
+    // Confirm `host:desktop` remains denied even with master bearer token over Local IPC.
+    let desk_denied = ipc_ro
+        .execute_raw_json(&format!(
+            r#"{{"query":"{{ getServerInfo {{ port }} }}","authorization":"Bearer {master_token}"}}"#
+        ))
+        .await
+        .expect("local ipc getServerInfo");
+    assert!(
+        !desk_denied.errors.is_empty(),
+        "host:desktop MUST remain denied over Local IPC: {:?}",
+        desk_denied
+    );
+
+    // 3. Offline LAN PQC (`lan+pqc://` hybrid PQC TLS 1.3 + TOFU SAS pairing).
+    let lan_st = engine
+        .enable_offline_lan_pqc("127.0.0.1:0".to_owned(), None)
+        .await
+        .expect("enable offline_lan_pqc");
+    assert!(lan_st.offline_lan.enabled);
+    assert!(lan_st.local_ipc.enabled, "enabling LAN PQC must keep local_ipc active");
+    let lan_ep = lan_st.offline_lan.bound_endpoint.clone().expect("lan endpoint");
+    let gw = engine.embedded_gateway().await.unwrap();
+    let ctrl = gw.transport_controller();
+
+    let cli_id = Arc::new(HybridPeerKeypair::from_seed(blake3_hash(b"omni-lan-cli-test")).unwrap());
+    let cli_pk = cli_id.public_key().unwrap();
+    let (nonce, sas) = ctrl.start_sas_pairing(&cli_pk).unwrap();
+    ctrl.confirm_sas_pairing(
+        "omni-test-laptop",
+        &lan_ep,
+        &cli_pk,
+        &nonce,
+        SasConfirmation::Digits(sas.digits),
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        SystemClock.now_timestamp(),
+    )
+    .unwrap();
+
+    let mut cli_store = LanTrustStore::new_in_memory();
+    let hub_pk = ctrl.lan_identity().public_key().unwrap();
+    let hub_nonce = generate_pairing_nonce().unwrap();
+    let hub_sas = derive_sas(&cli_pk, &hub_pk, &hub_nonce).unwrap();
+    cli_store
+        .pair_with_sas(
+            gap_sec::pairing::SasPairingRequest {
+                peer_id: ctrl.lan_node_id(),
+                endpoint: &lan_ep,
+                pinned_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                local_pk: &cli_pk,
+                remote_pk: &hub_pk,
+                nonce: &hub_nonce,
+                confirmation: SasConfirmation::Digits(hub_sas.digits),
+            },
+            SystemClock.now_timestamp(),
+        )
+        .unwrap();
+
+    let lan_cli_cfg = LanPqcConfig::new("omni-test-laptop", cli_id).unwrap();
+    let lan_mode_cfg = OfflineLanModeConfig {
+        enabled: true,
+        listen: "127.0.0.1:0".to_owned(),
+        lan_allow_cidrs: vec!["127.0.0.0/8".to_owned()],
+        ..OfflineLanModeConfig::default()
+    };
+    let lan_client =
+        LanPqcClient::from_config_and_store(lan_cli_cfg, &lan_mode_cfg, &cli_store).unwrap();
+    let mut lan_req = LanPeerRequest::post(
+        ctrl.lan_node_id(),
+        format!("{lan_ep}/graphql"),
+        serde_json::to_vec(&json!({ "query": "{ getTracks { id } }" })).unwrap(),
+    );
+    lan_req
+        .headers
+        .push(("content-type".to_owned(), "application/json".to_owned()));
+    let (_hub, lan_resp) = lan_client
+        .send(&mut cli_store, &lan_req)
+        .await
+        .expect("offline LAN PQC query");
+    assert_eq!(lan_resp.status, 200);
+    let lan_json: Value = serde_json::from_slice(&lan_resp.body).unwrap();
+    assert!(lan_json["errors"].is_null() || lan_json["errors"].as_array().is_some_and(Vec::is_empty));
+
+    // Verify `host:desktop` is denied over `offline_lan_pqc`.
+    let mut lan_denied_req = LanPeerRequest::post(
+        ctrl.lan_node_id(),
+        format!("{lan_ep}/graphql"),
+        serde_json::to_vec(&json!({ "query": "{ getServerInfo { port } }" })).unwrap(),
+    );
+    lan_denied_req
+        .headers
+        .push(("content-type".to_owned(), "application/json".to_owned()));
+    let (_hub2, lan_denied_resp) = lan_client
+        .send(&mut cli_store, &lan_denied_req)
+        .await
+        .expect("offline LAN PQC denied query");
+    let lan_denied_json: Value = serde_json::from_slice(&lan_denied_resp.body).unwrap();
+    assert!(
+        lan_denied_json["errors"].as_array().is_some_and(|e| !e.is_empty()),
+        "host:desktop MUST be denied over offline_lan_pqc: {lan_denied_json}"
+    );
+
+    engine.shutdown_transports().await;
+    assert!(!sock_path.exists(), "shutdown_transports must remove omni.sock");
+    let _ = (dir, handles);
+}
+
+#[test]
+fn resolve_local_ipc_socket_path_falls_back_on_whitespace_or_long_path() {
+    let short_dir = std::path::Path::new("/tmp/om123/g");
+    let home = std::path::Path::new("/Users/mike");
+    assert_eq!(
+        super::engine::resolve_local_ipc_socket_path(short_dir, Some(home)),
+        std::path::PathBuf::from("/tmp/om123/g/omni.sock")
+    );
+
+    let mac_app_support =
+        std::path::Path::new("/Users/mike/Library/Application Support/com.omnimusic.desktop/gap");
+    let resolved = super::engine::resolve_local_ipc_socket_path(mac_app_support, Some(home));
+    assert_eq!(
+        resolved,
+        std::path::PathBuf::from("/Users/mike/.omni-music/omni.sock")
+    );
+    assert!(!resolved.to_string_lossy().chars().any(char::is_whitespace));
+    assert!(resolved.to_string_lossy().len() < 100);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_lan_pqc_real_lan_interface_sas_pairing_and_toggle_e2e() {
+    use gap_core::clock::{Clock, SystemClock};
+    use gap_core::transport_mode::OfflineLanModeConfig;
+    use gap_net::{LanPeerRequest, LanPqcClient, LanPqcConfig};
+    use gap_sec::crypto::blake3_hash;
+    use gap_sec::pairing::{
+        HybridPeerKeypair, LanTrustStore, SasConfirmation, derive_sas, generate_pairing_nonce,
+    };
+    use serde_json::{Value, json};
+    use std::net::IpAddr;
+
+    let dir = tempfile::Builder::new()
+        .prefix("ol")
+        .tempdir_in("/tmp")
+        .expect("create short /tmp dir for LAN PQC test");
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("g")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    let (target_ip, target_cidr) = match crate::server::lan_ip()
+        .and_then(|ip_str| ip_str.parse::<IpAddr>().ok().map(|ip| (ip_str, ip)))
+    {
+        Some((ip_str, IpAddr::V4(v4))) => {
+            let o = v4.octets();
+            (ip_str, format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+        }
+        _ => ("127.0.0.1".to_owned(), "127.0.0.0/8".to_owned()),
+    };
+    let target_addr: IpAddr = target_ip.parse().expect("parse target IP");
+
+    let ipc_st = engine
+        .enable_default_local_ipc()
+        .await
+        .expect("enable default local_ipc");
+    assert!(ipc_st.local_ipc.enabled);
+    let sock_path = engine.default_local_ipc_socket_path();
+    assert!(sock_path.exists());
+
+    let lan_st = engine
+        .enable_offline_lan_pqc("0.0.0.0:0".to_owned(), Some(&target_ip))
+        .await
+        .expect("enable offline_lan_pqc on wildcard bind");
+    assert!(lan_st.offline_lan.enabled);
+    assert!(lan_st.local_ipc.enabled);
+    let bound_ep = lan_st
+        .offline_lan
+        .bound_endpoint
+        .clone()
+        .expect("bound offline_lan endpoint");
+    let port: u16 = bound_ep
+        .rsplit(':')
+        .next()
+        .expect("port in bound endpoint")
+        .parse()
+        .expect("numeric port");
+    let lan_ep = format!("lan+pqc://{target_ip}:{port}");
+    println!("OfflineLanPqc test target_ip={target_ip} target_cidr={target_cidr} lan_ep={lan_ep}");
+
+    let gw = engine.embedded_gateway().await.unwrap();
+    let ctrl = gw.transport_controller();
+    let hub_pk = ctrl.lan_identity().public_key().unwrap();
+
+    // 1. Fail-closed unpaired rejection (client trusts hub, hub does NOT trust client).
+    let unpaired_id =
+        Arc::new(HybridPeerKeypair::from_seed(blake3_hash(b"omni-lan-unpaired-test")).unwrap());
+    let unpaired_pk = unpaired_id.public_key().unwrap();
+    let mut unpaired_store = LanTrustStore::new_in_memory();
+    let unpaired_nonce = generate_pairing_nonce().unwrap();
+    let unpaired_sas = derive_sas(&unpaired_pk, &hub_pk, &unpaired_nonce).unwrap();
+    unpaired_store
+        .pair_with_sas(
+            gap_sec::pairing::SasPairingRequest {
+                peer_id: ctrl.lan_node_id(),
+                endpoint: &lan_ep,
+                pinned_ip: Some(target_addr),
+                local_pk: &unpaired_pk,
+                remote_pk: &hub_pk,
+                nonce: &unpaired_nonce,
+                confirmation: SasConfirmation::Digits(unpaired_sas.digits),
+            },
+            SystemClock.now_timestamp(),
+        )
+        .unwrap();
+    let lan_mode_cfg = OfflineLanModeConfig {
+        enabled: true,
+        listen: "0.0.0.0:0".to_owned(),
+        lan_allow_cidrs: vec![target_cidr.clone()],
+        ..OfflineLanModeConfig::default()
+    };
+    let unpaired_client = LanPqcClient::from_config_and_store(
+        LanPqcConfig::new("omni-unpaired-peer", unpaired_id).unwrap(),
+        &lan_mode_cfg,
+        &unpaired_store,
+    )
+    .unwrap();
+    let mut unpaired_req = LanPeerRequest::post(
+        ctrl.lan_node_id(),
+        format!("{lan_ep}/graphql"),
+        serde_json::to_vec(&json!({ "query": "{ getTracks { id } }" })).unwrap(),
+    );
+    unpaired_req
+        .headers
+        .push(("content-type".to_owned(), "application/json".to_owned()));
+    let unpaired_res = unpaired_client.send(&mut unpaired_store, &unpaired_req).await;
+    match &unpaired_res {
+        Err(err) => println!("unpaired client rejected as expected: {err}"),
+        Ok((_hub, resp)) => {
+            println!("unpaired client returned status={}", resp.status);
+            assert_ne!(resp.status, 200, "unpaired peer MUST NOT receive 200 OK");
+        }
+    }
+
+    // 2. Mutual SAS TOFU pairing over the real LAN IP.
+    let cli_id = Arc::new(HybridPeerKeypair::from_seed(blake3_hash(b"omni-lan-real-cli")).unwrap());
+    let cli_pk = cli_id.public_key().unwrap();
+    let (nonce, sas) = ctrl.start_sas_pairing(&cli_pk).unwrap();
+    ctrl.confirm_sas_pairing(
+        "omni-real-lan-laptop",
+        &lan_ep,
+        &cli_pk,
+        &nonce,
+        SasConfirmation::Digits(sas.digits),
+        Some(target_addr),
+        SystemClock.now_timestamp(),
+    )
+    .unwrap();
+
+    let mut cli_store = LanTrustStore::new_in_memory();
+    let hub_nonce = generate_pairing_nonce().unwrap();
+    let hub_sas = derive_sas(&cli_pk, &hub_pk, &hub_nonce).unwrap();
+    cli_store
+        .pair_with_sas(
+            gap_sec::pairing::SasPairingRequest {
+                peer_id: ctrl.lan_node_id(),
+                endpoint: &lan_ep,
+                pinned_ip: Some(target_addr),
+                local_pk: &cli_pk,
+                remote_pk: &hub_pk,
+                nonce: &hub_nonce,
+                confirmation: SasConfirmation::Digits(hub_sas.digits),
+            },
+            SystemClock.now_timestamp(),
+        )
+        .unwrap();
+
+    let lan_client = LanPqcClient::from_config_and_store(
+        LanPqcConfig::new("omni-real-lan-laptop", cli_id).unwrap(),
+        &lan_mode_cfg,
+        &cli_store,
+    )
+    .unwrap();
+    let mut lan_req = LanPeerRequest::post(
+        ctrl.lan_node_id(),
+        format!("{lan_ep}/graphql"),
+        serde_json::to_vec(&json!({ "query": "{ getTracks { id } }" })).unwrap(),
+    );
+    lan_req
+        .headers
+        .push(("content-type".to_owned(), "application/json".to_owned()));
+    let (_hub, lan_resp) = lan_client
+        .send(&mut cli_store, &lan_req)
+        .await
+        .expect("paired real-LAN offline_lan_pqc getTracks");
+    assert_eq!(lan_resp.status, 200);
+    let lan_json: Value = serde_json::from_slice(&lan_resp.body).unwrap();
+    assert!(
+        lan_json["errors"].is_null() || lan_json["errors"].as_array().is_some_and(Vec::is_empty),
+        "unexpected getTracks errors: {lan_json}"
+    );
+    assert!(
+        lan_json["data"]["getTracks"].is_array(),
+        "expected data.getTracks array: {lan_json}"
+    );
+
+    // 3. `host:desktop` MUST be denied over offline_lan_pqc (Cedar Rule 16).
+    let mut lan_denied_req = LanPeerRequest::post(
+        ctrl.lan_node_id(),
+        format!("{lan_ep}/graphql"),
+        serde_json::to_vec(&json!({ "query": "{ getServerInfo { port } }" })).unwrap(),
+    );
+    lan_denied_req
+        .headers
+        .push(("content-type".to_owned(), "application/json".to_owned()));
+    let (_hub2, lan_denied_resp) = lan_client
+        .send(&mut cli_store, &lan_denied_req)
+        .await
+        .expect("paired real-LAN offline_lan_pqc denied query");
+    let lan_denied_json: Value = serde_json::from_slice(&lan_denied_resp.body).unwrap();
+    assert!(
+        lan_denied_json["errors"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty()),
+        "host:desktop MUST be denied over offline_lan_pqc: {lan_denied_json}"
+    );
+
+    // 4. Hot-toggle off disables only offline_lan while keeping local_ipc alive.
+    let off_st = engine
+        .disable_offline_lan_pqc()
+        .await
+        .expect("disable offline_lan_pqc");
+    assert!(!off_st.offline_lan.enabled);
+    assert!(off_st.local_ipc.enabled);
+
+    engine.shutdown_transports().await;
+    assert!(!sock_path.exists(), "shutdown_transports must remove omni.sock");
+    let _ = (dir, handles);
+}
+
 
 

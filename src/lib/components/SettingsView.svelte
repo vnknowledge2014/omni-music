@@ -199,6 +199,12 @@
   let fastAgentModel = $state('')
   let gapResponseCacheEnabled = $state(false)
   let gapResponseCacheSaving = $state(false)
+  let gapLocalIpcEnabled = $state(true)
+  let gapLocalIpcSaving = $state(false)
+  let gapOfflineLanPqcEnabled = $state(false)
+  let gapOfflineLanPqcSaving = $state(false)
+  let gapOfflineLanPort = $state<number | null>(null)
+  let copiedEndpointKey = $state<string | null>(null)
   let settingsLoaded = $state(false)
   let settingsStatus = $state('')
 
@@ -225,6 +231,9 @@
         api_base_url: string
         fast_agent_model?: string | null
         gap_response_cache_enabled?: boolean
+        gap_local_ipc_enabled?: boolean
+        gap_offline_lan_pqc_enabled?: boolean
+        gap_offline_lan_port?: number | null
         use_system_one: boolean
         system_one_url: string | null
         system_one_provider?: string
@@ -234,6 +243,9 @@
       apiBaseUrl = s.api_base_url || DEFAULT_API_BASE_URL
       fastAgentModel = (s.fast_agent_model ?? '').trim()
       gapResponseCacheEnabled = s.gap_response_cache_enabled ?? false
+      gapLocalIpcEnabled = s.gap_local_ipc_enabled ?? true
+      gapOfflineLanPqcEnabled = s.gap_offline_lan_pqc_enabled ?? false
+      gapOfflineLanPort = s.gap_offline_lan_port ?? null
       useSystemOne = s.use_system_one ?? false
       if (s.system_one_provider && isKnownSystemOneProvider(s.system_one_provider)) {
         systemOneProvider = s.system_one_provider
@@ -328,6 +340,72 @@
       toasts.error(String(e))
     } finally {
       gapResponseCacheSaving = false
+    }
+  }
+
+  async function toggleGapLocalIpc() {
+    if (!isTauri() || !authState.canWrite || gapLocalIpcSaving) return
+    const target = gapLocalIpcEnabled
+    gapLocalIpcSaving = true
+    try {
+      const updated = (await call('set_agent_settings', {
+        gapLocalIpcEnabled: target,
+      })) as { gap_local_ipc_enabled?: boolean }
+      gapLocalIpcEnabled = updated?.gap_local_ipc_enabled ?? target
+      await loadFederationStatus()
+      toasts.success(
+        gapLocalIpcEnabled
+          ? i18n.t('settings.gap_local_ipc_enabled')
+          : i18n.t('settings.gap_local_ipc_disabled'),
+      )
+    } catch (e) {
+      gapLocalIpcEnabled = !target
+      toasts.error(String(e))
+    } finally {
+      gapLocalIpcSaving = false
+    }
+  }
+
+  async function toggleGapOfflineLanPqc() {
+    if (!isTauri() || !authState.canWrite || gapOfflineLanPqcSaving) return
+    const target = gapOfflineLanPqcEnabled
+    gapOfflineLanPqcSaving = true
+    try {
+      const payload: Record<string, unknown> = { gapOfflineLanPqcEnabled: target }
+      if (gapOfflineLanPort !== null && gapOfflineLanPort >= 1024) {
+        payload.gapOfflineLanPort = gapOfflineLanPort
+      }
+      const updated = (await call('set_agent_settings', payload)) as {
+        gap_offline_lan_pqc_enabled?: boolean
+        gap_offline_lan_port?: number | null
+      }
+      gapOfflineLanPqcEnabled = updated?.gap_offline_lan_pqc_enabled ?? target
+      gapOfflineLanPort = updated?.gap_offline_lan_port ?? gapOfflineLanPort
+      await loadFederationStatus()
+      toasts.success(
+        gapOfflineLanPqcEnabled
+          ? i18n.t('settings.gap_offline_lan_enabled')
+          : i18n.t('settings.gap_offline_lan_disabled'),
+      )
+    } catch (e) {
+      gapOfflineLanPqcEnabled = !target
+      toasts.error(String(e))
+    } finally {
+      gapOfflineLanPqcSaving = false
+    }
+  }
+
+  async function copyGapEndpoint(key: string, value: string) {
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      copiedEndpointKey = key
+      toasts.success(i18n.t('settings.gap_endpoint_copied'))
+      setTimeout(() => {
+        if (copiedEndpointKey === key) copiedEndpointKey = null
+      }, 1500)
+    } catch {
+      toasts.error(String(value))
     }
   }
 
@@ -2236,6 +2314,142 @@
             </div>
           </div>
         {/if}
+
+        <div class="divider"></div>
+
+        <!-- GAP Local IPC (unix:// + GAPB v1) -->
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">{i18n.t('settings.gap_local_ipc_label')}</span>
+            <span class="description">{i18n.t('settings.gap_local_ipc_desc')}</span>
+          </div>
+          <div class="setting-action">
+            <label class="toggle-switch" aria-label={i18n.t('settings.gap_local_ipc_label')}>
+              <input
+                type="checkbox"
+                role="switch"
+                data-testid="gap-local-ipc-toggle"
+                aria-label={i18n.t('settings.gap_local_ipc_label')}
+                bind:checked={gapLocalIpcEnabled}
+                onchange={toggleGapLocalIpc}
+                disabled={!authState.canWrite || gapLocalIpcSaving}
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+        {#if federationStatus?.local_ipc_endpoint}
+          <div class="guest-card federation-card glass" data-testid="gap-local-ipc-card">
+            <div class="federation-endpoint-row">
+              <span class="federation-field-label">{i18n.t('settings.gap_local_ipc_endpoint')}</span>
+              <div class="guest-url-row">
+                <code class="guest-url-code" data-testid="gap-local-ipc-endpoint">{federationStatus.local_ipc_endpoint}</code>
+                <button
+                  type="button"
+                  class="api-key-btn"
+                  onclick={() => copyGapEndpoint('ipc', federationStatus?.local_ipc_endpoint ?? '')}
+                >
+                  {#if copiedEndpointKey === 'ipc'}
+                    <Check size={14} aria-hidden="true" />
+                  {:else}
+                    <Copy size={14} aria-hidden="true" />
+                  {/if}
+                  {i18n.t('settings.system_one_copy_cmd')}
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="divider"></div>
+
+        <!-- GAP Offline LAN PQC (lan+pqc://) -->
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">{i18n.t('settings.gap_offline_lan_label')}</span>
+            <span class="description">{i18n.t('settings.gap_offline_lan_desc')}</span>
+          </div>
+          <div class="setting-action">
+            <label class="toggle-switch" aria-label={i18n.t('settings.gap_offline_lan_label')}>
+              <input
+                type="checkbox"
+                role="switch"
+                data-testid="gap-offline-lan-toggle"
+                aria-label={i18n.t('settings.gap_offline_lan_label')}
+                bind:checked={gapOfflineLanPqcEnabled}
+                onchange={toggleGapOfflineLanPqc}
+                disabled={!authState.canWrite || gapOfflineLanPqcSaving}
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+        {#if federationStatus?.offline_lan_enabled || federationStatus?.offline_lan_endpoint}
+          <div class="guest-card federation-card glass" data-testid="gap-offline-lan-card">
+            <div class="federation-meta-row">
+              <span class="system-one-key-pill">
+                <KeyRound size={11} aria-hidden="true" />
+                {i18n.t('settings.gap_offline_lan_paired_peers', {
+                  count: federationStatus?.offline_lan_paired_peers ?? 0,
+                })}
+              </span>
+            </div>
+            {#if federationStatus?.offline_lan_endpoint}
+              <div class="federation-endpoint-row">
+                <span class="federation-field-label">{i18n.t('settings.gap_offline_lan_endpoint')}</span>
+                <div class="guest-url-row">
+                  <code class="guest-url-code" data-testid="gap-offline-lan-endpoint">{federationStatus.offline_lan_endpoint}</code>
+                  <button
+                    type="button"
+                    class="api-key-btn"
+                    onclick={() => copyGapEndpoint('lan_pqc', federationStatus?.offline_lan_endpoint ?? '')}
+                  >
+                    {#if copiedEndpointKey === 'lan_pqc'}
+                      <Check size={14} aria-hidden="true" />
+                    {:else}
+                      <Copy size={14} aria-hidden="true" />
+                    {/if}
+                    {i18n.t('settings.system_one_copy_cmd')}
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="divider"></div>
+
+        <!-- Unified Agent Control Endpoints (GraphQL / MCP / A2A PQC / AG-UI) -->
+        <div class="guest-card federation-card glass" data-testid="gap-agent-doors-card">
+          <div class="setting-info" style="margin-bottom: 8px;">
+            <span class="setting-label">{i18n.t('settings.gap_agent_doors_title')}</span>
+            <span class="description">{i18n.t('settings.gap_agent_doors_desc')}</span>
+          </div>
+          {#if federationStatus?.a2a_pqc_signed !== false}
+            <div class="federation-meta-row" style="margin-bottom: 8px;">
+              <span class="system-one-key-pill" data-testid="a2a-pqc-badge">
+                <KeyRound size={11} aria-hidden="true" />
+                {i18n.t('settings.gap_a2a_pqc_badge')}
+              </span>
+            </div>
+          {/if}
+          <div class="federation-endpoint-row">
+            <span class="federation-field-label">GraphQL</span>
+            <code class="guest-url-code">/graphql · /graphql/stream</code>
+          </div>
+          <div class="federation-endpoint-row">
+            <span class="federation-field-label">MCP</span>
+            <code class="guest-url-code">/mcp</code>
+          </div>
+          <div class="federation-endpoint-row">
+            <span class="federation-field-label">A2A</span>
+            <code class="guest-url-code">/a2a · /.well-known/agent-card.json</code>
+          </div>
+          <div class="federation-endpoint-row">
+            <span class="federation-field-label">AG-UI</span>
+            <code class="guest-url-code">/ag-ui</code>
+          </div>
+        </div>
 
         <div class="divider"></div>
 

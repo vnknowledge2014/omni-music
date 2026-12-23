@@ -422,6 +422,17 @@ fn shutdown_app_resources(app: &tauri::AppHandle) {
     if let Some(handles) = app.try_state::<std::sync::Arc<connectors::OmniRuntimeHandles>>() {
         handles.trigger_media_cancel("");
     }
+    if let Some(gap_engine) = app.try_state::<std::sync::Arc<gap_gateway::engine::OmniGapEngine>>() {
+        let _ = gap_engine.stores().flush_audit();
+        let eng = std::sync::Arc::clone(gap_engine.inner());
+        let _ = tauri::async_runtime::block_on(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                eng.shutdown_transports(),
+            )
+            .await
+        });
+    }
     streamer::cleanup_temp_streams();
     system_one_daemon::stop_daemon(app);
 }

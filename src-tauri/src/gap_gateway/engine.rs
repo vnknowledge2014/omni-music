@@ -18,7 +18,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use gap_core::clock::Clock;
-use gap_core::config::{OperationMode, Profile};
+use gap_core::config::{AdaptiveEngineConfig, OperationMode, Profile};
 use gap_core::context::{Principal, PrincipalKind, RequestContext};
 use gap_core::cursor::{CursorBinding, CursorKey};
 use gap_core::error::{ErrorCode, GapError, GapResult};
@@ -32,7 +32,7 @@ use gap_core::traits::{
     BoxFuture, DiscoveryOutcome, DiscoveryRequest, DiscoveryResolution, DiscoveryService,
     ElementKind, ElementSearch, Embedder, GraphqlEngine, GraphqlRequest, GraphqlResponse, SearchHit,
 };
-use gap_core::transport_mode::{LocalIpcModeConfig, TransportModesConfig};
+use gap_core::transport_mode::{LocalIpcModeConfig, OfflineLanModeConfig, TransportModesConfig};
 use gap_exec::connector_layer::{
     BranchClient, ConnectorRegistry, ConnectorRegistryBuilder, ConnectorRegistryHandle, InProcess,
 };
@@ -80,9 +80,10 @@ use gap_route::{
 };
 use gap_sec::authn::crypto::{blake3_hash, ct_eq};
 use gap_sec::authz::{
-    AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind, FieldClassification,
-    FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy, ResourceAttributes,
-    TouchedFieldRef, TouchedPlanSurface, authorize_plan_surface,
+    AuthzAction, AuthzContext, CompiledPolicySet, DecisionKind, EquivalenceDecisionBitset,
+    FieldClassification, FieldDecisionOutcome, InMemoryDecisionLog, QueryDenyPolicy,
+    ResourceAttributes, ResourceEquivalenceIndex, TouchedFieldRef, TouchedPlanSurface,
+    authorize_plan_surface,
 };
 use gap_sec::session_risk::{
     ActionRiskContribution, RULE_OF_TWO_HIGH_RISK_SCORE, SessionRiskConfig, SessionRiskTracker,
@@ -115,7 +116,7 @@ use tokio_util::sync::CancellationToken;
 use crate::connectors::OmniRuntimeHandles;
 use crate::gap_gateway::a2a_backend::OmniA2aTextAgent;
 use crate::gap_gateway::caller_ctx::{
-    OMNI_CALLER_CTX, OmniCallerCtx, caller_ctx_from_request, omni_tenant_id,
+    OMNI_CALLER_CTX, OmniCallerCtx, caller_ctx_from_request, current_caller_ctx, omni_tenant_id,
     sanitize_graphql_inputs, scope_caller_ctx, strip_c1_keys_from_json_value,
 };
 use crate::gap_gateway::embeddings::{
@@ -330,6 +331,35 @@ impl<C: Connector> Clone for SharedConnector<C> {
     }
 }
 
+/// Derives a verified non-desktop [`OmniCallerCtx`] from GAP's propagated `CallContext.principal`
+/// when a connector is invoked through `EmbeddedGateway` (`LocalIpc` / `OfflineLanPqc`) outside
+/// `OmniGapEngine::execute`.
+fn derive_caller_ctx_from_call_ctx(call_ctx: Option<&CallContext>) -> Option<OmniCallerCtx> {
+    let principal = call_ctx?.principal.as_ref()?;
+    let has_scope = |target: &str| principal.scopes.iter().any(|s| s == target);
+    let permission = if has_scope("write") {
+        "write".to_owned()
+    } else if has_scope("playback") {
+        "playback".to_owned()
+    } else {
+        "read".to_owned()
+    };
+    let is_guest = has_scope("guest:room");
+    let paired_device_id = if permission == "write" || principal.id.trim().is_empty() {
+        None
+    } else {
+        Some(principal.id.clone())
+    };
+    Some(OmniCallerCtx {
+        permission,
+        is_guest,
+        paired_device_id,
+        client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        is_desktop_ipc: false,
+        taint_risk_score: 0,
+    })
+}
+
 impl<C: Connector> Connector for SharedConnector<C> {
     async fn describe(
         &self,
@@ -344,6 +374,11 @@ impl<C: Connector> Connector for SharedConnector<C> {
         request: QueryRequest,
         scope: CallScope,
     ) -> NgcResult<BoxStream<gap_proto::ngc::v1::QueryResponse>> {
+        if current_caller_ctx().is_none() {
+            if let Some(derived) = derive_caller_ctx_from_call_ctx(request.ctx.as_ref()) {
+                return scope_caller_ctx(derived, self.0.query(request, scope)).await;
+            }
+        }
         self.0.query(request, scope).await
     }
 
@@ -352,6 +387,11 @@ impl<C: Connector> Connector for SharedConnector<C> {
         request: gap_proto::ngc::v1::MutateRequest,
         scope: CallScope,
     ) -> NgcResult<gap_proto::ngc::v1::MutateResponse> {
+        if current_caller_ctx().is_none() {
+            if let Some(derived) = derive_caller_ctx_from_call_ctx(request.ctx.as_ref()) {
+                return scope_caller_ctx(derived, self.0.mutate(request, scope)).await;
+            }
+        }
         self.0.mutate(request, scope).await
     }
 
@@ -713,6 +753,48 @@ fn omni_query_operation_hash(
     *hasher.finalize().as_bytes()
 }
 
+/// Precomputed snapshot-pinned Cedar equivalence-class index for batch operation visibility checks (`M21`).
+pub struct SnapshotOpEquivalence {
+    pub resources: Vec<ResourceAttributes>,
+    pub op_index: std::collections::HashMap<String, usize>,
+    pub index: ResourceEquivalenceIndex,
+}
+
+impl SnapshotOpEquivalence {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let mut entries: Vec<(String, ResourceAttributes)> = Vec::new();
+        for bd in snapshot.branches.values() {
+            for op in &bd.operations {
+                let op_id = op.id.as_str().to_owned();
+                let mut res = ResourceAttributes::operation(
+                    op_id.clone(),
+                    omni_tenant_id(),
+                    bd.id.as_str(),
+                    bd.trust,
+                    op.side_effect.level,
+                );
+                res.status = bd.status;
+                res.classification = classification_for_operation(&op_id, op.id.name()).to_owned();
+                res.group = op.group.as_str().to_owned();
+                entries.push((op_id, res));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut resources = Vec::with_capacity(entries.len());
+        let mut op_index = std::collections::HashMap::with_capacity(entries.len());
+        for (idx, (op_id, res)) in entries.into_iter().enumerate() {
+            op_index.insert(op_id, idx);
+            resources.push(res);
+        }
+        let index = ResourceEquivalenceIndex::build(&resources);
+        Self {
+            resources,
+            op_index,
+            index,
+        }
+    }
+}
+
 pub(crate) struct OmniGapEngineInner {
     pub stores: OmniGapStores,
     pub clock: Arc<dyn Clock>,
@@ -724,12 +806,14 @@ pub(crate) struct OmniGapEngineInner {
     pub plan_cache: Arc<PlanCache>,
     pub policy: Arc<CompiledPolicySet>,
     pub auto_approve_policy: Arc<CompiledPolicySet>,
+    pub op_equivalence: Arc<ArcSwap<Option<Arc<SnapshotOpEquivalence>>>>,
     pub approval_gate: Arc<ApprovalGate>,
     pub mutation_pipeline: Arc<MutationPipeline>,
     pub saga_runner: Arc<SagaRunner>,
     pub discovery: Arc<ArcSwap<RouteDiscoveryService<Arc<dyn RoutingModel>>>>,
     pub redactor: Arc<Redactor>,
     pub registered_secrets: std::sync::Mutex<Vec<String>>,
+    pub local_ipc_master_token_hash: RwLock<Option<String>>,
     pub s1_backend: Arc<RwLock<Option<Arc<dyn DecisionBackend>>>>,
     pub typed_s1_backend: Arc<RwLock<Option<Arc<OmniS1Backend>>>>,
     pub decision_service: Arc<OmniDecisionService>,
@@ -742,6 +826,9 @@ pub(crate) struct OmniGapEngineInner {
     pub media_cancel_hook: RwLock<Option<MediaCancelHook>>,
     pub handles: Arc<RwLock<Option<Weak<OmniRuntimeHandles>>>>,
     pub cursor_key: CursorKey,
+    pub hardware_profile: Arc<gap_core::hw_profile::HardwareProfile>,
+    pub engine_config: AdaptiveEngineConfig,
+    pub limits_config: gap_core::config::LimitsConfig,
     catalog: RwLock<EngineCatalogState>,
     pub embedded: Arc<tokio::sync::OnceCell<Arc<EmbeddedGateway>>>,
 }
@@ -753,6 +840,27 @@ impl std::fmt::Debug for OmniGapEngine {
             .field("tenant", &omni_tenant_id())
             .finish()
     }
+}
+
+/// Resolves the `LocalIpc` Unix socket path while avoiding paths containing
+/// whitespace (rejected by `EndpointUri::parse` / `OPS-052`, e.g. macOS
+/// `Application Support`) or approaching the Unix `sun_path` limit (104 bytes on macOS).
+pub(crate) fn resolve_local_ipc_socket_path(
+    gap_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let primary = gap_dir.join("omni.sock");
+    let primary_str = primary.to_string_lossy();
+    if !primary_str.chars().any(char::is_whitespace) && primary_str.len() < 100 {
+        return primary;
+    }
+    if let Some(home) = home_dir {
+        let home_str = home.to_string_lossy();
+        if !home_str.chars().any(char::is_whitespace) {
+            return home.join(".omni-music").join("omni.sock");
+        }
+    }
+    primary
 }
 
 impl OmniGapEngine {
@@ -854,6 +962,13 @@ impl OmniGapEngine {
         };
         let response_cache = Arc::new(ArcSwap::from_pointee(ResponseCache::new(resp_cache_cfg)));
 
+        let hardware_profile = Arc::new(gap_core::hw_profile::HardwareProfile::detect());
+        let engine_config = AdaptiveEngineConfig::default();
+        let limits_config = gap_core::config::LimitsConfig {
+            max_cost_units: 100_000,
+            ..Default::default()
+        };
+
         let inner = Arc::new(OmniGapEngineInner {
             stores,
             clock: Arc::clone(&clock),
@@ -865,12 +980,14 @@ impl OmniGapEngine {
             plan_cache,
             policy,
             auto_approve_policy,
+            op_equivalence: Arc::new(ArcSwap::from_pointee(None)),
             approval_gate,
             mutation_pipeline,
             saga_runner,
             discovery,
             redactor,
             registered_secrets: std::sync::Mutex::new(Vec::new()),
+            local_ipc_master_token_hash: RwLock::new(None),
             s1_backend,
             typed_s1_backend,
             decision_service,
@@ -883,6 +1000,9 @@ impl OmniGapEngine {
             media_cancel_hook: RwLock::new(None),
             handles: handles_slot,
             cursor_key,
+            hardware_profile,
+            engine_config,
+            limits_config,
             catalog: RwLock::new(EngineCatalogState::default()),
             embedded: Arc::new(tokio::sync::OnceCell::new()),
         });
@@ -913,6 +1033,91 @@ impl OmniGapEngine {
         Arc::clone(&self.inner.redactor)
     }
 
+    /// Returns the detected host [`gap_core::hw_profile::HardwareProfile`] (`GAP v2.0.1`, `M21`).
+    #[must_use]
+    pub fn hardware_profile(&self) -> Arc<gap_core::hw_profile::HardwareProfile> {
+        Arc::clone(&self.inner.hardware_profile)
+    }
+
+    /// Returns the M21 [`AdaptiveEngineConfig`] propagated to `EmbeddedGateway`.
+    #[must_use]
+    pub fn adaptive_engine_config(&self) -> &AdaptiveEngineConfig {
+        &self.inner.engine_config
+    }
+
+    /// Registers the master bearer token hash for authenticated `read`/`playback`/`write` calls
+    /// over `LocalIpc` (`unix://` + `GAPB v1`). Never grants `host:desktop` or `is_desktop_ipc`.
+    pub fn set_local_ipc_master_token(&self, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.register_secret(trimmed);
+        let digest = gap_sec::crypto::hex_encode(&blake3_hash(trimmed.as_bytes()));
+        if let Ok(mut guard) = self.inner.local_ipc_master_token_hash.write() {
+            *guard = Some(digest);
+        }
+    }
+
+    /// Evaluates batch operation visibility using the snapshot-pinned Cedar
+    /// [`ResourceEquivalenceIndex`] bitset (`GAP v2.0.1`, `M21`).
+    #[must_use]
+    pub fn visible_operation_bitset(
+        &self,
+        principal: &Principal,
+        action: AuthzAction,
+        authz_ctx: &AuthzContext,
+    ) -> Option<(Arc<SnapshotOpEquivalence>, EquivalenceDecisionBitset)> {
+        let eq = self.inner.op_equivalence.load_full().as_ref().clone()?;
+        let bitset = self
+            .inner
+            .policy
+            .evaluate_indexed_bitset(&eq.index, &eq.resources, principal, action, authz_ctx);
+        Some((eq, bitset))
+    }
+
+    /// Returns the gateway [`gap_core::config::LimitsConfig`] propagated to MCP/AG-UI facades (`GAP v2.0.1`, `M20 r7-r12`).
+    #[must_use]
+    pub fn limits_config(&self) -> gap_core::config::LimitsConfig {
+        self.inner.limits_config.clone()
+    }
+
+    /// Returns catalog [`gap_proto::ngc::v1::OperationDescriptor`] records keyed by `<branch>.<op_name>`.
+    #[must_use]
+    pub fn catalog_operation_descriptors(
+        &self,
+    ) -> std::collections::HashMap<String, gap_proto::ngc::v1::OperationDescriptor> {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(catalog) = self.inner.catalog.read() {
+            for (branch_id, reg) in &catalog.branches {
+                for op in &reg.input.description.operations {
+                    let key = format!("{}.{}", branch_id.as_str(), op.name);
+                    map.insert(key, op.clone());
+                }
+            }
+        }
+        map
+    }
+
+    /// Returns deduplicated node categories across all registered catalog branches.
+    #[must_use]
+    pub fn catalog_node_categories(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        if let Ok(catalog) = self.inner.catalog.read() {
+            for reg in catalog.branches.values() {
+                if let Some(ref meta) = reg.input.description.meta {
+                    for cat in &meta.node_categories {
+                        let trimmed = cat.trim();
+                        if !trimmed.is_empty() {
+                            seen.insert(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn a2a_text_agent_for_test(&self) -> OmniA2aTextAgent {
         OmniA2aTextAgent::new(Arc::downgrade(&self.inner), Arc::clone(&self.inner.clock))
@@ -936,7 +1141,7 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v1.5.1` (`Milestone M20`) [`EmbeddedGateway`]
+    /// Lazily constructs and caches the zero-fork `GAP v2.0.1` (`Milestone M21 + M20 r7-r12`) [`EmbeddedGateway`]
     /// backed by `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
@@ -957,11 +1162,27 @@ impl OmniGapEngine {
                     cfg.gateway.default_tenant = omni_tenant_id();
                     cfg.gateway.max_hops = OMNI_MAX_HOPS;
                     cfg.gateway.facade_spotlight = true;
+                    cfg.gateway.operation_mode = Some(OperationMode::Open);
                     cfg.gateway.graphql_field_suggestions = Some(false);
                     cfg.gateway.response_cache.enabled =
                         self.inner.response_cache.load().is_enabled();
                     cfg.gateway.fast_path = gap_core::config::FastPathConfig::default();
+                    cfg.engine = self.inner.engine_config.clone();
                     cfg.auth.allow_anonymous = false;
+                    if let Ok(guard) = self.inner.local_ipc_master_token_hash.read() {
+                        if let Some(ref key_hash) = *guard {
+                            cfg.api_keys.push(gap_core::config::ApiKeySpec {
+                                id: "agent-local-ipc".to_owned(),
+                                key_hash: key_hash.clone(),
+                                tenant: omni_tenant_id(),
+                                scopes: vec![
+                                    "read".to_owned(),
+                                    "playback".to_owned(),
+                                    "write".to_owned(),
+                                ],
+                            });
+                        }
+                    }
                     cfg.security.policy_dir = policy_dir.display().to_string();
                     cfg.security.four_eyes_approval = true;
                     cfg.audit.receipts_enabled = true;
@@ -1065,6 +1286,19 @@ impl OmniGapEngine {
                         }
                     }
 
+                    match crate::gap_gateway::lan_cert::load_or_create_lan_pqc_material(
+                        &embedded_dir,
+                        gw.transport_controller().lan_node_id(),
+                        None,
+                    ) {
+                        Ok(mat) => gw.transport_controller().set_lan_tls_material(mat),
+                        Err(err) => {
+                            tracing::warn!(
+                                "failed to initialize offline LAN PQC TLS certificate (non-fatal): {err}"
+                            );
+                        }
+                    }
+
                     Ok(Arc::new(gw))
                 })
             })
@@ -1099,6 +1333,120 @@ impl OmniGapEngine {
         gw.set_transport_modes(modes)
             .await
             .map_err(|err| GapError::new(ErrorCode::Internal, format!("set_transport_modes failed: {err}")))
+    }
+
+    /// Returns the default Unix socket path used for `LocalIpc` (`{gap_dir}/omni.sock`,
+    /// falling back to `$HOME/.omni-music/omni.sock` when the primary path contains
+    /// whitespace or approaches the Unix `sun_path` length limit).
+    #[must_use]
+    pub fn default_local_ipc_socket_path(&self) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        resolve_local_ipc_socket_path(&self.inner.stores.gap_dir, home.as_deref())
+    }
+
+    /// Enables the default `{gap_dir}/omni.sock` `LocalIpc` (`unix://` + `GAPB v1`) listener,
+    /// safely removing any stale inactive socket file prior to bind.
+    pub async fn enable_default_local_ipc(&self) -> GapResult<TransportModesStatusSnapshot> {
+        let sock_path = self.default_local_ipc_socket_path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let already_enabled = self
+                .transport_modes_status()
+                .is_some_and(|s| s.local_ipc.enabled);
+            if !already_enabled {
+                if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+                    if meta.file_type().is_socket() {
+                        let _ = std::fs::remove_file(&sock_path);
+                    }
+                }
+            }
+        }
+        self.enable_local_ipc(LocalIpcModeConfig {
+            enabled: true,
+            unix_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Disables `LocalIpc` while preserving other active transport modes.
+    pub async fn disable_local_ipc(&self) -> GapResult<TransportModesStatusSnapshot> {
+        let gw = Box::pin(self.embedded_gateway()).await?;
+        let mut modes = gw.transport_controller().active_modes();
+        modes.local_ipc.enabled = false;
+        gw.set_transport_modes(modes).await.map_err(|err| {
+            GapError::new(
+                ErrorCode::Internal,
+                format!("disable_local_ipc failed: {err}"),
+            )
+        })
+    }
+
+    /// Enables `OfflineLanPqc` (`lan+pqc://` hybrid PQC TLS 1.3 `X25519MLKEM768` + `ML-DSA-65 + Ed25519`)
+    /// with a persistent RFC 8410 Ed25519 leaf certificate refreshed for `lan_ip_san`.
+    pub async fn enable_offline_lan_pqc(
+        &self,
+        listen_addr: String,
+        lan_ip_san: Option<&str>,
+    ) -> GapResult<TransportModesStatusSnapshot> {
+        let gw = Box::pin(self.embedded_gateway()).await?;
+        let embedded_dir = self.inner.stores.gap_dir.join("embedded");
+        let mat = crate::gap_gateway::lan_cert::load_or_create_lan_pqc_material(
+            &embedded_dir,
+            gw.transport_controller().lan_node_id(),
+            lan_ip_san,
+        )?;
+        gw.transport_controller().set_lan_tls_material(mat);
+        gw.enable_offline_lan(OfflineLanModeConfig {
+            enabled: true,
+            listen: listen_addr,
+            ..Default::default()
+        })
+        .await
+        .map_err(|err| {
+            GapError::new(
+                ErrorCode::Internal,
+                format!("enable_offline_lan_pqc failed: {err}"),
+            )
+        })
+    }
+
+    /// Disables `OfflineLanPqc` while preserving other active transport modes.
+    pub async fn disable_offline_lan_pqc(&self) -> GapResult<TransportModesStatusSnapshot> {
+        let gw = Box::pin(self.embedded_gateway()).await?;
+        let mut modes = gw.transport_controller().active_modes();
+        modes.offline_lan.enabled = false;
+        gw.set_transport_modes(modes).await.map_err(|err| {
+            GapError::new(
+                ErrorCode::Internal,
+                format!("disable_offline_lan_pqc failed: {err}"),
+            )
+        })
+    }
+
+    /// Returns `(node_id, fingerprint_hex, paired_peers)` for `OfflineLanPqc` once initialized.
+    #[must_use]
+    pub fn offline_lan_identity_summary(&self) -> Option<(String, String, usize)> {
+        let gw = self.inner.embedded.get()?;
+        let ctrl = gw.transport_controller();
+        let node_id = ctrl.lan_node_id().to_owned();
+        let fp_hex = ctrl
+            .lan_identity()
+            .public_key()
+            .ok()
+            .map(|pk| pk.fingerprint().to_hex())
+            .unwrap_or_default();
+        let paired_peers = ctrl.trust_store().len();
+        Some((node_id, fp_hex, paired_peers))
+    }
+
+    /// Gracefully stops all embedded transport listeners (`local_ipc`, `offline_lan`, `http_server`)
+    /// and removes the Unix socket file.
+    pub async fn shutdown_transports(&self) {
+        if let Some(gw) = self.inner.embedded.get() {
+            let _ = gw.set_transport_modes(TransportModesConfig::default()).await;
+        }
     }
 
     /// Returns the live [`TransportModesStatusSnapshot`] if [`Self::embedded_gateway`] has been initialized.
@@ -1442,6 +1790,10 @@ impl OmniGapEngine {
                 .snapshot_cache_from_cache
                 .store(res.from_cache, std::sync::atomic::Ordering::Release);
         }
+
+        self.inner
+            .op_equivalence
+            .store(Arc::new(Some(Arc::new(SnapshotOpEquivalence::from_snapshot(&next)))));
 
         self.inner.snapshot.publish(next).map_err(|err| {
             GapError::new(
@@ -2090,7 +2442,7 @@ impl OmniGapEngine {
 
         let now_ms = self.inner.clock.unix_millis();
 
-        // GAP v1.5.1 (`Milestone M20`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
+        // GAP v2.0.1 (`Milestone M21 + M20 r7-r12`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
         // surface construction on repeated clean read-only queries with matching tenant, snapshot
         // generation, Cedar policy version, pre-execution visibility digest, and variables.
         let resp_cache = self.inner.response_cache.load();
@@ -2424,10 +2776,7 @@ impl OmniGapEngine {
         let generation = ctx.snapshot.generation;
         let doc_hash = blake3_hash(query_text.as_bytes());
         let plan_cfg = PlanConfig {
-            limits: gap_core::config::LimitsConfig {
-                max_cost_units: 100_000,
-                ..Default::default()
-            },
+            limits: self.inner.limits_config.clone(),
             ..PlanConfig::default()
         };
 
@@ -2862,7 +3211,7 @@ impl OmniGapEngine {
 
         let mut data_map = JsonMap::new();
         let mut errors = Vec::new();
-        let mut pending_approvals = Vec::new();
+        let mut pending_approvals: Vec<JsonValue> = Vec::new();
         let mut last_replayed = false;
 
         for field in fields {
@@ -2995,7 +3344,7 @@ impl OmniGapEngine {
                 authz_context: authz_ctx,
                 target_branch: branch_id.to_owned(),
                 operation: qualified_op,
-                arguments: args_json,
+                arguments: args_json.clone(),
                 side_effect: effective_side_effect,
                 compensate_operation: compensate_op,
                 connector_supports_idempotency: branch_desc.capabilities.idempotency,
@@ -3055,7 +3404,14 @@ impl OmniGapEngine {
                         pending.operation, pending.task_id, pending.approval_id
                     );
                     errors.push(GapError::new(ErrorCode::ApprovalRequired, msg));
-                    pending_approvals.push(pending);
+                    let mut pending_val = serde_json::to_value(&pending).unwrap_or(JsonValue::Null);
+                    if let JsonValue::Object(ref mut obj) = pending_val {
+                        let mut redacted_args = args_json.clone();
+                        redact_json_value_with_redactor(&self.inner.redactor, &mut redacted_args);
+                        obj.insert("arguments".to_owned(), redacted_args);
+                        obj.insert("alias".to_owned(), JsonValue::String(resp_key.to_owned()));
+                    }
+                    pending_approvals.push(pending_val);
                     data_map.insert(resp_key.to_owned(), JsonValue::Null);
                 }
                 Ok(MutationExecutionResult::ApprovalDeferred) => {
@@ -3081,7 +3437,7 @@ impl OmniGapEngine {
             if let Some(obj) = gap_ext.as_object_mut() {
                 obj.insert(
                     "pendingApprovals".to_owned(),
-                    serde_json::to_value(&pending_approvals).unwrap_or(JsonValue::Null),
+                    JsonValue::Array(pending_approvals),
                 );
             }
         }
@@ -5135,6 +5491,26 @@ fn ast_selection_to_plan_fields(selections: &[Selection]) -> Vec<SelectionField>
         }
     }
     out
+}
+
+fn redact_json_value_with_redactor(redactor: &Redactor, value: &mut JsonValue) {
+    redactor.redact_json_registered_secrets(value);
+    match value {
+        JsonValue::String(s) => {
+            *s = redactor.redact_text(s);
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                redact_json_value_with_redactor(redactor, item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_value_with_redactor(redactor, v);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn parse_approval_proof_from_extensions(

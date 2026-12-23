@@ -1058,6 +1058,16 @@ pub(crate) fn op_desc(
     }
 }
 
+pub(crate) fn with_op_annotations(
+    mut desc: OperationDescriptor,
+    extra: &[(&str, &str)],
+) -> OperationDescriptor {
+    for (k, v) in extra {
+        desc.annotations.insert((*k).to_owned(), (*v).to_owned());
+    }
+    desc
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn describe_ok(
     connector_id: &str,
@@ -1105,6 +1115,7 @@ pub(crate) fn describe_ok_with_subs(
         subscribe: subscriptions,
         ..Capabilities::default()
     };
+    let injected_sdl = inject_compensate_directives(schema_sdl, &operations);
     Ok(DescribeResponse {
         not_modified: false,
         description: Some(ConnectorDescription {
@@ -1115,7 +1126,7 @@ pub(crate) fn describe_ok_with_subs(
             spec_hash: spec_hash.to_owned(),
             capabilities: Some(caps),
             limits: Some(default_limits()),
-            schema_sdl: schema_sdl.to_owned(),
+            schema_sdl: injected_sdl,
             operations,
             meta: Some(MetaSummary {
                 node_categories: node_categories.into_iter().map(str::to_owned).collect(),
@@ -1125,6 +1136,67 @@ pub(crate) fn describe_ok_with_subs(
             auth: None,
         }),
     })
+}
+
+/// Injects GAP `@compensate(with: "...")` directives onto `type Mutation` fields whose
+/// `OperationDescriptor` declares a `compensation_operation` (`RUN-070`), so `EmbeddedGateway`
+/// (`LocalIpc` / `OfflineLanPqc`) executes reversible mutations without needing duplicate manual
+/// SDL annotations.
+pub(crate) fn inject_compensate_directives(schema_sdl: &str, operations: &[OperationDescriptor]) -> String {
+    let comp_map: std::collections::HashMap<&str, &str> = operations
+        .iter()
+        .filter(|op| {
+            op.kind == gap_proto::ngc::v1::OpKind::Mutation as i32
+                && !op.compensation_operation.trim().is_empty()
+        })
+        .map(|op| (op.name.as_str(), op.compensation_operation.trim()))
+        .collect();
+    if comp_map.is_empty() {
+        return schema_sdl.to_owned();
+    }
+    let Ok(mut doc) = apollo_compiler::ast::Document::parse(schema_sdl, "connector.graphql") else {
+        return schema_sdl.to_owned();
+    };
+    let mut changed = false;
+    for def in &mut doc.definitions {
+        if let apollo_compiler::ast::Definition::ObjectTypeDefinition(obj) = def {
+            if obj.name.as_str() == "Mutation" {
+                let obj_mut = apollo_compiler::Node::make_mut(obj);
+                for field in &mut obj_mut.fields {
+                    let Some(&comp) = comp_map.get(field.name.as_str()) else {
+                        continue;
+                    };
+                    if field
+                        .directives
+                        .iter()
+                        .any(|d| d.name.as_str() == "compensate")
+                    {
+                        continue;
+                    }
+                    let field_mut = apollo_compiler::Node::make_mut(field);
+                    field_mut.directives.0.push(apollo_compiler::Node::new(
+                        apollo_compiler::ast::Directive {
+                            name: apollo_compiler::Name::new_unchecked("compensate"),
+                            arguments: vec![apollo_compiler::Node::new(
+                                apollo_compiler::ast::Argument {
+                                    name: apollo_compiler::Name::new_unchecked("with"),
+                                    value: apollo_compiler::Node::new(
+                                        apollo_compiler::ast::Value::String(comp.to_owned()),
+                                    ),
+                                },
+                            )],
+                        },
+                    ));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        doc.to_string()
+    } else {
+        schema_sdl.to_owned()
+    }
 }
 
 /// Registers all 7 Omni Music domain connectors + 2 cross-branch joins on `engine`.

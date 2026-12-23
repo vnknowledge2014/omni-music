@@ -6,7 +6,7 @@
 //! to SPA or desktop HTTP routes. Remote peer identities NEVER receive `host:desktop` or
 //! `tasks:decide` scopes, and `server_token` / `guest_token` credentials are NEVER accepted.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,13 +45,15 @@ use gap_ngc_sdk::peer::{
     ANN_PEER_SUBGRAPH_QUERY, HDR_PEER_RECEIPT, HDR_REQUEST_PEER_RECEIPT,
 };
 use gap_proto::ngc::v1::{
-    query_response, Artifact, CancelTaskRequest, Capabilities, Complete, ConnectorDescription,
-    DescribeRequest, DescribeResponse, Event, GetTaskRequest, MutateRequest, MutateResponse,
-    MutationOutcome, NgcError, OpKind as ProtoOpKind,
-    OperationDescriptor as ProtoOperationDescriptor, Protocol, QueryRequest, QueryResponse,
-    RowSetChunk, Selection as ProtoSelection, SelectionField as ProtoSelectionField,
-    StartTaskRequest, SubscribeRequest, TaskState, TaskStatus as ProtoTaskStatus,
+    query_response, Artifact, AuthRequirements, CancelTaskRequest, Capabilities, Complete,
+    ConnectorDescription, DescribeRequest, DescribeResponse, Event, Example as ProtoExample,
+    GetTaskRequest, MetaSummary, MutateRequest, MutateResponse, MutationOutcome, NgcError,
+    OpKind as ProtoOpKind, OperationDescriptor as ProtoOperationDescriptor, Protocol,
+    QueryRequest, QueryResponse, RowSetChunk, Selection as ProtoSelection,
+    SelectionField as ProtoSelectionField, StartTaskRequest, SubscribeRequest, TaskState,
+    TaskStatus as ProtoTaskStatus,
 };
+use gap_ql::Visibility as _;
 use gap_sec::authz::{
     should_log_decision, AuthzAction, AuthzContext, DecisionKind, DecisionLogEntry, DecisionLogger,
     EvalDecision, ResourceAttributes, ResourceKind,
@@ -70,11 +72,129 @@ use uuid::Uuid;
 use crate::connectors::{prost_struct_to_map, OmniRuntimeHandles};
 use crate::gap_gateway::caller_ctx::{scope_caller_ctx, OmniCallerCtx};
 use crate::gap_gateway::engine::OmniGapEngine;
-use crate::gap_gateway::visibility::classification_for_operation;
+use crate::gap_gateway::visibility::{classification_for_operation, OmniVisibility};
 use crate::gap_gateway::{omni_tenant_id, OMNI_MAX_HOPS, OMNI_NODE_ID, OMNI_TENANT_ID};
+
+#[derive(Debug, Clone)]
+struct PeerDenyDetail {
+    reason: &'static str,
+    message: String,
+    policy_id: Option<String>,
+    operation: Option<String>,
+}
 
 tokio::task_local! {
     static PEER_RECEIPT_SLOT: Arc<Mutex<Option<GapPeerReceipt>>>;
+    static PEER_DENY_REASON_SLOT: Arc<Mutex<Option<PeerDenyDetail>>>;
+}
+
+fn record_peer_deny_reason(detail: PeerDenyDetail) {
+    let _ = PEER_DENY_REASON_SLOT.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(detail);
+        }
+    });
+}
+
+fn peer_required_scope_for_op(
+    branch: &str,
+    op_id: &str,
+    field_name: &str,
+    side_effect: SideEffectLevel,
+) -> &'static str {
+    let is_read_media = matches!(
+        op_id,
+        "media.searchYoutube"
+            | "media.youtubeMix"
+            | "media.fetchLyrics"
+            | "media.webSearch"
+            | "media.imageSearch"
+            | "media.searchHeadphoneEq"
+            | "media.downloadProgress"
+    ) || matches!(
+        field_name,
+        "searchYoutube"
+            | "youtubeMix"
+            | "fetchLyrics"
+            | "webSearch"
+            | "imageSearch"
+            | "searchHeadphoneEq"
+            | "downloadProgress"
+    );
+    let is_read_mutation = matches!(
+        op_id,
+        "rooms.roomJoin"
+            | "rooms.roomLeave"
+            | "rooms.roomHeartbeat"
+            | "rooms.roomPlaybackReady"
+            | "rooms.roomRequestAdd"
+            | "rooms.roomRequestVote"
+            | "rooms.roomRequestRemove"
+            | "rooms.roomReport"
+            | "librarian.agentChat"
+    ) || matches!(
+        field_name,
+        "roomJoin"
+            | "roomLeave"
+            | "roomHeartbeat"
+            | "roomPlaybackReady"
+            | "roomRequestAdd"
+            | "roomRequestVote"
+            | "roomRequestRemove"
+            | "roomReport"
+            | "agentChat"
+    );
+    let is_playback_excluded_read = matches!(
+        op_id,
+        "sync.getPlaybackState" | "audio.audioStop"
+    ) || matches!(field_name, "getPlaybackState" | "audioStop");
+
+    if (side_effect == SideEffectLevel::None && !is_playback_excluded_read)
+        || is_read_media
+        || is_read_mutation
+    {
+        return "read";
+    }
+
+    let is_write_only_room_op = matches!(
+        op_id,
+        "rooms.roomCreate"
+            | "rooms.roomUpdate"
+            | "rooms.roomDelete"
+            | "rooms.roomKick"
+            | "rooms.roomSetRole"
+            | "rooms.roomSaveAsPlaylist"
+    ) || matches!(
+        field_name,
+        "roomCreate"
+            | "roomUpdate"
+            | "roomDelete"
+            | "roomKick"
+            | "roomSetRole"
+            | "roomSaveAsPlaylist"
+    );
+    if branch == "sync"
+        || matches!(op_id, "audio.audioStop" | "media.insertStreamTrack")
+        || matches!(field_name, "audioStop" | "insertStreamTrack")
+        || (branch == "rooms" && !is_write_only_room_op)
+    {
+        return "playback";
+    }
+
+    "write"
+}
+
+fn peer_op_requires_approval(op_id: &str, field_name: &str, side_effect: SideEffectLevel) -> bool {
+    matches!(
+        side_effect,
+        SideEffectLevel::Irreversible | SideEffectLevel::Unknown
+    ) || matches!(
+        op_id,
+        "library.deleteTrack" | "library.deleteTrackPermanently" | "librarian.clearAgentMemories"
+    ) || matches!(
+        field_name,
+        "deleteTrack" | "deleteTrackPermanently" | "clearAgentMemories"
+    )
 }
 
 const PEER_ALLOWED_SCOPES: &[&str] = &["read", "playback", "write"];
@@ -505,6 +625,14 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                         determining_policy_ids: vec!["peer-inbound-forbid-host-desktop".to_owned()],
                     });
                 }
+                record_peer_deny_reason(PeerDenyDetail {
+                    reason: "HOST_DESKTOP_REQUIRED",
+                    message: format!(
+                        "operation `{canonical_op_id}` requires `host:desktop` scope and is unavailable to remote federation peers"
+                    ),
+                    policy_id: Some("forbid-service-host-desktop".to_owned()),
+                    operation: Some(canonical_op_id.clone()),
+                });
                 return Ok(PeerAuthzDecision {
                     allowed: false,
                     tainted_dataflow: ctx_clone.tainted_dataflow,
@@ -670,6 +798,7 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                 };
 
             let dl = engine.decision_log();
+            let logged_res_id_for_deny = logged_res_id.clone();
             if should_log_decision(
                 logged_eval.decision,
                 authz_action,
@@ -684,6 +813,35 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                     decision: logged_eval.decision,
                     policy_version_hex: policy.policy_version_hex().to_owned(),
                     determining_policy_ids: logged_eval.determining_policies.clone(),
+                });
+            }
+
+            if !allowed {
+                let first_policy = logged_eval.determining_policies.first().cloned();
+                let is_t2_denied = logged_eval
+                    .determining_policies
+                    .iter()
+                    .any(|p| p == "forbid-untrusted-non-media-t2");
+                let (reason, message) = if is_t2_denied {
+                    (
+                        "UNTRUSTED_T2_BRANCH",
+                        format!(
+                            "untrusted T2 branch operation `{logged_res_id_for_deny}` is denied by policy"
+                        ),
+                    )
+                } else {
+                    (
+                        "INSUFFICIENT_SCOPE",
+                        format!(
+                            "peer scopes {effective_scopes:?} do not permit `{logged_res_id_for_deny}`"
+                        ),
+                    )
+                };
+                record_peer_deny_reason(PeerDenyDetail {
+                    reason,
+                    message,
+                    policy_id: first_policy,
+                    operation: Some(logged_res_id_for_deny),
                 });
             }
 
@@ -727,6 +885,15 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                         });
                     }
                     if space_eval.decision != DecisionKind::Allow {
+                        record_peer_deny_reason(PeerDenyDetail {
+                            reason: "INSUFFICIENT_SCOPE",
+                            message: format!(
+                                "peer scopes {effective_scopes:?} do not permit embedding space `{}`",
+                                space_res.id
+                            ),
+                            policy_id: space_eval.determining_policies.first().cloned(),
+                            operation: Some(space_res.id.clone()),
+                        });
                         allowed = false;
                         break;
                     }
@@ -753,6 +920,15 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                 return Box::pin(async { Ok(()) });
             }
             if ctx.tainted_dataflow {
+                let op_name = req.operation.clone();
+                record_peer_deny_reason(PeerDenyDetail {
+                    reason: "TAINTED_DATAFLOW_APPROVAL_REQUIRED",
+                    message: format!(
+                        "Rule-of-Two taintedDataflow barrier: `{op_name}` requires a signed gap-approval-v2 ApprovalProof after untrusted T2 dataflow"
+                    ),
+                    policy_id: Some("forbid-mutate-tainted-dataflow".to_owned()),
+                    operation: Some(op_name),
+                });
                 return Box::pin(async {
                     Err(NgcErrorInfo::new(
                         NgcErrorCode::PermissionDenied,
@@ -773,24 +949,20 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                         schema_field.as_ref(),
                     );
                     classification == "host:desktop"
-                        || matches!(
-                            od.side_effect.level,
-                            SideEffectLevel::Irreversible | SideEffectLevel::Unknown
-                        )
-                        || matches!(
-                            qualified_op,
-                            "library.deleteTrack"
-                                | "library.deleteTrackPermanently"
-                                | "librarian.clearAgentMemories"
-                        )
-                        || matches!(
-                            op_name,
-                            "deleteTrack" | "deleteTrackPermanently" | "clearAgentMemories"
-                        )
+                        || peer_op_requires_approval(qualified_op, op_name, od.side_effect.level)
                 }
                 None => true,
             };
             if requires_approval {
+                let op_name = req.operation.clone();
+                record_peer_deny_reason(PeerDenyDetail {
+                    reason: "IRREVERSIBLE_APPROVAL_REQUIRED",
+                    message: format!(
+                        "IRREVERSIBLE mutation `{op_name}` requires a signed gap-approval-v2 ApprovalProof with Idempotency-Key (or delegate via librarian.agentChat for desktop human confirmation)"
+                    ),
+                    policy_id: Some("forbid-mutate-irreversible-or-unknown-unapproved".to_owned()),
+                    operation: Some(op_name),
+                });
                 return Box::pin(async {
                     Err(NgcErrorInfo::new(
                         NgcErrorCode::PermissionDenied,
@@ -801,6 +973,12 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
             return Box::pin(async { Ok(()) });
         };
         if ctx.idempotency_key.trim().is_empty() {
+            record_peer_deny_reason(PeerDenyDetail {
+                reason: "IDEMPOTENCY_KEY_REQUIRED",
+                message: "idempotency_key is required for approved peer mutations".to_owned(),
+                policy_id: None,
+                operation: Some(req.operation.clone()),
+            });
             return Box::pin(async {
                 Err(NgcErrorInfo::new(
                     NgcErrorCode::PermissionDenied,
@@ -814,6 +992,13 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                 .iter()
                 .any(|actor| actor == &proof.decided_by);
         if is_self_or_delegator {
+            record_peer_deny_reason(PeerDenyDetail {
+                reason: "SELF_APPROVAL_FORBIDDEN",
+                message: "self-approval forbidden (INV-04): approver cannot be requester or delegator"
+                    .to_owned(),
+                policy_id: Some("INV-04".to_owned()),
+                operation: Some(req.operation.clone()),
+            });
             return Box::pin(async {
                 Err(NgcErrorInfo::new(
                     NgcErrorCode::PermissionDenied,
@@ -916,8 +1101,16 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
             }
         };
 
+        let op_for_err = req.operation.clone();
         Box::pin(async move {
             verified.map_err(|_| {
+                record_peer_deny_reason(PeerDenyDetail {
+                    reason: "APPROVAL_PROOF_INVALID",
+                    message: "invalid, expired, mismatched, or replayed gap-approval-v2 ApprovalProof"
+                        .to_owned(),
+                    policy_id: None,
+                    operation: Some(op_for_err),
+                });
                 NgcErrorInfo::new(
                     NgcErrorCode::PermissionDenied,
                     "invalid, expired, mismatched, or replayed ApprovalProof",
@@ -1066,31 +1259,170 @@ impl NgcPeerBackend for OmniPeerBackend {
     ) -> BoxFuture<'a, NgcResult<DescribeResponse>> {
         let engine = Arc::clone(&self.engine);
         let snap = pinned_snapshot(ctx, &engine);
+        let ctx_clone = ctx.clone();
         Box::pin(async move {
-            let spec_hash = hex_encode(&snap.branch_set_hash);
-            if !req.known_spec_hash.trim().is_empty() && req.known_spec_hash == spec_hash {
-                return Ok(DescribeResponse {
-                    not_modified: true,
-                    description: None,
-                });
-            }
+            let tenant = ctx_clone
+                .peer
+                .as_ref()
+                .and_then(|p| TenantId::new(&p.tenant_id).ok())
+                .unwrap_or_else(omni_tenant_id);
+            let mut effective_scopes = ctx_clone
+                .peer
+                .as_ref()
+                .map(|p| filter_peer_scopes(&p.scopes))
+                .unwrap_or_else(peer_default_scopes);
+            effective_scopes.sort();
+            effective_scopes.dedup();
+            let peer_kind = ctx_clone
+                .peer
+                .as_ref()
+                .filter(|p| !p.delegation_chain.is_empty())
+                .map_or(PrincipalKind::Service, |_| PrincipalKind::Agent);
+            let peer_id = ctx_clone
+                .peer
+                .as_ref()
+                .map_or_else(|| "peer:federated".to_owned(), |p| p.subject.clone());
+            let mut principal = Principal::new(peer_id, peer_kind, tenant.clone());
+            principal.scopes = effective_scopes.iter().cloned().collect();
+            let mut authz_ctx = AuthzContext::minimal(tenant);
+            authz_ctx.tainted_dataflow = ctx_clone.tainted_dataflow;
+            authz_ctx.risk_score = if ctx_clone.tainted_dataflow { 100 } else { 0 };
+            authz_ctx.scopes.clone_from(&principal.scopes);
+            let visibility = OmniVisibility::new(
+                engine.policy(),
+                Arc::clone(&snap),
+                principal.clone(),
+                authz_ctx.clone(),
+            );
+            let op_bitset = engine.visible_operation_bitset(
+                &principal,
+                AuthzAction::Discover,
+                &authz_ctx,
+            );
 
+            let catalog_ops = engine.catalog_operation_descriptors();
             let mut ops = Vec::new();
+            let mut visible_root_fields: HashSet<(String, String)> = HashSet::new();
+            let mut visible_op_names: Vec<String> = Vec::new();
+
             for bd in snap.branches.values() {
                 for op in &bd.operations {
+                    let op_id = op.id.as_str();
+                    let field_name = op.id.name();
+                    let schema_field =
+                        resolve_peer_schema_field(&snap, op_id, Some(bd), Some(op));
+                    let classification =
+                        derive_operation_classification(op_id, field_name, schema_field.as_ref());
+                    if classification == "host:desktop" {
+                        continue;
+                    }
+                    let root_ty = match op.kind {
+                        OpKind::Query => "Query",
+                        OpKind::Mutation => "Mutation",
+                        OpKind::Subscription => "Subscription",
+                        OpKind::Task => "",
+                    };
+                    let allowed_by_policy = if let Some((ref eq, ref bitset)) = op_bitset {
+                        if let Some(&idx) = eq.op_index.get(op_id) {
+                            bitset.is_allowed(idx)
+                        } else if !root_ty.is_empty() {
+                            visibility.can_see_field(root_ty, field_name)
+                        } else {
+                            true
+                        }
+                    } else if !root_ty.is_empty() {
+                        visibility.can_see_field(root_ty, field_name)
+                    } else {
+                        true
+                    };
+                    if !allowed_by_policy {
+                        continue;
+                    }
+                    if let Some((sf_root, sf_name, _)) = schema_field.as_ref() {
+                        visible_root_fields.insert(((*sf_root).to_owned(), sf_name.clone()));
+                    } else if !root_ty.is_empty() {
+                        visible_root_fields.insert((root_ty.to_owned(), field_name.to_owned()));
+                    }
+                    visible_op_names.push(op_id.to_owned());
+
                     let comp = engine
-                        .compensate_for_mutation(bd.id.as_str(), op.id.name())
+                        .compensate_for_mutation(bd.id.as_str(), field_name)
                         .unwrap_or_default();
-                    let mut annotations = HashMap::new();
+                    let cat_op = catalog_ops.get(op_id);
+                    let description = cat_op
+                        .map(|c| c.description.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{:?} operation `{op_id}`", op.kind));
+                    let examples: Vec<ProtoExample> = if let Some(c) =
+                        cat_op.filter(|c| !c.examples.is_empty())
+                    {
+                        c.examples.clone()
+                    } else {
+                        op.examples
+                            .iter()
+                            .map(|ex| ProtoExample {
+                                intent: ex.intent.clone(),
+                                gapql: ex.query_snippet.clone().unwrap_or_default(),
+                                negative: !ex.positive,
+                            })
+                            .collect()
+                    };
+                    let key_fields = cat_op
+                        .map(|c| c.key_fields.clone())
+                        .unwrap_or_default();
+                    let pagination = cat_op.map_or(0, |c| c.pagination);
+
+                    let mut annotations = cat_op
+                        .map(|c| c.annotations.clone())
+                        .unwrap_or_default();
+                    let requires_approval =
+                        peer_op_requires_approval(op_id, field_name, op.side_effect.level);
+                    let required_scope = peer_required_scope_for_op(
+                        bd.id.as_str(),
+                        op_id,
+                        field_name,
+                        op.side_effect.level,
+                    );
+                    let trust_label = match bd.trust {
+                        TrustTier::T0 => "T0",
+                        TrustTier::T1 => "T1",
+                        TrustTier::T2 => "T2",
+                    };
                     annotations.insert(ANN_PEER_SUBGRAPH_QUERY.to_owned(), "true".to_owned());
+                    annotations.insert("synopsis".to_owned(), description.clone());
+                    annotations.insert("branch".to_owned(), bd.id.as_str().to_owned());
+                    annotations.insert("trust_tier".to_owned(), trust_label.to_owned());
+                    annotations.insert("required_scope".to_owned(), required_scope.to_owned());
+                    annotations.insert(
+                        "approval_required".to_owned(),
+                        if requires_approval { "true" } else { "false" }.to_owned(),
+                    );
+                    if requires_approval {
+                        annotations
+                            .insert("approval_gate".to_owned(), "gap-approval-v2".to_owned());
+                        annotations.insert(
+                            "approval_note".to_owned(),
+                            "Requires Ed25519 gap-approval-v2 ApprovalProof + Idempotency-Key on direct Mutate, or delegate via librarian.agentChat for Desktop UI confirmation."
+                                .to_owned(),
+                        );
+                    }
+                    if op.kind == OpKind::Mutation {
+                        annotations.insert(
+                            "tainted_dataflow_requires_approval".to_owned(),
+                            "true".to_owned(),
+                        );
+                    }
+
                     ops.push(ProtoOperationDescriptor {
-                        name: op.id.as_str().to_owned(),
+                        name: op_id.to_owned(),
                         kind: match op.kind {
                             OpKind::Query => ProtoOpKind::Query as i32,
                             OpKind::Mutation => ProtoOpKind::Mutation as i32,
                             OpKind::Subscription => ProtoOpKind::Subscription as i32,
                             OpKind::Task => ProtoOpKind::Task as i32,
                         },
+                        description,
                         side_effect_hint: match op.side_effect.level {
                             SideEffectLevel::None => 1,
                             SideEffectLevel::Reversible => 2,
@@ -1100,9 +1432,42 @@ impl NgcPeerBackend for OmniPeerBackend {
                         idempotent_hint: op.idempotent,
                         supports_dry_run: bd.capabilities.dry_run,
                         compensation_operation: comp,
+                        examples,
                         cost_weight: op.cost.weight,
+                        pagination,
+                        key_fields,
                         annotations,
                         ..ProtoOperationDescriptor::default()
+                    });
+                }
+            }
+
+            visible_op_names.sort();
+            let mut hash_input = Vec::new();
+            hash_input.extend_from_slice(&snap.branch_set_hash);
+            hash_input.extend_from_slice(b"|describe-v2|");
+            hash_input.extend_from_slice(effective_scopes.join(",").as_bytes());
+            hash_input.extend_from_slice(b"|");
+            hash_input.extend_from_slice(visible_op_names.join(",").as_bytes());
+            let spec_hash = hex_encode(&blake3_hash(&hash_input));
+            if !req.known_spec_hash.trim().is_empty() && req.known_spec_hash == spec_hash {
+                return Ok(DescribeResponse {
+                    not_modified: true,
+                    description: None,
+                });
+            }
+
+            let mut filtered_schema = (*snap.schema).clone();
+            for root_ty in ["Query", "Mutation", "Subscription"] {
+                if let Some(ExtendedType::Object(obj_node)) = filtered_schema.types.get_mut(root_ty)
+                {
+                    let obj = obj_node.make_mut();
+                    obj.fields.retain(|name, _| {
+                        let fname = name.as_str();
+                        fname == "gap"
+                            || fname.starts_with("__")
+                            || visible_root_fields
+                                .contains(&(root_ty.to_owned(), fname.to_owned()))
                     });
                 }
             }
@@ -1125,11 +1490,19 @@ impl NgcPeerBackend for OmniPeerBackend {
                         explain: false,
                         ..Capabilities::default()
                     }),
-                    limits: None,
-                    schema_sdl: snap.schema.to_string(),
+                    limits: Some(crate::connectors::default_limits()),
+                    schema_sdl: filtered_schema.to_string(),
                     operations: ops,
-                    meta: None,
-                    auth: None,
+                    meta: Some(MetaSummary {
+                        node_categories: engine.catalog_node_categories(),
+                        edge_predicates: vec!["track".to_owned(), "tracks".to_owned()],
+                        synopsis_hint: "Omni Music GAP v2.0.1 hub: library, EQ/audio, sync, listening rooms, media search/download, AI librarian, and system controls.".to_owned(),
+                    }),
+                    auth: Some(AuthRequirements {
+                        scopes: effective_scopes,
+                        needs_end_user_delegation: false,
+                        resource_indicator: OMNI_NODE_ID.to_owned(),
+                    }),
                 }),
             })
         })
@@ -2181,14 +2554,57 @@ impl OmniPeerGateway {
 
         let slot = Arc::new(Mutex::new(None));
         let slot_inner = Arc::clone(&slot);
+        let deny_slot = Arc::new(Mutex::new(None));
+        let deny_slot_inner = Arc::clone(&deny_slot);
         let mut resp = PEER_RECEIPT_SLOT
             .scope(slot_inner, async move {
-                match router.oneshot(req).await {
-                    Ok(r) => r,
-                    Err(never) => match never {},
-                }
+                PEER_DENY_REASON_SLOT
+                    .scope(deny_slot_inner, async move {
+                        match router.oneshot(req).await {
+                            Ok(r) => r,
+                            Err(never) => match never {},
+                        }
+                    })
+                    .await
             })
             .await;
+
+        if !is_grpc && resp.status() == StatusCode::FORBIDDEN {
+            let deny_opt = deny_slot.lock().ok().and_then(|g| g.clone());
+            if let Some(detail) = deny_opt {
+                let mut details = JsonMap::new();
+                details.insert(
+                    "gap_code".to_owned(),
+                    JsonValue::String("GAP_FORBIDDEN".to_owned()),
+                );
+                details.insert(
+                    "reason".to_owned(),
+                    JsonValue::String(detail.reason.to_owned()),
+                );
+                if let Some(pid) = detail.policy_id {
+                    details.insert("policy_id".to_owned(), JsonValue::String(pid));
+                }
+                if let Some(op) = detail.operation {
+                    details.insert("operation".to_owned(), JsonValue::String(op));
+                }
+                let info = NgcErrorInfo::new(NgcErrorCode::PermissionDenied, detail.message)
+                    .with_details(details);
+                let proto = gap_ngc_sdk::error::ngc_error_to_proto(&info);
+                if let Ok(bytes) = gap_ngc_sdk::json::to_json_vec(&proto) {
+                    let new_len = bytes.len();
+                    *resp.body_mut() = Body::from(bytes);
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(CONTENT_TYPE_APPLICATION_JSON),
+                    );
+                    if let Ok(len_val) = HeaderValue::from_str(&new_len.to_string()) {
+                        resp.headers_mut().insert(header::CONTENT_LENGTH, len_val);
+                    } else {
+                        resp.headers_mut().remove(header::CONTENT_LENGTH);
+                    }
+                }
+            }
+        }
 
         if receipt_requested
             && resp.status().is_success()

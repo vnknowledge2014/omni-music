@@ -745,7 +745,7 @@ impl Connector for MediaConnector {
                 ex("Insert YouTube stream track into library", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\", artist: \"Artist\") { id video_id } }"),
                 ex("Lưu bài hát phát trực tuyến vào thư viện", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") { id video_id } }"),
                 ex("将YouTube流媒体曲目写入本地曲库", "mutation { insertStreamTrack(videoId: \"abc123def45\", title: \"Demo\") { id video_id } }"),
-            ], "", true, vec!["videoId"]),
+            ], "library.deleteTrack", true, vec!["videoId"]),
             op_desc("downloadYoutube", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Download YouTube audio/playlist as tagged MP3 via TaskEngine and SSE progress.", vec![
                 ex("Download a YouTube track as MP3", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") { taskId message } }"),
                 ex("Tải nhạc MP3 từ đường dẫn YouTube", "mutation { downloadYoutube(url: \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\") { taskId message } }"),

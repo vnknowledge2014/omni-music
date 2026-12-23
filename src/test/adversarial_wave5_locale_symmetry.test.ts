@@ -76,11 +76,11 @@ describe('Wave 5 Adversarial Localization Verification', () => {
 
   // ── 1. Exhaustive 700-Key Parity & Value Resolution ──────────────────
 
-  describe('1. Exhaustive 849-Key Symmetry & Value Resolution', () => {
-    it('contains exactly 849 keys in all 3 dictionaries', () => {
-      expect(enKeys.length).toBe(849)
-      expect(viKeys.length).toBe(849)
-      expect(zhKeys.length).toBe(849)
+  describe('1. Exhaustive 864-Key Symmetry & Value Resolution', () => {
+    it('contains exactly 864 keys in all 3 dictionaries', () => {
+      expect(enKeys.length).toBe(864)
+      expect(viKeys.length).toBe(864)
+      expect(zhKeys.length).toBe(864)
     })
 
     it('has 100% key set identity (no missing or extra keys in any language)', () => {

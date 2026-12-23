@@ -445,7 +445,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(readyz_resp.status(), StatusCode::OK);
     let readyz_json: Value = readyz_resp.json().await.unwrap();
-    assert_eq!(readyz_json["gapVersion"], "1.5.1");
+    assert_eq!(readyz_json["gapVersion"], "2.0.1");
     assert_eq!(readyz_json["embedIpc"], true);
     assert_eq!(readyz_json["gapbIpc"], true);
     assert_eq!(readyz_json["preParseResponseCache"], true);
@@ -1464,7 +1464,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
     );
 
     // Also exercise `approve_and_resume_pending_mutation` end-to-end on a second track `trk-ai-1`
-    let (_, maybe_pending_2) = execute_gap_meta_tool(
+    let (_, pending_2) = execute_gap_meta_tool(
         "gap_mutate",
         &json!({
             "query": "mutation($id: ID!) { deleteTrack(id: $id) }",
@@ -1477,7 +1477,10 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
         "m4-sess-approval-2",
     )
     .await;
-    let rec2 = maybe_pending_2.expect("expected second PendingGapApprovalRecord");
+    let rec2 = pending_2
+        .into_iter()
+        .next()
+        .expect("expected second PendingGapApprovalRecord");
     let resumed_2 =
         approve_and_resume_pending_mutation(&gw.engine, &rec2.task_id, true, Some("UI approved"))
             .await
@@ -2287,6 +2290,14 @@ async fn v124_m13_embeddings_degraded_and_m10_pqc_agent_card() {
     assert!(
         verify_agent_card_signatures(&parsed_card, &gw.engine.stores().approval_verifying_key)
             .unwrap()
+    );
+    assert!(
+        verify_agent_card_mldsa65_signatures(
+            &parsed_card,
+            &gw.engine.stores().a2a_pqc_verifying_key
+        )
+        .unwrap(),
+        "live /.well-known/agent-card.json MUST carry a valid persistent ML-DSA-65 PQC signature"
     );
 
     let pqc_sk = MlDsa65SigningKey::from_seed(&[0x42_u8; 32]);
@@ -3148,7 +3159,7 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz_off["gapVersion"], "1.5.1");
+    assert_eq!(readyz_off["gapVersion"], "2.0.1");
     assert_eq!(readyz_off["gapbIpc"], true);
     assert_eq!(readyz_off["preParseResponseCache"], true);
     assert_eq!(readyz_off["responseCacheEnabled"], false);
@@ -4811,5 +4822,545 @@ async fn m4_m18_query_gap_decide_noul_two_entry_criteria_and_validation_error() 
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn v201_peer_describe_self_describing_rbac_and_distinct_403_reasons() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/readyz` reports GAP v2.0.1
+    let readyz: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz["gapVersion"], "2.0.1");
+
+    // 2. Enable federation inbound with dedicated peer token
+    let peer_token = "v201-peer-describe-test-token-456";
+    gw.handles.set_federation_inbound_enabled(true);
+    gw.handles
+        .set_federation_peer_token(Some(peer_token.to_owned()));
+    gw.gap_http.peer.set_inbound_enabled(true);
+    gw.gap_http.peer.set_peer_token(Some(peer_token));
+
+    // 3. Peer `/gap/ngc/v1/Describe` must be self-describing, scoped, and filter out `host:desktop`
+    let desc_resp = client
+        .post(format!("{}/gap/ngc/v1/Describe", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(desc_resp.status(), StatusCode::OK);
+    let desc_val: Value = desc_resp.json().await.unwrap();
+    let desc = &desc_val["description"];
+
+    // Non-null `auth`, `limits`, `meta`
+    assert!(desc["limits"].is_object(), "limits must be populated: {desc}");
+    assert!(desc["meta"].is_object(), "meta must be populated: {desc}");
+    assert!(desc["auth"].is_object(), "auth must be populated: {desc}");
+    assert_eq!(desc["auth"]["resourceIndicator"], "omni-music-hub");
+    let auth_scopes = desc["auth"]["scopes"].as_array().expect("auth.scopes array");
+    for expected in ["read", "playback", "write"] {
+        assert!(
+            auth_scopes.iter().any(|s| s.as_str() == Some(expected)),
+            "auth.scopes missing `{expected}`: {auth_scopes:?}"
+        );
+    }
+
+    let ops = desc["operations"].as_array().expect("description.operations");
+    let sdl = desc["schemaSdl"].as_str().expect("description.schemaSdl");
+    for branch in ["library.", "audio.", "sync.", "rooms.", "media.", "librarian.", "system."] {
+        assert!(
+            ops.iter()
+                .any(|op| op["name"].as_str().is_some_and(|n| n.starts_with(branch))),
+            "Describe must retain non-desktop ops from `{branch}`"
+        );
+    }
+
+    // Every op has non-empty description, synopsis, required_scope, approval_required, and examples
+    for op in ops {
+        let name = op["name"].as_str().unwrap_or("");
+        let d = op["description"].as_str().unwrap_or("");
+        assert!(!d.trim().is_empty(), "op `{name}` has empty description");
+        let ann = op["annotations"].as_object().expect("op annotations");
+        assert!(
+            ann.get("synopsis")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            "op `{name}` missing synopsis annotation"
+        );
+        assert!(
+            ann.get("required_scope")
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "read" | "playback" | "write")),
+            "op `{name}` missing valid required_scope annotation"
+        );
+        assert!(
+            ann.get("approval_required")
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "true" | "false")),
+            "op `{name}` missing approval_required annotation"
+        );
+        let examples = op["examples"].as_array().expect("op examples");
+        assert!(!examples.is_empty(), "op `{name}` has empty examples");
+    }
+
+    // Valid values & behavioral notes on key open-string operations
+    let find_op = |target: &str| {
+        ops.iter()
+            .find(|o| o["name"].as_str() == Some(target))
+            .unwrap_or_else(|| panic!("expected op `{target}` in Peer Describe"))
+    };
+    assert!(find_op("sync.clientPlaybackAction")["annotations"]
+        .get("valid_values.action")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("play_track") && v.contains("apply_preset")));
+    assert!(find_op("sync.sendRemoteCommand")["annotations"]
+        .get("valid_values.command")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("transfer") && v.contains("set_auto_eq")));
+    assert!(find_op("sync.clientNavigateUi")["annotations"]
+        .get("valid_values.tab")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("rooms") && v.contains("settings")));
+    assert!(find_op("sync.clientRoomAction")["annotations"]
+        .get("valid_values.action")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("join") && v.contains("switch_source")));
+    assert!(find_op("sync.clientQueueAction")["annotations"]
+        .get("valid_values.action")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("show") && v.contains("play_next")));
+    assert!(find_op("rooms.roomLeave")["description"]
+        .as_str()
+        .is_some_and(|s| s.contains("pause_empty_room")));
+    assert!(find_op("rooms.roomLeave")["annotations"]
+        .get("behavior_note")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains("pause_empty_room")));
+
+    // `host:desktop` ops MUST be absent from BOTH `operations` AND `schemaSdl` (`INV-05`)
+    for (qualified, bare) in [
+        ("library.deleteTrack", "deleteTrack"),
+        ("system.setApiKey", "setApiKey"),
+        ("system.setFederationInboundEnabled", "setFederationInboundEnabled"),
+        ("audio.audioPlay", "audioPlay"),
+        ("audio.shazamRecognize", "shazamRecognize"),
+    ] {
+        assert!(
+            ops.iter().all(|o| o["name"].as_str() != Some(qualified)),
+            "host:desktop op `{qualified}` must be hidden from Peer Describe operations"
+        );
+        assert!(
+            !sdl.contains(&format!("{bare}(")) && !sdl.contains(&format!("{bare}:")),
+            "host:desktop field `{bare}` must be filtered from Peer Describe schemaSdl"
+        );
+    }
+
+    // `IRREVERSIBLE` ops MUST advertise `approval_required = "true"` and `approval_gate = "gap-approval-v2"`
+    for irrev in [
+        "library.deletePlaylist",
+        "rooms.roomDelete",
+        "librarian.clearAgentMemories",
+        "audio.deleteEqPreset",
+    ] {
+        let op = find_op(irrev);
+        assert_eq!(
+            op["annotations"]["approval_required"], "true",
+            "IRREVERSIBLE op `{irrev}` must set approval_required=true"
+        );
+        assert_eq!(
+            op["annotations"]["approval_gate"], "gap-approval-v2",
+            "IRREVERSIBLE op `{irrev}` must set approval_gate=gap-approval-v2"
+        );
+    }
+
+    // 4. Distinct authenticated `403 PERMISSION_DENIED` reasons
+    let host_deny = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "v201-host-deny",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"],
+                "idempotencyKey": "v201-host-deny-1"
+            },
+            "operation": "system.setApiKey",
+            "arguments": { "apiKey": "sk-spoof" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_deny.status(), StatusCode::FORBIDDEN);
+    let host_deny_json: Value = host_deny.json().await.unwrap();
+    assert_eq!(host_deny_json["code"], "PERMISSION_DENIED");
+    assert_eq!(host_deny_json["details"]["gap_code"], "GAP_FORBIDDEN");
+    assert_eq!(host_deny_json["details"]["reason"], "HOST_DESKTOP_REQUIRED");
+
+    let irrev_deny = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "v201-irrev-deny",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"],
+                "idempotencyKey": "v201-irrev-deny-1"
+            },
+            "operation": "library.deletePlaylist",
+            "arguments": { "playlistId": "nonexistent" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(irrev_deny.status(), StatusCode::FORBIDDEN);
+    let irrev_deny_json: Value = irrev_deny.json().await.unwrap();
+    assert_eq!(
+        irrev_deny_json["details"]["reason"],
+        "IRREVERSIBLE_APPROVAL_REQUIRED"
+    );
+
+    let taint_deny = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .header("x-gap-tainted-dataflow", "true")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "v201-taint-deny",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"],
+                "idempotencyKey": "v201-taint-deny-1"
+            },
+            "operation": "library.createPlaylist",
+            "arguments": { "name": "Tainted Attempt" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(taint_deny.status(), StatusCode::FORBIDDEN);
+    let taint_deny_json: Value = taint_deny.json().await.unwrap();
+    assert_eq!(
+        taint_deny_json["details"]["reason"],
+        "TAINTED_DATAFLOW_APPROVAL_REQUIRED"
+    );
+
+    // Reserved local principal spoofing MUST remain generic fail-closed 403 (no approval hint leak)
+    let spoof_deny = client
+        .post(format!("{}/gap/ngc/v1/Mutate", gw.base_url))
+        .bearer_auth(peer_token)
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "ctx": {
+                "tenantId": "omni-music",
+                "requestId": "v201-spoof-deny",
+                "hopCount": 1,
+                "remainingCostUnits": 100,
+                "tracePath": ["remote-parent"],
+                "idempotencyKey": "v201-spoof-deny-1",
+                "principal": { "id": "agent:desktop", "kind": "AGENT", "delegationChain": ["human:x"] }
+            },
+            "operation": "library.deletePlaylist",
+            "arguments": { "playlistId": "nonexistent" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_deny.status(), StatusCode::FORBIDDEN);
+    let spoof_deny_json: Value = spoof_deny.json().await.unwrap();
+    assert!(
+        spoof_deny_json["details"].get("reason").is_none(),
+        "reserved principal spoofing must not leak specific reason: {spoof_deny_json}"
+    );
+}
+
+#[tokio::test]
+async fn v201_multi_item_pending_approvals_emits_all_dialogs_and_resumes_each() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let caller = OmniCallerCtx::desktop(loop_ip());
+
+    // Create 2 playlists in the isolated TempDir DB
+    let (c1, _) = execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({ "query": r#"mutation { createPlaylist(name: "Multi Del One") { id name } }"# }),
+        &gw.engine,
+        &gw.handles,
+        &caller,
+        false,
+        "v201-multi-setup",
+    )
+    .await;
+    let (c2, _) = execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({ "query": r#"mutation { createPlaylist(name: "Multi Del Two") { id name } }"# }),
+        &gw.engine,
+        &gw.handles,
+        &caller,
+        false,
+        "v201-multi-setup",
+    )
+    .await;
+    let pl1 = serde_json::from_str::<Value>(&c1).unwrap()["data"]["createPlaylist"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pl2 = serde_json::from_str::<Value>(&c2).unwrap()["data"]["createPlaylist"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut events_rx = gw.handles.events_tx.subscribe();
+    let (batch_msg, pending_recs) = execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({
+            "query": format!(
+                r#"mutation {{ p1: deletePlaylist(playlistId: "{pl1}") p2: deletePlaylist(playlistId: "{pl2}") }}"#
+            )
+        }),
+        &gw.engine,
+        &gw.handles,
+        &caller,
+        false,
+        "v201-multi-del-session",
+    )
+    .await;
+
+    assert!(
+        batch_msg.contains("2 destructive operations"),
+        "expected multi-approval message, got: {batch_msg}"
+    );
+    assert_eq!(pending_recs.len(), 2, "must capture both pending approvals");
+    assert_ne!(pending_recs[0].task_id, pending_recs[1].task_id);
+    assert_ne!(pending_recs[0].approval_id, pending_recs[1].approval_id);
+    assert_ne!(
+        pending_recs[0].idempotency_key,
+        pending_recs[1].idempotency_key
+    );
+
+    // Verify BOTH confirmation dialog events were emitted with their exact respective playlist IDs
+    let mut confirmed_ids = Vec::new();
+    while let Ok((ev, payload)) = events_rx.try_recv() {
+        if ev == "agent-confirm-destructive" && payload["kind"] == "delete_playlist" {
+            confirmed_ids.push(payload["playlist_id"].as_str().unwrap_or("").to_owned());
+        }
+    }
+    assert_eq!(
+        confirmed_ids.len(),
+        2,
+        "expected 2 agent-confirm-destructive events, got: {confirmed_ids:?}"
+    );
+    assert!(confirmed_ids.contains(&pl1));
+    assert!(confirmed_ids.contains(&pl2));
+
+    // Resume ONLY the first approval -> pl1 deleted, pl2 still present
+    let res1 = approve_and_resume_pending_mutation(
+        &gw.engine,
+        &pending_recs[0].task_id,
+        true,
+        Some("approve first"),
+    )
+    .await
+    .expect("resume first pending deletion");
+    assert!(res1.errors.is_empty(), "first resume errors: {:?}", res1.errors);
+    let after_first: Vec<String> = gw
+        .handles
+        .with_db_reader(|conn| {
+            db::get_playlists(conn)
+                .map(|pls| pls.into_iter().map(|p| p.id).collect())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert!(!after_first.contains(&pl1), "pl1 must be deleted after first approval");
+    assert!(after_first.contains(&pl2), "pl2 must remain before second approval");
+
+    // Resume the second approval -> pl2 deleted too
+    let res2 = approve_and_resume_pending_mutation(
+        &gw.engine,
+        &pending_recs[1].task_id,
+        true,
+        Some("approve second"),
+    )
+    .await
+    .expect("resume second pending deletion");
+    assert!(res2.errors.is_empty(), "second resume errors: {:?}", res2.errors);
+    let after_second: Vec<String> = gw
+        .handles
+        .with_db_reader(|conn| {
+            db::get_playlists(conn)
+                .map(|pls| pls.into_iter().map(|p| p.id).collect())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert!(!after_second.contains(&pl2), "pl2 must be deleted after second approval");
+}
+
+#[tokio::test]
+async fn readyz_reports_v201_transports_pqc_and_a2a_check_approvals() {
+    use gap_a2a::inbound::{A2aTaskBackend, InboundSendRequest};
+    use gap_a2a::wire::{A2aMessage, A2aPart, A2aRole, A2aTaskState, TraceExtension};
+    use gap_a2a::{
+        AgentCard, verify_agent_card_mldsa65_signatures, verify_agent_card_signatures,
+    };
+    use gap_sec::json::JsonValue as GapJsonValue;
+    use std::collections::BTreeMap;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/readyz` exposes all v2.0.1 live capabilities without leaking local socket path.
+    let readyz: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz["auditSequencer"], "non_blocking_mpsc");
+    assert_eq!(readyz["adaptiveEngine"], true);
+    assert_eq!(readyz["cedarEquivalenceBitset"], true);
+    assert_eq!(readyz["a2aPqcSigned"], true);
+    assert!(readyz["hybridEmbeddings"].is_object());
+    assert!(readyz["localIpc"]["enabled"].is_boolean());
+    assert!(readyz["localIpc"].get("endpoint").is_none());
+    assert!(readyz["offlineLanPqc"]["enabled"].is_boolean());
+
+    // 2. Live `/.well-known/agent-card.json` still fails closed (`401`) without auth,
+    //    and returns dual-signed Ed25519 + ML-DSA-65 JWS when authenticated.
+    let unauth = client
+        .get(format!("{}/.well-known/agent-card.json", gw.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let card_raw = client
+        .get(format!("{}/.well-known/agent-card.json", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let card = AgentCard::from_json_value(&GapJsonValue::parse(&card_raw).unwrap()).unwrap();
+    assert!(
+        verify_agent_card_signatures(&card, &gw.engine.stores().approval_verifying_key).unwrap()
+    );
+    assert!(
+        verify_agent_card_mldsa65_signatures(&card, &gw.engine.stores().a2a_pqc_verifying_key)
+            .unwrap()
+    );
+
+    // 3. A2A `resume_task` with `{ data: { action: "check_approvals" } }` reports live status.
+    let backend = crate::gap_gateway::a2a_backend::OmniA2aTaskBackend::new(
+        Arc::clone(&gw.engine),
+        Arc::clone(&gw.handles),
+        Arc::new(gap_core::clock::SystemClock),
+    );
+    let admin_caller = OmniCallerCtx::admin_web(loop_ip());
+    let ctx = gw.engine.build_request_context(&admin_caller, true);
+    let (pl_raw, _) = execute_gap_meta_tool(
+        "gap_mutate",
+        &json!({ "query": r#"mutation { createPlaylist(name: "A2A Approval Check") { id name } }"# }),
+        &gw.engine,
+        &gw.handles,
+        &OmniCallerCtx::desktop(loop_ip()),
+        false,
+        "a2a-chk-setup",
+    )
+    .await;
+    let pl_json: Value = serde_json::from_str(&pl_raw).expect("parse createPlaylist JSON");
+    let pl_id = pl_json["data"]["createPlaylist"]["id"]
+        .as_str()
+        .expect("created playlist id")
+        .to_owned();
+
+    let del_gapql = format!(r#"mutation {{ deletePlaylist(playlistId: "{pl_id}") }}"#);
+    let mut del_data = BTreeMap::new();
+    del_data.insert("gapql".to_owned(), GapJsonValue::String(del_gapql.clone()));
+    let created = backend
+        .submit_gapql(
+            &ctx,
+            del_gapql,
+            None,
+            &InboundSendRequest {
+                message: A2aMessage {
+                    message_id: "m-chk-1".to_owned(),
+                    context_id: Some("ctx-chk-approvals".to_owned()),
+                    task_id: None,
+                    role: A2aRole::User,
+                    parts: vec![A2aPart::Data {
+                        data: GapJsonValue::Object(del_data),
+                        media_type: "application/json".to_owned(),
+                        metadata: BTreeMap::new(),
+                    }],
+                    metadata: BTreeMap::new(),
+                    extensions: Vec::new(),
+                    reference_task_ids: Vec::new(),
+                },
+                trace: TraceExtension::default(),
+                routing_tenant: None,
+                return_immediately: false,
+            },
+        )
+        .await
+        .expect("submit deletePlaylist via A2A");
+    assert_eq!(created.status.state, A2aTaskState::InputRequired);
+
+    let mut check_data = BTreeMap::new();
+    check_data.insert(
+        "action".to_owned(),
+        GapJsonValue::String("check_approvals".to_owned()),
+    );
+    let checked = backend
+        .resume_task(
+            &ctx,
+            &created.id,
+            &InboundSendRequest {
+                message: A2aMessage {
+                    message_id: "m-chk-2".to_owned(),
+                    context_id: Some("ctx-chk-approvals".to_owned()),
+                    task_id: Some(created.id.clone()),
+                    role: A2aRole::User,
+                    parts: vec![A2aPart::Data {
+                        data: GapJsonValue::Object(check_data),
+                        media_type: "application/json".to_owned(),
+                        metadata: BTreeMap::new(),
+                    }],
+                    metadata: BTreeMap::new(),
+                    extensions: Vec::new(),
+                    reference_task_ids: Vec::new(),
+                },
+                trace: TraceExtension::default(),
+                routing_tenant: None,
+                return_immediately: false,
+            },
+        )
+        .await
+        .expect("check pending approvals via A2A resume_task");
+    assert_eq!(checked.status.state, A2aTaskState::InputRequired);
+    let msg_parts = &checked.status.message.as_ref().unwrap().parts;
+    assert!(msg_parts.iter().any(|p| match p {
+        A2aPart::Data { data, .. } => data.get("pendingApprovals").is_some(),
+        _ => false,
+    }));
+}
+
 
 

@@ -112,7 +112,7 @@ const ROOM_REQUEST_VOTE_SELECTION = '{ ok upvotes }'
 const ROOM_REPORT_SELECTION = '{ ok report_id report_count }'
 const AUTH_INFO_SELECTION = '{ permission is_guest }'
 const AGENT_SETTINGS_SELECTION =
-  '{ agent_model api_base_url lan_access system_one_url system_one_provider system_one_model use_system_one fast_agent_model gap_response_cache_enabled guest_access_enabled federation_inbound_enabled }'
+  '{ agent_model api_base_url lan_access system_one_url system_one_provider system_one_model use_system_one fast_agent_model gap_response_cache_enabled gap_local_ipc_enabled gap_offline_lan_pqc_enabled gap_offline_lan_port guest_access_enabled federation_inbound_enabled }'
 const SERVER_INFO_SELECTION =
   '{ port token url lan lanEnabled lanPending lanIp guestEnabled guestToken guestLanUrl lanUrl federation_inbound_enabled ngc_http_path ngc_grpc_path }'
 const PAIRED_DEVICES_SELECTION =
@@ -122,7 +122,7 @@ const SYSTEM_ONE_STATUS_SELECTION =
 const PAIRING_SESSION_SELECTION = '{ session_id code expires_in_seconds }'
 const SYSTEM_ACK_SELECTION = '{ ok id mini playing }'
 const FEDERATION_STATUS_SELECTION =
-  '{ inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token }'
+  '{ inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token local_ipc_enabled local_ipc_endpoint offline_lan_enabled offline_lan_endpoint offline_lan_node_id offline_lan_fingerprint offline_lan_paired_peers a2a_pqc_signed }'
 
 function a(
   name: string,
@@ -1638,6 +1638,9 @@ const OPS_LIST: readonly GapOperationDef[] = [
       a('apiBaseUrl', 'String', camelAliases('apiBaseUrl')),
       a('fastAgentModel', 'String', camelAliases('fastAgentModel')),
       a('gapResponseCacheEnabled', 'Boolean', camelAliases('gapResponseCacheEnabled')),
+      a('gapLocalIpcEnabled', 'Boolean', camelAliases('gapLocalIpcEnabled')),
+      a('gapOfflineLanPqcEnabled', 'Boolean', camelAliases('gapOfflineLanPqcEnabled')),
+      a('gapOfflineLanPort', 'Int', camelAliases('gapOfflineLanPort')),
     ],
     selection: AGENT_SETTINGS_SELECTION,
   },

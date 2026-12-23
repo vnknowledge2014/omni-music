@@ -718,3 +718,469 @@ fn sec_041_redact_json_registered_secrets_scrubs_secrets_without_distorting_beni
         Some("Bearer not-a-secret display token=friendly")
     );
 }
+
+fn naive_leftmost_longest_replace(input: &str, patterns: &[&str], replacement: &str) -> String {
+    let non_empty: Vec<&str> = patterns.iter().copied().filter(|p| !p.is_empty()).collect();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let mut best_len = 0_usize;
+        for &pat in &non_empty {
+            if input[pos..].starts_with(pat) && pat.len() > best_len {
+                best_len = pat.len();
+            }
+        }
+        if best_len > 0 {
+            out.push_str(replacement);
+            pos += best_len;
+        } else {
+            let ch = input[pos..].chars().next().expect("valid utf-8 char");
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+// spec: OPT-008, SEC-041, SEC-042, INV-02, INV-15
+#[test]
+fn opt_008_automaton_leftmost_longest_utf8_csr_fallback_and_debug_safety() {
+    use super::CompiledSecretAutomaton;
+    use std::borrow::Cow;
+
+    // Empty automaton borrows input with zero allocation.
+    let empty = CompiledSecretAutomaton::empty();
+    assert!(empty.is_empty());
+    assert!(matches!(
+        empty.replace_all_cow("clean log line", REDACTED_TOKEN),
+        Cow::Borrowed("clean log line")
+    ));
+
+    // Overlapping, shifted-start, prefix, EOF-continuation, and UTF-8 multibyte cases.
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["ab", "bc"], "abc", "***c"),
+        (&["abc", "bcdef"], "abcdef", "***def"),
+        (&["a", "abcd", "bc"], "abcx", "******x"),
+        (&["a", "abcd", "c"], "abc", "***b***"),
+        (&["xab", "a", "abcd"], "xabcy", "***cy"),
+        (&["xaz", "a", "abcd"], "xabcd", "x***"),
+        (&["aa", "a"], "aaa", "******"),
+        (&["a", "ab", "b"], "ab", "***"),
+        (
+            &["café_secret", "café_secret_订单", "bí_mật_🔒"],
+            "msg café_secret_订单 and café_secret and bí_mật_🔒!",
+            "msg *** and *** and ***!",
+        ),
+    ];
+    for &(patterns, input, expected) in cases {
+        let ac = CompiledSecretAutomaton::try_build(patterns.iter().copied())
+            .expect("automaton compiles");
+        assert!(ac.is_dense_dfa(), "small automaton should use dense DFA");
+        let got = ac.replace_all_cow(input, REDACTED_TOKEN);
+        let ref_out = naive_leftmost_longest_replace(input, patterns, REDACTED_TOKEN);
+        assert_eq!(
+            got.as_ref(),
+            expected,
+            "patterns={patterns:?} input={input:?}"
+        );
+        assert_eq!(got.as_ref(), ref_out.as_str());
+        if patterns[0].len() >= 4 {
+            assert!(
+                !format!("{ac:?}").contains(patterns[0]),
+                "Debug must never expose secret pattern text"
+            );
+        }
+    }
+
+    // Zero-allocation borrow on miss even when patterns are loaded.
+    let ac = CompiledSecretAutomaton::try_build(["alpha_secret", "beta_secret"])
+        .expect("automaton compiles");
+    assert!(matches!(
+        ac.replace_all_cow("ordinary non-matching payload 12345", REDACTED_TOKEN),
+        Cow::Borrowed(_)
+    ));
+
+    // Seeded xorshift64 differential fuzz against naive leftmost-longest reference (500 cases).
+    let alphabet = ["a", "b", "c", "x", "é"];
+    let patterns = ["a", "ab", "abc", "bc", "bcd", "xab", "abcd", "aé", "éa"];
+    let ac_fuzz = CompiledSecretAutomaton::try_build(patterns).expect("fuzz automaton builds");
+    let mut state: u64 = 0x0008_F055_1234_5678;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..500 {
+        let len = (next_u64() as usize % 24) + 1;
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push_str(alphabet[next_u64() as usize % alphabet.len()]);
+        }
+        let got = ac_fuzz.replace_all_cow(&s, REDACTED_TOKEN);
+        let expected = naive_leftmost_longest_replace(&s, &patterns, REDACTED_TOKEN);
+        assert_eq!(got.as_ref(), expected.as_str(), "case {case}: input={s:?}");
+    }
+
+    // Force CSR NFA fallback path (`state_count * num_classes > 2_097_152`).
+    let mut many_owned = Vec::with_capacity(820);
+    for i in 0..820 {
+        let mut s = format!("csr_{i:03}_");
+        for k in 0..28_u8 {
+            s.push((b'!' + ((i as u8).wrapping_mul(7).wrapping_add(k)) % 90) as char);
+        }
+        many_owned.push(s);
+    }
+    let ac_csr = CompiledSecretAutomaton::try_build(many_owned.iter().map(String::as_str))
+        .expect("CSR automaton builds");
+    assert!(
+        !ac_csr.is_dense_dfa(),
+        "large automaton should stay on compact flat CSR arrays"
+    );
+    let probe = format!(
+        "prefix {} middle {} suffix",
+        many_owned[17], many_owned[255]
+    );
+    assert_eq!(
+        ac_csr.replace_all_cow(&probe, REDACTED_TOKEN).as_ref(),
+        "prefix *** middle *** suffix"
+    );
+    assert!(matches!(
+        ac_csr.replace_all_cow("clean text without secrets", REDACTED_TOKEN),
+        Cow::Borrowed(_)
+    ));
+}
+
+// spec: OPT-008, SEC-041, INV-15
+#[test]
+fn opt_008_redactor_automaton_scalar_parity_retrigger_eviction_and_concurrency() {
+    let redactor = Redactor::new();
+    redactor.register_secret(&SecretString::from_slice(""));
+    redactor.register_secret(&SecretString::from_slice("**"));
+    redactor.register_secret(&SecretString::from_slice("123456"));
+    redactor.register_secret(&SecretString::from_slice("XX"));
+    redactor.register_secret(&SecretString::from_slice("vault_secret_alpha"));
+    redactor.register_secret(&SecretString::from_slice("vault_secret_alpha_extended"));
+    redactor.register_secret(&SecretString::from_slice("p@ss\nw\"rd"));
+    redactor.register_secret(&SecretString::from_slice("bí_mật_🔒"));
+
+    let samples = [
+        "",
+        "completely clean text with no tokens or secrets",
+        "sk-123456abcdef9876543210",
+        "my_XXBearer supersecret",
+        "a=vault_secret_alpha_extended b=vault_secret_alpha c=bí_mật_🔒",
+        "raw=p@ss\nw\"rd enc=p%40ss%0Aw%22rd lower=p%40ss%0aw%22rd json=p@ss\\nw\\\"rd",
+        "Authorization: Bearer tok123\nX-Note: vault_secret_alpha",
+        "https://alice:hunter2@db.internal/x?api_key=abc&note=bí_mật_🔒",
+        "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.sigpart987",
+        "-----BEGIN PRIVATE KEY-----\nMIIBVQ\n-----END PRIVATE KEY-----",
+    ];
+    for sample in samples {
+        let fast = redactor.redact_text(sample);
+        let base = redactor.redact_text_scalar_baseline(sample);
+        assert_eq!(fast, base, "parity mismatch for {sample:?}");
+        assert_eq!(redactor.redact_with_automaton_enabled(sample, true), fast);
+        assert_eq!(redactor.redact_with_automaton_enabled(sample, false), base);
+        assert_eq!(
+            redactor.redact_text(&fast),
+            fast,
+            "idempotency failed on {sample:?}"
+        );
+    }
+    assert_eq!(
+        redactor.redact_text("my_XXBearer supersecret"),
+        "my_***Bearer ***"
+    );
+
+    // Concurrent register + scan smoke test (lock-free scan against cloned Arc).
+    let shared = Arc::new(Redactor::new());
+    shared.register_secret(&SecretString::from_slice("initial_canary_99"));
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let r = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..32 {
+                let s = format!("thread_{t}_secret_{i}");
+                r.register_secret(&SecretString::from_slice(&s));
+                let out = r.redact_text(&format!("leak initial_canary_99 and {s}"));
+                assert!(!out.contains("initial_canary_99"));
+                assert!(!out.contains(&s));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // 4096 FIFO eviction: registering 4100 simple secrets evicts the oldest 4 entries while
+    // retaining the latest 4096 entries in both automaton and scalar baseline.
+    let bounded = Redactor::new();
+    for i in 0..4100 {
+        let s = format!("evict_{i:04}");
+        bounded.register_secret(&SecretString::from_slice(&s));
+    }
+    assert_eq!(bounded.redact_text("evict_0000"), "evict_0000");
+    assert_eq!(bounded.redact_text("evict_0003"), "evict_0003");
+    assert_eq!(bounded.redact_text("evict_0004"), REDACTED_TOKEN);
+    assert_eq!(bounded.redact_text("evict_4099"), REDACTED_TOKEN);
+    assert_eq!(
+        bounded.redact_text("evict_0000 evict_0004 evict_4099"),
+        bounded.redact_text_scalar_baseline("evict_0000 evict_0004 evict_4099")
+    );
+}
+
+// spec: OPT-008, SEC-041, INV-15
+// ADR-034
+#[test]
+fn opt_008_prefix2_dense_1000_and_zero_alloc_builtin_fast_paths() {
+    use super::CompiledSecretAutomaton;
+    use super::redactor::{contains_builtin_secret_pattern, scrub_builtin_patterns_cow};
+    use std::borrow::Cow;
+
+    // 1. 1,000 realistic vault secrets compile into the single-load dense DFA (<= 2_097_152 cells).
+    let secrets: Vec<String> = (0..1_000)
+        .map(|i| {
+            format!(
+                "m21vault_{i:04}_{:012x}",
+                (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFFFF_FFFF_FFFF
+            )
+        })
+        .collect();
+    let ac = CompiledSecretAutomaton::try_build(secrets.iter().map(String::as_str))
+        .expect("1,000-secret automaton builds");
+    assert!(
+        ac.is_dense_dfa(),
+        "1,000-secret vault automaton must compile to dense DFA"
+    );
+    let hit_payload = format!("ok {} middle {} tail", secrets[0], secrets[999]);
+    assert_eq!(
+        ac.replace_all_cow(&hit_payload, REDACTED_TOKEN).as_ref(),
+        "ok *** middle *** tail"
+    );
+    assert!(matches!(
+        ac.replace_all_cow(
+            "metric=queue_depth item_summary completed m21v",
+            REDACTED_TOKEN
+        ),
+        Cow::Borrowed(_)
+    ));
+
+    // 2. `prefix2_mask` handles trailing 1-byte miss, pair miss/hit, and `min_pattern_len == 1`.
+    let ac_len2 = CompiledSecretAutomaton::try_build(["ab", "cd"]).expect("builds");
+    assert!(matches!(
+        ac_len2.replace_all_cow("xxa", REDACTED_TOKEN),
+        Cow::Borrowed("xxa")
+    ));
+    assert_eq!(
+        ac_len2.replace_all_cow("xabxcdx", REDACTED_TOKEN).as_ref(),
+        "x***x***x"
+    );
+    let ac_len1 = CompiledSecretAutomaton::try_build(["z", "ab"]).expect("builds");
+    assert_eq!(
+        ac_len1.replace_all_cow("xxz", REDACTED_TOKEN).as_ref(),
+        "xx***"
+    );
+
+    // 3. Zero-allocation `Cow::Borrowed` fast-paths on benign inputs hitting every hint bit.
+    let benign_inputs = [
+        "service=gateway region=us-east-1 op=orders_list status=ok latency_ms=12",
+        "uuid=123e4567-e89b-12d3-a456-426614174000 flag-beta",
+        "https://example.com/v1/graphql?page=2&limit=10",
+        "version.1.2.3 and note.a.b",
+        "task sk status=ok gh_note=1 AK_flag=0 xo_val=2",
+        "bearer_enabled=true bearing=north",
+        "token=",
+        "token=***",
+        "token=\"\"",
+        "Bearer ***",
+        "Bearer \"\"",
+        "https://***@example.com/api",
+    ];
+    for input in benign_inputs {
+        assert!(
+            matches!(scrub_builtin_patterns_cow(input), Cow::Borrowed(_)),
+            "expected zero-alloc Cow::Borrowed for benign input {input:?}"
+        );
+        assert!(!contains_builtin_secret_pattern(input));
+    }
+
+    // 4. Tricky ADR-034 edge cases preserve exact redaction semantics.
+    let redactor = Redactor::new();
+    redactor.register_secret(&SecretString::from_slice("123456"));
+    let expected_cases = [
+        (
+            r#"{"x-goog-api-key":"AIzaSyD-1234567890abcdef"}"#,
+            r#"{"x-goog-api-key":"***"}"#,
+        ),
+        (r#"\"password\":\"foo\\\"bar\""#, r#"\"password\":\"***\""#),
+        (r#""password" = "abc""#, r#""password" = "***""#),
+        ("Authorization: Bearer tok_secret_123", "Authorization: ***"),
+        (
+            "proxy-authorization: Basic dXNlcjpwYXNz",
+            "proxy-authorization: ***",
+        ),
+        ("Bearer \"quoted_tok_123\"", "Bearer \"***\""),
+        (
+            "------BEGIN PRIVATE KEY-----\nMIIBVQ\n-----END PRIVATE KEY-----",
+            "-***",
+        ),
+        ("secret=\"pass\"word=1", "secret=\"***\"word=1"),
+        ("token=a_token=b", "token=***"),
+        ("token=\"x\"password=y", "token=\"***\"password=***"),
+        ("token=***secret", "token=***"),
+        ("token=*** token=secret", "token=*** token=***"),
+        ("my_token=val", "my_token=***"),
+        (
+            "foo=bar==.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            "foo=bar==.***",
+        ),
+        (
+            "foo===.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            "foo===.***",
+        ),
+        ("foo===.eyJzdWIiOiIxIn0.sig", "foo===.eyJzdWIiOiIxIn0.sig"),
+        ("CwkgIHsiYWxnIjoiSFMyNTYifQ==.eyJzdWIiOiIxIn0.sig", "***"),
+        ("sk-123456abcdef9876543210", "***"),
+        ("https://alice:hunter2@host/p?k=1", "https://***@host/p?k=1"),
+    ];
+    for (input, expected) in expected_cases {
+        let got = redactor.redact_text(input);
+        assert_eq!(got, expected, "input={input:?}");
+        assert_eq!(
+            got,
+            redactor.redact_text_scalar_baseline(input),
+            "parity for {input:?}"
+        );
+    }
+}
+
+// spec: OPT-008
+// spec: INV-15
+#[test]
+fn opt_008_swar_automaton_1_2_3_and_many_first_bytes_and_hints_zero_fn() {
+    use super::CompiledSecretAutomaton;
+    use std::borrow::Cow;
+
+    // 1. SWAR rare-first-byte path for 1, 2, 3 distinct first bytes + >3 fallback.
+    let ac1 = CompiledSecretAutomaton::try_build(["m21secret_one"]).expect("builds");
+    assert_eq!(
+        ac1.replace_all_cow("clean 0123456789abcdef m21secret_one tail!", REDACTED_TOKEN)
+            .as_ref(),
+        "clean 0123456789abcdef *** tail!"
+    );
+    assert!(matches!(
+        ac1.replace_all_cow("no match here m21x tail1", REDACTED_TOKEN),
+        Cow::Borrowed(_)
+    ));
+
+    // Single-byte pattern across chunk boundary + tail < 8 bytes.
+    let ac1_len1 = CompiledSecretAutomaton::try_build(["Q"]).expect("builds");
+    assert_eq!(
+        ac1_len1
+            .replace_all_cow("01234567Q9abQ", REDACTED_TOKEN)
+            .as_ref(),
+        "01234567***9ab***"
+    );
+
+    let ac2 = CompiledSecretAutomaton::try_build(["alpha_tok", "beta_tok", "a"]).expect("builds");
+    assert_eq!(
+        ac2.replace_all_cow("zzzzzzzz beta_tok xxx", REDACTED_TOKEN)
+            .as_ref(),
+        "zzzzzzzz *** xxx"
+    );
+    let ac2_len2 = CompiledSecretAutomaton::try_build(["aa", "bb"]).expect("builds");
+    assert!(matches!(
+        ac2_len2.replace_all_cow("xxxxxxxa", REDACTED_TOKEN),
+        Cow::Borrowed(_)
+    ));
+
+    let ac3 = CompiledSecretAutomaton::try_build(["alpha", "beta", "bí_mật_🔒"]).expect("builds");
+    assert_eq!(
+        ac3.replace_all_cow("prefix_0123456789 beta bí_mật_🔒 end", REDACTED_TOKEN)
+            .as_ref(),
+        "prefix_0123456789 *** *** end"
+    );
+
+    let ac5 = CompiledSecretAutomaton::try_build(["aa", "bb", "cc", "dd", "ee"]).expect("builds");
+    assert_eq!(
+        ac5.replace_all_cow("0123456789 ee zz aa", REDACTED_TOKEN)
+            .as_ref(),
+        "0123456789 *** zz ***"
+    );
+
+    // 2. Zero false negatives across all 14 TOKEN_PREFIXES, all 20 SENSITIVE_KEY_NAMES, PEM,
+    // hyphenated non-PEM text, Bearer, URL userinfo, and compact JWS/JWE.
+    let redactor = Redactor::new();
+    let token_samples = [
+        "AKIAIOSFODNN7EXAMPLE123",
+        "ASIAIOSFODNN7EXAMPLE123",
+        "ghp_1234567890abcdef1234",
+        "github_pat_1234567890abcdef1234",
+        "gho_1234567890abcdef1234",
+        "ghu_1234567890abcdef1234",
+        "sk-1234567890abcdef1234",
+        "sk_1234567890abcdef1234",
+        "xoxb-1234567890abcdef12",
+        "xoxa-1234567890abcdef12",
+        "xoxp-1234567890abcdef12",
+        "xoxr-1234567890abcdef12",
+        "xoxs-1234567890abcdef12",
+        "AIzaSyD1234567890abcdef123456",
+    ];
+    for tok in token_samples {
+        let input = format!("prefix_padding_01234567 {tok} tail");
+        let fast = redactor.redact_text(&input);
+        let base = redactor.redact_text_scalar_baseline(&input);
+        assert_eq!(fast, base, "token prefix parity mismatch for {tok}");
+        assert!(!fast.contains(tok), "token prefix leaked: {tok}");
+    }
+
+    let key_names = [
+        "proxy-authorization",
+        "authorization",
+        "set-cookie",
+        "cookie",
+        "x-goog-api-key",
+        "x-api-key",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "bearer_token",
+        "client_secret",
+        "private_key",
+        "secret_key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+    ];
+    for key in key_names {
+        let eq_in = format!("region=us-east-1 {key}=supersecret_val ok");
+        let col_in = format!("service=api {key}: supersecret_val\n");
+        for input in [eq_in, col_in] {
+            let fast = redactor.redact_text(&input);
+            let base = redactor.redact_text_scalar_baseline(&input);
+            assert_eq!(fast, base, "key parity mismatch for {input:?}");
+            assert!(!fast.contains("supersecret_val"), "key leaked: {input:?}");
+        }
+    }
+
+    let structural_samples = [
+        "service=gateway region=us-east-1 bucket=alpha-beta op=orders_list",
+        "-----BEGIN PRIVATE KEY-----\nMIIBVQ\n-----END PRIVATE KEY-----",
+        "note Bearer tok_xyz_987654 end",
+        "https://alice:hunter2@db.internal:5432/app?ok=1",
+        "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.sigpart987",
+    ];
+    for input in structural_samples {
+        assert_eq!(
+            redactor.redact_text(input),
+            redactor.redact_text_scalar_baseline(input),
+            "structural parity mismatch for {input:?}"
+        );
+    }
+}

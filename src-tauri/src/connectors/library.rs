@@ -24,7 +24,7 @@ use crate::connectors::{
     caller_meta_and_sanitize, default_limits, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
     ngc_from_domain_err, ngc_internal, ngc_invalid, now_unix_ms, ok_foreach_stream,
     ok_object_stream, ok_scalar_list_stream, ok_single_object_stream, op_desc, prost_struct_to_map,
-    req_str, selection_has_field, strip_branch,
+    req_str, selection_has_field, strip_branch, with_op_annotations,
 };
 
 const SDL: &str = r#"
@@ -658,11 +658,14 @@ impl Connector for LibraryConnector {
                 ex("xem danh sách thư mục nhạc", "{ getLibraryFolders { id path } }"),
                 ex("查看本地音乐文件夹列表", "{ getLibraryFolders { id path } }"),
             ], "", false, vec!["id"]),
-            op_desc("globalSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Combined local library and YouTube search.", vec![
-                ex("global search local and youtube music", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
-                ex("tìm kiếm toàn bộ thư viện và youtube", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
-                ex("全局搜索本地与YouTube音乐", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
-            ], "", false, vec![]),
+            with_op_annotations(
+                op_desc("globalSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Combined local library and YouTube search. Supported source values: all, library, local, youtube, both.", vec![
+                    ex("global search local and youtube music", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
+                    ex("tìm kiếm toàn bộ thư viện và youtube", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
+                    ex("全局搜索本地与YouTube音乐", "{ globalSearch(query: \"chill\", source: \"all\") { local_tracks { id title } } }"),
+                ], "", false, vec![]),
+                &[("valid_values.source", "all,library,local,youtube,both")],
+            ),
             op_desc("resolveStreamMatches", ProtoOpKind::Query, SideEffectHint::SeNone, "Desktop-only cached fingerprint match lookup from video IDs to local track IDs.", vec![
                 ex("resolve youtube stream matches local files", "{ resolveStreamMatches(videoIds: [\"abc\"]) { matches { video_id track_id } } }"),
                 ex("đối chiếu video stream với file nhạc cục bộ", "{ resolveStreamMatches(videoIds: [\"abc\"]) { matches { video_id track_id } } }"),
@@ -766,7 +769,7 @@ impl Connector for LibraryConnector {
                     ..Capabilities::default()
                 }),
                 limits: Some(default_limits()),
-                schema_sdl: SDL.to_owned(),
+                schema_sdl: crate::connectors::inject_compensate_directives(SDL, &operations),
                 operations,
                 meta: Some(MetaSummary {
                     node_categories: vec![

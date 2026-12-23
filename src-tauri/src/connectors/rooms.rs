@@ -19,6 +19,7 @@ use crate::connectors::{
     broadcast_events_stream, caller_meta_and_sanitize, describe_ok_with_subs, ex, mutate_dry_run_ok,
     mutate_ok, ngc_from_domain_err, ngc_invalid, now_unix_ms, ok_object_stream,
     ok_single_object_stream, op_desc, prost_struct_to_map, req_f64, req_str, strip_branch,
+    with_op_annotations,
 };
 
 const SDL: &str = r#"
@@ -840,11 +841,19 @@ impl Connector for RoomsConnector {
                 ex("Tạo phòng nghe nhạc mới", "mutation { roomCreate(name: \"Phòng Chill\") { roomId member_token room { meta { id name } } } }"),
                 ex("创建新的协作听歌房间", "mutation { roomCreate(name: \"Chill Room\") { roomId member_token room { meta { id name } } } }"),
             ], "rooms.roomDelete", true, vec!["name"]),
-            op_desc("roomUpdate", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Update room settings (admin only; is_pinned locked to write callers).", vec![
-                ex("Update room name or playback mode", "mutation { roomUpdate(roomId: \"r1\", playbackMode: \"jukebox\") { id name } }"),
-                ex("Cập nhật cài đặt phòng", "mutation { roomUpdate(roomId: \"r1\", name: \"New Name\") { id } }"),
-                ex("更新房间设置", "mutation { roomUpdate(roomId: \"r1\", name: \"New Name\") { id } }"),
-            ], "", true, vec!["roomId"]),
+            with_op_annotations(
+                op_desc("roomUpdate", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Update room settings (admin only; is_pinned locked to write callers). visibility: public|private, playbackMode: sync|jukebox, requestPolicy: approval|auto|off, repeatMode: off|all|one.", vec![
+                    ex("Update room name or playback mode", "mutation { roomUpdate(roomId: \"r1\", playbackMode: \"jukebox\") { id name } }"),
+                    ex("Cập nhật cài đặt phòng", "mutation { roomUpdate(roomId: \"r1\", name: \"New Name\") { id } }"),
+                    ex("更新房间设置", "mutation { roomUpdate(roomId: \"r1\", name: \"New Name\") { id } }"),
+                ], "", true, vec!["roomId"]),
+                &[
+                    ("valid_values.visibility", "public,private"),
+                    ("valid_values.playbackMode", "sync,jukebox"),
+                    ("valid_values.requestPolicy", "approval,auto,off"),
+                    ("valid_values.repeatMode", "off,all,one"),
+                ],
+            ),
             op_desc("roomDelete", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a listening room (owner or write admin bypass).", vec![
                 ex("Delete a listening room", "mutation { roomDelete(roomId: \"r1\") { ok dissolved_by_admin reason } }"),
                 ex("Xoá phòng nghe nhạc", "mutation { roomDelete(roomId: \"r1\") { ok } }"),
@@ -855,21 +864,30 @@ impl Connector for RoomsConnector {
                 ex("Tham gia phòng nghe nhạc", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") { role member_token } }"),
                 ex("加入音乐房间", "mutation { roomJoin(roomId: \"r1\", deviceId: \"web-1\") { role member_token } }"),
             ], "rooms.roomLeave", true, vec!["roomId"]),
-            op_desc("roomLeave", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Leave a listening room with automatic host succession.", vec![
-                ex("Leave a listening room", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
-                ex("Rời khỏi phòng nghe nhạc", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
-                ex("离开音乐房间", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
-            ], "", true, vec!["roomId"]),
+            with_op_annotations(
+                op_desc("roomLeave", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Leave a listening room with automatic host succession. Behavior note (pause_empty_room): when the last active member leaves or heartbeat expires (~90s), room playback automatically pauses while keeping the current track and queue intact.", vec![
+                    ex("Leave a listening room", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                    ex("Rời khỏi phòng nghe nhạc", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                    ex("离开音乐房间", "mutation { roomLeave(roomId: \"r1\", deviceId: \"web-1\", memberToken: \"tok\") { ok } }"),
+                ], "", true, vec!["roomId"]),
+                &[(
+                    "behavior_note",
+                    "pause_empty_room: leaving as the last active member (or heartbeat timeout) auto-pauses room playback while preserving track & queue",
+                )],
+            ),
             op_desc("roomKick", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Kick a participant from a listening room (owner only).", vec![
                 ex("Kick a member from the room", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
                 ex("Mời thành viên ra khỏi phòng", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
                 ex("将成员踢出房间", "mutation { roomKick(roomId: \"r1\", targetDeviceId: \"bad-1\") { ok } }"),
             ], "", true, vec!["roomId"]),
-            op_desc("roomSetRole", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Promote or demote a member role (dj or listener).", vec![
-                ex("Promote a member to DJ role", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
-                ex("Cấp quyền DJ cho thành viên phòng", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
-                ex("设置房间成员角色为DJ", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
-            ], "", true, vec!["roomId"]),
+            with_op_annotations(
+                op_desc("roomSetRole", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Promote or demote a member role (dj or listener).", vec![
+                    ex("Promote a member to DJ role", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
+                    ex("Cấp quyền DJ cho thành viên phòng", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
+                    ex("设置房间成员角色为DJ", "mutation { roomSetRole(roomId: \"r1\", targetDeviceId: \"web-1\", role: \"dj\") { ok } }"),
+                ], "", true, vec!["roomId"]),
+                &[("valid_values.role", "dj,listener")],
+            ),
             op_desc("roomPlay", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Start or resume synchronized room playback.", vec![
                 ex("Start room playback", "mutation { roomPlay(roomId: \"r1\") { ok } }"),
                 ex("Phát nhạc trong phòng", "mutation { roomPlay(roomId: \"r1\") { ok } }"),
@@ -905,11 +923,14 @@ impl Connector for RoomsConnector {
                 ex("Chỉnh âm lượng phòng", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) { ok } }"),
                 ex("调节房间音量", "mutation { roomSetVolume(roomId: \"r1\", value: 0.8) { ok } }"),
             ], "", true, vec!["roomId"]),
-            op_desc("roomSetRepeat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Set room repeat mode (off, all, one).", vec![
-                ex("Set room repeat mode", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
-                ex("Chỉnh chế độ lặp lại của phòng", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
-                ex("设置房间循环播放模式", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
-            ], "", true, vec!["roomId"]),
+            with_op_annotations(
+                op_desc("roomSetRepeat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Set room repeat mode (off, all, one).", vec![
+                    ex("Set room repeat mode", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
+                    ex("Chỉnh chế độ lặp lại của phòng", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
+                    ex("设置房间循环播放模式", "mutation { roomSetRepeat(roomId: \"r1\", repeatMode: \"all\") { ok repeat_mode } }"),
+                ], "", true, vec!["roomId"]),
+                &[("valid_values.repeatMode", "off,all,one")],
+            ),
             op_desc("roomQueueAdd", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Append a track to the room queue.", vec![
                 ex("Add a track to room queue", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),
                 ex("Thêm bài hát vào hàng đợi phòng", "mutation { roomQueueAdd(roomId: \"r1\", trackId: \"t1\") { ok } }"),

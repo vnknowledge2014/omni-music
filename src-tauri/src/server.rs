@@ -99,23 +99,56 @@ fn bind_addr(lan: bool, port: u16) -> SocketAddr {
     SocketAddr::from((host, port))
 }
 
-/// Best-effort primary LAN address of this machine.
+/// Selects the best reachable LAN IPv4/IPv6 address from kernel route probes.
 ///
-/// Resolved from the routing table rather than by enumerating interfaces:
-/// a machine typically has several (Wi-Fi, Ethernet, VPN, Docker bridges) and
-/// only the one carrying default-route traffic is reachable by peers.
-fn lan_ip() -> Option<String> {
-    use std::net::UdpSocket;
-    // Connecting a UDP socket sends nothing; it just asks the kernel which
-    // local address it would use to reach that destination.
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() {
-        None
-    } else {
-        Some(ip.to_string())
+/// Prefers RFC1918 private IPv4 (or global non-loopback) addresses over link-local `169.254.x.x`
+/// so air-gapped LANs still discover a usable address without an internet default route.
+fn select_best_lan_ip(candidates: &[std::net::IpAddr]) -> Option<String> {
+    let mut link_local_fallback: Option<std::net::IpAddr> = None;
+    for &ip in candidates {
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let is_link_local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if is_link_local {
+            if link_local_fallback.is_none() {
+                link_local_fallback = Some(ip);
+            }
+            continue;
+        }
+        return Some(ip.to_string());
     }
+    link_local_fallback.map(|ip| ip.to_string())
+}
+
+/// Best-effort primary LAN address of this machine (works both online and on air-gapped LANs).
+///
+/// Probes the internet default route first, then falls back to RFC1918 private subnets and
+/// link-local addresses via UDP routing-table lookups (no packets are transmitted).
+pub(crate) fn lan_ip() -> Option<String> {
+    use std::net::UdpSocket;
+    const TARGETS: [&str; 6] = [
+        "8.8.8.8:80",
+        "192.168.0.1:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "169.254.1.1:80",
+    ];
+    let mut candidates = Vec::with_capacity(TARGETS.len());
+    for target in TARGETS {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    candidates.push(local.ip());
+                }
+            }
+        }
+    }
+    select_best_lan_ip(&candidates)
 }
 
 fn load_or_create_secret_token(dir: &std::path::Path, filename: &str) -> Result<String, String> {
@@ -1558,7 +1591,7 @@ pub fn start(
 ) -> Result<(), String> {
     let token = load_or_create_token(&app)?;
     let guest_token_raw = load_or_create_guest_token(&app)?;
-    engine.register_secret(&token);
+    engine.set_local_ipc_master_token(&token);
     engine.register_secret(&guest_token_raw);
     if let Some(api_key) = crate::secrets::get_api_key() {
         engine.register_secret(&api_key);
@@ -1608,13 +1641,18 @@ pub fn start(
 
     let detected_lan_ip = if lan { lan_ip() } else { None };
     let gap_http = Arc::new(GapHttpGateway::new(
-        engine,
+        Arc::clone(&engine),
         Arc::clone(&handles),
         port,
         lan,
         detected_lan_ip.as_deref(),
         &[],
     )?);
+
+    let bg_engine = Arc::clone(&engine);
+    let bg_handles = Arc::clone(&handles);
+    let bg_lan_ip = detected_lan_ip.clone();
+    let bg_http_port = port;
 
     let state = Arc::new(ServerState {
         app: Some(app.clone()),
@@ -1655,6 +1693,46 @@ pub fn start(
                 }
             };
             rt.block_on(async move {
+                // Non-blocking startup attachment of optional M13 embeddings, Local IPC (`unix://`),
+                // and Offline LAN PQC (`lan+pqc://`) so HTTP bind is never delayed.
+                tokio::spawn(async move {
+                    bg_engine.attach_configured_embeddings().await;
+                    let startup_settings =
+                        crate::app_settings::load_in_dir(&bg_handles.app_data_dir());
+                    if startup_settings.gap_local_ipc_enabled {
+                        match bg_engine.enable_default_local_ipc().await {
+                            Ok(st) => {
+                                if let Some(ref ep) = st.local_ipc.bound_endpoint {
+                                    log::info!("GAP Local IPC listening on {} (GAPB v1)", ep);
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("GAP Local IPC not started: {}", err);
+                            }
+                        }
+                    }
+                    if startup_settings.gap_offline_lan_pqc_enabled {
+                        let lan_port = startup_settings
+                            .gap_offline_lan_port
+                            .filter(|&p| p >= 1024 && p != bg_http_port)
+                            .unwrap_or_else(|| bg_http_port.saturating_add(1));
+                        let listen_addr = format!("0.0.0.0:{lan_port}");
+                        match bg_engine
+                            .enable_offline_lan_pqc(listen_addr, bg_lan_ip.as_deref())
+                            .await
+                        {
+                            Ok(st) => {
+                                if let Some(ref ep) = st.offline_lan.bound_endpoint {
+                                    log::info!("GAP Offline LAN PQC listening on {}", ep);
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("GAP Offline LAN PQC not started: {}", err);
+                            }
+                        }
+                    }
+                });
+
                 let addr = bind_addr(lan, port);
                 match gap_net::listener::bind_tcp_listener(
                     addr,
@@ -2619,5 +2697,30 @@ mod tests {
         let err_wide = load_or_create_secret_token(wide_dir.path(), "server_token")
             .expect_err("0644 token must be refused");
         assert!(err_wide.contains("0644") || err_wide.contains("SEC-040"), "{err_wide}");
+    }
+
+    #[test]
+    fn select_best_lan_ip_handles_online_offline_rfc1918_and_link_local() {
+        use std::net::IpAddr;
+
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let unspec: IpAddr = "0.0.0.0".parse().unwrap();
+        let link_local: IpAddr = "169.254.12.34".parse().unwrap();
+        let private_lan: IpAddr = "192.168.1.55".parse().unwrap();
+        let public_ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        assert_eq!(
+            select_best_lan_ip(&[loopback, unspec, public_ip, private_lan]).as_deref(),
+            Some("203.0.113.10")
+        );
+        assert_eq!(
+            select_best_lan_ip(&[loopback, link_local, private_lan]).as_deref(),
+            Some("192.168.1.55")
+        );
+        assert_eq!(
+            select_best_lan_ip(&[loopback, link_local]).as_deref(),
+            Some("169.254.12.34")
+        );
+        assert_eq!(select_best_lan_ip(&[loopback, unspec]), None);
     }
 }

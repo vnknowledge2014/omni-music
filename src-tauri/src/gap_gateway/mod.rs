@@ -12,6 +12,7 @@ pub mod engine;
 pub mod engine_extensions;
 pub mod http;
 pub mod ipc;
+pub mod lan_cert;
 pub mod peer_inbound;
 pub mod s1_transport;
 pub mod schema_projector;
@@ -38,7 +39,7 @@ pub use s1_transport::{
 pub use schema_projector::{
     coerce_value_to_graphql_type, project_mutation_result, unwrap_root_value_envelope,
 };
-pub use stores::{APPROVAL_KEY_FILENAME, OmniGapStores};
+pub use stores::{A2A_PQC_KEY_FILENAME, APPROVAL_KEY_FILENAME, OmniGapStores};
 pub use visibility::{
     OMNI_AUTO_APPROVE_POLICIES, OMNI_CEDAR_POLICIES, OmniMcpVisibility, OmniVisibility,
     classification_for_operation, omni_cedar_schema, omni_mcp_facade_config,

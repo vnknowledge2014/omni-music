@@ -18,8 +18,8 @@ use gap_proto::ngc::v1::{
 use serde_json::{Value, json};
 
 use crate::connectors::{
-    CallerMeta, OmniRuntimeHandles, arg_bool, arg_str, caller_meta_and_sanitize, describe_ok, ex,
-    mutate_dry_run_ok, mutate_ok, ngc_forbidden, ngc_from_domain_err, ngc_invalid,
+    CallerMeta, OmniRuntimeHandles, arg_bool, arg_i32, arg_str, caller_meta_and_sanitize,
+    describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden, ngc_from_domain_err, ngc_invalid,
     ok_scalar_stream, ok_single_object_stream, op_desc, prost_struct_to_map, req_bool, req_str,
     strip_branch,
 };
@@ -43,6 +43,9 @@ type AgentSettings {
     use_system_one: Boolean!
     fast_agent_model: String
     gap_response_cache_enabled: Boolean!
+    gap_local_ipc_enabled: Boolean
+    gap_offline_lan_pqc_enabled: Boolean
+    gap_offline_lan_port: Int
     guest_access_enabled: Boolean!
     federation_inbound_enabled: Boolean!
 }
@@ -122,6 +125,14 @@ type FederationStatus {
     grpc_path: String!
     peer_token_configured: Boolean!
     peer_token: String
+    local_ipc_enabled: Boolean!
+    local_ipc_endpoint: String
+    offline_lan_enabled: Boolean!
+    offline_lan_endpoint: String
+    offline_lan_node_id: String
+    offline_lan_fingerprint: String
+    offline_lan_paired_peers: Int!
+    a2a_pqc_signed: Boolean!
 }
 
 type Query {
@@ -144,7 +155,13 @@ type Mutation {
         fastAgentModel: String,
         fast_agent_model: String,
         gapResponseCacheEnabled: Boolean,
-        gap_response_cache_enabled: Boolean
+        gap_response_cache_enabled: Boolean,
+        gapLocalIpcEnabled: Boolean,
+        gap_local_ipc_enabled: Boolean,
+        gapOfflineLanPqcEnabled: Boolean,
+        gap_offline_lan_pqc_enabled: Boolean,
+        gapOfflineLanPort: Int,
+        gap_offline_lan_port: Int
     ): AgentSettings!
 
     revokePairedDeviceCmd(id: ID!): SystemAck!
@@ -270,6 +287,34 @@ impl SystemConnector {
         } else {
             None
         };
+        let eng = self.handles.gap_engine();
+        let transport_snap = eng.as_ref().and_then(|e| e.transport_modes_status());
+        let lan_summary = eng.as_ref().and_then(|e| e.offline_lan_identity_summary());
+        let local_ipc_enabled = transport_snap
+            .as_ref()
+            .is_some_and(|s| s.local_ipc.enabled);
+        let local_ipc_endpoint = if meta.is_desktop_ipc {
+            transport_snap
+                .as_ref()
+                .and_then(|s| s.local_ipc.bound_endpoint.clone())
+        } else {
+            None
+        };
+        let offline_lan_enabled = transport_snap
+            .as_ref()
+            .is_some_and(|s| s.offline_lan.enabled);
+        let offline_lan_endpoint = transport_snap
+            .as_ref()
+            .and_then(|s| s.offline_lan.bound_endpoint.clone());
+        let (offline_lan_node_id, offline_lan_fingerprint, offline_lan_paired_peers) =
+            match lan_summary {
+                Some((node_id, fp, peers)) => (Some(node_id), Some(fp), peers),
+                None => (
+                    None,
+                    None,
+                    transport_snap.as_ref().map_or(0, |s| s.paired_peers),
+                ),
+            };
         json!({
             "inbound_enabled": inbound_enabled,
             "node_id": crate::gap_gateway::OMNI_NODE_ID,
@@ -278,6 +323,14 @@ impl SystemConnector {
             "grpc_path": NGC_GRPC_PATH,
             "peer_token_configured": peer_token_configured,
             "peer_token": peer_token,
+            "local_ipc_enabled": local_ipc_enabled,
+            "local_ipc_endpoint": local_ipc_endpoint,
+            "offline_lan_enabled": offline_lan_enabled,
+            "offline_lan_endpoint": offline_lan_endpoint,
+            "offline_lan_node_id": offline_lan_node_id,
+            "offline_lan_fingerprint": offline_lan_fingerprint,
+            "offline_lan_paired_peers": offline_lan_paired_peers,
+            "a2a_pqc_signed": true,
         })
     }
 }
@@ -550,6 +603,32 @@ impl Connector for SystemConnector {
                     &args,
                     &["gapResponseCacheEnabled", "gap_response_cache_enabled"],
                 );
+                let gap_local_ipc_enabled =
+                    arg_bool(&args, &["gapLocalIpcEnabled", "gap_local_ipc_enabled"]);
+                let gap_offline_lan_pqc_enabled = arg_bool(
+                    &args,
+                    &["gapOfflineLanPqcEnabled", "gap_offline_lan_pqc_enabled"],
+                );
+                let gap_offline_lan_port_raw =
+                    arg_i32(&args, &["gapOfflineLanPort", "gap_offline_lan_port"]);
+                let touches_transport = gap_local_ipc_enabled.is_some()
+                    || gap_offline_lan_pqc_enabled.is_some()
+                    || gap_offline_lan_port_raw.is_some();
+                if touches_transport {
+                    Self::require_desktop(&meta, "setAgentSettings(transport)")?;
+                }
+                let gap_offline_lan_port = match gap_offline_lan_port_raw {
+                    Some(p) => {
+                        let http_port = crate::server::effective_port();
+                        if !(1024..=65535).contains(&p) || (p as u16) == http_port {
+                            return Err(ngc_invalid(format!(
+                                "gapOfflineLanPort must be in 1024..=65535 and differ from HTTP port {http_port}"
+                            )));
+                        }
+                        Some(p as u16)
+                    }
+                    None => None,
+                };
                 if request.dry_run {
                     return mutate_dry_run_ok(json!({
                         "wouldUpdateAgentSettings": {
@@ -557,6 +636,9 @@ impl Connector for SystemConnector {
                             "apiBaseUrl": api_base_url,
                             "fastAgentModel": fast_agent_model,
                             "gapResponseCacheEnabled": gap_response_cache_enabled,
+                            "gapLocalIpcEnabled": gap_local_ipc_enabled,
+                            "gapOfflineLanPqcEnabled": gap_offline_lan_pqc_enabled,
+                            "gapOfflineLanPort": gap_offline_lan_port,
                         }
                     }));
                 }
@@ -578,6 +660,52 @@ impl Connector for SystemConnector {
                     )
                 }
                 .map_err(ngc_from_domain_err)?;
+                if touches_transport {
+                    updated = crate::app_settings::set_gap_transport_settings_in_dir(
+                        &self.handles.app_data_dir(),
+                        self.handles.app_handle.as_ref(),
+                        gap_local_ipc_enabled,
+                        gap_offline_lan_pqc_enabled,
+                        gap_offline_lan_port,
+                    )
+                    .map_err(ngc_from_domain_err)?;
+                    if let Some(eng) = self.handles.gap_engine() {
+                        if let Some(ipc_on) = gap_local_ipc_enabled {
+                            if ipc_on {
+                                eng.enable_default_local_ipc()
+                                    .await
+                                    .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                            } else {
+                                eng.disable_local_ipc()
+                                    .await
+                                    .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                            }
+                        }
+                        if gap_offline_lan_pqc_enabled.is_some()
+                            || (gap_offline_lan_port.is_some()
+                                && updated.gap_offline_lan_pqc_enabled)
+                        {
+                            if updated.gap_offline_lan_pqc_enabled {
+                                let http_port = crate::server::effective_port();
+                                let lan_port = updated
+                                    .gap_offline_lan_port
+                                    .filter(|&p| p >= 1024 && p != http_port)
+                                    .unwrap_or_else(|| http_port.saturating_add(1));
+                                let san = crate::server::lan_ip();
+                                eng.enable_offline_lan_pqc(
+                                    format!("0.0.0.0:{lan_port}"),
+                                    san.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                            } else {
+                                eng.disable_offline_lan_pqc()
+                                    .await
+                                    .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                            }
+                        }
+                    }
+                }
                 if let Some(cache_enabled) = gap_response_cache_enabled {
                     if let Some(eng) = self.handles.gap_engine() {
                         let cfg = if cache_enabled {

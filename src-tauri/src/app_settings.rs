@@ -77,6 +77,17 @@ pub struct AgentSettings {
     /// T0 read queries (disabled by default; `OMNI_GAP_RESPONSE_CACHE=1/0` overrides at boot).
     #[serde(default)]
     pub gap_response_cache_enabled: bool,
+    /// Enable GAP `LocalIpc` (`unix://` + `GAPB v1` binary framing, owner-only `0o600` socket).
+    /// Defaults to `true` on Unix and `false` elsewhere.
+    #[serde(default = "default_gap_local_ipc_enabled")]
+    pub gap_local_ipc_enabled: bool,
+    /// Enable GAP `OfflineLanPqc` (`lan+pqc://` hybrid PQC TLS 1.3 `X25519MLKEM768` + `ML-DSA-65 + Ed25519`).
+    /// Opt-in (`false` by default).
+    #[serde(default)]
+    pub gap_offline_lan_pqc_enabled: bool,
+    /// Optional TCP port for `OfflineLanPqc` (defaults to `effective_port() + 1`, e.g. `37712`).
+    #[serde(default)]
+    pub gap_offline_lan_port: Option<u16>,
     /// Allow café guests to join rooms and browse catalog via guest token.
     #[serde(default = "default_guest_access_enabled")]
     pub guest_access_enabled: bool,
@@ -84,6 +95,10 @@ pub struct AgentSettings {
     /// Fail-closed (`false`) by default (`FED-002`).
     #[serde(default)]
     pub federation_inbound_enabled: bool,
+}
+
+fn default_gap_local_ipc_enabled() -> bool {
+    cfg!(unix)
 }
 
 fn default_guest_access_enabled() -> bool {
@@ -115,6 +130,9 @@ impl Default for AgentSettings {
             use_system_one: false,
             fast_agent_model: None,
             gap_response_cache_enabled: false,
+            gap_local_ipc_enabled: default_gap_local_ipc_enabled(),
+            gap_offline_lan_pqc_enabled: false,
+            gap_offline_lan_port: None,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
         }
@@ -559,6 +577,32 @@ pub(crate) fn set_agent_settings_in_dir(
         gap_response_cache_enabled,
     );
     save_in_dir(dir, &current)?;
+    Ok(current)
+}
+
+pub(crate) fn set_gap_transport_settings_in_dir(
+    dir: &std::path::Path,
+    app: Option<&AppHandle>,
+    gap_local_ipc_enabled: Option<bool>,
+    gap_offline_lan_pqc_enabled: Option<bool>,
+    gap_offline_lan_port: Option<u16>,
+) -> Result<AgentSettings, String> {
+    let mut current = load_in_dir(dir);
+    if let Some(v) = gap_local_ipc_enabled {
+        current.gap_local_ipc_enabled = v;
+    }
+    if let Some(v) = gap_offline_lan_pqc_enabled {
+        current.gap_offline_lan_pqc_enabled = v;
+    }
+    if let Some(p) = gap_offline_lan_port {
+        current.gap_offline_lan_port = Some(p);
+    }
+    save_in_dir(dir, &current)?;
+    if app.is_some() {
+        if let Ok(mut guard) = cache().lock() {
+            *guard = Some(current.clone());
+        }
+    }
     Ok(current)
 }
 
@@ -1193,6 +1237,9 @@ mod tests {
             use_system_one: false,
             fast_agent_model: Some("ollama/gemma4:e4b".into()),
             gap_response_cache_enabled: true,
+            gap_local_ipc_enabled: true,
+            gap_offline_lan_pqc_enabled: false,
+            gap_offline_lan_port: Some(37712),
             guest_access_enabled: false,
             federation_inbound_enabled: true,
         };
@@ -1252,6 +1299,9 @@ mod tests {
             use_system_one: true,
             fast_agent_model: None,
             gap_response_cache_enabled: false,
+            gap_local_ipc_enabled: default_gap_local_ipc_enabled(),
+            gap_offline_lan_pqc_enabled: false,
+            gap_offline_lan_port: None,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
         };

@@ -489,6 +489,14 @@ export interface FederationStatus {
   grpc_path: string
   peer_token_configured: boolean
   peer_token?: string | null
+  local_ipc_enabled?: boolean
+  local_ipc_endpoint?: string | null
+  offline_lan_enabled?: boolean
+  offline_lan_endpoint?: string | null
+  offline_lan_node_id?: string | null
+  offline_lan_fingerprint?: string | null
+  offline_lan_paired_peers?: number
+  a2a_pqc_signed?: boolean
 }
 
 /** Query current GAP Child-Node Federation status (desktop host only). */

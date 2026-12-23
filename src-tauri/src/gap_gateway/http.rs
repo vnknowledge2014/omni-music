@@ -12,11 +12,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, header};
 use futures_util::StreamExt;
 use gap_a2a::{
-    A2A_PROTOCOL_VERSION, A2aFacade, A2aFacadeConfig, AgentInterface, AgentProtocolBinding,
-    SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER,
+    A2A_PROTOCOL_VERSION, A2aFacade, A2aFacadeConfig, AgentCard, AgentInterface,
+    AgentProtocolBinding, SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER, build_agent_card,
+    sign_agent_card_mldsa65,
 };
-#[cfg(test)]
-use gap_a2a::{AgentCard, build_agent_card, sign_agent_card_mldsa65};
 use gap_agui::{AgUiConfig, AgUiEvent, AgUiFacade, RunOutcome};
 use gap_core::clock::{Clock, SystemClock};
 use gap_core::context::{AttrValue, RequestContext};
@@ -29,8 +28,8 @@ use gap_exec::mutate::PendingApproval;
 use gap_mcp::inbound::{
     McpFacade, TaskBackend as McpTaskBackend, TaskDecision as McpTaskDecision,
 };
-#[cfg(test)]
 use gap_sec::crypto::MlDsa65SigningKey;
+use gap_sec::json::JsonValue as GapJsonValue;
 use gap_sec::vault::Redactor;
 use gap_store::TaskStore;
 use gap_transport::gateway::{
@@ -430,6 +429,7 @@ impl GapHttpGateway {
             .tasks(mcp_tasks)
             .visibility(mcp_vis)
             .config(omni_mcp_facade_config(allowed_origins))
+            .limits(engine.limits_config())
             .build()
             .map_err(|e| format!("Failed to construct McpFacade: {e}"))?;
 
@@ -437,6 +437,7 @@ impl GapHttpGateway {
         let agui = AgUiFacade::new(Arc::clone(&engine) as Arc<dyn GraphqlEngine>)
             .with_discovery(Arc::clone(&engine) as Arc<dyn gap_core::traits::DiscoveryService>)
             .with_secret_redactor(Arc::clone(&redactor))
+            .with_limits(engine.limits_config())
             .with_config(AgUiConfig {
                 spotlight: true,
                 spotlight_t1: false,
@@ -453,7 +454,7 @@ impl GapHttpGateway {
         a2a_card.name = "Omni Music AI Librarian".to_owned();
         a2a_card.description =
             "Omni Music local-first Graph Agent Protocol gateway and AI Librarian".to_owned();
-        a2a_card.supported_interfaces = vec![
+        let mut interfaces = vec![
             AgentInterface {
                 url: format!("http://127.0.0.1:{port}"),
                 protocol_binding: AgentProtocolBinding::HttpJson,
@@ -467,6 +468,23 @@ impl GapHttpGateway {
                 tenant: None,
             },
         ];
+        if lan {
+            if let Some(ip) = lan_ip.map(str::trim).filter(|s| !s.is_empty()) {
+                interfaces.push(AgentInterface {
+                    url: format!("http://{ip}:{port}"),
+                    protocol_binding: AgentProtocolBinding::HttpJson,
+                    protocol_version: A2A_PROTOCOL_VERSION.to_owned(),
+                    tenant: None,
+                });
+                interfaces.push(AgentInterface {
+                    url: format!("http://{ip}:{port}/a2a"),
+                    protocol_binding: AgentProtocolBinding::JsonRpc,
+                    protocol_version: A2A_PROTOCOL_VERSION.to_owned(),
+                    tenant: None,
+                });
+            }
+        }
+        a2a_card.supported_interfaces = interfaces;
         let a2a_card_config = a2a_card.clone();
         let a2a_cfg = A2aFacadeConfig {
             node_id: OMNI_NODE_ID.to_owned(),
@@ -509,7 +527,6 @@ impl GapHttpGateway {
 
     /// Builds an [`AgentCard`] from the pinned snapshot and attaches a FIPS 204 `ML-DSA-65` JWS
     /// signature (`ADR-041`, `SEC-113`) for PQC card verification readiness.
-    #[cfg(test)]
     pub fn build_pqc_signed_agent_card(
         &self,
         kid: &str,
@@ -737,9 +754,38 @@ impl GapHttpGateway {
             body: body_bytes.to_vec(),
         };
 
+        let is_agent_card_get =
+            parts.method == axum::http::Method::GET && path == "/.well-known/agent-card.json";
         let result = scope_caller_ctx(caller, target.handle(&ctx, exchange)).await;
         let resp = match result {
-            Ok(out) => {
+            Ok(mut out) => {
+                if is_agent_card_get && out.status == 200 {
+                    if let Ok(raw_str) = std::str::from_utf8(&out.body) {
+                        if let Ok(parsed_val) = GapJsonValue::parse(raw_str) {
+                            if let Ok(mut card) = AgentCard::from_json_value(&parsed_val) {
+                                if let Ok(pqc_sig) = sign_agent_card_mldsa65(
+                                    &card,
+                                    "omni-music-mldsa65-1",
+                                    &self.engine.stores().a2a_pqc_signing_key,
+                                ) {
+                                    card.signatures.push(pqc_sig);
+                                    out.body = card.to_json_value().to_jcs_string().into_bytes();
+                                    let new_len = out.body.len().to_string();
+                                    let mut updated_cl = false;
+                                    for (k, v) in &mut out.headers {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            *v = new_len.clone();
+                                            updated_cl = true;
+                                        }
+                                    }
+                                    if !updated_cl {
+                                        out.headers.push(("content-length".to_owned(), new_len));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let status = StatusCode::from_u16(out.status)
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 let mut builder = Response::builder().status(status);
@@ -1802,6 +1848,8 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
         failing.push("draining");
     }
     let (status, payload) = if failing.is_empty() {
+        let transport_snap = gateway.engine.transport_modes_status();
+        let embed_model_id = pinned.index.embedding_model_id();
         (
             StatusCode::OK,
             json!({
@@ -1809,7 +1857,7 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
                 "federationInbound": gateway.peer.is_inbound_enabled(),
-                "gapVersion": "1.5.1",
+                "gapVersion": "2.0.1",
                 "snapshotCache": {
                     "fromCache": gateway.engine.snapshot_cache_from_cache(),
                 },
@@ -1817,6 +1865,21 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "preParseResponseCache": true,
                 "embedIpc": true,
                 "gapbIpc": true,
+                "auditSequencer": "non_blocking_mpsc",
+                "adaptiveEngine": true,
+                "cedarEquivalenceBitset": true,
+                "a2aPqcSigned": true,
+                "hybridEmbeddings": {
+                    "enabled": embed_model_id.is_some(),
+                    "modelId": embed_model_id,
+                },
+                "localIpc": {
+                    "enabled": transport_snap.as_ref().is_some_and(|s| s.local_ipc.enabled),
+                },
+                "offlineLanPqc": {
+                    "enabled": transport_snap.as_ref().is_some_and(|s| s.offline_lan.enabled),
+                    "pairedPeers": transport_snap.as_ref().map_or(0, |s| s.paired_peers),
+                },
             }),
         )
     } else {

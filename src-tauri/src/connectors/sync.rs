@@ -22,6 +22,7 @@ use crate::connectors::{
     broadcast_events_stream, caller_meta_and_sanitize, describe_ok_with_subs, ex,
     mutate_dry_run_ok, mutate_ok, ngc_from_domain_err, ngc_invalid, now_unix_ms,
     ok_single_object_stream, op_desc, prost_struct_to_map, req_str, strip_branch,
+    with_op_annotations,
 };
 
 const SDL: &str = r#"
@@ -556,61 +557,89 @@ impl Connector for SyncConnector {
                 true,
                 vec!["deviceId"],
             ),
-            op_desc(
-                "sendRemoteCommand",
-                ProtoOpKind::Mutation,
-                SideEffectHint::SeNone,
-                "Send Spotify-Connect style playback command (play, pause, next, prev, seek, volume, transfer) to another device.",
-                vec![
-                    ex("Pause playback on remote active device", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
-                    ex("Điều khiển phát nhạc từ xa sang thiết bị khác", "mutation { sendRemoteCommand(command: \"next\") { ok } }"),
-                    ex("向其他设备发送远程播放控制命令", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
+            with_op_annotations(
+                op_desc(
+                    "sendRemoteCommand",
+                    ProtoOpKind::Mutation,
+                    SideEffectHint::SeNone,
+                    "Send Spotify-Connect style playback command to another device. Supported commands: play, pause, stop, next, prev, previous, seek, set_volume, mute, unmute, set_crossfade, transfer, enqueue, insert_next, reorder_queue, clear_queue, remove_queue_index, play_track, set_shuffle, shuffle_toggle, set_repeat (payload.mode: none|all|one), repeat_cycle, apply_eq_preset, set_eq_band, reset_eq, set_auto_eq.",
+                    vec![
+                        ex("Pause playback on remote active device", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
+                        ex("Điều khiển phát nhạc từ xa sang thiết bị khác", "mutation { sendRemoteCommand(command: \"next\") { ok } }"),
+                        ex("向其他设备发送远程播放控制命令", "mutation { sendRemoteCommand(command: \"pause\") { ok } }"),
+                    ],
+                    "",
+                    true,
+                    vec!["command"],
+                ),
+                &[
+                    (
+                        "valid_values.command",
+                        "play,pause,stop,next,prev,previous,seek,set_volume,mute,unmute,set_crossfade,transfer,enqueue,insert_next,reorder_queue,clear_queue,remove_queue_index,play_track,set_shuffle,shuffle_toggle,set_repeat,repeat_cycle,apply_eq_preset,set_eq_band,reset_eq,set_auto_eq",
+                    ),
+                    ("valid_values.payload.mode", "none,all,one"),
                 ],
-                "",
-                true,
-                vec!["command"],
             ),
-            op_desc(
-                "clientPlaybackAction",
-                ProtoOpKind::Mutation,
-                SideEffectHint::SeNone,
-                "Agent SSE tool: send targeted playback control event to the requesting browser or paired client without touching host Mac speakers.",
-                vec![
-                    ex("Control browser client playback via SSE", "mutation { clientPlaybackAction(action: \"pause\", targetDeviceId: \"web-1\") { ok event targetDeviceId action payload { action targetDeviceId: target_device_id } } }"),
-                    ex("Điều khiển trình phát trên thiết bị khách qua SSE", "mutation { clientPlaybackAction(action: \"next\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
-                    ex("通过SSE控制客户端浏览器播放", "mutation { clientPlaybackAction(action: \"play\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
-                ],
-                "",
-                true,
-                vec!["targetDeviceId"],
+            with_op_annotations(
+                op_desc(
+                    "clientPlaybackAction",
+                    ProtoOpKind::Mutation,
+                    SideEffectHint::SeNone,
+                    "Agent SSE tool: send targeted playback or EQ control event to desktop or requesting client. Supported actions: play, resume, play_track, pause, stop, next, previous, prev, seek, set_volume, volume, mute, unmute, set_crossfade, toggle_shuffle, shuffle_on, shuffle_off, cycle_repeat, repeat_none, repeat_all, repeat_one, apply_preset, apply_eq_preset, set_band, set_eq_band, restore_gains, reset_eq, reset.",
+                    vec![
+                        ex("Control browser client playback via SSE", "mutation { clientPlaybackAction(action: \"pause\", targetDeviceId: \"web-1\") { ok event targetDeviceId action payload { action targetDeviceId: target_device_id } } }"),
+                        ex("Play a specific track on the desktop player", "mutation { clientPlaybackAction(action: \"play_track\", target: \"t1\", targetDeviceId: \"desktop\") { ok event targetDeviceId action } }"),
+                        ex("Điều khiển trình phát trên thiết bị khách qua SSE", "mutation { clientPlaybackAction(action: \"next\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
+                        ex("通过SSE控制客户端浏览器播放", "mutation { clientPlaybackAction(action: \"play\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
+                    ],
+                    "",
+                    true,
+                    vec!["targetDeviceId"],
+                ),
+                &[(
+                    "valid_values.action",
+                    "play,resume,play_track,pause,stop,next,previous,prev,seek,set_volume,volume,mute,unmute,set_crossfade,toggle_shuffle,shuffle_on,shuffle_off,cycle_repeat,repeat_none,repeat_all,repeat_one,apply_preset,apply_eq_preset,set_band,set_eq_band,restore_gains,reset_eq,reset",
+                )],
             ),
-            op_desc(
-                "clientQueueAction",
-                ProtoOpKind::Mutation,
-                SideEffectHint::SeNone,
-                "Agent SSE tool: inspect or update personal client playback queue via targeted SSE. Supported actions: show, add, play_next, remove, reorder, clear.",
-                vec![
-                    ex("Show or clear client playback queue via SSE", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title artist duration } } }"),
-                    ex("Xem hoặc quản lý hàng đợi phát nhạc cá nhân", "mutation { clientQueueAction(action: \"clear\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
-                    ex("查看或操作客户端个人播放队列", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title } } }"),
-                ],
-                "",
-                true,
-                vec!["targetDeviceId"],
+            with_op_annotations(
+                op_desc(
+                    "clientQueueAction",
+                    ProtoOpKind::Mutation,
+                    SideEffectHint::SeNone,
+                    "Agent SSE tool: inspect or update personal client playback queue via targeted SSE. Supported actions: show, get, list, add, play_next, remove, reorder, clear.",
+                    vec![
+                        ex("Show or clear client playback queue via SSE", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title artist duration } } }"),
+                        ex("Xem hoặc quản lý hàng đợi phát nhạc cá nhân", "mutation { clientQueueAction(action: \"clear\", targetDeviceId: \"web-1\") { ok event targetDeviceId } }"),
+                        ex("查看或操作客户端个人播放队列", "mutation { clientQueueAction(action: \"show\", targetDeviceId: \"web-1\") { ok scope targetDeviceId queue { id title } } }"),
+                    ],
+                    "",
+                    true,
+                    vec!["targetDeviceId"],
+                ),
+                &[(
+                    "valid_values.action",
+                    "show,get,list,add,play_next,remove,reorder,clear",
+                )],
             ),
-            op_desc(
-                "clientNavigateUi",
-                ProtoOpKind::Mutation,
-                SideEffectHint::SeNone,
-                "Agent SSE tool: navigate requesting client UI to a valid tab. Valid tab values: home, search, library, playlists, rooms, albums, artists, favorites, eq, download, settings, lyrics, queue, shazam.",
-                vec![
-                    ex("Navigate client UI to listening rooms tab", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
-                    ex("Chuyển tab giao diện trên trình duyệt khách", "mutation { clientNavigateUi(tab: \"library\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
-                    ex("在客户端界面跳转到指定标签页", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
-                ],
-                "",
-                true,
-                vec!["tab"],
+            with_op_annotations(
+                op_desc(
+                    "clientNavigateUi",
+                    ProtoOpKind::Mutation,
+                    SideEffectHint::SeNone,
+                    "Agent SSE tool: navigate requesting client UI to a valid tab. Valid tab values: home, search, library, playlists, rooms, albums, artists, favorites, eq, download, settings, lyrics, queue, shazam.",
+                    vec![
+                        ex("Navigate client UI to listening rooms tab", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
+                        ex("Chuyển tab giao diện trên trình duyệt khách", "mutation { clientNavigateUi(tab: \"library\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
+                        ex("在客户端界面跳转到指定标签页", "mutation { clientNavigateUi(tab: \"rooms\", targetDeviceId: \"web-1\") { ok event targetDeviceId tab } }"),
+                    ],
+                    "",
+                    true,
+                    vec!["tab"],
+                ),
+                &[(
+                    "valid_values.tab",
+                    "home,search,library,playlists,rooms,albums,artists,favorites,eq,download,settings,lyrics,queue,shazam",
+                )],
             ),
             op_desc(
                 "clientSleepTimer",
@@ -626,19 +655,25 @@ impl Connector for SyncConnector {
                 true,
                 vec!["targetDeviceId"],
             ),
-            op_desc(
-                "clientRoomAction",
-                ProtoOpKind::Mutation,
-                SideEffectHint::SeNone,
-                "Direct a target client device (desktop or self) to join/leave a listening room or switch playback source ('room' | 'personal').",
-                vec![
-                    ex("Join desktop player into listening room and auto-play", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
-                    ex("Đưa trình phát Desktop vào phòng nghe và tự phát nhạc", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
-                    ex("让桌面端加入听歌房并切换播放源自动播放", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
+            with_op_annotations(
+                op_desc(
+                    "clientRoomAction",
+                    ProtoOpKind::Mutation,
+                    SideEffectHint::SeNone,
+                    "Direct a target client device (targetDeviceId: \"desktop\" or self) to join/leave a listening room or switch playback source. Valid action values: join (aliases: sync_joined, enter), leave (aliases: sync_left, exit), switch_source (alias: source). Valid playbackSource values: room, personal. Passing targetDeviceId: \"desktop\" brings the Desktop player into the room and switches its playback source.",
+                    vec![
+                        ex("Join desktop player into listening room and auto-play", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true, playbackSource: \"room\") { ok event action roomId targetDeviceId autoPlay playbackSource } }"),
+                        ex("Đưa trình phát Desktop vào phòng nghe và tự phát nhạc", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
+                        ex("让桌面端加入听歌房并切换播放源自动播放", "mutation { clientRoomAction(action: \"join\", roomId: \"r1\", targetDeviceId: \"desktop\", autoPlay: true) { ok event action roomId targetDeviceId autoPlay } }"),
+                    ],
+                    "",
+                    true,
+                    vec!["targetDeviceId"],
+                ),
+                &[
+                    ("valid_values.action", "join,leave,switch_source"),
+                    ("valid_values.playbackSource", "room,personal"),
                 ],
-                "",
-                true,
-                vec!["targetDeviceId"],
             ),
             op_desc(
                 "playbackStateChanged",

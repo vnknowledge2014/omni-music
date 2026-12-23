@@ -6,11 +6,15 @@ describe('askHuman 60s fail-closed timeout', () => {
 
   beforeEach(() => {
     vi.useFakeTimers()
+    confirmState.queue = []
+    confirmState.hosts = 0
     unregister = registerConfirmHost()
   })
 
   afterEach(() => {
     unregister()
+    confirmState.queue = []
+    confirmState.hosts = 0
     vi.useRealTimers()
   })
 
@@ -46,6 +50,23 @@ describe('askHuman 60s fail-closed timeout', () => {
     unregister()
     const result = await promise
     expect(result).toBe(false)
+    expect(confirmState.queue.length).toBe(0)
+  })
+
+  it('queues multiple back-to-back danger prompts in FIFO order and resolves each independently', async () => {
+    const p1 = askHuman('Delete playlist A?', { danger: true })
+    const p2 = askHuman('Delete playlist B?', { danger: true })
+    expect(confirmState.queue.length).toBe(2)
+    expect(confirmState.queue[0].message).toBe('Delete playlist A?')
+    expect(confirmState.queue[1].message).toBe('Delete playlist B?')
+
+    answerConfirm(confirmState.queue[0].id, false)
+    expect(await p1).toBe(false)
+    expect(confirmState.queue.length).toBe(1)
+    expect(confirmState.queue[0].message).toBe('Delete playlist B?')
+
+    answerConfirm(confirmState.queue[0].id, true)
+    expect(await p2).toBe(true)
     expect(confirmState.queue.length).toBe(0)
   })
 })

@@ -305,7 +305,7 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
         'gap_execute',
         expect.objectContaining({
           operationName: 'get_federation_status',
-          query: expect.stringContaining('getFederationStatus { inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token }'),
+          query: expect.stringContaining('getFederationStatus { inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token local_ipc_enabled local_ipc_endpoint offline_lan_enabled offline_lan_endpoint offline_lan_node_id offline_lan_fingerprint offline_lan_paired_peers a2a_pqc_signed }'),
         }),
       )
       expect(tauriInvoke).toHaveBeenNthCalledWith(
@@ -796,24 +796,36 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
     expect(res.text).toBe('Xong roi!')
   })
 
-  it('set_agent_settings and get_agent_settings support fastAgentModel and gapResponseCacheEnabled', () => {
+  it('set_agent_settings and get_agent_settings support fastAgentModel, gapResponseCacheEnabled, and GAP transports', () => {
     const getReq = buildGapRequest('get_agent_settings')
     expect(getReq.query).toContain('fast_agent_model')
     expect(getReq.query).toContain('gap_response_cache_enabled')
+    expect(getReq.query).toContain('gap_local_ipc_enabled')
+    expect(getReq.query).toContain('gap_offline_lan_pqc_enabled')
+    expect(getReq.query).toContain('gap_offline_lan_port')
 
     const setReq = buildGapRequest('set_agent_settings', {
       agentModel: 'ollama/gemma4:31b-cloud',
       apiBaseUrl: 'https://ollama.com',
       fastAgentModel: 'ollama/qwen3:1.7b',
       gapResponseCacheEnabled: true,
+      gapLocalIpcEnabled: true,
+      gapOfflineLanPqcEnabled: true,
+      gapOfflineLanPort: 37712,
     })
     expect(setReq.query).toContain('$fastAgentModel: String')
     expect(setReq.query).toContain('$gapResponseCacheEnabled: Boolean')
+    expect(setReq.query).toContain('$gapLocalIpcEnabled: Boolean')
+    expect(setReq.query).toContain('$gapOfflineLanPqcEnabled: Boolean')
+    expect(setReq.query).toContain('$gapOfflineLanPort: Int')
     expect(setReq.variables).toEqual({
       agentModel: 'ollama/gemma4:31b-cloud',
       apiBaseUrl: 'https://ollama.com',
       fastAgentModel: 'ollama/qwen3:1.7b',
       gapResponseCacheEnabled: true,
+      gapLocalIpcEnabled: true,
+      gapOfflineLanPqcEnabled: true,
+      gapOfflineLanPort: 37712,
     })
 
     const clearReq = buildGapRequest('set_agent_settings', {

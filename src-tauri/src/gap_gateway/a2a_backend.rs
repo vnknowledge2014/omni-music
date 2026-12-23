@@ -182,6 +182,7 @@ impl OmniA2aTaskBackend {
 
         let bg_text = text.clone();
         let clarification_auto = extract_a2a_clarification_auto(&req.message);
+        let requested_device_id = extract_a2a_target_device_id(&req.message);
         if req.return_immediately {
             let status = A2aTaskStatus {
                 state: A2aTaskState::Submitted,
@@ -202,6 +203,7 @@ impl OmniA2aTaskBackend {
             let bg_self = self.clone();
             let bg_ctx = ctx.clone();
             let bg_history = submitted_task.history.clone();
+            let bg_target_dev = requested_device_id.clone();
             tokio::spawn(async move {
                 let store_id = task_id_val;
                 let bg_tenant = bg_ctx.tenant_scope();
@@ -234,6 +236,7 @@ impl OmniA2aTaskBackend {
                         &context_id,
                         bg_text,
                         clarification_auto,
+                        bg_target_dev,
                     )
                     .await;
                 let completed_now = status
@@ -260,7 +263,14 @@ impl OmniA2aTaskBackend {
         }
 
         let (status, artifacts) = self
-            .execute_text_status(ctx, &task_id, &context_id, text, clarification_auto)
+            .execute_text_status(
+                ctx,
+                &task_id,
+                &context_id,
+                text,
+                clarification_auto,
+                requested_device_id,
+            )
             .await;
         let task = A2aTask {
             id: task_id,
@@ -456,18 +466,20 @@ impl OmniA2aTaskBackend {
         context_id: &str,
         prompt: String,
         clarification_auto: bool,
+        requested_device_id: Option<String>,
     ) -> (A2aTaskStatus, Vec<A2aArtifact>) {
         // Security invariant: remote A2A text prompts MUST NEVER gain desktop IPC privileges.
         let mut caller = caller_ctx_from_request(ctx);
         caller.is_desktop_ipc = false;
 
         let caller_perm = caller.permission.clone();
-        let device_id = caller
-            .paired_device_id
-            .clone()
-            .filter(|d| !d.trim().is_empty() && !d.eq_ignore_ascii_case("desktop"))
-            .or_else(|| Some("a2a-remote".to_owned()));
-        let caller_dev = device_id.as_deref().unwrap_or("a2a-remote").to_owned();
+        let device_id = resolve_a2a_text_device_id(&caller, requested_device_id);
+        let fallback_dev = if caller_perm == "write" {
+            "desktop"
+        } else {
+            "a2a-remote"
+        };
+        let caller_dev = device_id.as_deref().unwrap_or(fallback_dev).to_owned();
 
         let raw_session_id = format!("a2a-{context_id}");
         let norm_session_id =
@@ -649,6 +661,147 @@ impl OmniA2aTaskBackend {
         }
     }
 
+    fn evaluate_pending_approvals_status(
+        &self,
+        tenant: &TenantScope,
+        task_id: &str,
+        context_id: &str,
+        reply_msg_id: &str,
+        pending: &[JsonValue],
+    ) -> (A2aTaskStatus, Vec<A2aArtifact>) {
+        let mut statuses = Vec::with_capacity(pending.len());
+        let mut any_rejected = false;
+        let mut any_canceled = false;
+        let mut all_completed = !pending.is_empty();
+
+        for item in pending {
+            let tid_raw = item
+                .get("taskId")
+                .or_else(|| item.get("task_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let approval_id = item
+                .get("approvalId")
+                .or_else(|| item.get("approval_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let operation = item
+                .get("operation")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+
+            let status_label = match parse_or_derive_task_id(tid_raw)
+                .ok()
+                .and_then(|parsed| self.task_store().get_task(tenant, parsed).ok().flatten())
+            {
+                Some(rec) => match rec.status {
+                    TaskStatus::Completed => "completed",
+                    TaskStatus::Rejected => {
+                        any_rejected = true;
+                        all_completed = false;
+                        "rejected"
+                    }
+                    TaskStatus::Canceled => {
+                        any_canceled = true;
+                        all_completed = false;
+                        "canceled"
+                    }
+                    TaskStatus::Failed => {
+                        all_completed = false;
+                        "failed"
+                    }
+                    TaskStatus::InputRequired => {
+                        all_completed = false;
+                        "input_required"
+                    }
+                    TaskStatus::Working => {
+                        all_completed = false;
+                        "working"
+                    }
+                    TaskStatus::Submitted => {
+                        all_completed = false;
+                        "submitted"
+                    }
+                    TaskStatus::AuthRequired => {
+                        all_completed = false;
+                        "auth_required"
+                    }
+                },
+                None => {
+                    all_completed = false;
+                    "not_found"
+                }
+            };
+            statuses.push(json!({
+                "taskId": tid_raw,
+                "approvalId": approval_id,
+                "operation": operation,
+                "status": status_label,
+            }));
+        }
+
+        let (state, summary) = if any_rejected {
+            (
+                A2aTaskState::Rejected,
+                "One or more pending approvals were rejected.",
+            )
+        } else if any_canceled {
+            (
+                A2aTaskState::Canceled,
+                "One or more pending approvals were canceled.",
+            )
+        } else if all_completed {
+            (
+                A2aTaskState::Completed,
+                "All pending approvals have been completed.",
+            )
+        } else {
+            (
+                A2aTaskState::InputRequired,
+                "One or more approvals are still awaiting confirmation.",
+            )
+        };
+
+        let text_part = A2aPart::Text {
+            text: summary.to_owned(),
+            metadata: BTreeMap::new(),
+        };
+        let data_part = A2aPart::Data {
+            data: serde_to_gap_json(&json!({
+                "pendingApprovals": statuses,
+            })),
+            media_type: "application/json".to_owned(),
+            metadata: BTreeMap::new(),
+        };
+        let status = A2aTaskStatus {
+            state,
+            message: Some(A2aMessage {
+                message_id: format!("msg-approvals-{reply_msg_id}"),
+                context_id: Some(context_id.to_owned()),
+                task_id: Some(task_id.to_owned()),
+                role: A2aRole::Agent,
+                parts: vec![text_part.clone(), data_part.clone()],
+                metadata: BTreeMap::new(),
+                extensions: Vec::new(),
+                reference_task_ids: Vec::new(),
+            }),
+            timestamp: Some(self.clock.now_timestamp()),
+        };
+        let artifacts = if state == A2aTaskState::Completed {
+            vec![A2aArtifact {
+                artifact_id: format!("art-{task_id}-approvals"),
+                name: Some("approval-status".to_owned()),
+                description: None,
+                parts: vec![text_part, data_part],
+                metadata: BTreeMap::new(),
+                extensions: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        (status, artifacts)
+    }
+
     fn redact_and_bound_error_free_text(&self, text: &str) -> String {
         let first = self.engine.redactor().redact_error_message(text);
         crate::secrets::redact_secret_text(&first)
@@ -827,6 +980,9 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
             task.history.push(req.message.clone());
             req.trace.insert_into(&mut task.metadata);
 
+            let prev_pending_approvals = extract_pending_approvals_from_task(&task);
+            let is_check_approvals = message_requests_check_approvals(&req.message);
+            let has_nonempty_text = !collect_optional_text_from_message(&req.message).is_empty();
             let (next_status, next_artifacts) = if let Some((gapql, variables)) =
                 extract_gapql_payload_from_message(&req.message)?
             {
@@ -839,10 +995,21 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                     &req.trace,
                 )
                 .await
+            } else if !prev_pending_approvals.is_empty()
+                && (is_check_approvals || !has_nonempty_text)
+            {
+                self.evaluate_pending_approvals_status(
+                    &tenant,
+                    &task.id,
+                    &task.context_id,
+                    &req.message.message_id,
+                    &prev_pending_approvals,
+                )
             } else if task.metadata.get(OMNI_AGENT_TASK_META_KEY) == Some(&GapJsonValue::Bool(true))
             {
                 let continuation_text = extract_a2a_continuation_text(&req.message, &task);
                 let clarification_auto = extract_a2a_clarification_auto(&req.message);
+                let requested_device_id = extract_a2a_target_device_id(&req.message);
                 if continuation_text.is_empty() {
                     (
                         A2aTaskStatus {
@@ -871,6 +1038,7 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                         &task.context_id,
                         continuation_text,
                         clarification_auto,
+                        requested_device_id,
                     )
                     .await
                 }
@@ -1190,6 +1358,68 @@ fn extract_gapql_payload_from_message(
     Ok(None)
 }
 
+fn extract_a2a_target_device_id(msg: &A2aMessage) -> Option<String> {
+    const KEYS: [&str; 4] = ["targetDeviceId", "target_device_id", "deviceId", "device_id"];
+    for key in KEYS {
+        if let Some(GapJsonValue::String(s)) = msg.metadata.get(key) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    for part in &msg.parts {
+        let A2aPart::Data { data, .. } = part else {
+            continue;
+        };
+        let val = gap_json_to_serde(data);
+        for key in KEYS {
+            if let Some(s) = val
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_pending_approvals_from_task(task: &A2aTask) -> Vec<JsonValue> {
+    let Some(ref msg) = task.status.message else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in &msg.parts {
+        let A2aPart::Data { data, .. } = part else {
+            continue;
+        };
+        let val = gap_json_to_serde(data);
+        if let Some(arr) = val
+            .get("pendingApprovals")
+            .or_else(|| val.pointer("/extensions/gap/pendingApprovals"))
+            .and_then(JsonValue::as_array)
+        {
+            out.extend(arr.iter().cloned());
+        }
+    }
+    out
+}
+
+fn message_requests_check_approvals(msg: &A2aMessage) -> bool {
+    msg.parts.iter().any(|part| match part {
+        A2aPart::Data { data, .. } => {
+            let val = gap_json_to_serde(data);
+            val.get("action")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("check_approvals"))
+        }
+        _ => false,
+    })
+}
+
 fn collect_optional_text_from_message(msg: &A2aMessage) -> String {
     let mut segments = Vec::new();
     for part in &msg.parts {
@@ -1336,6 +1566,29 @@ fn serde_to_gap_json(v: &JsonValue) -> GapJsonValue {
     }
 }
 
+fn resolve_a2a_text_device_id(
+    caller: &crate::gap_gateway::caller_ctx::OmniCallerCtx,
+    requested_device_id: Option<String>,
+) -> Option<String> {
+    if caller.permission == "write" {
+        requested_device_id
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| {
+                caller
+                    .paired_device_id
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+            })
+            .or_else(|| Some("desktop".to_owned()))
+    } else {
+        caller
+            .paired_device_id
+            .clone()
+            .filter(|d| !d.trim().is_empty() && !d.eq_ignore_ascii_case("desktop"))
+            .or_else(|| Some("a2a-remote".to_owned()))
+    }
+}
+
 fn gap_json_to_serde(v: &GapJsonValue) -> JsonValue {
     match v {
         GapJsonValue::Null => JsonValue::Null,
@@ -1353,5 +1606,44 @@ fn gap_json_to_serde(v: &GapJsonValue) -> JsonValue {
             }
             JsonValue::Object(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gap_gateway::caller_ctx::OmniCallerCtx;
+
+    #[test]
+    fn a2a_text_device_targeting_respects_permission_boundaries() {
+        let ip = "127.0.0.1".parse().unwrap();
+
+        let writer = OmniCallerCtx::admin_web(ip);
+        assert_eq!(
+            resolve_a2a_text_device_id(&writer, None).as_deref(),
+            Some("desktop")
+        );
+        assert_eq!(
+            resolve_a2a_text_device_id(&writer, Some("phone-1".to_owned())).as_deref(),
+            Some("phone-1")
+        );
+
+        let playback = OmniCallerCtx::paired("kiosk-2", "playback", ip);
+        assert_eq!(
+            resolve_a2a_text_device_id(&playback, Some("desktop".to_owned())).as_deref(),
+            Some("kiosk-2")
+        );
+
+        let reader = OmniCallerCtx::paired("desktop", "read", ip);
+        assert_eq!(
+            resolve_a2a_text_device_id(&reader, Some("desktop".to_owned())).as_deref(),
+            Some("a2a-remote")
+        );
+
+        let guest = OmniCallerCtx::guest(ip);
+        assert_eq!(
+            resolve_a2a_text_device_id(&guest, Some("desktop".to_owned())).as_deref(),
+            Some("a2a-remote")
+        );
     }
 }
