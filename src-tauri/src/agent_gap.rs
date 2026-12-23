@@ -2202,20 +2202,8 @@ async fn try_system_one_fast_path_with_gap(
         return SystemOneFastPathOutcome::Escalate { decision: None };
     };
 
-    let is_deterministic_safe_tool = matches!(
-        decision.tool.as_str(),
-        "navigate_ui" | "sleep_timer" | "list_rooms" | "toggle_favorite" | "open_space"
-    ) || (decision.tool == "playback_control" && decision.args.get("query").is_none());
-    let low_noul = decision.needs_llm_score.is_some_and(|s| s < 0.50);
-    let min_confidence = if decision.needs_llm {
-        1.0
-    } else if is_deterministic_safe_tool && low_noul {
-        0.40
-    } else {
-        0.70
-    };
-    if decision.confidence < min_confidence || decision.needs_llm || decision.is_injection_suspected
-    {
+    let (allow_fast_path, _reason) = crate::system_one::should_execute_s1_fast_path(&decision);
+    if !allow_fast_path {
         return SystemOneFastPathOutcome::Escalate {
             decision: Some(decision),
         };
@@ -2435,6 +2423,10 @@ async fn try_system_one_fast_path_with_gap(
             "source": "system_one",
             "intent": decision.primary_intent,
             "confidence": decision.confidence,
+            "needs_llm_score": decision.needs_llm_score,
+            "top2_margin": decision.top2_margin,
+            "conformal_abstained": decision.conformal_abstained,
+            "exact_fast_path": decision.exact_fast_path,
             "tool": decision.tool,
             "args": decision.args,
             "backend": decision.backend,
@@ -4116,7 +4108,7 @@ pub async fn agent_chat_with_gap(
     }
 
     let mut escalated_s1_decision: Option<crate::system_one::LayaIntentDecision> = None;
-    if !session_tainted {
+    if !session_tainted && prior_clarification_rounds == 0 {
         match try_system_one_fast_path_with_gap(
             &handles,
             &engine,

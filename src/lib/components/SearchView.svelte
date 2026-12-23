@@ -652,7 +652,9 @@
                   <MarqueeText className="track-title" text={track.title} hoverOnly={true} />
                   <span class="track-artist">{track.artist}</span>
                 </span>
-                <MarqueeText className="col-album" text={track.album} hoverOnly={true} />
+                <span class="col-album">
+                  <MarqueeText text={track.album} hoverOnly={true} />
+                </span>
                 <span class="col-duration">{track.duration}</span>
               </div>
             {/snippet}
@@ -1116,7 +1118,12 @@
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+    min-inline-size: 0;
     position: relative;
+  }
+
+  .track-row:not(.track-head) .col-title {
+    overflow: hidden;
   }
 
   .resizer {
@@ -1153,12 +1160,24 @@
     white-space: nowrap;
   }
 
+  .col-album {
+    display: inline-flex;
+    align-items: center;
+    min-inline-size: 0;
+    inline-size: 100%;
+  }
+
   .col-duration {
     text-align: right;
     font-variant-numeric: tabular-nums;
   }
 
   .track-artist {
+    display: block;
+    min-inline-size: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: 12px;
     color: var(--text-secondary);
     transition: color 0.2s ease;

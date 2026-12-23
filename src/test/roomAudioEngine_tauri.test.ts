@@ -190,4 +190,162 @@ describe('RoomAudioEngine Tauri Desktop audio-position tracking', () => {
 
     engine.destroy()
   })
+
+  it('prevents concurrent room-state ticks from cancelling pendingTauriLoad play into silent audio_resume', async () => {
+    const { RoomAudioEngine } = await import('../lib/roomSync.svelte')
+    const engine = new RoomAudioEngine()
+    await new Promise((r) => setTimeout(r, 10))
+
+    const track = {
+      id: 'yt-golden',
+      title: 'Golden',
+      artist: 'Republic Records',
+      duration: 194,
+      cover_url: '',
+      video_id: 'yebNIHKAC4A',
+    }
+
+    let resolvePlay!: (v: unknown) => void
+    const playPromise = new Promise((res) => {
+      resolvePlay = res
+    })
+    mockCall.mockImplementation((cmd: string) => {
+      if (cmd === 'audio_play') return playPromise
+      return Promise.resolve({ ok: true })
+    })
+
+    // Step 1: Guest auto-approved song arrives while room is paused -> defers via pendingTauriLoad
+    await engine.syncPlayback(track, 0, false, 80, async () => 'yt:yebNIHKAC4A')
+    expect(mockCall).not.toHaveBeenCalledWith('audio_play', expect.anything())
+    expect(mockCall).not.toHaveBeenCalledWith('audio_resume', expect.anything())
+
+    // Step 2: Two room-state playing ticks arrive 15ms apart while audio_play is still pending
+    const p1 = engine.syncPlayback(track, 0, true, 80, async () => 'yt:yebNIHKAC4A')
+    const p2 = engine.syncPlayback(track, 0, true, 80, async () => 'yt:yebNIHKAC4A')
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Only ONE audio_play must have been issued, and audio_resume must NEVER have been called
+    const playCalls = mockCall.mock.calls.filter(([cmd]) => cmd === 'audio_play')
+    const resumeCalls = mockCall.mock.calls.filter(([cmd]) => cmd === 'audio_resume')
+    expect(playCalls).toHaveLength(1)
+    expect(playCalls[0][1]).toEqual(
+      expect.objectContaining({ filePath: 'yt:yebNIHKAC4A', channel: 'room', startOffset: 0 }),
+    )
+    expect(resumeCalls).toHaveLength(0)
+
+    resolvePlay({ ok: true })
+    await Promise.all([p1, p2])
+    expect(engine.isPlayingLocally()).toBe(true)
+
+    // Step 3: Subsequent pause -> play warm-resumes via audio_resume without cold reloading
+    mockCall.mockClear()
+    mockCall.mockResolvedValue({ ok: true })
+    engine.pause()
+    expect(mockCall).toHaveBeenCalledWith('audio_pause', { channel: 'room' })
+
+    mockCall.mockClear()
+    await engine.syncPlayback(track, 1.0, true, 80, async () => 'yt:yebNIHKAC4A')
+    expect(mockCall).toHaveBeenCalledWith('audio_resume', { channel: 'room' })
+    expect(mockCall).not.toHaveBeenCalledWith('audio_play', expect.anything())
+
+    engine.destroy()
+  })
+
+  it('retries failed audio_play via audio_play and falls back when audio_resume rejects', async () => {
+    vi.useFakeTimers()
+    try {
+      const { RoomAudioEngine } = await import('../lib/roomSync.svelte')
+      const engine = new RoomAudioEngine()
+      await vi.advanceTimersByTimeAsync(10)
+
+      const track = {
+        id: 'yt-retry',
+        title: 'Retry Song',
+        artist: 'Artist',
+        duration: 180,
+        cover_url: '',
+        video_id: 'abc12345678',
+      }
+
+      // 1. Initial audio_play fails -> nativeTrackLoaded must stay false
+      mockCall.mockImplementation((cmd: string) => {
+        if (cmd === 'audio_play') return Promise.reject(new Error('network blip'))
+        return Promise.resolve({ ok: true })
+      })
+      await engine.syncPlayback(track, 0, true, 80, async () => 'yt:abc12345678')
+      expect(engine.isPlayingLocally()).toBe(false)
+
+      // 2. After cooldown expires, retry must call audio_play (NOT audio_resume)
+      await vi.advanceTimersByTimeAsync(6000)
+      mockCall.mockClear()
+      mockCall.mockResolvedValue({ ok: true })
+      await engine.syncPlayback(track, 2, true, 80, async () => 'yt:abc12345678')
+      expect(mockCall).toHaveBeenCalledWith(
+        'audio_play',
+        expect.objectContaining({ filePath: 'yt:abc12345678', channel: 'room', startOffset: 2 }),
+      )
+      expect(mockCall).not.toHaveBeenCalledWith('audio_resume', expect.anything())
+      expect(engine.isPlayingLocally()).toBe(true)
+
+      // 3. If a subsequent warm audio_resume rejects with no active audio source, fall back to audio_play
+      engine.pause()
+      mockCall.mockClear()
+      mockCall.mockImplementation((cmd: string) => {
+        if (cmd === 'audio_resume') {
+          return Promise.reject(new Error('No active audio source on Room channel'))
+        }
+        return Promise.resolve({ ok: true })
+      })
+      await engine.syncPlayback(track, 3, true, 80, async () => 'yt:abc12345678')
+      expect(mockCall).toHaveBeenCalledWith('audio_resume', { channel: 'room' })
+      expect(mockCall).toHaveBeenCalledWith(
+        'audio_play',
+        expect.objectContaining({ filePath: 'yt:abc12345678', channel: 'room', startOffset: 3 }),
+      )
+      expect(engine.isPlayingLocally()).toBe(true)
+
+      engine.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('deduplicates unchanged audio_set_volume calls across room-state ticks and resets on stop()', async () => {
+    const { RoomAudioEngine } = await import('../lib/roomSync.svelte')
+    const engine = new RoomAudioEngine()
+    await new Promise((r) => setTimeout(r, 10))
+    mockCall.mockResolvedValue({ ok: true })
+
+    const track = {
+      id: 'vol-track',
+      title: 'Vol Song',
+      artist: 'Artist',
+      duration: 200,
+      cover_url: '',
+      file_path: '/music/vol.mp3',
+    }
+
+    await engine.syncPlayback(track, 0, false, 80, async () => '/music/vol.mp3')
+    await engine.syncPlayback(track, 0, false, 80, async () => '/music/vol.mp3')
+    await engine.syncPlayback(track, 0, false, 80, async () => '/music/vol.mp3')
+
+    const volCalls1 = mockCall.mock.calls.filter(([cmd]) => cmd === 'audio_set_volume')
+    expect(volCalls1).toHaveLength(1)
+    expect(volCalls1[0][1]).toEqual({ value: 80, channel: 'room' })
+
+    // Changing volume dispatches once
+    await engine.syncPlayback(track, 0, false, 65, async () => '/music/vol.mp3')
+    await engine.syncPlayback(track, 0, false, 65, async () => '/music/vol.mp3')
+    const volCalls2 = mockCall.mock.calls.filter(([cmd]) => cmd === 'audio_set_volume')
+    expect(volCalls2).toHaveLength(2)
+    expect(volCalls2[1][1]).toEqual({ value: 65, channel: 'room' })
+
+    // stop() resets lastAppliedVolume so next sync applies volume again
+    engine.stop()
+    await engine.syncPlayback(track, 0, false, 65, async () => '/music/vol.mp3')
+    const volCalls3 = mockCall.mock.calls.filter(([cmd]) => cmd === 'audio_set_volume')
+    expect(volCalls3).toHaveLength(3)
+
+    engine.destroy()
+  })
 })

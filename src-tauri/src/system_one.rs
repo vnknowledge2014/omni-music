@@ -1224,8 +1224,228 @@ pub struct LayaIntentDecision {
     pub reply: String,
     pub needs_llm: bool,
     pub needs_llm_score: Option<f64>,
+    #[serde(default)]
+    pub top2_margin: Option<f64>,
+    #[serde(default)]
+    pub conformal_abstained: bool,
+    #[serde(default)]
+    pub exact_fast_path: bool,
     pub is_injection_suspected: bool,
     pub backend: String,
+}
+
+/// Minimum top-1 vs top-2 probability margin required to trust a System-1 `Choice` head.
+const S1_MIN_TOP2_MARGIN: f64 = 0.25;
+
+/// Compute the margin `p1 - p2` between the top two finite probabilities in a `Choice` head.
+pub fn compute_top2_margin(probabilities: &[(String, f32)]) -> Option<f64> {
+    let mut vals: Vec<f32> = probabilities
+        .iter()
+        .map(|(_, p)| *p)
+        .filter(|p| p.is_finite())
+        .collect();
+    if vals.len() < 2 {
+        return None;
+    }
+    vals.sort_by(|a, b| b.total_cmp(a));
+    Some(round4(f64::from(vals[0] - vals[1]).clamp(0.0, 1.0)))
+}
+
+/// Evaluate conformal prediction and abstention metadata (`RTE-047`, `ADR-054`).
+///
+/// NOTE: `meta.unbound` is intentionally ignored as a standalone routing gate per `ADR-054`.
+pub fn is_conformal_abstained(batch: &gap_s1::DecisionBatchResponse, keys: &[&str]) -> bool {
+    for &key in keys {
+        let Some(meta) = batch.answer_meta.get(key) else {
+            continue;
+        };
+        if meta.abstain == Some(true)
+            || meta.low_confidence == Some(true)
+            || meta.route.as_deref() == Some("review")
+            || meta.abstention.as_deref() == Some("abstained")
+        {
+            return true;
+        }
+        if key == "intent" && meta.prediction_set.len() > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Calibrated selective-routing gate deciding whether a `LayaIntentDecision` may execute
+/// on the stateless System-1 fast path or must escalate to System-2 (LLM).
+pub fn should_execute_s1_fast_path(decision: &LayaIntentDecision) -> (bool, &'static str) {
+    if decision.is_injection_suspected {
+        return (false, "injection_suspected");
+    }
+    if decision.conformal_abstained {
+        return (false, "conformal_abstained");
+    }
+    if decision
+        .top2_margin
+        .is_some_and(|m| m < S1_MIN_TOP2_MARGIN)
+    {
+        return (false, "low_top2_margin");
+    }
+    if decision.needs_llm {
+        return (false, "needs_llm");
+    }
+    let is_deterministic_safe_tool = matches!(
+        decision.tool.as_str(),
+        "navigate_ui" | "sleep_timer" | "list_rooms" | "toggle_favorite" | "open_space"
+    ) || (decision.tool == "playback_control" && decision.args.get("query").is_none());
+    let strong_low_noul = decision.needs_llm_score.is_some_and(|s| s < 0.35);
+    let min_confidence = if decision.exact_fast_path && is_deterministic_safe_tool && strong_low_noul
+    {
+        0.55
+    } else {
+        0.72
+    };
+    if decision.confidence < min_confidence {
+        return (false, "low_confidence");
+    }
+    (true, "accepted")
+}
+
+/// Detect conversational anaphora, follow-up sequencing, and meta-corrections that require
+/// multi-turn dialogue history and must bypass stateless System-1 (and `fast_agent_model`).
+pub fn has_conversational_anaphora_or_followup(folded: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        // Back-references / anaphora
+        "phim do",
+        "bai do",
+        "nhac do",
+        "ca si do",
+        "nghe si do",
+        "album do",
+        "nhom do",
+        "phong do",
+        "playlist do",
+        "vua roi",
+        "vua nay",
+        "truoc do",
+        "o tren",
+        "nhu tren",
+        "cung la",
+        "cung phim",
+        "cung ca si",
+        "cung nghe si",
+        "cung album",
+        "that movie",
+        "that film",
+        "that song",
+        "that track",
+        "that room",
+        "that playlist",
+        "that artist",
+        "same movie",
+        "same film",
+        "same soundtrack",
+        "same ost",
+        "same artist",
+        "like that",
+        "previous one",
+        // Follow-up sequencing
+        "tiep theo la",
+        "ke tiep la",
+        "sau do la",
+        "them bai nua",
+        "them bai khac",
+        "them nua",
+        "next up is",
+        "next is",
+        "followed by",
+        "also add",
+        "another one",
+        "one more",
+        // Meta-corrections
+        "hieu sai",
+        "khong phai",
+        "y toi la",
+        "y minh la",
+        "nham roi",
+        "not that",
+        "i meant",
+    ];
+    PHRASES.iter().any(|p| folded.contains(p))
+}
+
+/// Return `true` only when `folded` is a self-contained bare transport command containing
+/// `trigger_phrase` plus optional polite/generic media fillers (zero unconsumed content words).
+fn is_pure_transport_command(folded: &str, trigger_phrase: &str) -> bool {
+    const FILLER_TOKENS: &[&str] = &[
+        // Vietnamese polite & transport helpers
+        "bai", "hat", "nhac", "nay", "giup", "dum", "gium", "voi", "di", "nhe", "nha", "a",
+        "oi", "cho", "toi", "minh", "em", "anh", "ban", "ta", "chuyen", "qua", "sang", "quay",
+        "lai", "lui", "ve", "mo", "phat", "bat", "tat", "nghe", "hay", "vui", "long", "ngay",
+        "luon", "cai", "mot", "chut", "duoc", "khong", "ko",
+        // English polite & transport helpers
+        "the", "this", "that", "current", "song", "track", "music", "audio", "playback",
+        "please", "pls", "can", "you", "go", "switch", "move", "skip", "jump", "back", "it",
+        "now", "right",
+    ];
+
+    let tokens: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 8 {
+        return false;
+    }
+    let trigger_tokens: Vec<&str> = trigger_phrase
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if trigger_tokens.is_empty() || trigger_tokens.len() > tokens.len() {
+        return false;
+    }
+    let Some(pos) = tokens
+        .windows(trigger_tokens.len())
+        .position(|w| w == trigger_tokens.as_slice())
+    else {
+        return false;
+    };
+    tokens
+        .iter()
+        .enumerate()
+        .all(|(i, tok)| (i >= pos && i < pos + trigger_tokens.len()) || FILLER_TOKENS.contains(tok))
+}
+
+fn is_pure_queue_show_command(folded: &str) -> bool {
+    const DISALLOWED: &[&str] = &[
+        "them", "add", "xoa", "remove", "delete", "clear", "bo", "lam trong", "move",
+        "di chuyen", "doi thu tu", "sap xep", "play next", "phat tiep theo", "phong", "room",
+        "nhom", "playlist", "cosmos", "dua ", "put ",
+    ];
+    if DISALLOWED.iter().any(|kw| is_word_boundary_match_lower(folded, kw.trim())) {
+        return false;
+    }
+    let trimmed = folded
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .trim();
+    matches!(
+        trimmed,
+        "xem hang doi"
+            | "hien thi hang doi"
+            | "xem danh sach doi"
+            | "xem danh sach cho"
+            | "mo hang doi"
+            | "danh sach cho"
+            | "danh sach doi"
+            | "hang doi"
+            | "hang doi hien tai"
+            | "trong hang doi co gi"
+            | "hang doi co nhung bai nao"
+            | "show queue"
+            | "view queue"
+            | "open queue"
+            | "list queue"
+            | "up next"
+            | "queue"
+            | "what's in the queue"
+            | "whats in the queue"
+    )
 }
 
 /// Rerank pre-routed BM25 discovery candidates (`(element_id, synopsis)`) via a single
@@ -1416,6 +1636,11 @@ pub fn is_complex_for_system_one_fast_path(prompt: &str) -> bool {
         return true;
     }
 
+    // Conversational anaphora, follow-up sequencing, or meta-corrections require multi-turn history.
+    if has_conversational_anaphora_or_followup(&folded) {
+        return true;
+    }
+
     // Technical / A2A parameter cues.
     const TECH_TOKENS: &[&str] = &[
         "targetdeviceid",
@@ -1537,11 +1762,11 @@ pub fn query_gap_s1_for_intent(
     );
     questions.insert(
         "needs_llm".to_string(),
-        gap_s1::DecisionQuestion::Noul {
-            instructions:
-                "Does this request require reasoning, explanation, conversation, playlist creation, or a multi-step plan?"
-                    .to_string(),
-        },
+        gap_s1::DecisionQuestion::noul_with_criteria(
+            "Does this request require the full LLM instead of a single stateless player/UI command?",
+            "Contains conversational anaphora (that movie/song/room), follow-up sequencing, meta-correction, room/queue mutation, OST/version disambiguation, reasoning, or multi-step planning.",
+            "Self-contained single-step playback transport, volume/mute/shuffle/repeat, explicit screen navigation, sleep timer, or liking the current track.",
+        ),
     );
     questions.insert(
         "navigate_tab".to_string(),
@@ -1577,7 +1802,9 @@ pub fn query_gap_s1_for_intent(
         .ok()?;
 
     let Some(gap_s1::DecisionAnswer::Choice {
-        choice, confidence, ..
+        choice,
+        confidence,
+        probabilities,
     }) = batch.answers.get("intent")
     else {
         return None;
@@ -1587,6 +1814,10 @@ pub fn query_gap_s1_for_intent(
     if !INTENT_CATEGORIES.contains(&primary_intent.as_str()) {
         return None;
     }
+
+    let top2_margin = compute_top2_margin(probabilities);
+    let conformal_abstained = is_conformal_abstained(&batch, &["intent", "needs_llm"]);
+    let low_margin = top2_margin.is_some_and(|m| m < S1_MIN_TOP2_MARGIN);
 
     let needs_llm_score = match batch.answers.get("needs_llm") {
         Some(gap_s1::DecisionAnswer::Noul { noul, .. }) => Some(round4(f64::from(*noul))),
@@ -1615,6 +1846,9 @@ pub fn query_gap_s1_for_intent(
     let (tool, args, reply, mapped_needs_llm) =
         map_intent_to_tool_and_args_with_s1(prompt, &primary_intent, s1_nav_tab, context)?;
 
+    let exact_fast_path =
+        !force_llm_complex && !mapped_needs_llm && args.get("query").is_none();
+
     let backend_tag = format!(
         "{}:{}-{}ms",
         backend.provider_label(),
@@ -1627,8 +1861,15 @@ pub fn query_gap_s1_for_intent(
         tool,
         args,
         reply,
-        needs_llm: force_llm_complex || needs_llm || mapped_needs_llm,
+        needs_llm: force_llm_complex
+            || needs_llm
+            || mapped_needs_llm
+            || conformal_abstained
+            || low_margin,
         needs_llm_score,
+        top2_margin,
+        conformal_abstained,
+        exact_fast_path,
         is_injection_suspected: injection_route.is_injection_suspected,
         backend: backend_tag,
     })
@@ -1890,8 +2131,10 @@ fn map_intent_to_tool_and_args_with_s1(
             }
 
             // 6. Pause MUST be checked BEFORE Stop because `"tạm dừng"` contains `"dừng"`!
-            if is_word_boundary_match_lower(&lower, "tạm dừng")
-                || is_word_boundary_match_lower(&lower, "pause")
+            //    Require residual-token completeness so entity-bearing prompts escalate to LLM.
+            if ["tam dung", "pause"]
+                .iter()
+                .any(|p| is_pure_transport_command(&folded, p))
             {
                 return Some((
                     "playback_control".into(),
@@ -1900,9 +2143,9 @@ fn map_intent_to_tool_and_args_with_s1(
                     false,
                 ));
             }
-            if is_word_boundary_match_lower(&lower, "dừng")
-                || is_word_boundary_match_lower(&lower, "tắt nhạc")
-                || is_word_boundary_match_lower(&lower, "stop")
+            if ["tat nhac", "dung", "stop"]
+                .iter()
+                .any(|p| is_pure_transport_command(&folded, p))
             {
                 return Some((
                     "playback_control".into(),
@@ -1911,11 +2154,9 @@ fn map_intent_to_tool_and_args_with_s1(
                     false,
                 ));
             }
-            if is_word_boundary_match_lower(&lower, "tiếp theo")
-                || is_word_boundary_match_lower(&lower, "qua bài")
-                || is_word_boundary_match_lower(&lower, "bài tiếp")
-                || is_word_boundary_match_lower(&lower, "next")
-                || is_word_boundary_match_lower(&lower, "skip")
+            if ["bai tiep theo", "tiep theo", "bai tiep", "qua bai", "next", "skip"]
+                .iter()
+                .any(|p| is_pure_transport_command(&folded, p))
             {
                 return Some((
                     "playback_control".into(),
@@ -1924,9 +2165,9 @@ fn map_intent_to_tool_and_args_with_s1(
                     false,
                 ));
             }
-            if is_word_boundary_match_lower(&lower, "bài trước")
-                || is_word_boundary_match_lower(&lower, "previous")
-                || is_word_boundary_match_lower(&lower, "prev")
+            if ["bai truoc", "previous", "prev"]
+                .iter()
+                .any(|p| is_pure_transport_command(&folded, p))
             {
                 return Some((
                     "playback_control".into(),
@@ -1961,27 +2202,21 @@ fn map_intent_to_tool_and_args_with_s1(
             ))
         }
         "queue" => {
-            // Any queue mutation (add, remove, clear, move/reorder) stays on the LLM path
-            // so it never silently executes `show` on `"xoá hàng đợi"` or `"remove song from queue"`.
-            let is_mutation = [
-                "thêm", "add", "xoá", "xóa", "remove", "delete", "clear", "bỏ", "làm trống",
-                "move", "di chuyển", "đổi thứ tự", "sắp xếp", "play next", "phát tiếp theo",
-            ]
-            .iter()
-            .any(|kw| is_word_boundary_match_lower(&lower, kw));
-            if is_mutation {
+            // Closed-world fast path: only bare/explicit queue-view commands return `show`.
+            // Any mutation, room reference, or ambiguous phrasing escalates to the LLM.
+            if is_pure_queue_show_command(&folded) {
                 return Some((
                     "queue_manage".into(),
-                    json!({}),
-                    "Quản lý danh sách đợi...".into(),
-                    true,
+                    json!({"action": "show"}),
+                    "Đây là danh sách đợi hiện tại.".into(),
+                    false,
                 ));
             }
             Some((
                 "queue_manage".into(),
-                json!({"action": "show"}),
-                "Đây là danh sách đợi hiện tại.".into(),
-                false,
+                json!({}),
+                "Quản lý danh sách đợi...".into(),
+                true,
             ))
         }
         "lyrics" => {
@@ -2473,6 +2708,22 @@ fn strip_prefix_words(lower_input: &str, prefixes: &[&str]) -> Option<String> {
 }
 
 fn extract_play_query(lower: &str) -> Option<String> {
+    let folded = fold_vi_to_ascii(lower);
+    const DESTINATION_GUARDS: &[&str] = &[
+        "vao hang doi",
+        "vao danh sach",
+        "vao phong",
+        "vao nhom",
+        "vao playlist",
+        "to queue",
+        "to the queue",
+        "to room",
+        "to playlist",
+        "de xuat",
+    ];
+    if DESTINATION_GUARDS.iter().any(|g| folded.contains(g)) {
+        return None;
+    }
     // Ordered longest-prefix-first so `"phát bài X"` strips `"phát bài"`, not just `"phát"`.
     let prefixes = &[
         "cho tôi nghe bài hát",
@@ -3905,6 +4156,9 @@ mod tests {
             reply: String::new(),
             needs_llm: true,
             needs_llm_score: Some(0.92),
+            top2_margin: Some(0.8),
+            conformal_abstained: false,
+            exact_fast_path: false,
             is_injection_suspected: false,
             backend: "test".into(),
         };
@@ -4164,6 +4418,238 @@ mod tests {
         .expect("decision");
         assert!(dec.needs_llm, "query_gap_s1_for_intent must force needs_llm=true on complex A2A prompt");
         assert_ne!(dec.args.get("tab").and_then(Value::as_str), Some("rooms"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn test_sota_anaphora_and_residual_token_transport_guards() {
+        let escalated_prompts = [
+            "tiếp theo là bài your idol cũng là sound track phim đó luôn",
+            "tiếp theo là bài Shape of You",
+            "dừng bài này rồi mở bài khác",
+            "next song in my workout playlist",
+            "skip bài này và thêm bài Golden vào phòng",
+            "cũng là soundtrack phim đó",
+            "bạn hiểu sai ý tôi rồi",
+            "tìm bài cùng ca sĩ với bài trước đó",
+            "next up is Golden from that movie",
+            "phát bài Soda Pop vào hàng đợi Cosmos Station",
+            "bài tiếp theo trong phòng Cosmos Station",
+        ];
+        for prompt in escalated_prompts {
+            let route = route_agent_intent(prompt, None);
+            let (_tool, _args, _reply, needs_llm) =
+                map_intent_to_tool_and_args(prompt, "playback").expect("mapped");
+            let is_complex = is_complex_for_system_one_fast_path(prompt);
+            assert!(
+                is_complex || needs_llm,
+                "prompt must escalate from System-1: {prompt} (is_complex={is_complex}, needs_llm={needs_llm})"
+            );
+            if is_complex {
+                assert!(
+                    !should_route_to_fast_llm(prompt, &route, None, false, true),
+                    "complex/anaphora prompt must bypass fast_agent_model too: {prompt}"
+                );
+            }
+        }
+
+        // Valid pure bare transport commands must stay fast-path eligible.
+        let valid_transport = [
+            ("tiếp theo", "next"),
+            ("bài tiếp theo", "next"),
+            ("chuyển bài tiếp theo giúp mình nhé", "next"),
+            ("qua bài đi", "next"),
+            ("skip this song please", "next"),
+            ("tạm dừng nhạc", "pause"),
+            ("dừng nhạc lại đi", "stop"),
+            ("quay lại bài trước", "previous"),
+        ];
+        for (prompt, expected_action) in valid_transport {
+            assert!(
+                !is_complex_for_system_one_fast_path(prompt),
+                "pure transport command must not be marked complex: {prompt}"
+            );
+            let (tool, args, _reply, needs_llm) =
+                map_intent_to_tool_and_args(prompt, "playback").expect("mapped");
+            assert_eq!(tool, "playback_control", "prompt={prompt}");
+            assert_eq!(args["action"], expected_action, "prompt={prompt}");
+            assert!(!needs_llm, "pure transport must remain fast-path: {prompt}");
+        }
+
+        // Closed-world queue fast path: only bare/explicit view commands return `show`.
+        for q_esc in [
+            "thêm bài này vào hàng đợi",
+            "bài tiếp theo trong phòng Cosmos Station",
+            "hàng đợi của phòng Cosmos Station",
+            "xoá hàng đợi",
+        ] {
+            let (_t, _a, _r, nl) = map_intent_to_tool_and_args(q_esc, "queue").expect("mapped");
+            assert!(nl, "queue prompt must escalate: {q_esc}");
+        }
+        let (_t, args, _r, nl) = map_intent_to_tool_and_args("xem hàng đợi", "queue").unwrap();
+        assert_eq!(args["action"], "show");
+        assert!(!nl);
+    }
+
+    #[tokio::test]
+    async fn test_sota_conformal_abstention_top2_margin_and_confidence_gate() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let s = body.get("state").and_then(Value::as_str).unwrap_or("");
+                if s.contains("margin") {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.54, "queue": 0.41, "playlist": 0.05},
+                                "confidence": 0.54
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.08 }
+                        }
+                    }))
+                } else if s.contains("abstain") {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.90, "queue": 0.10},
+                                "confidence": 0.90,
+                                "abstain": true
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.05 }
+                        }
+                    }))
+                } else if s.contains("review") {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.90, "queue": 0.10},
+                                "confidence": 0.90,
+                                "route": "review"
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.05 }
+                        }
+                    }))
+                } else if s.contains("predset") {
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.90, "queue": 0.10},
+                                "confidence": 0.90,
+                                "prediction_set": ["playback", "queue"]
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.05 }
+                        }
+                    }))
+                } else {
+                    // `unbound: true` alone MUST NOT block fast-path (ADR-054).
+                    Json(json!({
+                        "model": "laya:322m-multilingual-bf16",
+                        "answers": {
+                            "intent": {
+                                "type": "choice",
+                                "choice": "playback",
+                                "probabilities": {"playback": 0.91, "queue": 0.09},
+                                "confidence": 0.91,
+                                "unbound": true
+                            },
+                            "needs_llm": { "type": "noul", "noul": 0.08 }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let be = crate::gap_gateway::s1_transport::OmniS1Backend::from_spec(
+            &crate::gap_gateway::s1_transport::OmniS1BackendSpec {
+                provider: crate::gap_gateway::s1_transport::SystemOneProviderKind::Ollama,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "laya:322m-multilingual-bf16".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+
+        for (tag, expected_reason) in [
+            ("skip margin", "low_top2_margin"),
+            ("skip abstain", "conformal_abstained"),
+            ("skip review", "conformal_abstained"),
+            ("skip predset", "conformal_abstained"),
+        ] {
+            let b = be.clone();
+            let p = tag.to_owned();
+            let dec = tokio::task::spawn_blocking(move || query_gap_s1_for_intent(&p, None, &b))
+                .await
+                .unwrap()
+                .expect("decision");
+            assert!(dec.needs_llm, "expected needs_llm=true for {tag}");
+            let (ok, reason) = should_execute_s1_fast_path(&dec);
+            assert!(!ok, "expected fast-path rejection for {tag}");
+            assert_eq!(reason, expected_reason, "prompt={tag}");
+        }
+
+        // `unbound: true` alone passes per ADR-054.
+        let b_unb = be.clone();
+        let unb = tokio::task::spawn_blocking(move || {
+            query_gap_s1_for_intent("bài tiếp theo", None, &b_unb)
+        })
+        .await
+        .unwrap()
+        .expect("unbound decision");
+        assert!(!unb.conformal_abstained);
+        assert!(!unb.needs_llm);
+        assert!(unb.exact_fast_path);
+        assert_eq!(should_execute_s1_fast_path(&unb), (true, "accepted"));
+
+        // Confidence gate unit checks (0.6716 without exact_fast_path or high noul rejects; 0.60 with exact+low noul accepts).
+        let base = LayaIntentDecision {
+            primary_intent: "playback".into(),
+            confidence: 0.6716,
+            tool: "playback_control".into(),
+            args: json!({ "action": "next" }),
+            reply: "Đã chuyển bài tiếp theo.".into(),
+            needs_llm: false,
+            needs_llm_score: Some(0.40),
+            top2_margin: Some(0.45),
+            conformal_abstained: false,
+            exact_fast_path: true,
+            is_injection_suspected: false,
+            backend: "test".into(),
+        };
+        assert_eq!(should_execute_s1_fast_path(&base), (false, "low_confidence"));
+
+        let mut non_exact = base.clone();
+        non_exact.exact_fast_path = false;
+        non_exact.needs_llm_score = Some(0.08);
+        assert_eq!(
+            should_execute_s1_fast_path(&non_exact),
+            (false, "low_confidence")
+        );
+
+        let mut exact_low_noul = base;
+        exact_low_noul.confidence = 0.60;
+        exact_low_noul.needs_llm_score = Some(0.08);
+        assert_eq!(should_execute_s1_fast_path(&exact_low_noul), (true, "accepted"));
 
         srv.abort();
     }

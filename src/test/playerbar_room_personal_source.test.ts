@@ -607,4 +607,111 @@ describe('PlayerBar Room <-> Personal Source Switcher & Playback Hardening', () 
     audioState.purgeMissingTracks([localReal])
     expect(audioState.currentTrack).toBeNull()
   })
+
+  it('routes agent-playback-control to Room controls in Room mode while keeping play_track and Personal mode intact', async () => {
+    const { audioState } = await import('../lib/audio.svelte')
+    const { roomSync } = await import('../lib/roomSync.svelte')
+
+    const personalTrack1 = {
+      id: 'pers-1',
+      title: 'Personal One',
+      artist: 'Solo',
+      album: 'Album',
+      duration: '3:00',
+      file_path: '/music/pers1.mp3',
+      source_type: 'file',
+    } as any
+    const personalTrack2 = {
+      id: 'pers-2',
+      title: 'Personal Two',
+      artist: 'Solo',
+      album: 'Album',
+      duration: '3:10',
+      file_path: '/music/pers2.mp3',
+      source_type: 'file',
+    } as any
+
+    audioState.playTrack(personalTrack1, [personalTrack1, personalTrack2])
+    roomSync.cleanupRoomLocal()
+    roomSync.currentRoom = {
+      meta: {
+        id: 'room-agent-ctl',
+        name: 'Cosmos Station',
+        description: '',
+        visibility: 'public',
+        has_password: false,
+        owner_device_id: 'dev-tauri-desktop',
+        owner_name: 'Desktop',
+        cover_url: '',
+        max_members: 0,
+        playback_mode: 'sync',
+        sync_volume: true,
+        repeat_mode: 'off',
+        created_at: 1700000000,
+      },
+      members: {},
+      playback: {
+        track: {
+          id: 'room-t1',
+          title: 'Soda Pop',
+          artist: 'Sony Animation',
+          duration: 171,
+          cover_url: '',
+        },
+        position_seconds: 10,
+        is_playing: true,
+        volume: 80,
+        queue: [],
+      },
+    }
+    roomSync.myRole = 'owner'
+    roomSync.selectPlaybackSource('room')
+    mockCall.mockClear()
+
+    emitBackendEvent('agent-playback-control', { action: 'next', target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_skip', expect.objectContaining({ roomId: 'room-agent-ctl' }))
+    expect(audioState.currentTrack?.id).toBe('pers-1')
+
+    emitBackendEvent('agent-playback-control', { action: 'previous', target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_previous', expect.objectContaining({ roomId: 'room-agent-ctl' }))
+
+    emitBackendEvent('agent-playback-control', { action: 'pause', target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_pause', expect.objectContaining({ roomId: 'room-agent-ctl' }))
+
+    emitBackendEvent('agent-playback-control', { action: 'set_volume', value: 55, target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_set_volume', expect.objectContaining({ roomId: 'room-agent-ctl', value: 55 }))
+
+    emitBackendEvent('agent-playback-control', { action: 'mute', target_device_id: 'desktop' })
+    expect(roomSync.localRoomAudioMuted).toBe(true)
+
+    emitBackendEvent('agent-playback-control', { action: 'unmute', target_device_id: 'desktop' })
+    expect(roomSync.localRoomAudioMuted).toBe(false)
+
+    emitBackendEvent('agent-playback-control', { action: 'repeat_one', target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_set_repeat', expect.objectContaining({ roomId: 'room-agent-ctl', repeatMode: 'one' }))
+
+    roomSync.currentRoom.playback.is_playing = false
+    emitBackendEvent('agent-playback-control', { action: 'play', target_device_id: 'desktop' })
+    expect(mockCall).toHaveBeenCalledWith('room_play', expect.objectContaining({ roomId: 'room-agent-ctl' }))
+
+    // play_track must NOT be intercepted by Room coordinator — it switches to Personal playback
+    mockCall.mockClear()
+    emitBackendEvent('agent-playback-control', {
+      action: 'play_track',
+      target_device_id: 'desktop',
+      track: personalTrack2,
+    })
+    expect(audioState.currentTrack?.id).toBe('pers-2')
+    expect(mockCall).not.toHaveBeenCalledWith('room_skip', expect.anything())
+
+    // In Personal mode, 'next' advances the Personal player normally
+    roomSync.selectPlaybackSource('personal')
+    audioState.playTrack(personalTrack1, [personalTrack1, personalTrack2])
+    mockCall.mockClear()
+    emitBackendEvent('agent-playback-control', { action: 'next', target_device_id: 'desktop' })
+    expect(audioState.currentTrack?.id).toBe('pers-2')
+    expect(mockCall).not.toHaveBeenCalledWith('room_skip', expect.anything())
+
+    roomSync.cleanupRoomLocal()
+  })
 })

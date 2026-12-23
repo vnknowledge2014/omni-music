@@ -182,6 +182,17 @@ impl ChannelSharedState {
             playing_path: std::sync::Mutex::new(None),
         }
     }
+
+    fn has_loaded_track(&self) -> bool {
+        self.playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn clear_playing_path(&self) {
+        *self.playing_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Atomic-backed state shared between the engine thread and the audio callback.
@@ -649,6 +660,7 @@ impl AudioEngine {
                     Ok(None) => {}
                     Err(e) => {
                         if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            st.clear_playing_path();
                             if e.contains("Stream download failed") {
                                 crate::stream_buffer::forget(std::path::Path::new(&path));
                             }
@@ -757,6 +769,7 @@ impl AudioEngine {
                     Ok(None) => {}
                     Err(e) => {
                         if st.cmd_seq.load(Ordering::Acquire) == cmd_seq {
+                            st.clear_playing_path();
                             crate::emit_all(&app_handle, channel.error_event(), e);
                         }
                     }
@@ -786,10 +799,11 @@ impl AudioEngine {
     }
 
     pub fn resume_channel(&self, channel: AudioChannel) -> Result<(), String> {
-        self.shared
-            .channel_state(channel)
-            .desired_paused
-            .store(false, Ordering::Release);
+        let ch_state = self.shared.channel_state(channel);
+        if !ch_state.has_loaded_track() {
+            return Err(format!("No active audio source on {:?} channel", channel));
+        }
+        ch_state.desired_paused.store(false, Ordering::Release);
         self.cmd_tx
             .send(EngineCommand::Resume(channel))
             .map_err(|e| e.to_string())
@@ -1324,6 +1338,9 @@ impl ChannelSlot {
             } else {
                 self.suspended = None;
                 self.current_playing_path = None;
+                if self.active_cmd_seq == ch_state.cmd_seq.load(Ordering::Acquire) {
+                    ch_state.clear_playing_path();
+                }
             }
             self.rehydrating = false;
         }
@@ -1373,6 +1390,9 @@ impl ChannelSlot {
             } else {
                 self.suspended = None;
                 self.current_playing_path = None;
+                if self.active_cmd_seq == ch_state.cmd_seq.load(Ordering::Acquire) {
+                    ch_state.clear_playing_path();
+                }
             }
             self.rehydrating = false;
             return was_actively_playing;
@@ -1512,6 +1532,9 @@ impl ChannelSlot {
 
             if s.empty() && !self.was_empty {
                 self.was_empty = true;
+                if self.active_cmd_seq == ch_state.cmd_seq.load(Ordering::Acquire) {
+                    ch_state.clear_playing_path();
+                }
                 crate::emit_all(app_handle, self.channel.ended_event(), ());
             }
             if !s.empty() {
@@ -1905,6 +1928,7 @@ fn engine_loop(
                         target_slot.current_playing_path = None;
                     }
                     if current_seq == seq {
+                        shared.channel_state(ch).clear_playing_path();
                         crate::emit_all(&app_handle, ch.error_event(), err);
                     }
                 }
@@ -2521,5 +2545,33 @@ mod tests {
         assert!((susp.resume_secs - 44.25).abs() < 1e-6);
         assert_eq!(susp.play_gen, 12);
         assert_eq!(susp.cmd_seq, 5);
+    }
+
+    #[test]
+    fn test_channel_shared_state_playing_path_tracking_and_empty_drop_cleanup() {
+        let shared = Arc::new(SharedAudioState::new());
+        let ch_state = shared.channel_state(AudioChannel::Room);
+        assert!(
+            !ch_state.has_loaded_track(),
+            "Room channel must start with no loaded track"
+        );
+
+        let cmd_seq = ch_state.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *ch_state.playing_path.lock().unwrap() = Some("/tmp/room_track.mp3".to_string());
+        assert!(ch_state.has_loaded_track());
+
+        ch_state.clear_playing_path();
+        assert!(!ch_state.has_loaded_track());
+
+        // Simulate empty-sink hibernation clearing playing_path when active_cmd_seq matches.
+        let mut slot = ChannelSlot::new(AudioChannel::Room);
+        slot.active_cmd_seq = cmd_seq;
+        slot.current_playing_path = Some("/tmp/room_track.mp3".to_string());
+        *ch_state.playing_path.lock().unwrap() = Some("/tmp/room_track.mp3".to_string());
+        let (sink, _queue_rx) = Sink::new_idle();
+        slot.sink = Some(sink);
+        slot.hibernate_for_stream_drop(&shared, || {});
+        assert!(!ch_state.has_loaded_track());
+        assert!(slot.current_playing_path.is_none());
     }
 }

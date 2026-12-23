@@ -594,7 +594,9 @@
                   <span class="track-artist">{track.artist}</span>
                 </div>
               </span>
-              <MarqueeText className="col-album" text={track.album} hoverOnly={true} />
+              <span class="col-album">
+                <MarqueeText text={track.album} hoverOnly={true} />
+              </span>
               <span class="col-duration">{track.duration}</span>
               <span class="col-actions">
                 {#if authState.canWrite}
@@ -1057,11 +1059,18 @@
     position: relative;
   }
 
+  .track-row:not(.track-head) .col-title {
+    overflow: hidden;
+  }
+
   .title-meta {
     display: flex;
     flex-direction: column;
+    flex: 1 1 auto;
     gap: 2px;
     min-width: 0;
+    min-inline-size: 0;
+    overflow: hidden;
   }
 
   .resizer {
@@ -1124,6 +1133,11 @@
     white-space: nowrap;
   }
 
+  .col-album {
+    min-inline-size: 0;
+    inline-size: 100%;
+  }
+
   .stream-badge {
     display: inline-flex;
     align-items: center;
@@ -1137,6 +1151,11 @@
   }
 
   .track-artist {
+    display: block;
+    min-inline-size: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: 12px;
     color: var(--text-secondary);
     transition: color 0.2s ease;
@@ -1226,6 +1245,8 @@
 
   .col-duration {
     justify-content: flex-end;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
 
   .track-row:hover:not(.track-head) .col-duration,
@@ -1665,6 +1686,18 @@
       width: 32px;
       height: 32px;
     }
+
+    .col-actions {
+      gap: 2px;
+    }
+
+    .fix-btn,
+    .delete-btn,
+    .fav-btn,
+    .playlist-btn {
+      width: 26px;
+      height: 26px;
+    }
   }
 
   @media (max-width: 400px) {
@@ -1690,6 +1723,18 @@
     .track-cover-fallback {
       width: 32px;
       height: 32px;
+    }
+
+    .col-actions {
+      gap: 2px;
+    }
+
+    .fix-btn,
+    .delete-btn,
+    .fav-btn,
+    .playlist-btn {
+      width: 26px;
+      height: 26px;
     }
 
     .modal-backdrop {

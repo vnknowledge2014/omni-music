@@ -5395,5 +5395,54 @@ async fn offline_lan_pqc_real_lan_interface_sas_pairing_and_toggle_e2e() {
     let _ = (dir, handles);
 }
 
+#[test]
+fn gap_v2_0_1_d39280a_security_and_declarative_peer_contracts() {
+    // 1. NGC wire protocol version stays decoupled from vendored crate semver (2.0.1).
+    assert_eq!(gap_proto::NGC_WIRE_VERSION, "gap/0.1");
+
+    // 2. Overlapping `<|>` sanitizer regression checks (`6028542`).
+    for input in [
+        "<|>",
+        "<|<|>",
+        "<|\0>",
+        "<|a<|\0>b|>",
+        "play <|system|> <|> track",
+    ] {
+        let once = gap_route::sanitize::sanitize_default(input);
+        let twice = gap_route::sanitize::sanitize_default(&once);
+        assert_eq!(once, twice, "sanitize must be idempotent for `{input}`");
+        assert!(
+            !(once
+                .find("<|")
+                .is_some_and(|open| once[open + 2..].contains("|>"))),
+            "residual <|...|> span leaked in `{once}` for `{input}`"
+        );
+    }
+
+    // 3. Declarative local Unix peer config parsing (`912826c`).
+    let cfg = gap_core::config::GapConfig::from_toml_str(
+        r#"
+profile = "dev"
+
+[federation]
+node_id = "omni-hub"
+max_hops = 4
+
+[[branches]]
+id = "omni_local"
+protocol = "peer"
+
+[branches.peer]
+transport = "unix"
+endpoint = "unix:///tmp/omni.sock"
+"#,
+    )
+    .expect("parse declarative unix peer config");
+    assert_eq!(cfg.branches.len(), 1);
+    let peer = cfg.branches[0].peer.as_ref().expect("peer spec");
+    assert_eq!(peer.transport, gap_core::config::PeerTransportKind::Unix);
+    assert_eq!(peer.endpoint, "unix:///tmp/omni.sock");
+}
+
 
 

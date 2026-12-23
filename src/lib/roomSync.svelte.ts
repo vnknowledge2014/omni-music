@@ -262,6 +262,9 @@ export class RoomAudioEngine {
   private localPosition = 0
   private loadingTrackId: string | null = null
   private resumeInFlight = false
+  private playInFlight = false
+  private nativeTrackLoaded = false
+  private lastAppliedVolume: number | null = null
   private loadGen = 0
   private playSeq = 0
   private nativeGenCounter = 0
@@ -339,6 +342,7 @@ export class RoomAudioEngine {
         this.unlistenEnded = await subscribe('room-audio-ended', () => {
           if (!this.isLocallyPlaying) return
           this.hasEnded = true
+          this.nativeTrackLoaded = false
           this.isLocallyPlaying = false
           this.callbacks?.onEnded?.()
         })
@@ -350,6 +354,7 @@ export class RoomAudioEngine {
       try {
         this.unlistenError = await subscribe<string>('room-audio-error', (event) => {
           console.warn('[room-audio] desktop room-audio-error:', event.payload)
+          this.nativeTrackLoaded = false
           this.isLocallyPlaying = false
           this.lastFailedTrackId = this.currentTrackId
           this.lastFailureAt = Date.now()
@@ -490,7 +495,7 @@ export class RoomAudioEngine {
     }
 
     if (!isPlaying) {
-      if (this.isLocallyPlaying) {
+      if (this.isLocallyPlaying || this.playInFlight || this.resumeInFlight) {
         this.pause()
       } else {
         this.setAutoplayBlocked(false)
@@ -499,7 +504,8 @@ export class RoomAudioEngine {
     }
 
     if (!this.isLocallyPlaying) {
-      if (this.resumeInFlight) {
+      if (this.resumeInFlight || this.playInFlight) {
+        this.latestTarget = { remotePosition, isPlaying }
         this.localPosition = remotePosition
         return
       }
@@ -519,6 +525,7 @@ export class RoomAudioEngine {
         this.localPosition = remotePosition
         return
       }
+      this.latestTarget = { remotePosition, isPlaying }
       await this.resume(remotePosition)
     }
 
@@ -559,86 +566,98 @@ export class RoomAudioEngine {
     const seq = ++this.playSeq
     this.desiredPaused = false
     this.pendingTauriLoad = null
+    this.nativeTrackLoaded = false
+    this.playInFlight = true
     this.currentFilePath = filePath
     this.hasEnded = false
     this.localPosition = startAt
-    if (isTauri()) {
-      await this.ensurePositionListener()
-      if (seq !== this.playSeq || this.desiredPaused) return
-    }
-    if (this.webAudio) {
-      this.isLocallyPlaying = false
-      try {
-        const started = await this.webAudio.play(filePath, startAt)
-        if (started === false || seq !== this.playSeq || this.desiredPaused) {
-          // Superseded or aborted by a newer play/pause/resume transition
+    try {
+      if (isTauri()) {
+        await this.ensurePositionListener()
+        if (seq !== this.playSeq || this.desiredPaused) return
+      }
+      if (this.webAudio) {
+        this.isLocallyPlaying = false
+        try {
+          const started = await this.webAudio.play(filePath, startAt)
+          if (started === false || seq !== this.playSeq || this.desiredPaused) {
+            // Superseded or aborted by a newer play/pause/resume transition
+            return
+          }
+          this.isLocallyPlaying = true
+          this.lastPlayStartedAt = Date.now()
+          ;(this.webAudio as any)?.setPlaybackRate?.(1.0)
+          this.lastFailedTrackId = null
+          this.setAutoplayBlocked(false)
+        } catch (e) {
+          this.isLocallyPlaying = false
+          if (isAutoplayBlockedErr(e)) {
+            this.setAutoplayBlocked(true)
+          } else {
+            this.lastFailedTrackId = this.currentTrackId
+            this.lastFailureAt = Date.now()
+            console.warn('[room-audio] webAudio play error:', e)
+            const msg = formatAudioErrorMessage(e)
+            if (msg && !isAbortLikeAudioError(msg)) {
+              this.callbacks?.onError?.(msg, this.currentTrackId)
+            }
+          }
           return
         }
-        this.isLocallyPlaying = true
-        this.lastPlayStartedAt = Date.now()
-        ;(this.webAudio as any)?.setPlaybackRate?.(1.0)
-        this.lastFailedTrackId = null
-        this.setAutoplayBlocked(false)
-      } catch (e) {
+        try {
+          this.callbacks?.onPlaybackReady?.(this.currentTrackId)
+        } catch {}
+      } else if (isTauri()) {
+        const playGen = ++this.nativeGenCounter
+        this.minAcceptedPosGen = playGen
         this.isLocallyPlaying = false
-        if (isAutoplayBlockedErr(e)) {
-          this.setAutoplayBlocked(true)
-        } else {
+        this.setAutoplayBlocked(false)
+        try {
+          await call('audio_play', {
+            filePath,
+            crossfadeDuration: 0,
+            startOffset: startAt,
+            channel: 'room',
+            playGen,
+          })
+          if (seq !== this.playSeq || this.desiredPaused) {
+            if (this.desiredPaused && this.currentFilePath === filePath) {
+              this.nativeTrackLoaded = true
+              call('audio_pause', { channel: 'room' }).catch(() => {})
+            }
+            return
+          }
+          this.nativeTrackLoaded = true
+          this.isLocallyPlaying = true
+          this.lastPlayStartedAt = Date.now()
+          this.lastFailedTrackId = null
+          try {
+            this.callbacks?.onPlaybackReady?.(this.currentTrackId)
+          } catch {}
+        } catch (e) {
+          if (seq !== this.playSeq) return
+          this.nativeTrackLoaded = false
+          this.isLocallyPlaying = false
           this.lastFailedTrackId = this.currentTrackId
           this.lastFailureAt = Date.now()
-          console.warn('[room-audio] webAudio play error:', e)
+          console.warn('[room-audio] desktop audio_play error:', e)
           const msg = formatAudioErrorMessage(e)
           if (msg && !isAbortLikeAudioError(msg)) {
             this.callbacks?.onError?.(msg, this.currentTrackId)
           }
         }
-        return
-      }
-      try {
-        this.callbacks?.onPlaybackReady?.(this.currentTrackId)
-      } catch {}
-    } else if (isTauri()) {
-      const playGen = ++this.nativeGenCounter
-      this.minAcceptedPosGen = playGen
-      this.isLocallyPlaying = false
-      this.setAutoplayBlocked(false)
-      try {
-        await call('audio_play', {
-          filePath,
-          crossfadeDuration: 0,
-          startOffset: startAt,
-          channel: 'room',
-          playGen,
-        })
-        if (seq !== this.playSeq || this.desiredPaused) {
-          if (this.desiredPaused) {
-            call('audio_pause', { channel: 'room' }).catch(() => {})
-          }
-          return
-        }
+      } else {
+        // Headless / non-DOM unit test environment with no WebAudioPlayer
         this.isLocallyPlaying = true
-        this.lastFailedTrackId = null
+        this.setAutoplayBlocked(false)
         try {
           this.callbacks?.onPlaybackReady?.(this.currentTrackId)
         } catch {}
-      } catch (e) {
-        if (seq !== this.playSeq) return
-        this.isLocallyPlaying = false
-        this.lastFailedTrackId = this.currentTrackId
-        this.lastFailureAt = Date.now()
-        console.warn('[room-audio] desktop audio_play error:', e)
-        const msg = formatAudioErrorMessage(e)
-        if (msg && !isAbortLikeAudioError(msg)) {
-          this.callbacks?.onError?.(msg, this.currentTrackId)
-        }
       }
-    } else {
-      // Headless / non-DOM unit test environment with no WebAudioPlayer
-      this.isLocallyPlaying = true
-      this.setAutoplayBlocked(false)
-      try {
-        this.callbacks?.onPlaybackReady?.(this.currentTrackId)
-      } catch {}
+    } finally {
+      if (seq === this.playSeq) {
+        this.playInFlight = false
+      }
     }
   }
 
@@ -647,6 +666,7 @@ export class RoomAudioEngine {
   async load(filePath: string, startAt = 0) {
     this.currentFilePath = filePath
     this.hasEnded = false
+    this.nativeTrackLoaded = false
     this.isLocallyPlaying = false
     this.setAutoplayBlocked(false)
     this.localPosition = startAt
@@ -667,12 +687,13 @@ export class RoomAudioEngine {
   pause() {
     this.playSeq++
     this.desiredPaused = true
+    this.playInFlight = false
     this.isLocallyPlaying = false
     this.setAutoplayBlocked(false)
     if (this.webAudio) {
       ;(this.webAudio as any).setPlaybackRate?.(1.0)
       this.webAudio.pause()
-    } else if (isTauri() && !this.pendingTauriLoad) {
+    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || this.playInFlight)) {
       call('audio_pause', { channel: 'room' }).catch(() => {})
     }
   }
@@ -684,6 +705,7 @@ export class RoomAudioEngine {
   suspend() {
     this.playSeq++
     this.desiredPaused = true
+    this.playInFlight = false
     this.isLocallyPlaying = false
     this.setAutoplayBlocked(false)
     if (this.latestTarget) {
@@ -692,16 +714,34 @@ export class RoomAudioEngine {
     if (this.webAudio) {
       ;(this.webAudio as any).setPlaybackRate?.(1.0)
       this.webAudio.pause()
-    } else if (isTauri() && !this.pendingTauriLoad && (this.currentTrackId || this.currentFilePath)) {
+    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || this.playInFlight)) {
       call('audio_pause', { channel: 'room' }).catch(() => {})
     }
   }
 
   async resume(startAt?: number) {
-    if (isTauri() && this.pendingTauriLoad) {
-      const pending = this.pendingTauriLoad
+    if (this.resumeInFlight || this.playInFlight) return
+    if (isTauri() && (this.pendingTauriLoad || !this.nativeTrackLoaded)) {
+      const targetPath = this.pendingTauriLoad?.filePath ?? this.currentFilePath
+      const targetStart = startAt ?? this.pendingTauriLoad?.startAt ?? this.localPosition
+      if (!targetPath) return
       this.pendingTauriLoad = null
-      await this.play(pending.filePath, startAt ?? pending.startAt)
+      this.resumeInFlight = true
+      try {
+        await this.play(targetPath, targetStart)
+      } finally {
+        this.resumeInFlight = false
+      }
+      if (this.latestTarget) {
+        if (!this.latestTarget.isPlaying) {
+          if (this.isLocallyPlaying) this.pause()
+        } else if (
+          this.isLocallyPlaying &&
+          Math.abs(this.getPosition() - this.latestTarget.remotePosition) > DRIFT_TOLERANCE_SECONDS
+        ) {
+          this.seek(this.latestTarget.remotePosition)
+        }
+      }
       return
     }
     const missingWebSource =
@@ -711,7 +751,6 @@ export class RoomAudioEngine {
       await this.play(this.currentFilePath, startAt ?? this.localPosition)
       return
     }
-    if (this.resumeInFlight) return
     const seq = ++this.playSeq
     this.desiredPaused = false
     if (isTauri()) {
@@ -774,7 +813,15 @@ export class RoomAudioEngine {
           this.callbacks?.onPlaybackReady?.(this.currentTrackId)
         } catch {}
       } catch (e) {
+        this.nativeTrackLoaded = false
         this.isLocallyPlaying = false
+        if (seq === this.playSeq && !this.desiredPaused && this.currentFilePath) {
+          const fallbackPath = this.currentFilePath
+          const fallbackStart = startAt ?? this.localPosition
+          this.resumeInFlight = false
+          await this.play(fallbackPath, fallbackStart)
+          return
+        }
         console.warn('[room-audio] desktop audio_resume error:', e)
       } finally {
         this.resumeInFlight = false
@@ -843,10 +890,16 @@ export class RoomAudioEngine {
   }
 
   setVolume(value: number) {
+    if (this.lastAppliedVolume === value) return
+    this.lastAppliedVolume = value
     if (this.webAudio) {
       this.webAudio.setVolume(value)
     } else if (isTauri()) {
-      call('audio_set_volume', { value, channel: 'room' }).catch(() => {})
+      call('audio_set_volume', { value, channel: 'room' }).catch(() => {
+        if (this.lastAppliedVolume === value) {
+          this.lastAppliedVolume = null
+        }
+      })
     }
   }
 
@@ -854,6 +907,10 @@ export class RoomAudioEngine {
     this.loadGen++
     this.playSeq++
     this.desiredPaused = true
+    this.nativeTrackLoaded = false
+    this.playInFlight = false
+    this.resumeInFlight = false
+    this.lastAppliedVolume = null
     this.minAcceptedPosGen = this.nativeGenCounter + 1
     this.loadingTrackId = null
     this.latestTarget = null
@@ -1311,6 +1368,27 @@ export class RoomSyncService {
         this.handlePersonalPlaybackStarted()
       },
       onMediaAction: (action) => this.handleMediaAction(action),
+      onVolumeChange: (value) => {
+        if (!this.isInRoom || this.playbackSource !== 'room') return false
+        if (this.isVolumeSynced && this.canControlPlayback) {
+          void this.setVolume(value).catch(() => {})
+        } else {
+          this.setLocalVolume(value)
+        }
+        return true
+      },
+      onMuteChange: (muted) => {
+        if (!this.isInRoom || this.playbackSource !== 'room') return false
+        this.setRoomAudioMuted(muted)
+        return true
+      },
+      onRepeatModeChange: (mode) => {
+        if (!this.isInRoom || this.playbackSource !== 'room') return false
+        if (this.canControlPlayback) {
+          void this.setRepeatMode(mode).catch(() => {})
+        }
+        return true
+      },
       isRoomMember: () => this.isInRoom,
     })
     optionalExport<(h: (a: 'play' | 'pause' | 'toggle' | 'next' | 'previous') => boolean) => void>(

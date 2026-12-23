@@ -211,6 +211,9 @@ export type RoomMediaAction = 'play' | 'pause' | 'toggle' | 'next' | 'previous'
 export interface RoomPlaybackCoordinator {
   onPersonalPlay: () => Promise<void> | void
   onMediaAction?: (action: RoomMediaAction) => boolean
+  onVolumeChange?: (value: number) => boolean
+  onMuteChange?: (muted: boolean) => boolean
+  onRepeatModeChange?: (mode: 'off' | 'all' | 'one') => boolean
   isRoomMember?: () => boolean
 }
 
@@ -239,6 +242,39 @@ export function dispatchRoomMediaAction(action: RoomMediaAction): boolean {
     }
   } catch (e) {
     console.warn('[deviceSync] roomMediaActionHandler error:', e)
+  }
+  return false
+}
+
+export function dispatchRoomVolumeAction(value: number): boolean {
+  try {
+    if (roomCoordinator?.onVolumeChange) {
+      return roomCoordinator.onVolumeChange(value)
+    }
+  } catch (e) {
+    console.warn('[deviceSync] roomVolumeChange error:', e)
+  }
+  return false
+}
+
+export function dispatchRoomMuteAction(muted: boolean): boolean {
+  try {
+    if (roomCoordinator?.onMuteChange) {
+      return roomCoordinator.onMuteChange(muted)
+    }
+  } catch (e) {
+    console.warn('[deviceSync] roomMuteChange error:', e)
+  }
+  return false
+}
+
+export function dispatchRoomRepeatAction(mode: 'off' | 'all' | 'one'): boolean {
+  try {
+    if (roomCoordinator?.onRepeatModeChange) {
+      return roomCoordinator.onRepeatModeChange(mode)
+    }
+  } catch (e) {
+    console.warn('[deviceSync] roomRepeatModeChange error:', e)
   }
   return false
 }

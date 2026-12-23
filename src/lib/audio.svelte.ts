@@ -72,6 +72,54 @@ function dispatchRoomMedia(action: RoomMediaKeyAction): boolean {
     return false
   }
 }
+
+function dispatchRoomVolume(value: number): boolean {
+  const fn = optionalExport<(v: number) => boolean>(
+    deviceSyncMod,
+    'dispatchRoomVolumeAction',
+  )
+  if (typeof fn === 'function') return fn(value)
+  const getCoord = optionalExport<
+    () => { onVolumeChange?: (v: number) => boolean } | null
+  >(deviceSyncMod, 'getRoomPlaybackCoordinator')
+  try {
+    return Boolean(getCoord?.()?.onVolumeChange?.(value))
+  } catch {
+    return false
+  }
+}
+
+function dispatchRoomMute(muted: boolean): boolean {
+  const fn = optionalExport<(m: boolean) => boolean>(
+    deviceSyncMod,
+    'dispatchRoomMuteAction',
+  )
+  if (typeof fn === 'function') return fn(muted)
+  const getCoord = optionalExport<
+    () => { onMuteChange?: (m: boolean) => boolean } | null
+  >(deviceSyncMod, 'getRoomPlaybackCoordinator')
+  try {
+    return Boolean(getCoord?.()?.onMuteChange?.(muted))
+  } catch {
+    return false
+  }
+}
+
+function dispatchRoomRepeat(mode: 'off' | 'all' | 'one'): boolean {
+  const fn = optionalExport<(m: 'off' | 'all' | 'one') => boolean>(
+    deviceSyncMod,
+    'dispatchRoomRepeatAction',
+  )
+  if (typeof fn === 'function') return fn(mode)
+  const getCoord = optionalExport<
+    () => { onRepeatModeChange?: (m: 'off' | 'all' | 'one') => boolean } | null
+  >(deviceSyncMod, 'getRoomPlaybackCoordinator')
+  try {
+    return Boolean(getCoord?.()?.onRepeatModeChange?.(mode))
+  } catch {
+    return false
+  }
+}
 import { getDownloadQuality, getAutoFixMetadata } from './settingsState.svelte.ts'
 import { authState } from './authState.svelte'
 import {
@@ -1422,13 +1470,24 @@ function createAudioState() {
     // non-mirroring client act, so with nothing playing an idle browser tab
     // claimed playback and — never having had a user gesture — sat silent.
     if (!agentActionIsForUs(target_device_id)) return
-    if (action === 'next') playNext();
-    else if (action === 'previous' || action === 'prev') playPrevious();
-    else if ((action === 'set_volume' || action === 'volume') && value !== undefined) setVolume(value);
+    if (action === 'next') {
+      if (dispatchRoomMedia('next')) return
+      playNext()
+    }
+    else if (action === 'previous' || action === 'prev') {
+      if (dispatchRoomMedia('previous')) return
+      playPrevious()
+    }
+    else if ((action === 'set_volume' || action === 'volume') && value !== undefined) {
+      if (dispatchRoomVolume(value)) return
+      setVolume(value)
+    }
     else if (action === 'play' || action === 'resume') {
+      if (dispatchRoomMedia('play')) return
       if (!isPlaying) togglePlay();
     }
     else if (action === 'pause') {
+      if (dispatchRoomMedia('pause')) return
       if (isPlaying) togglePlay();
     }
     else if (action === 'set_crossfade' && value !== undefined) {
@@ -1453,23 +1512,29 @@ function createAudioState() {
       toggleRepeat();
     }
     else if (action === 'repeat_none') {
+      if (dispatchRoomRepeat('off')) return
       while (repeatMode !== 'none') toggleRepeat();
     }
     else if (action === 'repeat_all') {
+      if (dispatchRoomRepeat('all')) return
       while (repeatMode !== 'all') toggleRepeat();
     }
     else if (action === 'repeat_one') {
+      if (dispatchRoomRepeat('one')) return
       while (repeatMode !== 'one') toggleRepeat();
     }
     else if (action === 'stop') {
+      if (dispatchRoomMedia('pause')) return
       if (isPlaying) togglePlay();
       seek(0);
       currentTrack = null;
     }
     else if (action === 'mute') {
+      if (dispatchRoomMute(true)) return
       if (volume > 0) toggleMute();
     }
     else if (action === 'unmute') {
+      if (dispatchRoomMute(false)) return
       if (volume === 0) toggleMute();
     }
   })
