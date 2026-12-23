@@ -1601,18 +1601,63 @@ impl NgcPeerBackend for OmniPeerBackend {
                 });
             }
 
+            const RESERVED_PEER_DIRECTIVES: &[&str] = &[
+                "skip",
+                "include",
+                "deprecated",
+                "specifiedBy",
+                "oneOf",
+                "branch",
+                "capabilityGroup",
+                "key",
+                "join",
+                "sideEffect",
+                "compensate",
+                "auth",
+                "cost",
+                "provenance",
+                "temporal",
+                "pii",
+                "budget",
+                "dryRun",
+                "format",
+                "defer",
+                "stream",
+            ];
+
             let mut filtered_schema = (*snap.schema).clone();
+            filtered_schema.directive_definitions.retain(|name, _| {
+                let dname = name.as_str();
+                !dname.starts_with("__") && !RESERVED_PEER_DIRECTIVES.contains(&dname)
+            });
+            filtered_schema.types.retain(|name, _| {
+                let tname = name.as_str();
+                !tname.starts_with("__") && !gap_core::ids::is_reserved_builtin_type(tname)
+            });
+            let mut empty_roots: Vec<&'static str> = Vec::new();
             for root_ty in ["Query", "Mutation", "Subscription"] {
                 if let Some(ExtendedType::Object(obj_node)) = filtered_schema.types.get_mut(root_ty)
                 {
                     let obj = obj_node.make_mut();
                     obj.fields.retain(|name, _| {
                         let fname = name.as_str();
-                        fname == "gap"
-                            || fname.starts_with("__")
-                            || visible_root_fields
+                        fname != "gap"
+                            && !fname.starts_with("__")
+                            && visible_root_fields
                                 .contains(&(root_ty.to_owned(), fname.to_owned()))
                     });
+                    if root_ty != "Query" && obj.fields.is_empty() {
+                        empty_roots.push(root_ty);
+                    }
+                }
+            }
+            for root_ty in empty_roots {
+                filtered_schema.types.shift_remove(root_ty);
+                let sdef = filtered_schema.schema_definition.make_mut();
+                if root_ty == "Mutation" {
+                    sdef.mutation = None;
+                } else if root_ty == "Subscription" {
+                    sdef.subscription = None;
                 }
             }
 

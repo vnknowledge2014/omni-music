@@ -3718,6 +3718,16 @@ async fn test_v124_submit_task_delegate_librarian_and_live_subscription_stream()
     std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
     let dir = TempDir::new().unwrap();
     let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    std::fs::write(
+        handles.app_data_dir().join("settings.json"),
+        serde_json::to_string(&json!({
+            "agent_model": "openai/test-offline-model",
+            "api_base_url": "http://127.0.0.1:9",
+            "use_system_one": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let stores = OmniGapStores::open_default(dir.path().join("gap")).unwrap();
     let engine = OmniGapEngine::build_omni_music_engine(
         stores,
@@ -3778,19 +3788,26 @@ async fn test_v124_submit_task_delegate_librarian_and_live_subscription_stream()
         },
     );
 
+    let stop_emit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_emit_task = Arc::clone(&stop_emit);
     let emit_handles = Arc::clone(&handles);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        emit_handles.emit_event(
-            "playback-state",
-            json!({
-                "device_id": "sub-live-dev-1",
-                "is_playing": true
-            }),
-        );
+    let emitter = tokio::spawn(async move {
+        for _ in 0..100 {
+            if stop_emit_task.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            emit_handles.emit_event(
+                "playback-state",
+                json!({
+                    "device_id": "sub-live-dev-1",
+                    "is_playing": true
+                }),
+            );
+        }
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let ev = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
@@ -3811,6 +3828,8 @@ async fn test_v124_submit_task_delegate_librarian_and_live_subscription_stream()
             break candidate;
         }
     };
+    stop_emit.store(true, std::sync::atomic::Ordering::Relaxed);
+    emitter.abort();
     assert_eq!(ev["event"], "playback-state");
     assert_eq!(ev["device_id"], "sub-live-dev-1");
 }
@@ -5546,6 +5565,19 @@ async fn ngc_peer_uds_describe_query_mutate_and_host_desktop_deny_e2e() {
     assert!(
         !desc.operations.iter().any(|op| op.name == "system.getServerInfo"),
         "host:desktop ops must be hidden from peer Describe"
+    );
+    assert!(
+        !desc.schema_sdl.contains("directive @oneOf"),
+        "peer Describe schema_sdl must not redefine @oneOf (GQL-004)"
+    );
+    assert!(
+        !desc.schema_sdl.contains("type GapQuery"),
+        "peer Describe schema_sdl must not redefine GapQuery (GQL-004)"
+    );
+    assert!(
+        !desc.schema_sdl.contains("gap: GapQuery!")
+            && !desc.schema_sdl.contains("gap: GapMutation!"),
+        "peer Describe schema_sdl must omit root gap fields"
     );
 
     let make_ctx = |req_id: &str, idem: &str| {
