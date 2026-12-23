@@ -2762,6 +2762,74 @@ pub async fn align_lyrics_with_ai(
     align_or_transcribe_lyrics_with_ai(app, audio_path, Some(plain_lyrics), None, None).await
 }
 
+pub(crate) fn extract_ai_aligner_error_summary(stdout: &str, stderr: &str) -> String {
+    let filter_lines = |raw: &str| -> Vec<String> {
+        raw.replace('\r', "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                if line.is_empty() {
+                    return false;
+                }
+                let is_tqdm =
+                    line.contains("%|") || line.contains("iB/s]") || line.contains("B/s]");
+                let is_warning =
+                    line.contains("UserWarning:") || line.contains("warnings.warn(");
+                let is_ffmpeg_noise = line.contains("Broken pipe")
+                    || line.contains("Error muxing a packet")
+                    || line.contains("Error submitting a packet")
+                    || line.contains("Task finished with error")
+                    || line.contains("Terminating thread")
+                    || line.contains("Error writing trailer")
+                    || line.contains("Error closing file")
+                    || line.contains("Last message repeated");
+                !(is_tqdm || is_warning || is_ffmpeg_noise)
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let err_lines = filter_lines(stderr);
+    let out_lines = filter_lines(stdout);
+    let is_explicit_error = |line: &str| -> bool {
+        let upper = line.to_ascii_uppercase();
+        upper.contains("ERROR")
+            || line.contains("ModuleNotFoundError:")
+            || line.contains("ImportError:")
+            || line.contains("RuntimeError:")
+            || line.contains("FileNotFoundError:")
+            || line.contains("ValueError:")
+            || line.contains("Exception:")
+    };
+
+    let picked = err_lines
+        .iter()
+        .rev()
+        .find(|l| is_explicit_error(l))
+        .or_else(|| out_lines.iter().rev().find(|l| is_explicit_error(l)))
+        .cloned()
+        .unwrap_or_else(|| {
+            let source = if !err_lines.is_empty() {
+                &err_lines
+            } else {
+                &out_lines
+            };
+            let start = source.len().saturating_sub(2);
+            source[start..].join(" | ")
+        });
+
+    if picked.is_empty() {
+        return "Không rõ nguyên nhân lỗi.".to_owned();
+    }
+    if picked.chars().count() > 320 {
+        let mut s: String = picked.chars().take(320).collect();
+        s.push('…');
+        s
+    } else {
+        picked
+    }
+}
+
 pub async fn align_or_transcribe_lyrics_with_ai(
     app: tauri::AppHandle,
     audio_path: String,
@@ -2821,6 +2889,7 @@ pub async fn align_or_transcribe_lyrics_with_ai(
     // Run Whisper forced-alignment / transcription on a blocking thread so we never stall Tauri's async executor.
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(python_bin);
+        cmd.env("TQDM_DISABLE", "1");
         cmd.arg(&script_path).arg(&resolved_audio_path);
         let _temp_holder = if is_transcribe {
             cmd.arg("--transcribe");
@@ -2846,10 +2915,11 @@ pub async fn align_or_transcribe_lyrics_with_ai(
         if output.status.success() {
             let trimmed = stdout.trim().to_string();
             if trimmed.is_empty() {
+                let summary = extract_ai_aligner_error_summary(&stdout, &stderr);
                 return Err(format!(
-                    "AI {} thất bại: Kết quả trả về trống.\n{}",
+                    "AI {} thất bại: Kết quả trả về trống. {}",
                     if is_transcribe { "Transcribe" } else { "Alignment" },
-                    stderr
+                    summary
                 ));
             }
             return Ok(trimmed);
@@ -2859,11 +2929,11 @@ pub async fn align_or_transcribe_lyrics_with_ai(
             return Err("Thiếu thư viện AI. Vui lòng mở Terminal và chạy lệnh: pip3.11 install stable-ts torch --break-system-packages".to_string());
         }
 
+        let summary = extract_ai_aligner_error_summary(&stdout, &stderr);
         Err(format!(
-            "AI {} thất bại: {}\n{}",
+            "AI {} thất bại: {}",
             if is_transcribe { "Transcribe" } else { "Alignment" },
-            stdout,
-            stderr
+            summary
         ))
     })
     .await
@@ -3454,5 +3524,29 @@ mod tests {
         let (synced, plain) = parse_lrc_content(content);
         assert_eq!(synced, None);
         assert_eq!(plain.as_deref(), Some(content));
+    }
+
+    #[test]
+    fn test_extract_ai_aligner_error_summary_filters_tqdm_and_ffmpeg_noise() {
+        let stderr = concat!(
+            "0%| | 0.00/139M [00:00<?, ?iB/s]\r",
+            "12%|█ | 16.0M/139M [00:05<00:35, 3.51MiB/s]\n",
+            "UserWarning: FP16 is not supported on CPU; using FP32 instead\n",
+            "  warnings.warn(\"FP16 is not supported on CPU; using FP32 instead\")\n",
+            "Language not provided. Auto-detecting language...\n",
+            "Detected language: en\n",
+            "ERROR during transcription: No module named 'packaging'\n",
+            "[aost#0:0/pcm_s16le @ 0x7fe] Error submitting a packet to the muxer: Broken pipe\n",
+            "    Last message repeated 1 times\n",
+            "[out#0/s16le @ 0x7fe] Error muxing a packet\n",
+            "[out#0/s16le @ 0x7fe] Task finished with error: Broken pipe\n",
+            "[out#0/s16le @ 0x7fe] Terminating thread with error: Broken pipe\n",
+            "[out#0/s16le @ 0x7fe] Error writing trailer: Broken pipe\n",
+            "[out#0/s16le @ 0x7fe] Error closing file: Broken pipe\n"
+        );
+        assert_eq!(
+            extract_ai_aligner_error_summary("", stderr),
+            "ERROR during transcription: No module named 'packaging'"
+        );
     }
 }

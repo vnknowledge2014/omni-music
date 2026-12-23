@@ -12,6 +12,7 @@ Usage:
 """
 
 import sys
+import importlib.util
 import json
 import tempfile
 import os
@@ -20,6 +21,8 @@ import contextlib
 
 # Enable MPS fallback to CPU for operators that are not supported on MPS natively (like SparseMPS)
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+# Disable tqdm download/transcription progress bars so they never pollute stderr error messages
+os.environ.setdefault("TQDM_DISABLE", "1")
 # Tauri Mac GUI doesn't inherit /usr/local/bin or /opt/homebrew/bin in PATH, so ffmpeg is missing
 os.environ["PATH"] += os.pathsep + "/usr/local/bin" + os.pathsep + "/opt/homebrew/bin"
 import io
@@ -139,7 +142,41 @@ def align_lyrics(audio_path, text_path, transcribe_mode=False):
 
         try:
             if transcribe_mode:
-                result = model.transcribe(audio_path, language=language_arg, vad=True)
+                use_fp16 = device == "cuda"
+                has_packaging = importlib.util.find_spec("packaging") is not None
+                if has_packaging:
+                    try:
+                        result = model.transcribe(
+                            audio_path,
+                            language=language_arg,
+                            vad=True,
+                            fp16=use_fp16,
+                            verbose=None,
+                        )
+                    except Exception as vad_err:
+                        print(
+                            f"WARNING: Silero VAD unavailable ({vad_err}); retrying transcription without VAD.",
+                            file=sys.stderr,
+                        )
+                        result = model.transcribe(
+                            audio_path,
+                            language=language_arg,
+                            vad=False,
+                            fp16=use_fp16,
+                            verbose=None,
+                        )
+                else:
+                    print(
+                        "WARNING: Optional 'packaging' module missing for Silero VAD; transcribing without VAD.",
+                        file=sys.stderr,
+                    )
+                    result = model.transcribe(
+                        audio_path,
+                        language=language_arg,
+                        vad=False,
+                        fp16=use_fp16,
+                        verbose=None,
+                    )
             else:
                 text_input = '\n'.join(lines)
                 result = model.align(audio_path, text_input, language=language_arg, original_split=True)
