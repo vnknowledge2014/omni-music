@@ -278,6 +278,103 @@ pub struct MediaConnector {
     tasks: Arc<RwLock<BTreeMap<String, TrackedDownloadTask>>>,
 }
 
+pub(crate) fn normalize_image_search_query(raw: &str) -> String {
+    const NOISE_TOKENS: &[&str] = &[
+        "artist", "official", "portrait", "photo", "picture", "image", "images", "wallpaper",
+        "cover", "artwork", "album", "playlist", "high", "quality", "hd", "4k", "ảnh", "anh",
+        "bìa", "bia", "hình", "hinh", "chân", "chan", "dung", "chất", "chat", "lượng", "luong",
+        "cao", "đẹp", "dep", "phù", "phu", "hợp", "hop", "với", "voi", "của", "cua", "cho",
+        "tìm", "tim", "nghệ", "nghe", "sĩ", "si", "ca",
+    ];
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let kept: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|tok| {
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+                .to_lowercase();
+            !clean.is_empty() && !NOISE_TOKENS.contains(&clean.as_str())
+        })
+        .collect();
+    if kept.is_empty() {
+        trimmed.to_owned()
+    } else {
+        kept.join(" ")
+    }
+}
+
+pub(crate) fn parse_itunes_artwork_urls(json_val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = json_val.get("results").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(art) = item.get("artworkUrl100").and_then(Value::as_str) {
+                let upgraded = art.replace("100x100bb", "600x600bb");
+                if upgraded.starts_with("https://") {
+                    out.push(upgraded);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_wikipedia_pageimage_urls(json_val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(pages) = json_val
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    let mut keys: Vec<&String> = pages.keys().collect();
+    keys.sort();
+    for k in keys {
+        let Some(page) = pages.get(k) else {
+            continue;
+        };
+        let src = page
+            .get("original")
+            .and_then(|o| o.get("source"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                page.get("thumbnail")
+                    .and_then(|t| t.get("source"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(url) = src {
+            let lower = url.to_ascii_lowercase();
+            let path_part = lower.split('?').next().unwrap_or(&lower);
+            let is_raster = path_part.ends_with(".jpg")
+                || path_part.ends_with(".jpeg")
+                || path_part.ends_with(".png")
+                || path_part.ends_with(".webp");
+            if url.starts_with("https://") && is_raster {
+                out.push(url.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn filter_valid_image_urls(urls: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("https://")
+            && crate::downloader::validate_fetch_url(trimmed).is_ok()
+            && seen.insert(trimmed.to_owned())
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 impl MediaConnector {
     #[must_use]
     pub fn new(handles: Arc<OmniRuntimeHandles>) -> Self {
@@ -731,10 +828,10 @@ impl Connector for MediaConnector {
                 ex("Tìm kiếm thông tin âm nhạc trên web", "query { webSearch(query: \"ý nghĩa bài hát Lạc Trôi\") { query results } }"),
                 ex("搜索互联网获取音乐资料", "query { webSearch(query: \"City Pop history\") { query results } }"),
             ], "", false, vec![]),
-            op_desc("imageSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: spotlighted T2 album artwork & cover search (iTunes + DuckDuckGo -> Wikipedia -> Obscura fallback).", vec![
-                ex("Find high-res album artwork URL", "query { imageSearch(query: \"Random Access Memories Daft Punk\") { query urls } }"),
-                ex("Tìm ảnh bìa album chất lượng cao", "query { imageSearch(query: \"Sơn Tùng Sky Tour\") { query urls } }"),
-                ex("搜索高分辨率专辑封面图片", "query { imageSearch(query: \"范特西 周杰伦\") { query urls } }"),
+            op_desc("imageSearch", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: spotlighted T2 album artwork & artist portrait search (iTunes + Wikipedia PageImages). Pass a concise artist or album name; returns verified https:// image URLs via { query urls }.", vec![
+                ex("Find high-res album artwork or artist portrait URL", "query { imageSearch(query: \"Daft Punk\") { query urls } }"),
+                ex("Tìm ảnh bìa album hoặc chân dung nghệ sĩ chất lượng cao", "query { imageSearch(query: \"Sơn Tùng M-TP\") { query urls } }"),
+                ex("搜索高分辨率专辑封面或歌手写真图片", "query { imageSearch(query: \"周杰伦\") { query urls } }"),
             ], "", false, vec![]),
             op_desc("searchHeadphoneEq", ProtoOpKind::Query, SideEffectHint::SeNone, "Agent tool: look up 10-band AutoEQ headphone frequency compensation profile.", vec![
                 ex("Find AutoEQ preset for Sony WH-1000XM5", "query { searchHeadphoneEq(query: \"Sony WH-1000XM5\") { found headphone gains } }"),
@@ -925,38 +1022,65 @@ impl Connector for MediaConnector {
                 let query = req_str(&args, &["query"])?;
                 let q_for_task = query.clone();
                 let urls = tokio::task::spawn_blocking(move || {
-                    let itunes_url = format!(
-                        "https://itunes.apple.com/search?term={}&entity=album&limit=3",
-                        urlencoding::encode(&q_for_task)
-                    );
-                    let mut out = Vec::new();
+                    let raw = q_for_task.trim();
+                    let cleaned = normalize_image_search_query(raw);
+                    let mut candidates = Vec::new();
                     if let Ok(client) = reqwest::blocking::Client::builder()
                         .timeout(std::time::Duration::from_secs(6))
+                        .https_only(true)
+                        .user_agent("OmniMusic/0.1.0 (https://github.com/vnknowledge2014/omni_music)")
                         .build()
                     {
-                        if let Ok(resp) = client.get(&itunes_url).send() {
-                            if let Ok(json_val) = resp.json::<Value>() {
-                                if let Some(arr) = json_val.get("results").and_then(Value::as_array)
-                                {
-                                    for item in arr {
-                                        if let Some(art) =
-                                            item.get("artworkUrl100").and_then(Value::as_str)
-                                        {
-                                            out.push(art.replace("100x100bb.jpg", "600x600bb.jpg"));
-                                        }
-                                    }
-                                }
+                        let fetch_itunes = |term: &str, entity: &str| -> Vec<String> {
+                            let url = format!(
+                                "https://itunes.apple.com/search?term={}&entity={entity}&limit=5",
+                                urlencoding::encode(term)
+                            );
+                            client
+                                .get(&url)
+                                .send()
+                                .ok()
+                                .filter(|r| r.status().is_success())
+                                .and_then(|r| r.json::<Value>().ok())
+                                .map(|v| parse_itunes_artwork_urls(&v))
+                                .unwrap_or_default()
+                        };
+                        let fetch_wiki = |host: &str, term: &str| -> Vec<String> {
+                            let url = format!(
+                                "https://{host}/w/api.php?action=query&generator=search&gsrsearch={}&gsrlimit=3&prop=pageimages&piprop=thumbnail|original&pithumbsize=800&format=json",
+                                urlencoding::encode(term)
+                            );
+                            client
+                                .get(&url)
+                                .send()
+                                .ok()
+                                .filter(|r| r.status().is_success())
+                                .and_then(|r| r.json::<Value>().ok())
+                                .map(|v| parse_wikipedia_pageimage_urls(&v))
+                                .unwrap_or_default()
+                        };
+
+                        // Tier 1: iTunes album/song artwork.
+                        let mut itunes = fetch_itunes(raw, "album");
+                        if itunes.is_empty() && !cleaned.is_empty() && cleaned != raw {
+                            itunes = fetch_itunes(&cleaned, "album");
+                        }
+                        if itunes.is_empty() && !cleaned.is_empty() {
+                            itunes = fetch_itunes(&cleaned, "song");
+                        }
+                        candidates.extend(itunes);
+
+                        // Tier 2: Wikipedia PageImages for artist portraits & album covers.
+                        if !cleaned.is_empty() {
+                            candidates.extend(fetch_wiki("en.wikipedia.org", &cleaned));
+                            if filter_valid_image_urls(candidates.clone()).len() < 3 {
+                                candidates.extend(fetch_wiki("vi.wikipedia.org", &cleaned));
                             }
                         }
                     }
-                    if out.is_empty() {
-                        if let Ok(fallback) =
-                            crate::agent::perform_web_search(&format!("{q_for_task} album cover"))
-                        {
-                            out.extend(fallback);
-                        }
-                    }
-                    out
+                    let mut valid = filter_valid_image_urls(candidates);
+                    valid.truncate(8);
+                    valid
                 })
                 .await
                 .map_err(|e| ngc_internal(format!("join error: {e}")))?;
@@ -1464,5 +1588,56 @@ mod tests {
             Some("yt123")
         );
         cancel.cancel();
+    }
+
+    #[test]
+    fn image_search_helpers_normalize_parse_and_filter_urls() {
+        assert_eq!(
+            normalize_image_search_query("Ava Max artist official portrait high quality"),
+            "Ava Max"
+        );
+        assert_eq!(
+            normalize_image_search_query("Tìm ảnh bìa chân dung chất lượng cao cho Ava Max"),
+            "Ava Max"
+        );
+        assert_eq!(normalize_image_search_query("artist portrait"), "artist portrait");
+
+        let itunes = json!({
+            "results": [
+                { "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg" },
+                { "artworkUrl100": "http://insecure.example.com/100x100bb.jpg" }
+            ]
+        });
+        assert_eq!(
+            parse_itunes_artwork_urls(&itunes),
+            vec!["https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg"]
+        );
+
+        let wiki = json!({
+            "query": {
+                "pages": {
+                    "1": { "original": { "source": "https://upload.wikimedia.org/wikipedia/commons/a/ava.jpg" } },
+                    "2": { "thumbnail": { "source": "https://upload.wikimedia.org/wikipedia/commons/b/flag.svg" } },
+                    "3": { "thumbnail": { "source": "https://upload.wikimedia.org/wikipedia/commons/c/cover.png" } }
+                }
+            }
+        });
+        let wiki_urls = parse_wikipedia_pageimage_urls(&wiki);
+        assert_eq!(wiki_urls.len(), 2);
+        assert!(wiki_urls.iter().any(|u| u.ends_with("/ava.jpg")));
+        assert!(wiki_urls.iter().any(|u| u.ends_with("/cover.png")));
+
+        let filtered = filter_valid_image_urls(vec![
+            "Ava Max Album Covers: Discover HD artwork".to_owned(),
+            "http://example.com/a.jpg".to_owned(),
+            "javascript:alert(1)".to_owned(),
+            "https://127.0.0.1/secret.png".to_owned(),
+            "https://upload.wikimedia.org/wikipedia/commons/a/ava.jpg".to_owned(),
+            "https://upload.wikimedia.org/wikipedia/commons/a/ava.jpg".to_owned(),
+        ]);
+        assert_eq!(
+            filtered,
+            vec!["https://upload.wikimedia.org/wikipedia/commons/a/ava.jpg"]
+        );
     }
 }

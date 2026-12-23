@@ -204,6 +204,39 @@ impl LibraryConnector {
         Self { handles }
     }
 
+    async fn resolve_playlist_cover_arg(
+        &self,
+        raw_cover: &str,
+        allow_local_abs_path: bool,
+    ) -> Result<String, NgcErrorInfo> {
+        let trimmed = raw_cover.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        if trimmed.starts_with("asset://localhost") {
+            return Ok(trimmed.to_owned());
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let app_data_dir = self.handles.app_data_dir();
+            let url_owned = trimmed.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                crate::commands::playlist::download_and_save_playlist_cover_in_dir(
+                    &app_data_dir,
+                    &url_owned,
+                )
+            })
+            .await
+            .map_err(|e| ngc_internal(format!("join error: {e}")))?
+            .map_err(|e| ngc_invalid(format!("invalid or unreachable coverUrl: {e}")));
+        }
+        if allow_local_abs_path && std::path::Path::new(trimmed).is_absolute() {
+            return Ok(trimmed.to_owned());
+        }
+        Err(ngc_invalid(
+            "coverUrl must be a valid https:// image URL or asset:// cover path",
+        ))
+    }
+
     fn hydrate_track_values(
         conn: &rusqlite::Connection,
         tracks: &[crate::db::Track],
@@ -681,10 +714,11 @@ impl Connector for LibraryConnector {
                 ex("tạo playlist danh sách phát mới", "mutation { createPlaylist(name: \"Chill\") { id name } }"),
                 ex("创建新播放列表歌单", "mutation { createPlaylist(name: \"Chill\") { id name } }"),
             ], "library.deletePlaylist", true, vec!["id"]),
-            op_desc("updatePlaylist", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Update playlist name, description, or cover URL.", vec![
+            op_desc("updatePlaylist", ProtoOpKind::Mutation, SideEffectHint::SeReversible, "Update playlist name, description, or cover URL (omitted fields are preserved; returns Boolean!).", vec![
                 ex("rename update playlist details", "mutation { updatePlaylist(id: \"p1\", name: \"Night\") }"),
-                ex("đổi tên cập nhật thông tin playlist", "mutation { updatePlaylist(id: \"p1\", name: \"Night\") }"),
-                ex("更新重命名播放列表", "mutation { updatePlaylist(id: \"p1\", name: \"Night\") }"),
+                ex("update playlist cover artwork URL", "mutation { updatePlaylist(id: \"p1\", coverUrl: \"https://example.com/cover.jpg\") }"),
+                ex("đổi tên cập nhật thông tin hoặc ảnh bìa playlist", "mutation { updatePlaylist(id: \"p1\", name: \"Night\") }"),
+                ex("更新重命名播放列表或封面", "mutation { updatePlaylist(id: \"p1\", name: \"Night\") }"),
             ], "library.updatePlaylist", true, vec![]),
             op_desc("deletePlaylist", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a playlist permanently or compensate creation.", vec![
                 ex("delete remove playlist", "mutation { deletePlaylist(playlistId: \"p1\") }"),
@@ -1231,7 +1265,12 @@ impl Connector for LibraryConnector {
             "createPlaylist" => {
                 let name = req_str(&args, &["name"])?;
                 let description = arg_str(&args, &["description"]);
-                let cover_url = arg_str(&args, &["coverUrl", "cover_url"]).unwrap_or_default();
+                let raw_cover_url = arg_str(&args, &["coverUrl", "cover_url"]).unwrap_or_default();
+                let cover_url = if raw_cover_url.trim().is_empty() {
+                    String::new()
+                } else {
+                    self.resolve_playlist_cover_arg(&raw_cover_url, false).await?
+                };
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1268,37 +1307,62 @@ impl Connector for LibraryConnector {
                     return mutate_ok(Value::Bool(true), "");
                 }
                 let id = req_str(&args, &["id", "playlistId", "playlist_id"])?;
-                let name = req_str(&args, &["name"])?;
-                let description = arg_str(&args, &["description"]);
-                let cover_url = arg_str(&args, &["coverUrl", "cover_url"]).unwrap_or_default();
+                let has_name_arg = args.contains_key("name");
+                let has_desc_arg = args.contains_key("description");
+                let has_cover_arg =
+                    args.contains_key("coverUrl") || args.contains_key("cover_url");
+                if !has_name_arg && !has_desc_arg && !has_cover_arg {
+                    return Err(ngc_invalid(
+                        "updatePlaylist requires at least one of name, description, or coverUrl",
+                    ));
+                }
+                let provided_name = arg_str(&args, &["name"])
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let provided_desc = arg_str(&args, &["description"]);
+                let raw_cover_url = arg_str(&args, &["coverUrl", "cover_url"]).unwrap_or_default();
+                let resolved_cover = if has_cover_arg {
+                    Some(self.resolve_playlist_cover_arg(&raw_cover_url, false).await?)
+                } else {
+                    None
+                };
 
                 let undo_tok = self
                     .handles
                     .with_db_conn(|conn| {
                         let prev = crate::db::get_playlists(conn)
-                            .ok()
-                            .and_then(|pls| pls.into_iter().find(|p| p.id == id));
-                        let tok = if let Some(p) = prev {
-                            Self::record_undo_conn(
-                                conn,
-                                "playlist_update",
-                                &format!("Cập nhật playlist '{}'", p.name),
-                                json!({
-                                    "playlist_id": p.id,
-                                    "name": p.name,
-                                    "description": p.description,
-                                    "cover_url": p.cover_url,
-                                }),
-                            )
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|p| p.id == id)
+                            .ok_or_else(|| format!("playlist `{id}` not found"))?;
+                        let effective_name = provided_name
+                            .clone()
+                            .unwrap_or_else(|| prev.name.clone());
+                        let effective_desc = if has_desc_arg {
+                            provided_desc.clone()
                         } else {
-                            String::new()
+                            prev.description.clone()
                         };
+                        let effective_cover = resolved_cover
+                            .clone()
+                            .unwrap_or_else(|| prev.cover_url.clone());
+                        let tok = Self::record_undo_conn(
+                            conn,
+                            "playlist_update",
+                            &format!("Cập nhật playlist '{}'", prev.name),
+                            json!({
+                                "playlist_id": prev.id,
+                                "name": prev.name,
+                                "description": prev.description,
+                                "cover_url": prev.cover_url,
+                            }),
+                        );
                         crate::db::update_playlist(
                             conn,
                             &id,
-                            &name,
-                            description.as_deref(),
-                            &cover_url,
+                            &effective_name,
+                            effective_desc.as_deref(),
+                            &effective_cover,
                         )
                         .map_err(|e| e.to_string())?;
                         Ok(tok)

@@ -447,7 +447,7 @@ fn is_public_host(host: &str, port: u16) -> bool {
 }
 
 /// Validate an http(s) URL that we are about to fetch server-side.
-fn validate_fetch_url(url: &str) -> Result<(), String> {
+pub(crate) fn validate_fetch_url(url: &str) -> Result<(), String> {
     let lower = url.trim().to_ascii_lowercase();
     let (rest, default_port) = match lower.strip_prefix("https://") {
         Some(r) => (r, 443u16),
@@ -483,6 +483,7 @@ pub fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .user_agent("OmniMusic/0.1.0 (https://github.com/vnknowledge2014/omni_music)")
         // Validate every redirect hop so an allowed host cannot bounce us to
         // http://169.254.169.254/.
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

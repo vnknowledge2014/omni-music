@@ -1001,12 +1001,22 @@ pub fn classify_tool_outcome(result: &str) -> &'static str {
         return "error";
     }
 
-    // Check for JSON error / status (including GraphQL errors wrapped with `<gap:untrusted>` tags
-    // and `runPipeline`/`pipeline` partial/step failures).
+    // Check for JSON error / status (including GraphQL errors wrapped with `<gap:untrusted>` tags,
+    // trailing `[GAP_SCHEMA_HINT]` guidance suffixes, and `runPipeline`/`pipeline` partial/step failures).
+    let stripped_no_hint = stripped_trimmed
+        .split("\n\n[GAP_SCHEMA_HINT]")
+        .next()
+        .unwrap_or(stripped_trimmed)
+        .trim();
     let marker_stripped = strip_untrusted_tag_markers(raw_trimmed);
-    let marker_trimmed = marker_stripped.trim();
-    let json_candidate = if stripped_trimmed.starts_with('{') {
-        Some(stripped_trimmed.to_owned())
+    let marker_trimmed = marker_stripped
+        .trim()
+        .split("\n\n[GAP_SCHEMA_HINT]")
+        .next()
+        .unwrap_or(marker_stripped.trim())
+        .trim();
+    let json_candidate = if stripped_no_hint.starts_with('{') {
+        Some(stripped_no_hint.to_owned())
     } else if marker_trimmed.starts_with('{') {
         Some(marker_trimmed.to_owned())
     } else {
@@ -4409,5 +4419,11 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reconciled).unwrap();
         assert_eq!(parsed["id"], "trk-live-1");
         assert_eq!(parsed["activeTab"], "artists");
+    }
+
+    #[test]
+    fn test_classify_tool_outcome_strips_trailing_gap_schema_hint() {
+        let output = "{\"errors\":[{\"message\":\"type `media_ImageSearchResult` does not have a field `id`\",\"extensions\":{\"code\":\"GAP_UNKNOWN_FIELD\"}}]}\n\n[GAP_SCHEMA_HINT] Use `{ imageSearch(query: \"...\") { query urls } }`.";
+        assert_eq!(classify_tool_outcome(output), "error");
     }
 }

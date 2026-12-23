@@ -4,6 +4,7 @@ type Handler = (event: { payload: any }) => Promise<void> | void
 const subscribers = new Map<string, Handler[]>()
 let mockIsTauri = true
 const mockCall = vi.fn<(...args: any[]) => Promise<any>>(async () => undefined)
+const mockDecideAndResume = vi.fn<(...args: any[]) => Promise<any>>(async () => ({ approved: true, envelope: {} }))
 const mockAskHuman = vi.fn<(msg: string, opts?: any) => Promise<boolean>>(async () => false)
 
 vi.mock('../lib/backend', async (importOriginal) => {
@@ -11,6 +12,7 @@ vi.mock('../lib/backend', async (importOriginal) => {
   return {
     ...actual,
     call: (...args: any[]) => (mockCall as any)(...args),
+    decideAndResumeGapApproval: (...args: any[]) => (mockDecideAndResume as any)(...args),
     subscribe: (event: string, handler: Handler) => {
       const list = subscribers.get(event) ?? []
       list.push(handler)
@@ -33,6 +35,7 @@ describe('audio.svelte.ts agent-confirm-destructive hygiene', () => {
 
   beforeEach(() => {
     mockCall.mockClear()
+    mockDecideAndResume.mockClear()
     mockAskHuman.mockReset()
     mockAskHuman.mockResolvedValue(false)
     mockIsTauri = true
@@ -120,6 +123,59 @@ describe('audio.svelte.ts agent-confirm-destructive hygiene', () => {
     })
     expect(mockCall).toHaveBeenCalledWith('save_agent_message', expect.objectContaining({
       sessionId: 'sess-2',
+    }))
+  })
+
+  it('approves and resumes generic gap_approval mutations when human confirms', async () => {
+    mockAskHuman.mockResolvedValueOnce(true)
+    await dispatchConfirm({
+      kind: 'gap_approval',
+      operation: 'library.updatePlaylist',
+      summary: 'Cập nhật ảnh bìa playlist "Ava Max"',
+      task_id: 'task-1',
+      approval_id: 'apr-1',
+      idempotency_key: 'idem-1',
+      mutation_query: 'mutation { updatePlaylist(id: "p1", coverUrl: "https://example.com/a.jpg") }',
+      mutation_variables: { id: 'p1' },
+      agent_session_id: 'sess-gap-1',
+    })
+
+    expect(mockDecideAndResume).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      approvalId: 'apr-1',
+      idempotencyKey: 'idem-1',
+      approve: true,
+      mutationQuery: 'mutation { updatePlaylist(id: "p1", coverUrl: "https://example.com/a.jpg") }',
+      mutationVariables: { id: 'p1' },
+      note: 'UI approved',
+    })
+    expect(mockCall).toHaveBeenCalledWith('save_agent_message', expect.objectContaining({
+      sessionId: 'sess-gap-1',
+    }))
+  })
+
+  it('records denial for generic gap_approval mutations without replaying', async () => {
+    mockAskHuman.mockResolvedValueOnce(false)
+    await dispatchConfirm({
+      kind: 'gap_approval',
+      operation: 'library.updatePlaylist',
+      summary: 'Cập nhật playlist "Ava Max"',
+      task_id: 'task-2',
+      approval_id: 'apr-2',
+      idempotency_key: 'idem-2',
+      mutation_query: 'mutation { updatePlaylist(id: "p1", coverUrl: "https://example.com/b.jpg") }',
+      agent_session_id: 'sess-gap-2',
+    })
+
+    expect(mockDecideAndResume).toHaveBeenCalledWith({
+      taskId: 'task-2',
+      approvalId: 'apr-2',
+      idempotencyKey: 'idem-2',
+      approve: false,
+      note: 'UI denied',
+    })
+    expect(mockCall).toHaveBeenCalledWith('save_agent_message', expect.objectContaining({
+      sessionId: 'sess-gap-2',
     }))
   })
 })

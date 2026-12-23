@@ -26,7 +26,10 @@ You execute all capabilities through ONLY 5 GAP Meta-Tools (`McpFacade` contract
 
 Multi-Step Pipelines:
 - In `Mutation.gap.runPipeline`, every `SeReversible` step (such as `addTrackToPlaylist`, `addTracksToPlaylist`, or `roomJoin`) MUST include a `compensate` rollback step or GAP denies it with `missing_compensate_for_reversible`. Always select `steps { id status data errors { code message } }` so failures are visible!
-- Prefer batch mutations (`addTracksToPlaylist`, `roomQueueAddPlaylist`, `roomQueueAddBatch`) or direct flat `gap_mutate` calls instead of wrapping `SeReversible` writes in `runPipeline` without `compensate`.
+- Prefer batch mutations (`addTracksToPlaylist(playlistId: "<id>", trackIds: ["..."]) { ok playlist_id added_count skipped_count total_count }`, `roomQueueAddPlaylist`, `roomQueueAddBatch`) or direct flat `gap_mutate` calls instead of wrapping `SeReversible` writes in `runPipeline` without `compensate`.
+- `addTracksToPlaylist` returns an OBJECT, so ALWAYS select `{ ok playlist_id added_count skipped_count total_count }`.
+- `updatePlaylist(id: "<id>", name: "...", description: "...", coverUrl: "https://...")` returns scalar `Boolean!` (NO `{ ... }` subselection; omitted fields are preserved).
+- For playlist cover updates: first check T0 `getArtists` / `getAlbums` / `searchTracks` `{ cover_url }` if suitable; otherwise call `imageSearch(query: "<short artist or album name>") { query urls }` and immediately call `updatePlaylist(id: "<id>", coverUrl: "<https_url>")` — NEVER stop with a promise like "I will update it".
 - For non-reversible/read pipeline chains, `Query.gap.pipeline` or `Mutation.gap.runPipeline` works in one turn:
   `mutation { gap { runPipeline(input: { steps: [{ id: "s1", gapql: "..." }, { id: "s2", dependsOn: ["s1"], gapql: "mutation($v: ID!) { ... }", bindings: [{ fromStep: "s1", path: "/searchTracks/0/id", toVar: "v", mode: VALUE, onMissing: FAIL }] }] }) { state steps { id status data errors { code message } } } } }`
 - To make the Desktop player join a listening room, keep heartbeat active, switch source to `room`, and optionally auto-play, call flat `clientRoomAction(action: "join", roomId: "<id>", targetDeviceId: "desktop", autoPlay: true) { ok event action roomId targetDeviceId autoPlay }`. Do NOT expect `roomJoin` from an external peer alone to switch Desktop speakers.
@@ -543,7 +546,7 @@ fn build_gap_harness_guidance(
             "SEARCH PLAYBOOK (GAP — T0-FIRST): Batch flat T0 reads (`searchTracks`, `getAlbums`, `getArtists`, `getPlaylists`) ALONE first (there is NO `searchAlbums` field). NEVER mix `searchYoutube` or `webSearch` into a T0 batch; fallback to `globalSearch`, `searchYoutube`, or `webSearch` ONLY in a separate step when local results are empty."
         }
         "playlist" | "playlist_management" => {
-            "PLAYLIST PLAYBOOK (GAP): ALWAYS check `getPlaylists(query: \"...\")` first (there is NO `searchPlaylists` field!) together with `getPlaylistTracks` to reuse existing matching playlists before calling `createPlaylist`, then batch insert with `addTracksToPlaylist(playlistId, trackIds: [...])` (auto-dedupes)."
+            "PLAYLIST PLAYBOOK (GAP): ALWAYS check `getPlaylists(query: \"...\")` first (there is NO `searchPlaylists` field!) together with `getPlaylistTracks` to reuse existing matching playlists before calling `createPlaylist`, then batch insert with `mutation { addTracksToPlaylist(playlistId: \"<id>\", trackIds: [\"...\"]) { ok playlist_id added_count skipped_count total_count } }` (auto-dedupes; ALWAYS include the `{ ok ... }` subselection!). For cover updates, check T0 `getArtists`/`getAlbums`/`searchTracks` `{ cover_url }` first or call `imageSearch(query: \"<short artist/album name>\") { query urls }`, then immediately call scalar `mutation { updatePlaylist(id: \"<id>\", coverUrl: \"<https_url>\") }` (NO `{ ... }` subselection; omitted fields are preserved) — NEVER stop at promising to update it."
         }
         "lyrics" | "lyrics_Sync" => {
             "LYRICS PLAYBOOK (GAP): Batch flat `getTracks` / `fetchLyrics` in `gap_query`. Never claim `alignLyricsWithAi` succeeded without a `[SYSTEM_EVENT]`."
@@ -552,7 +555,7 @@ fn build_gap_harness_guidance(
             "EQ PLAYBOOK (GAP): Use flat `gap_query` (`searchHeadphoneEq`, `getEqPresets`) and `gap_mutate` (`cacheTrackEq`, `saveEqPreset`, `clientPlaybackAction(action: \"apply_preset\", preset: \"...\")`)."
         }
         "device_settings" | "system_settings" => {
-            "SYSTEM & ROOM PLAYBOOK (GAP): Inspect `roomList`, `roomGet(roomId)`, and `getPlaylists(query: \"...\")` (NO `searchPlaylists`!) in one batched `gap_query`. Reuse existing matching playlists with `addTracksToPlaylist`; load room queue with `roomQueueAddPlaylist` (auto-deduplicates playing/queued tracks, supports `replace: true`); bring Desktop into the room with `clientRoomAction(action: \"join\", roomId: \"<id>\", targetDeviceId: \"desktop\", autoPlay: true, playbackSource: \"room\")`. Destructive flat mutations pause at `ApprovalRequired` and require UI confirmation."
+            "SYSTEM & ROOM PLAYBOOK (GAP): Inspect `roomList`, `roomGet(roomId)`, and `getPlaylists(query: \"...\")` (NO `searchPlaylists`!) in one batched `gap_query`. Reuse existing matching playlists with `mutation { addTracksToPlaylist(playlistId: \"<id>\", trackIds: [\"...\"]) { ok playlist_id added_count skipped_count total_count } }`; load room queue with `roomQueueAddPlaylist` (auto-deduplicates playing/queued tracks, supports `replace: true`); bring Desktop into the room with `clientRoomAction(action: \"join\", roomId: \"<id>\", targetDeviceId: \"desktop\", autoPlay: true, playbackSource: \"room\")`. Destructive flat mutations pause at `ApprovalRequired` and require UI confirmation."
         }
         _ => "GENERAL PLAYBOOK (GAP): Batch multi-reads into one flat `gap_query`; verify tool outputs before answering.",
     };
@@ -870,11 +873,16 @@ fn emit_destructive_confirm_from_pending(
                 "idempotency_key": idempotency_key,
             })
         }
-        other => {
+        _other => {
+            let summary = build_gap_approval_summary(handles, bare, pending, variables, mutation_query);
             json!({
-                "kind": other,
+                "kind": "gap_approval",
                 "operation": op,
+                "bare_operation": bare,
+                "summary": summary,
                 "arguments": variables.cloned().or_else(|| pending.get("arguments").cloned()).unwrap_or(Value::Null),
+                "mutation_query": mutation_query,
+                "mutation_variables": variables.cloned().unwrap_or_else(|| json!({})),
                 "agent_session_id": session_id,
                 "task_id": task_id,
                 "approval_id": approval_id,
@@ -886,12 +894,125 @@ fn emit_destructive_confirm_from_pending(
     handles.emit_event("agent-confirm-destructive", payload);
 }
 
+fn build_gap_approval_summary(
+    handles: &crate::connectors::OmniRuntimeHandles,
+    bare: &str,
+    pending: &Value,
+    variables: Option<&Value>,
+    mutation_query: &str,
+) -> String {
+    match bare {
+        "updatePlaylist" | "update_playlist" => {
+            let pid = extract_mutation_arg_fallback(
+                pending,
+                variables,
+                mutation_query,
+                &["id", "playlistId", "playlist_id"],
+            );
+            let pl_name = if pid.is_empty() {
+                String::new()
+            } else {
+                handles
+                    .with_db_reader(|conn| {
+                        let pls = crate::db::get_playlists(conn).map_err(|e| e.to_string())?;
+                        Ok(pls
+                            .into_iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.name)
+                            .unwrap_or_default())
+                    })
+                    .unwrap_or_default()
+            };
+            let has_cover = !extract_mutation_arg_fallback(
+                pending,
+                variables,
+                mutation_query,
+                &["coverUrl", "cover_url"],
+            )
+            .is_empty();
+            match (pl_name.is_empty(), has_cover) {
+                (false, true) => format!("Cập nhật ảnh bìa / thông tin playlist \"{pl_name}\""),
+                (false, false) => format!("Cập nhật playlist \"{pl_name}\""),
+                (true, true) => "Cập nhật ảnh bìa / thông tin playlist".to_owned(),
+                (true, false) => "Cập nhật playlist".to_owned(),
+            }
+        }
+        "saveEqPreset" | "save_eq_preset" => {
+            let preset_name = extract_mutation_arg_fallback(
+                pending,
+                variables,
+                mutation_query,
+                &["name"],
+            );
+            if preset_name.is_empty() {
+                "Lưu cấu hình EQ mới".to_owned()
+            } else {
+                format!("Lưu cấu hình EQ \"{preset_name}\"")
+            }
+        }
+        _ => pending
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or(bare)
+            .to_owned(),
+    }
+}
+
 /// Builds a deterministic recovery hint when the internal AI Librarian calls a non-existent
-/// flat GAP-QL root field (`GAP_UNKNOWN_FIELD`), preventing it from silently dropping checks.
+/// flat GAP-QL root field (`GAP_UNKNOWN_FIELD`) or makes a selection-set mismatch error.
+#[cfg(test)]
 fn build_unknown_field_recovery_hint(err_text: &str) -> Option<String> {
+    build_graphql_schema_recovery_hint(err_text, "")
+}
+
+fn build_graphql_schema_recovery_hint(err_text: &str, query: &str) -> Option<String> {
     let lower = err_text.to_lowercase();
+    let q_lower = query.to_lowercase();
+
+    if lower.contains("must have a subselection set") {
+        if q_lower.contains("addtrackstoplaylist") {
+            return Some(
+                "Object return type requires subselection. Call `mutation { addTracksToPlaylist(playlistId: \"...\", trackIds: [...]) { ok playlist_id added_count skipped_count total_count } }`."
+                    .to_owned(),
+            );
+        }
+        if q_lower.contains("createplaylist") {
+            return Some(
+                "Object return type requires subselection. Call `mutation { createPlaylist(name: \"...\", description: \"...\", coverUrl: \"...\") { id name cover_url } }`."
+                    .to_owned(),
+            );
+        }
+        if q_lower.contains("clientplaybackaction")
+            || q_lower.contains("clientroomaction")
+            || q_lower.contains("clientnavigateui")
+            || q_lower.contains("clientqueueaction")
+        {
+            return Some(
+                "Object return type requires subselection — add `{ ok event }` (or call `gap_describe` to inspect fields)."
+                    .to_owned(),
+            );
+        }
+        return Some(
+            "Object/interface/union return type requires a `{ ... }` subselection set. Call `gap_search` or `gap_describe` to inspect the return fields before retrying."
+                .to_owned(),
+        );
+    }
+
+    if lower.contains("must not have subselections") {
+        return Some(
+            "Scalar return type (`Boolean!`, e.g. `updatePlaylist`, `addTrackToPlaylist`, `saveEqPreset`, `deletePlaylist`) must NOT have a `{ ... }` subselection. Remove `{ ... }` and retry."
+                .to_owned(),
+        );
+    }
+
     if !lower.contains("gap_unknown_field") && !lower.contains("does not have a field") {
         return None;
+    }
+    if lower.contains("media_imagesearchresult") {
+        return Some(
+            "Use `{ imageSearch(query: \"<artist or album>\") { query urls } }` (fields are `query` and `urls`, NOT `id`/`url`)."
+                .to_owned(),
+        );
     }
     if lower.contains("searchplaylists")
         || lower.contains("findplaylists")
@@ -930,7 +1051,7 @@ fn build_unknown_field_recovery_hint(err_text: &str) -> Option<String> {
         || lower.contains("addsongstoplaylist")
     {
         return Some(
-            "Use flat Mutation `addTracksToPlaylist(playlistId: \"...\", trackIds: [...]) { ok added_count skipped_count total_count }`."
+            "Use flat Mutation `addTracksToPlaylist(playlistId: \"...\", trackIds: [...]) { ok playlist_id added_count skipped_count total_count }`."
                 .to_owned(),
         );
     }
@@ -1454,7 +1575,8 @@ pub async fn execute_gap_meta_tool(
         .unwrap_or_else(|| serde_json::to_string(&result_obj).unwrap_or_else(|_| "{}".to_owned()));
 
     if matches!(name, "gap_query" | "gap_mutate") {
-        if let Some(hint) = build_unknown_field_recovery_hint(&text_out) {
+        let query_arg = args.get("query").and_then(Value::as_str).unwrap_or("");
+        if let Some(hint) = build_graphql_schema_recovery_hint(&text_out, query_arg) {
             text_out.push_str(&format!("\n\n[GAP_SCHEMA_HINT] {hint}"));
         }
     }
@@ -2822,6 +2944,13 @@ pub(crate) fn claims_unexecuted_action(content: &str) -> bool {
         "da tao playlist",
         "da tao phong",
         "da vao phong",
+        "da cap nhat",
+        "da thay anh",
+        "da doi anh",
+        "da gan anh",
+        "da dat anh",
+        "da them cac bai",
+        "da them tat ca",
     ];
     if vi_phrases.iter().any(|p| folded.contains(p)) {
         return true;
@@ -2847,8 +2976,43 @@ pub(crate) fn claims_unexecuted_action(content: &str) -> bool {
         "i've added to the queue",
         "i've created the playlist",
         "i've created the room",
+        "i've updated",
+        "i have updated",
+        "i've set the cover",
+        "i have set the cover",
     ];
-    en_phrases.iter().any(|p| lower.contains(p))
+    if en_phrases.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    let is_polite_offer_or_question = content.trim_end().ends_with('?')
+        || folded.contains("neu ban muon")
+        || folded.contains("ban co muon")
+        || lower.contains("if you want")
+        || lower.contains("would you like");
+    if !is_polite_offer_or_question {
+        let vi_future_promises = [
+            "toi se chon",
+            "toi se cap nhat",
+            "se cap nhat lam anh bia",
+            "se dat lam anh bia",
+            "se doi anh bia",
+            "se tao playlist",
+            "se them cac bai",
+        ];
+        let en_future_promises = [
+            "i will update",
+            "i'll update",
+            "i will set the cover",
+            "i'll set the cover",
+        ];
+        if vi_future_promises.iter().any(|p| folded.contains(p))
+            || en_future_promises.iter().any(|p| lower.contains(p))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3033,6 +3197,8 @@ pub async fn run_agent_loop_with_gap_with_opts(
 
     let mut trajectory_steps: Vec<TrajectoryStep> = Vec::new();
     let mut pending_approvals_raised: Vec<PendingGapApprovalRecord> = Vec::new();
+    let mut failed_tool_calls: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut retried_unexecuted_action = false;
     attach_live_player_recency_anchor(&mut messages, live_player_context);
 
@@ -3415,16 +3581,27 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     }
                 }
 
-                let (tool_result, pending_recs) = execute_gap_meta_tool(
-                    tool_name,
-                    &parsed_args,
-                    &engine,
-                    &handles,
-                    &turn_caller,
-                    is_quarantined,
-                    effective_sid,
-                )
-                .await;
+                let call_key = (
+                    tool_name.to_owned(),
+                    serde_json::to_string(&parsed_args).unwrap_or_default(),
+                );
+                let (tool_result, pending_recs) = if failed_tool_calls.contains(&call_key) {
+                    (
+                        "Error [DUPLICATE_FAILED_CALL]: You repeated the exact same failing call. Fix the GraphQL syntax/arguments per [GAP_SCHEMA_HINT] or call gap_describe/gap_search before retrying.".to_owned(),
+                        Vec::new(),
+                    )
+                } else {
+                    execute_gap_meta_tool(
+                        tool_name,
+                        &parsed_args,
+                        &engine,
+                        &handles,
+                        &turn_caller,
+                        is_quarantined,
+                        effective_sid,
+                    )
+                    .await
+                };
                 pending_approvals_raised.extend(pending_recs);
 
                 handles.emit_event(
@@ -3453,6 +3630,9 @@ pub async fn run_agent_loop_with_gap_with_opts(
 
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let outcome = classify_tool_outcome(&tool_result).to_string();
+                if outcome == "error" {
+                    failed_tool_calls.insert(call_key);
+                }
                 let preview: String = tool_result.chars().take(240).collect();
 
                 if !is_quarantined && is_tool_output_injection_tainted(&tool_result) {
@@ -3508,13 +3688,44 @@ pub async fn run_agent_loop_with_gap_with_opts(
             let has_succeeded_mutation = trajectory_steps.iter().any(|s| {
                 matches!(s.tool_name.as_str(), "gap_mutate" | "gap_task") && s.outcome == "success"
             });
+            let failed_batch_add = trajectory_steps.iter().any(|s| {
+                s.tool_name == "gap_mutate"
+                    && s.outcome == "error"
+                    && s.args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .is_some_and(|q| q.contains("addTracksToPlaylist"))
+            });
+            let succeeded_batch_add = trajectory_steps.iter().any(|s| {
+                s.tool_name == "gap_mutate"
+                    && s.outcome == "success"
+                    && s.args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .is_some_and(|q| q.contains("addTracksToPlaylist"))
+            });
+            let single_adds_succeeded = trajectory_steps
+                .iter()
+                .filter(|s| {
+                    s.tool_name == "gap_mutate"
+                        && s.outcome == "success"
+                        && s.args
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .is_some_and(|q| q.contains("addTrackToPlaylist"))
+                })
+                .count();
+            let needs_partial_batch_retry = failed_batch_add
+                && !succeeded_batch_add
+                && single_adds_succeeded <= 1;
+
             if !retried_unexecuted_action
                 && iteration + 1 < 8
                 && !is_quarantined
                 && caller.permission != "read"
                 && pending_approvals_raised.is_empty()
-                && !has_succeeded_mutation
-                && claims_unexecuted_action(&assistant_msg.content)
+                && ((!has_succeeded_mutation && claims_unexecuted_action(&assistant_msg.content))
+                    || needs_partial_batch_retry)
             {
                 retried_unexecuted_action = true;
                 let effective_sid = session_id.unwrap_or("");
@@ -3534,6 +3745,11 @@ pub async fn run_agent_loop_with_gap_with_opts(
                     gap_agui::AgUiEvent::step_finished(&step_name, Some(now_ms())),
                 )
                 .await;
+                let retry_reason = if needs_partial_batch_retry {
+                    "partial_batch_add_failed_after_fallback"
+                } else {
+                    "claimed_unexecuted_action_with_zero_mutations"
+                };
                 if let Some(sid) = session_id {
                     let _ = handles.with_db_conn(|conn| {
                         let _ = crate::db::append_trajectory_event(
@@ -3544,7 +3760,7 @@ pub async fn run_agent_loop_with_gap_with_opts(
                             "action_verification_retry",
                             &json!({
                                 "iteration": iteration,
-                                "reason": "claimed_unexecuted_action_with_zero_mutations",
+                                "reason": retry_reason,
                             })
                             .to_string(),
                         );
@@ -3552,9 +3768,16 @@ pub async fn run_agent_loop_with_gap_with_opts(
                         Ok(())
                     });
                 }
+                let retry_msg = if needs_partial_batch_retry {
+                    format!(
+                        "[SYSTEM VERIFICATION ERROR]: Your earlier `addTracksToPlaylist` call FAILED and only {single_adds_succeeded} track was added via `addTrackToPlaylist`. Do NOT tell the user all tracks were added. Call `mutation {{ addTracksToPlaylist(playlistId: \"...\", trackIds: [...]) {{ ok playlist_id added_count skipped_count total_count }} }}` NOW with the missing track IDs, or accurately report that only {single_adds_succeeded} track was added."
+                    )
+                } else {
+                    "[SYSTEM VERIFICATION ERROR]: Your reply claimed you already performed a UI navigation, playback, or state-changing action, or promised to do it without executing a tool, and you executed ZERO successful `gap_mutate`/`gap_task` tool calls in this turn. Prose alone does not change the app. Call `gap_mutate` (or `gap_search` first if you need exact arguments) NOW to actually perform the action, or honestly tell the user no action was executed.".to_string()
+                };
                 messages.push(ChatMessage {
                     role: "user".to_string(),
-                    content: "[SYSTEM VERIFICATION ERROR]: Your reply claimed you already performed a UI navigation, playback, or state-changing action, but you executed ZERO successful `gap_mutate`/`gap_task` tool calls in this turn. Prose alone does not change the app. Call `gap_mutate` (or `gap_search` first if you need exact arguments) NOW to actually perform the action, or honestly tell the user no action was executed.".to_string(),
+                    content: retry_msg,
                     tool_calls: None,
                     tool_call_id: None,
                 });
@@ -4948,5 +5171,37 @@ mod p1_p2_tests {
         assert!(is_fast_tier_in_cooldown("OLLAMA/GEMMA4-TUNED:E4B"));
         assert!(!is_fast_tier_in_cooldown("ollama/gemma4:31b-cloud"));
         clear_fast_tier_cooldown();
+    }
+
+    #[test]
+    fn graphql_schema_recovery_hints_and_future_promise_detection() {
+        let batch_hint = build_graphql_schema_recovery_hint(
+            "interface, union and object types must have a subselection set",
+            "mutation { addTracksToPlaylist(playlistId: \"p1\", trackIds: [\"t1\"]) }",
+        )
+        .expect("batch subselection hint");
+        assert!(batch_hint.contains("added_count") && batch_hint.contains("total_count"));
+
+        let scalar_hint = build_graphql_schema_recovery_hint(
+            "field selection of scalar type `Boolean` must not have subselections",
+            "mutation { updatePlaylist(id: \"p1\", coverUrl: \"https://x/a.jpg\") { ok } }",
+        )
+        .expect("scalar subselection hint");
+        assert!(scalar_hint.contains("updatePlaylist") && scalar_hint.contains("must NOT"));
+
+        let img_hint = build_graphql_schema_recovery_hint(
+            "type `media_ImageSearchResult` does not have a field `id`",
+            "{ imageSearch(query: \"Ava Max\") { id url } }",
+        )
+        .expect("imageSearch hint");
+        assert!(img_hint.contains("query urls"));
+
+        assert!(claims_unexecuted_action(
+            "Tôi đã tìm thấy một số hình ảnh. Tôi sẽ chọn một tấm ảnh chân dung nghệ thuật nhất để cập nhật làm ảnh bìa cho playlist \"Ava Max\" của bạn nhé!"
+        ));
+        assert!(claims_unexecuted_action("I will update the playlist cover right now."));
+        assert!(claims_unexecuted_action("Đã cập nhật ảnh bìa playlist Ava Max."));
+        assert!(!claims_unexecuted_action("Nếu bạn muốn, tôi sẽ cập nhật ảnh bìa cho bạn."));
+        assert!(!claims_unexecuted_action("Bạn có muốn tôi cập nhật ảnh bìa playlist không?"));
     }
 }

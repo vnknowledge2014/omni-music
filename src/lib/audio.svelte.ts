@@ -1,4 +1,4 @@
-import { call, subscribe, fileUrl, isTauri } from './backend'
+import { call, decideAndResumeGapApproval, subscribe, fileUrl, isTauri } from './backend'
 import * as backendMod from './backend'
 import { safeLocalGet, safeLocalSet } from './storage'
 import { WebAudioPlayer, isAbortError } from './webAudio'
@@ -1684,6 +1684,14 @@ function createAudioState() {
     playlist_id?: string;
     folder_id?: string;
     name?: string;
+    operation?: string;
+    bare_operation?: string;
+    summary?: string;
+    mutation_query?: string;
+    mutation_variables?: Record<string, unknown>;
+    task_id?: string;
+    approval_id?: string;
+    idempotency_key?: string;
     agent_session_id?: string;
     agentSessionId?: string;
   }>(
@@ -1767,6 +1775,53 @@ function createAudioState() {
           }
         } else {
           outcome = `Người dùng đã TỪ CHỐI gỡ thư mục "${name}".`
+        }
+      } else if (
+        p.kind === 'gap_approval' &&
+        p.task_id &&
+        p.approval_id &&
+        p.operation &&
+        p.mutation_query
+      ) {
+        const summary = p.summary || p.operation
+        approved = await askHuman(
+          i18n.t('dialogs.gap_approval_prompt', { summary }),
+          { title: i18n.t('dialogs.gap_approval_title'), okLabel: i18n.t('dialogs.confirm_btn'), danger: false },
+        )
+        const decideFn =
+          typeof decideAndResumeGapApproval === 'function'
+            ? decideAndResumeGapApproval
+            : optionalExport<typeof decideAndResumeGapApproval>(backendMod, 'decideAndResumeGapApproval')
+        if (!decideFn) return
+        if (approved) {
+          try {
+            await decideFn({
+              taskId: p.task_id,
+              approvalId: p.approval_id,
+              idempotencyKey: p.idempotency_key,
+              approve: true,
+              mutationQuery: p.mutation_query,
+              mutationVariables: p.mutation_variables,
+              note: 'UI approved',
+            })
+            window.dispatchEvent(new CustomEvent('reloadTracks'))
+            outcome = `Người dùng đã đồng ý. Đã thực hiện "${summary}".`
+          } catch (err) {
+            outcome = `Thực hiện thất bại: ${err}`
+          }
+        } else {
+          try {
+            await decideFn({
+              taskId: p.task_id,
+              approvalId: p.approval_id,
+              idempotencyKey: p.idempotency_key,
+              approve: false,
+              note: 'UI denied',
+            })
+          } catch (err) {
+            console.error('Failed to record GAP approval denial:', err)
+          }
+          outcome = `Người dùng đã TỪ CHỐI "${summary}". Không được thử lại.`
         }
       } else {
         return

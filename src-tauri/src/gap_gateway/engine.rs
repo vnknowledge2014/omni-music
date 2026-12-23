@@ -4436,6 +4436,7 @@ impl OmniGapEngine {
             note,
         )? {
             ApprovalDecisionOutcome::Approved { task, proof } => {
+                let _ = crate::agent::clear_pending_gap_approval(&task_id.to_string());
                 let last_seq = self.last_task_seq(&tenant, task.task_id);
                 Ok((
                     task_record_or_approval_to_json(&task, None, last_seq)?,
@@ -4443,6 +4444,7 @@ impl OmniGapEngine {
                 ))
             }
             ApprovalDecisionOutcome::Rejected { task, reason } => {
+                let _ = crate::agent::clear_pending_gap_approval(&task_id.to_string());
                 let last_seq = self.last_task_seq(&tenant, task.task_id);
                 Ok((
                     task_record_or_approval_to_json(&task, Some(&reason), last_seq)?,

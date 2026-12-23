@@ -497,7 +497,10 @@
     "remove_folder_title": "Remove Music Folder",
     "delete_btn": "Delete",
     "delete_all_btn": "Clear All",
-    "remove_btn": "Remove"
+    "remove_btn": "Remove",
+    "gap_approval_title": "AI Action Confirmation",
+    "gap_approval_prompt": "The AI assistant requests your confirmation to perform:\n\n{summary}",
+    "confirm_btn": "Confirm"
   },
   "common": {
     "close": "Close",

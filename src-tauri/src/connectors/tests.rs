@@ -3787,6 +3787,90 @@ async fn system_settings_mutations_emit_section_only_without_secrets() {
     cancel.cancel();
 }
 
+#[tokio::test]
+async fn playlist_update_preserves_omitted_fields_and_rejects_bad_cover_or_empty_patch() {
+    let (_dir, _handles, engine) = setup_test_engine().await;
+    let desktop_ctx = ctx_for(&engine, &OmniCallerCtx::desktop(ip()), false);
+
+    let created = gql(
+        &engine,
+        &desktop_ctx,
+        r#"mutation { createPlaylist(name: "Ava Max", description: "Best hits", coverUrl: "asset://localhost/covers/initial.jpg") { id name description cover_url } }"#,
+        None,
+    )
+    .await;
+    let pid = created["createPlaylist"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["createPlaylist"]["cover_url"], "asset://localhost/covers/initial.jpg");
+
+    // Name-only patch preserves description and cover_url.
+    let name_only = gql(
+        &engine,
+        &desktop_ctx,
+        &format!(r#"mutation {{ updatePlaylist(id: "{pid}", name: "Ava Max Hits") }}"#),
+        None,
+    )
+    .await;
+    assert_eq!(name_only["updatePlaylist"], true);
+    let pls = gql(&engine, &desktop_ctx, "query { getPlaylists { id name description cover_url } }", None).await;
+    let row = pls["getPlaylists"].as_array().unwrap().iter().find(|p| p["id"] == pid).unwrap();
+    assert_eq!(row["name"], "Ava Max Hits");
+    assert_eq!(row["description"], "Best hits");
+    assert_eq!(row["cover_url"], "asset://localhost/covers/initial.jpg");
+
+    // Cover-only patch preserves name and description.
+    let cover_only = gql(
+        &engine,
+        &desktop_ctx,
+        &format!(r#"mutation {{ updatePlaylist(id: "{pid}", coverUrl: "asset://localhost/covers/new.png") }}"#),
+        None,
+    )
+    .await;
+    assert_eq!(cover_only["updatePlaylist"], true);
+    let pls2 = gql(&engine, &desktop_ctx, "query { getPlaylists { id name description cover_url } }", None).await;
+    let row2 = pls2["getPlaylists"].as_array().unwrap().iter().find(|p| p["id"] == pid).unwrap();
+    assert_eq!(row2["name"], "Ava Max Hits");
+    assert_eq!(row2["description"], "Best hits");
+    assert_eq!(row2["cover_url"], "asset://localhost/covers/new.png");
+
+    // Prose snippet is rejected as coverUrl.
+    let bad_cover = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(format!(
+                    r#"mutation {{ updatePlaylist(id: "{pid}", coverUrl: "Ava Max Album Covers: HD artwork") }}"#
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!bad_cover.errors.is_empty(), "prose snippet must be rejected as coverUrl");
+
+    // Empty patch is rejected.
+    let empty_patch = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(format!(r#"mutation {{ updatePlaylist(id: "{pid}") }}"#)),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!empty_patch.errors.is_empty(), "empty patch must be rejected");
+
+    // Missing playlist is rejected.
+    let missing_pl = engine
+        .execute(
+            &desktop_ctx,
+            GraphqlRequest {
+                query: Some(r#"mutation { updatePlaylist(id: "does-not-exist", name: "X") }"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!missing_pl.errors.is_empty(), "missing playlist must be rejected");
+}
+
 
 
 

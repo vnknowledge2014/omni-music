@@ -215,33 +215,28 @@ pub fn get_favorite_tracks(state: tauri::State<'_, db::DbState>) -> Result<Vec<T
     db::get_favorite_tracks(&conn).map_err(|e| e.to_string())
 }
 
-pub fn download_and_save_playlist_cover(app: &tauri::AppHandle, url: &str) -> String {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        // Already a local asset:// path (e.g. re-saving an unchanged playlist).
-        return url.to_string();
+pub fn download_and_save_playlist_cover_in_dir(
+    app_data_dir: &std::path::Path,
+    url: &str,
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with("asset://localhost") {
+        return Ok(trimmed.to_owned());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("cover_url must be an https:// image URL or asset:// cover path".to_owned());
     }
 
     // `fetch_remote_image` enforces http(s)-only, blocks private/loopback hosts
     // (SSRF), validates redirects, applies a timeout and caps the body size.
-    let bytes = match crate::downloader::fetch_remote_image(url) {
-        Ok(b) => b,
-        Err(e) => {
-            log::warn!("Failed to download playlist cover {}: {}", url, e);
-            return String::new(); // fall back to the placeholder
-        }
-    };
+    let bytes = crate::downloader::fetch_remote_image(trimmed)?;
 
-    let covers_dir = match crate::effective_app_data_dir(app) {
-        Ok(dir) => dir.join("covers"),
-        Err(e) => {
-            log::warn!("Cannot resolve app data dir for covers: {}", e);
-            return String::new();
-        }
-    };
-    if let Err(e) = std::fs::create_dir_all(&covers_dir) {
-        log::warn!("Cannot create covers dir: {}", e);
-        return String::new();
-    }
+    let covers_dir = app_data_dir.join("covers");
+    std::fs::create_dir_all(&covers_dir)
+        .map_err(|e| format!("Cannot create covers dir: {e}"))?;
 
     let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
@@ -254,9 +249,28 @@ pub fn download_and_save_playlist_cover(app: &tauri::AppHandle, url: &str) -> St
     };
     let filepath = covers_dir.join(format!("{}.{}", uuid::Uuid::new_v4(), ext));
 
-    if let Err(e) = std::fs::write(&filepath, &bytes) {
-        log::warn!("Failed to save playlist cover: {}", e);
-        return String::new();
+    std::fs::write(&filepath, &bytes).map_err(|e| format!("Failed to save playlist cover: {e}"))?;
+    Ok(format!("asset://localhost{}", filepath.to_string_lossy()))
+}
+
+pub fn download_and_save_playlist_cover(app: &tauri::AppHandle, url: &str) -> String {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        // Already a local asset:// path (e.g. re-saving an unchanged playlist).
+        return url.to_string();
     }
-    format!("asset://localhost{}", filepath.to_string_lossy())
+
+    let app_data_dir = match crate::effective_app_data_dir(app) {
+        Ok(dir) => dir,
+        Err(e) => {
+            log::warn!("Cannot resolve app data dir for covers: {}", e);
+            return String::new();
+        }
+    };
+    match download_and_save_playlist_cover_in_dir(&app_data_dir, url) {
+        Ok(saved) => saved,
+        Err(e) => {
+            log::warn!("Failed to download playlist cover {}: {}", url, e);
+            String::new() // fall back to the placeholder
+        }
+    }
 }

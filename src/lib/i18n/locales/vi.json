@@ -497,7 +497,10 @@
     "remove_folder_title": "Gỡ thư mục nhạc",
     "delete_btn": "Xoá",
     "delete_all_btn": "Xoá hết",
-    "remove_btn": "Gỡ"
+    "remove_btn": "Gỡ",
+    "gap_approval_title": "Xác nhận thao tác AI",
+    "gap_approval_prompt": "Trợ lý AI cần bạn xác nhận để thực hiện:\n\n{summary}",
+    "confirm_btn": "Xác nhận"
   },
   "common": {
     "close": "Đóng",

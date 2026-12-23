@@ -497,7 +497,10 @@
     "remove_folder_title": "移除音乐文件夹",
     "delete_btn": "删除",
     "delete_all_btn": "全部清除",
-    "remove_btn": "移除"
+    "remove_btn": "移除",
+    "gap_approval_title": "AI 操作确认",
+    "gap_approval_prompt": "AI 助手请求您确认执行：\n\n{summary}",
+    "confirm_btn": "确认"
   },
   "common": {
     "close": "关闭",

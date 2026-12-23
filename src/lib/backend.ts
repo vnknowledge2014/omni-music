@@ -1596,6 +1596,71 @@ export function youtubeIdFromPath(path: string): string {
   return typeof path === 'string' && path.startsWith('yt:') ? path.slice(3) : ''
 }
 
+export interface DecideAndResumeGapApprovalParams {
+  taskId: string
+  approvalId: string
+  idempotencyKey?: string
+  approve: boolean
+  mutationQuery?: string
+  mutationVariables?: Record<string, unknown>
+  note?: string
+}
+
+/**
+ * Decides a paused Desktop GAP `ApprovalGate` / Rule-of-Two task via `gap.decideApproval`,
+ * and when approved with `mutationQuery`, immediately replays the original mutation with the
+ * signed `approvalProof` and preserved `idempotencyKey` through `gap_execute`.
+ */
+export async function decideAndResumeGapApproval(
+  params: DecideAndResumeGapApprovalParams,
+): Promise<{ approved: boolean; envelope: GapGraphqlEnvelope<Record<string, unknown>> }> {
+  if (!isTauri()) {
+    throw new BackendError('Desktop only', 403)
+  }
+  const decideEnv = await tauriInvoke<GapGraphqlEnvelope<Record<string, unknown>>>(
+    'gap_execute',
+    {
+      query:
+        'mutation DecideGapApproval($taskId: ID!, $approvalId: ID!, $decision: ApprovalDecision!, $note: String) { gap { decideApproval(taskId: $taskId, approvalId: $approvalId, decision: $decision, note: $note) { id state } } }',
+      operationName: 'DecideGapApproval',
+      variables: {
+        taskId: params.taskId,
+        approvalId: params.approvalId,
+        decision: params.approve ? 'APPROVE' : 'DENY',
+        ...(params.note ? { note: params.note } : {}),
+      },
+    },
+  )
+  const decideErr = extractGapEnvelopeError(decideEnv)
+  if (decideErr) {
+    throw new BackendError(decideErr.message, decideErr.status)
+  }
+  if (!params.approve || !params.mutationQuery) {
+    return { approved: false, envelope: decideEnv }
+  }
+  const gapExt = (decideEnv?.extensions as { gap?: Record<string, unknown> } | undefined)?.gap
+  const approvalProof = gapExt?.approvalProof
+  const resumeEnv = await tauriInvoke<GapGraphqlEnvelope<Record<string, unknown>>>(
+    'gap_execute',
+    {
+      query: params.mutationQuery,
+      variables: params.mutationVariables ?? {},
+      extensions: {
+        gap: {
+          ...(approvalProof ? { approvalProof } : {}),
+          ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+        },
+      },
+      ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+    },
+  )
+  const resumeErr = extractGapEnvelopeError(resumeEnv)
+  if (resumeErr) {
+    throw new BackendError(resumeErr.message, resumeErr.status)
+  }
+  return { approved: true, envelope: resumeEnv }
+}
+
 /** Test seam: drop any cached SSE connection and cross-tab lease state. */
 export function __resetTransport() {
   if (sseHideTimer) {
