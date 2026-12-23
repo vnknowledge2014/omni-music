@@ -21,6 +21,14 @@
     ArrowDown,
     LogOut,
     Share2,
+    QrCode,
+    Tv,
+    Maximize2,
+    Minimize2,
+    EyeOff,
+    Smartphone,
+    Copy,
+    Download,
     Check,
     X,
     Search,
@@ -42,6 +50,8 @@
     AlertTriangle,
   } from '@lucide/svelte'
   import { call, isTauri, subscribe } from '../backend'
+  import QRCode from 'qrcode'
+  import { sanitizeQrSvg } from '../security'
   import {
     roomSync,
     type QueueEntry,
@@ -83,17 +93,37 @@
         console.error(e)
       }
     }
-    const track = (ev: string) =>
-      subscribe(ev, () => { void refreshOpenPlaylists() }).then((u) => {
+    const onFullscreenChange = () => {
+      tvIsFullscreen = Boolean(
+        typeof document !== 'undefined' && document.fullscreenElement === tvDialogEl,
+      )
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', onFullscreenChange)
+    }
+    const track = (ev: string, fn: () => void) =>
+      subscribe(ev, fn).then((u) => {
         if (!mounted) {
           try { u?.() } catch {}
           return undefined
         }
         return u
       })
-    const unlisteners = [track('playlists_changed'), track('playlist-updated')]
+    const unlisteners = [
+      track('playlists_changed', () => { void refreshOpenPlaylists() }),
+      track('playlist-updated', () => { void refreshOpenPlaylists() }),
+      track('system-settings-changed', () => {
+        void refreshInlineQr()
+        if (tvDialogEl?.open) {
+          void refreshTvQr()
+        }
+      }),
+    ]
     return () => {
       mounted = false
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('fullscreenchange', onFullscreenChange)
+      }
       for (const p of unlisteners) {
         p.then((u) => u?.()).catch(() => {})
       }
@@ -144,6 +174,58 @@
   let editRoomCoverUrl = $state('')
   let editRoomError = $state('')
   let editRoomSubmitting = $state(false)
+
+  let qrDialogEl = $state<HTMLDialogElement | null>(null)
+  let qrPressedOutside = false
+  let qrShareUrl = $state('')
+  let qrSvg = $state('')
+  let qrLoading = $state(false)
+  let qrError = $state('')
+  let qrCopied = $state(false)
+  let qrDownloading = $state(false)
+  let qrGenSeq = 0
+  let qrCopyTimer: ReturnType<typeof setTimeout> | null = null
+  let lastQrRoomId: string | null = null
+
+  const INLINE_QR_COLLAPSED_KEY = 'omni_room_inline_qr_collapsed'
+
+  function readInlineQrCollapsed(): boolean {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(INLINE_QR_COLLAPSED_KEY) === '1'
+    } catch {
+      return false
+    }
+  }
+
+  let inlineQrShareUrl = $state('')
+  let inlineQrSvg = $state('')
+  let inlineQrLoading = $state(false)
+  let inlineQrCollapsed = $state(readInlineQrCollapsed())
+  let inlineQrSeq = 0
+
+  let tvDialogEl = $state<HTMLDialogElement | null>(null)
+  let tvQrShareUrl = $state('')
+  let tvQrSvg = $state('')
+  let tvQrLoading = $state(false)
+  let tvQrError = $state('')
+  let tvCopied = $state(false)
+  let tvIsFullscreen = $state(false)
+  let tvQrSeq = 0
+  let tvCopyTimer: ReturnType<typeof setTimeout> | null = null
+
+  function isLoopbackUrl(raw: string): boolean {
+    if (!raw) return false
+    try {
+      const host = new URL(raw).hostname
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+    } catch {
+      return false
+    }
+  }
+
+  const qrIsLoopback = $derived(isLoopbackUrl(qrShareUrl))
+  const inlineQrIsLoopback = $derived(isLoopbackUrl(inlineQrShareUrl))
+  const tvQrIsLoopback = $derived(isLoopbackUrl(tvQrShareUrl))
 
   function isStreamTrack(t: Track): boolean {
     return t.source_type === 'stream' || Boolean(t.video_id) || Boolean(t.file_path?.startsWith('yt:'))
@@ -290,6 +372,13 @@
   const isPlaying = $derived(playback?.is_playing ?? false)
   const queue = $derived(playback?.queue ?? [])
   const members = $derived(Object.values(currentRoom?.members ?? {}))
+  const canGuestRequestSongs = $derived(
+    currentRoom?.meta.playback_mode === 'jukebox' || currentRoom?.meta.request_policy !== 'off',
+  )
+  const qrInviteHeadline = $derived(
+    canGuestRequestSongs ? i18n.t('rooms.qr_hero_cta_request') : i18n.t('rooms.qr_hero_cta_listen'),
+  )
+  const tvUpNext = $derived(queue.slice(0, 3))
 
   // Local Scrubbing
   let isScrubbing = $state(false)
@@ -459,11 +548,80 @@
 
   onDestroy(() => {
     clearRoomScrubReleaseTimer()
+    if (qrCopyTimer) {
+      clearTimeout(qrCopyTimer)
+      qrCopyTimer = null
+    }
+    if (tvCopyTimer) {
+      clearTimeout(tvCopyTimer)
+      tvCopyTimer = null
+    }
+    qrGenSeq++
+    inlineQrSeq++
+    tvQrSeq++
     queuePointerActive = false
     draggedIndex = null
     dragOverIndex = null
     delete document.documentElement.dataset.internalDrag
   })
+
+  $effect(() => {
+    const activeRoomId = currentRoom?.meta.id ?? null
+    if (lastQrRoomId !== activeRoomId) {
+      lastQrRoomId = activeRoomId
+      if (qrDialogEl?.open) {
+        closeQrModal()
+      } else {
+        qrGenSeq++
+        qrShareUrl = ''
+        qrSvg = ''
+        qrError = ''
+        qrLoading = false
+        qrCopied = false
+      }
+      if (tvDialogEl?.open) {
+        closeTvMode()
+      } else {
+        tvQrSeq++
+        tvQrShareUrl = ''
+        tvQrSvg = ''
+        tvQrError = ''
+        tvQrLoading = false
+        tvCopied = false
+      }
+      if (activeRoomId) {
+        void refreshInlineQr()
+      } else {
+        inlineQrSeq++
+        inlineQrShareUrl = ''
+        inlineQrSvg = ''
+        inlineQrLoading = false
+      }
+    }
+  })
+
+  function handleQrDialogPointerDown(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      qrDialogEl
+    ) {
+      qrPressedOutside = isPointerOutsideDialog(e, qrDialogEl)
+    }
+  }
+
+  function handleQrDialogPointerUp(e: PointerEvent) {
+    if (
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype) &&
+      qrDialogEl
+    ) {
+      if (qrPressedOutside && isPointerOutsideDialog(e, qrDialogEl)) {
+        closeQrModal()
+      }
+      qrPressedOutside = false
+    }
+  }
 
   function isPointerOutsideDialog(e: PointerEvent, dialog: HTMLDialogElement): boolean {
     const r = dialog.getBoundingClientRect()
@@ -601,9 +759,12 @@
     }
   }
 
-  async function copyInvite() {
-    if (!currentRoom) return
-    const text = (await roomSync.buildShareUrl(currentRoom.meta.id)) || currentRoom.meta.id
+  async function resolveRoomShareText(): Promise<string> {
+    if (!currentRoom) return ''
+    return (await roomSync.buildShareUrl(currentRoom.meta.id)) || currentRoom.meta.id
+  }
+
+  async function writeClipboardText(text: string): Promise<boolean> {
     let ok = false
     if (navigator.clipboard?.writeText) {
       try {
@@ -629,6 +790,13 @@
         ok = false
       }
     }
+    return ok
+  }
+
+  async function copyInvite() {
+    if (!currentRoom) return
+    const text = await resolveRoomShareText()
+    const ok = await writeClipboardText(text)
     if (ok) {
       copied = true
       toasts.success(i18n.t('rooms.link_copied'))
@@ -637,6 +805,258 @@
       }, 2000)
     } else {
       toasts.info(text)
+    }
+  }
+
+  async function refreshInlineQr() {
+    if (!currentRoom) {
+      inlineQrSeq++
+      inlineQrShareUrl = ''
+      inlineQrSvg = ''
+      inlineQrLoading = false
+      return
+    }
+    const seq = ++inlineQrSeq
+    inlineQrLoading = true
+    try {
+      const shareText = await resolveRoomShareText()
+      if (seq !== inlineQrSeq || !currentRoom || !shareText) return
+      inlineQrShareUrl = shareText
+      const svg = await QRCode.toString(shareText, {
+        type: 'svg',
+        width: 152,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      })
+      if (seq !== inlineQrSeq) return
+      inlineQrSvg = sanitizeQrSvg(svg)
+    } catch (e) {
+      if (seq === inlineQrSeq) {
+        console.warn('[RoomView] Inline QR generation failed:', e)
+        inlineQrSvg = ''
+      }
+    } finally {
+      if (seq === inlineQrSeq) {
+        inlineQrLoading = false
+      }
+    }
+  }
+
+  function toggleInlineQrCollapsed() {
+    inlineQrCollapsed = !inlineQrCollapsed
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(INLINE_QR_COLLAPSED_KEY, inlineQrCollapsed ? '1' : '0')
+      }
+    } catch {}
+  }
+
+  async function renderTvQr(shareText: string, seq: number) {
+    try {
+      tvQrShareUrl = shareText
+      const svg = await QRCode.toString(shareText, {
+        type: 'svg',
+        width: 360,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      })
+      if (seq !== tvQrSeq) return
+      tvQrSvg = sanitizeQrSvg(svg)
+      tvQrError = ''
+    } catch (e) {
+      if (seq === tvQrSeq) {
+        console.warn('[RoomView] TV QR generation failed:', e)
+        tvQrSvg = ''
+        tvQrError = i18n.t('rooms.qr_generate_failed')
+      }
+    } finally {
+      if (seq === tvQrSeq) {
+        tvQrLoading = false
+      }
+    }
+  }
+
+  async function refreshTvQr() {
+    if (!currentRoom || !tvDialogEl?.open) return
+    const seq = ++tvQrSeq
+    tvQrLoading = true
+    try {
+      const shareText = await resolveRoomShareText()
+      if (seq !== tvQrSeq || !currentRoom || !shareText) return
+      await renderTvQr(shareText, seq)
+    } catch {
+      if (seq === tvQrSeq) {
+        tvQrError = i18n.t('rooms.qr_generate_failed')
+        tvQrLoading = false
+      }
+    }
+  }
+
+  async function openTvMode() {
+    if (!currentRoom) return
+    if (qrDialogEl?.open) {
+      closeQrModal()
+    }
+    const seq = ++tvQrSeq
+    tvQrError = ''
+    tvQrSvg = ''
+    tvQrShareUrl = ''
+    tvCopied = false
+    tvQrLoading = true
+    tvDialogEl?.showModal()
+    try {
+      const shareText = await resolveRoomShareText()
+      if (seq !== tvQrSeq || !currentRoom || !shareText) return
+      await renderTvQr(shareText, seq)
+    } catch {
+      if (seq === tvQrSeq) {
+        tvQrError = i18n.t('rooms.qr_generate_failed')
+        tvQrLoading = false
+      }
+    }
+  }
+
+  function closeTvMode() {
+    tvQrSeq++
+    if (tvCopyTimer) {
+      clearTimeout(tvCopyTimer)
+      tvCopyTimer = null
+    }
+    tvCopied = false
+    if (typeof document !== 'undefined' && document.fullscreenElement === tvDialogEl) {
+      document.exitFullscreen?.().catch(() => {})
+    }
+    tvDialogEl?.close()
+  }
+
+  function handleTvDialogClose() {
+    tvQrSeq++
+    tvCopied = false
+    if (tvCopyTimer) {
+      clearTimeout(tvCopyTimer)
+      tvCopyTimer = null
+    }
+    if (typeof document !== 'undefined' && document.fullscreenElement === tvDialogEl) {
+      document.exitFullscreen?.().catch(() => {})
+    }
+  }
+
+  async function toggleTvFullscreen() {
+    try {
+      if (typeof document === 'undefined') return
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else {
+        await tvDialogEl?.requestFullscreen?.()
+      }
+    } catch (e) {
+      console.warn('[RoomView] Fullscreen toggle failed:', e)
+    }
+  }
+
+  async function copyTvLink() {
+    const text = tvQrShareUrl || (await resolveRoomShareText())
+    if (!text) return
+    const ok = await writeClipboardText(text)
+    if (ok) {
+      tvCopied = true
+      toasts.success(i18n.t('rooms.link_copied'))
+      if (tvCopyTimer) clearTimeout(tvCopyTimer)
+      tvCopyTimer = setTimeout(() => {
+        tvCopied = false
+        tvCopyTimer = null
+      }, 2000)
+    } else {
+      toasts.info(text)
+    }
+  }
+
+  async function openQrModal() {
+    if (!currentRoom) return
+    const seq = ++qrGenSeq
+    qrError = ''
+    qrSvg = ''
+    qrShareUrl = ''
+    qrCopied = false
+    qrLoading = true
+    qrDialogEl?.showModal()
+    try {
+      const shareText = await resolveRoomShareText()
+      if (seq !== qrGenSeq || !currentRoom || !shareText) return
+      qrShareUrl = shareText
+      const svg = await QRCode.toString(shareText, {
+        type: 'svg',
+        width: 220,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      })
+      if (seq !== qrGenSeq) return
+      qrSvg = sanitizeQrSvg(svg)
+    } catch (e) {
+      if (seq === qrGenSeq) {
+        console.warn('[RoomView] QR generation failed:', e)
+        qrSvg = ''
+        qrError = i18n.t('rooms.qr_generate_failed')
+      }
+    } finally {
+      if (seq === qrGenSeq) {
+        qrLoading = false
+      }
+    }
+  }
+
+  function closeQrModal() {
+    qrGenSeq++
+    if (qrCopyTimer) {
+      clearTimeout(qrCopyTimer)
+      qrCopyTimer = null
+    }
+    qrCopied = false
+    qrDialogEl?.close()
+  }
+
+  async function copyQrLink() {
+    const text = qrShareUrl || (await resolveRoomShareText())
+    if (!text) return
+    const ok = await writeClipboardText(text)
+    if (ok) {
+      qrCopied = true
+      toasts.success(i18n.t('rooms.link_copied'))
+      if (qrCopyTimer) clearTimeout(qrCopyTimer)
+      qrCopyTimer = setTimeout(() => {
+        qrCopied = false
+        qrCopyTimer = null
+      }, 2000)
+    } else {
+      toasts.info(text)
+    }
+  }
+
+  async function downloadQrPng() {
+    if (!qrShareUrl || !currentRoom || qrDownloading) return
+    qrDownloading = true
+    try {
+      const dataUrl = await QRCode.toDataURL(qrShareUrl, {
+        width: 640,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      })
+      const rawSlug = (currentRoom.meta.name || currentRoom.meta.id || 'room')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+      const slug = rawSlug || currentRoom.meta.id.replace(/[^a-zA-Z0-9_-]+/g, '') || 'room'
+      const a = document.createElement('a')
+      a.href = dataUrl
+      a.download = `omni-room-${slug}.png`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+    } catch (e) {
+      console.warn('[RoomView] QR PNG download failed:', e)
+      toasts.error(i18n.t('rooms.qr_generate_failed'))
+    } finally {
+      qrDownloading = false
     }
   }
 
@@ -1052,6 +1472,26 @@
         >
           {#if copied}<Check size={18} color="var(--accent)" aria-hidden="true" />{:else}<Share2 size={18} aria-hidden="true" />{/if}
         </button>
+        <button
+          type="button"
+          class="icon-btn hover-scale press"
+          data-testid="room-qr-btn"
+          onclick={openQrModal}
+          title={i18n.t('rooms.share_qr')}
+          aria-label={i18n.t('rooms.share_qr')}
+        >
+          <QrCode size={18} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn hover-scale press"
+          data-testid="room-tv-header-btn"
+          onclick={openTvMode}
+          title={i18n.t('rooms.tv_mode')}
+          aria-label={i18n.t('rooms.tv_mode')}
+        >
+          <Tv size={18} aria-hidden="true" />
+        </button>
         {#if isOwner}
           <button
             type="button"
@@ -1335,6 +1775,76 @@
           {/if}
         </div>
       </div>
+
+      {#if !inlineQrCollapsed}
+        <aside class="hero-qr-dock" data-testid="room-hero-qr-dock" aria-label={qrInviteHeadline}>
+          <button
+            type="button"
+            class="hero-qr-pad hover-scale press"
+            data-testid="room-hero-qr-pad"
+            onclick={openQrModal}
+            title={i18n.t('rooms.share_qr')}
+            aria-label={i18n.t('rooms.share_qr')}
+          >
+            {#if inlineQrLoading && !inlineQrSvg}
+              <Loader2 size={24} class="room-qr-spinner" aria-hidden="true" />
+            {:else if inlineQrSvg}
+              {@html sanitizeQrSvg(inlineQrSvg)}
+            {:else}
+              <QrCode size={40} aria-hidden="true" />
+            {/if}
+          </button>
+
+          <div class="hero-qr-copy">
+            <div class="hero-qr-headline">{qrInviteHeadline}</div>
+            <div class="hero-qr-sub">{i18n.t('rooms.qr_hero_subhint')}</div>
+            <div class="hero-qr-meta-row">
+              <span class="hero-qr-live-pill">
+                <span class="hero-qr-live-dot" aria-hidden="true"></span>
+                {i18n.t('rooms.member_count', { count: members.length })}
+              </span>
+              {#if inlineQrIsLoopback}
+                <span class="hero-qr-lan-pill" title={i18n.t('rooms.qr_lan_hint')}>
+                  <AlertTriangle size={11} aria-hidden="true" />
+                  {i18n.t('rooms.qr_localhost_badge')}
+                </span>
+              {/if}
+            </div>
+            <div class="hero-qr-actions">
+              <button
+                type="button"
+                class="hero-qr-tv-btn hover-lift press"
+                data-testid="room-tv-mode-btn"
+                onclick={openTvMode}
+              >
+                <Tv size={13} aria-hidden="true" />
+                <span>{i18n.t('rooms.tv_mode')}</span>
+              </button>
+              <button
+                type="button"
+                class="hero-qr-collapse-btn press"
+                data-testid="room-hero-qr-collapse-btn"
+                onclick={toggleInlineQrCollapsed}
+                title={i18n.t('rooms.qr_hide_dock')}
+                aria-label={i18n.t('rooms.qr_hide_dock')}
+              >
+                <EyeOff size={13} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </aside>
+      {:else}
+        <button
+          type="button"
+          class="hero-qr-collapsed-chip hover-lift press"
+          data-testid="room-hero-qr-expand-btn"
+          onclick={toggleInlineQrCollapsed}
+          title={i18n.t('rooms.qr_show_dock')}
+        >
+          <QrCode size={16} aria-hidden="true" />
+          <span>{i18n.t('rooms.qr_show_dock')}</span>
+        </button>
+      {/if}
     </div>
 
     <!-- Owner Controls Bar -->
@@ -2535,6 +3045,304 @@
         </form>
       </div>
     </dialog>
+
+    <!-- Native Modal Dialog: Room QR Code -->
+    <dialog
+      bind:this={qrDialogEl}
+      {...({ closedby: 'any' } as any)}
+      aria-labelledby="room-qr-dialog-title"
+      class="room-qr-dialog"
+      data-testid="room-qr-dialog"
+      onpointerdown={handleQrDialogPointerDown}
+      onpointerup={handleQrDialogPointerUp}
+    >
+      <div class="room-qr-dialog-inner">
+        <div class="modal-head">
+          <h2 id="room-qr-dialog-title">{i18n.t('rooms.qr_modal_title')}</h2>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={i18n.t('common.close')}
+            onclick={closeQrModal}
+          >
+            <X size={20} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div class="room-qr-meta">
+          <strong class="room-qr-name">{currentRoom.meta.name}</strong>
+          <div class="room-qr-badges">
+            <span class="badge {currentRoom.meta.playback_mode}">
+              {currentRoom.meta.playback_mode === 'sync' ? i18n.t('rooms.sync_mode') : i18n.t('rooms.jukebox_mode')}
+            </span>
+            {#if currentRoom.meta.visibility === 'private'}
+              <span class="badge private"><Lock size={12} aria-hidden="true" /> {i18n.t('rooms.private')}</span>
+            {:else}
+              <span class="badge public">{i18n.t('rooms.public')}</span>
+            {/if}
+          </div>
+        </div>
+
+        <div class="room-qr-stage" data-testid="room-qr-svg">
+          {#if qrLoading}
+            <Loader2 size={28} class="room-qr-spinner" aria-hidden="true" />
+          {:else if qrError}
+            <div class="room-qr-error" role="alert">
+              <AlertTriangle size={20} aria-hidden="true" />
+              <span>{qrError}</span>
+            </div>
+          {:else if qrSvg}
+            {@html sanitizeQrSvg(qrSvg)}
+          {/if}
+        </div>
+
+        <p class="room-qr-hint">{i18n.t('rooms.qr_scan_hint')}</p>
+
+        {#if qrIsLoopback}
+          <div class="room-qr-notice warning" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{i18n.t('rooms.qr_lan_hint')}</span>
+          </div>
+        {/if}
+
+        {#if currentRoom.meta.visibility === 'private'}
+          <div class="room-qr-notice info">
+            <Lock size={15} aria-hidden="true" />
+            <span>{i18n.t('rooms.qr_private_hint')}</span>
+          </div>
+        {/if}
+
+        {#if qrShareUrl}
+          <code class="room-qr-url" data-testid="room-qr-url">{qrShareUrl}</code>
+        {/if}
+
+        <div class="modal-actions room-qr-actions">
+          <button
+            type="button"
+            class="btn-secondary hover-lift press"
+            data-testid="room-qr-tv-btn"
+            onclick={openTvMode}
+          >
+            <Tv size={15} aria-hidden="true" />
+            {i18n.t('rooms.tv_mode')}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary hover-lift press"
+            data-testid="room-qr-download-btn"
+            disabled={!qrShareUrl || qrDownloading}
+            onclick={downloadQrPng}
+          >
+            <Download size={15} aria-hidden="true" />
+            {i18n.t('rooms.qr_download_png')}
+          </button>
+          <button
+            type="button"
+            class="btn-primary hover-lift press"
+            data-testid="room-qr-copy-btn"
+            disabled={!qrShareUrl}
+            onclick={copyQrLink}
+          >
+            {#if qrCopied}
+              <Check size={15} aria-hidden="true" />
+              {i18n.t('rooms.link_copied')}
+            {:else}
+              <Copy size={15} aria-hidden="true" />
+              {i18n.t('rooms.qr_copy_link')}
+            {/if}
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Native Full-Screen Modal Dialog: Café / TV Display Mode -->
+    <dialog
+      bind:this={tvDialogEl}
+      {...({ closedby: 'any' } as any)}
+      aria-labelledby="room-tv-dialog-title"
+      class="room-tv-dialog"
+      data-testid="room-tv-dialog"
+      onclose={handleTvDialogClose}
+    >
+      <div class="tv-shell">
+        {#if covers.usable(resolveCoverUrl(track?.cover_url))}
+          <div
+            class="tv-backdrop-art"
+            aria-hidden="true"
+            style={`background-image: url("${covers.usable(resolveCoverUrl(track?.cover_url))}")`}
+          ></div>
+        {/if}
+
+        <header class="tv-topbar">
+          <div class="tv-room-heading">
+            <h1 id="room-tv-dialog-title">{currentRoom.meta.name}</h1>
+            <div class="badges">
+              {#if currentRoom.meta.is_pinned}
+                <span class="badge pinned-badge pin-badge">
+                  <Pin size={12} aria-hidden="true" /> {i18n.t('rooms.pinned_badge')}
+                </span>
+              {/if}
+              <span class="badge {currentRoom.meta.playback_mode}">
+                {currentRoom.meta.playback_mode === 'sync' ? i18n.t('rooms.sync_mode') : i18n.t('rooms.jukebox_mode')}
+              </span>
+              {#if currentRoom.meta.visibility === 'private'}
+                <span class="badge private"><Lock size={12} aria-hidden="true" /> {i18n.t('rooms.private')}</span>
+              {:else}
+                <span class="badge public">{i18n.t('rooms.public')}</span>
+              {/if}
+              <span class="badge count-badge">
+                <span class="hero-qr-live-dot" aria-hidden="true"></span>
+                {i18n.t('rooms.member_count', { count: members.length })}
+              </span>
+            </div>
+          </div>
+
+          <div class="tv-topbar-actions">
+            <button
+              type="button"
+              class="btn-secondary hover-lift press"
+              data-testid="room-tv-copy-btn"
+              disabled={!tvQrShareUrl}
+              onclick={copyTvLink}
+            >
+              {#if tvCopied}
+                <Check size={16} aria-hidden="true" />
+                {i18n.t('rooms.link_copied')}
+              {:else}
+                <Copy size={16} aria-hidden="true" />
+                {i18n.t('rooms.qr_copy_link')}
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="icon-btn hover-scale press"
+              onclick={toggleTvFullscreen}
+              title={i18n.t('rooms.tv_mode')}
+              aria-label={i18n.t('rooms.tv_mode')}
+            >
+              {#if tvIsFullscreen}
+                <Minimize2 size={18} aria-hidden="true" />
+              {:else}
+                <Maximize2 size={18} aria-hidden="true" />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary hover-lift press"
+              data-testid="room-tv-close-btn"
+              onclick={closeTvMode}
+            >
+              <X size={18} aria-hidden="true" />
+              {i18n.t('rooms.tv_exit')}
+            </button>
+          </div>
+        </header>
+
+        <div class="tv-stage">
+          <section class="tv-now-playing">
+            <div class="tv-track-hero">
+              <div class="tv-cover-frame" class:playing={isPlaying}>
+                {#if covers.usable(resolveCoverUrl(track?.cover_url))}
+                  <img
+                    src={covers.usable(resolveCoverUrl(track?.cover_url))}
+                    alt=""
+                    class="tv-cover-img"
+                    decoding="async"
+                    onerror={covers.handleError}
+                  />
+                {:else}
+                  <div class="tv-cover-img placeholder">
+                    <Music size={72} aria-hidden="true" />
+                  </div>
+                {/if}
+              </div>
+
+              <div class="tv-track-meta">
+                <div class="tv-status-pill">
+                  <span class="pulse-dot" class:paused={!isPlaying}></span>
+                  <span>{isPlaying ? i18n.t('rooms.syncing') : i18n.t('rooms.not_playing')}</span>
+                </div>
+                <h2 class="tv-track-title">{track?.title || i18n.t('rooms.not_playing')}</h2>
+                {#if track?.artist}
+                  <p class="tv-track-artist">{track.artist}</p>
+                {/if}
+              </div>
+            </div>
+
+            <div class="tv-progress-wrap">
+              <div class="tv-progress-track">
+                <div class="tv-progress-fill" style={`width: ${progressPct}%`}></div>
+              </div>
+              <div class="tv-progress-times">
+                <span>{formatDuration(displayPosition)}</span>
+                <span>{formatDuration(duration)}</span>
+              </div>
+            </div>
+
+            <div class="tv-up-next">
+              <h3>{i18n.t('rooms.tv_up_next')}</h3>
+              {#if tvUpNext.length > 0}
+                <ol class="tv-next-list">
+                  {#each tvUpNext as entry, idx (entry.id)}
+                    <li class="tv-next-item">
+                      <span class="tv-next-index">{idx + 1}</span>
+                      <div class="tv-next-info">
+                        <strong>{entry.title}</strong>
+                        <span>{entry.artist}</span>
+                      </div>
+                      <span class="tv-next-dur">{formatDuration(Number(entry.duration) || 0)}</span>
+                    </li>
+                  {/each}
+                </ol>
+              {:else}
+                <p class="tv-empty-cta">{i18n.t('rooms.tv_empty_queue_cta')}</p>
+              {/if}
+            </div>
+          </section>
+
+          <aside class="tv-qr-poster" aria-label={qrInviteHeadline}>
+            <div class="tv-qr-cta">
+              <h2>{qrInviteHeadline}</h2>
+              <p>
+                <Smartphone size={16} aria-hidden="true" />
+                <span>{i18n.t('rooms.qr_hero_subhint')}</span>
+              </p>
+            </div>
+
+            <div class="tv-qr-stage" data-testid="room-tv-qr-svg">
+              {#if tvQrLoading}
+                <Loader2 size={36} class="room-qr-spinner" aria-hidden="true" />
+              {:else if tvQrError}
+                <div class="room-qr-error" role="alert">
+                  <AlertTriangle size={24} aria-hidden="true" />
+                  <span>{tvQrError}</span>
+                </div>
+              {:else if tvQrSvg}
+                {@html sanitizeQrSvg(tvQrSvg)}
+              {/if}
+            </div>
+
+            {#if tvQrIsLoopback}
+              <div class="room-qr-notice warning" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>{i18n.t('rooms.qr_lan_hint')}</span>
+              </div>
+            {/if}
+
+            {#if currentRoom.meta.visibility === 'private'}
+              <div class="room-qr-notice info">
+                <Lock size={15} aria-hidden="true" />
+                <span>{i18n.t('rooms.qr_private_hint')}</span>
+              </div>
+            {/if}
+
+            {#if tvQrShareUrl}
+              <code class="tv-qr-url" data-testid="room-tv-qr-url">{tvQrShareUrl}</code>
+            {/if}
+          </aside>
+        </div>
+      </div>
+    </dialog>
   </div>
 {/if}
 
@@ -2551,7 +3359,8 @@
   }
 
   .report-room-dialog,
-  .edit-room-dialog {
+  .edit-room-dialog,
+  .room-qr-dialog {
     margin: auto;
     border: 1px solid var(--glass-border-strong);
     border-radius: 18px;
@@ -2573,12 +3382,147 @@
     inline-size: min(520px, calc(100% - 32px));
   }
 
+  .room-qr-dialog {
+    inline-size: min(420px, calc(100% - 32px));
+  }
+
   .report-dialog-inner,
-  .edit-dialog-inner {
+  .edit-dialog-inner,
+  .room-qr-dialog-inner {
     padding: 22px;
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .room-qr-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+
+  .room-qr-name {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-h);
+    overflow-wrap: anywhere;
+  }
+
+  .room-qr-badges {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .room-qr-stage {
+    align-self: center;
+    display: grid;
+    place-items: center;
+    width: min(252px, 100%);
+    min-height: 252px;
+    padding: 16px;
+    border-radius: 16px;
+    background: #ffffff;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    color: #111827;
+  }
+
+  .room-qr-stage :global(svg) {
+    display: block;
+    width: 240px;
+    max-width: 100%;
+    height: auto;
+  }
+
+  @keyframes room-qr-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .room-qr-stage :global(.room-qr-spinner) {
+    animation: room-qr-spin 0.9s linear infinite;
+    color: #374151;
+  }
+
+  .room-qr-error {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+    font-size: 13px;
+    color: #b91c1c;
+    padding: 8px;
+  }
+
+  .room-qr-hint {
+    margin: 0;
+    text-align: center;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-m);
+  }
+
+  .room-qr-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+
+  .room-qr-notice :global(svg) {
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .room-qr-notice.warning {
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+  }
+
+  .room-qr-notice.info {
+    color: #c4b5fd;
+    background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(139, 92, 246, 0.32);
+  }
+
+  .room-qr-url {
+    display: block;
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-h);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--glass-border);
+    overflow-wrap: anywhere;
+    user-select: all;
+    max-height: 72px;
+    overflow-y: auto;
+  }
+
+  .room-qr-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  @media (max-width: 460px) {
+    .room-qr-actions {
+      flex-direction: column-reverse;
+      align-items: stretch;
+    }
+
+    .room-qr-actions button {
+      justify-content: center;
+    }
   }
 
   .report-dialog-inner form,
@@ -4066,6 +5010,511 @@
 
     .picker-row > button {
       margin-inline-start: auto;
+    }
+  }
+
+  /* Inline Hero QR Dock (Wide Screens) */
+  .hero-qr-dock {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 14px;
+    margin-inline-start: auto;
+    flex-shrink: 0;
+    border-radius: 16px;
+    background: linear-gradient(135deg, rgba(30, 215, 96, 0.14), rgba(16, 20, 26, 0.88));
+    border: 1px solid rgba(30, 215, 96, 0.36);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(30, 215, 96, 0.08) inset;
+    max-width: 372px;
+  }
+
+  .hero-qr-pad {
+    display: grid;
+    place-items: center;
+    width: 152px;
+    height: 152px;
+    padding: 8px;
+    border-radius: 14px;
+    border: 2px solid rgba(255, 255, 255, 0.92);
+    background: #ffffff;
+    color: #111827;
+    flex-shrink: 0;
+    cursor: pointer;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  }
+
+  .hero-qr-pad :global(svg) {
+    display: block;
+    width: 136px;
+    max-width: 100%;
+    height: auto;
+  }
+
+  .hero-qr-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 148px;
+    max-width: 184px;
+  }
+
+  .hero-qr-headline {
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.28;
+    color: var(--text-h);
+  }
+
+  .hero-qr-sub {
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--text-m);
+  }
+
+  .hero-qr-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .hero-qr-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #86efac;
+    background: rgba(30, 215, 96, 0.16);
+    border: 1px solid rgba(30, 215, 96, 0.3);
+  }
+
+  .hero-qr-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+    flex-shrink: 0;
+  }
+
+  .hero-qr-lan-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+  }
+
+  .hero-qr-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .hero-qr-tv-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(30, 215, 96, 0.45);
+    background: rgba(30, 215, 96, 0.2);
+    color: #dcfce7;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .hero-qr-collapse-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-m);
+    cursor: pointer;
+  }
+
+  .hero-qr-collapse-btn:hover {
+    color: var(--text-h);
+    background: rgba(255, 255, 255, 0.12);
+  }
+
+  .hero-qr-collapsed-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    align-self: flex-start;
+    margin-inline-start: auto;
+    flex-shrink: 0;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(30, 215, 96, 0.38);
+    background: rgba(30, 215, 96, 0.12);
+    color: #bbf7d0;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  @container room-main (inline-size < 940px) {
+    .hero-qr-dock,
+    .hero-qr-collapsed-chip {
+      display: none;
+    }
+  }
+
+  @media (max-width: 1020px) {
+    .hero-qr-dock,
+    .hero-qr-collapsed-chip {
+      display: none;
+    }
+  }
+
+  /* Full-Screen Café / TV Mode Dialog */
+  .room-tv-dialog {
+    margin: 0;
+    padding: 0;
+    border: none;
+    width: 100vw;
+    max-width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+    background: #0a0c10;
+    color: var(--text-h);
+    overflow: hidden;
+  }
+
+  .room-tv-dialog[open] {
+    display: flex;
+  }
+
+  .tv-shell {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    padding: clamp(20px, 3vw, 40px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    isolation: isolate;
+    background: radial-gradient(circle at 80% 40%, rgba(30, 215, 96, 0.16), transparent 48%), #0b0e14;
+  }
+
+  .tv-backdrop-art {
+    position: absolute;
+    inset: -10%;
+    background-size: cover;
+    background-position: center;
+    filter: blur(56px) brightness(0.28) saturate(1.25);
+    opacity: 0.72;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  .tv-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .tv-room-heading {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .tv-room-heading h1 {
+    margin: 0;
+    font-size: clamp(24px, 3vw, 38px);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+  }
+
+  .tv-topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .tv-stage {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(320px, 460px);
+    gap: clamp(24px, 4vw, 52px);
+    align-items: center;
+    min-height: 0;
+  }
+
+  .tv-now-playing {
+    display: flex;
+    flex-direction: column;
+    gap: clamp(20px, 2.8vw, 34px);
+    min-width: 0;
+  }
+
+  .tv-track-hero {
+    display: flex;
+    align-items: center;
+    gap: clamp(20px, 2.5vw, 32px);
+  }
+
+  .tv-cover-frame {
+    width: clamp(140px, 18vw, 240px);
+    height: clamp(140px, 18vw, 240px);
+    border-radius: 20px;
+    overflow: hidden;
+    flex-shrink: 0;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .tv-cover-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .tv-cover-img.placeholder {
+    display: grid;
+    place-items: center;
+    color: var(--text-m);
+  }
+
+  .tv-track-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .tv-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(30, 215, 96, 0.16);
+    border: 1px solid rgba(30, 215, 96, 0.35);
+    color: #bbf7d0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .tv-track-title {
+    margin: 0;
+    font-size: clamp(26px, 3.4vw, 48px);
+    font-weight: 800;
+    line-height: 1.12;
+    color: #ffffff;
+    overflow-wrap: anywhere;
+  }
+
+  .tv-track-artist {
+    margin: 0;
+    font-size: clamp(16px, 1.8vw, 24px);
+    color: rgba(255, 255, 255, 0.78);
+    overflow-wrap: anywhere;
+  }
+
+  .tv-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tv-progress-track {
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+  }
+
+  .tv-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #1ed760, #4ade80);
+    transition: width 0.25s linear;
+  }
+
+  .tv-progress-times {
+    display: flex;
+    justify-content: space-between;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.68);
+  }
+
+  .tv-up-next {
+    padding: 18px 22px;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .tv-up-next h3 {
+    margin: 0 0 12px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: rgba(255, 255, 255, 0.65);
+  }
+
+  .tv-next-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .tv-next-item {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .tv-next-index {
+    width: 24px;
+    text-align: center;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .tv-next-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .tv-next-info strong {
+    font-size: 15px;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-next-info span {
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.65);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-next-dur {
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.6);
+  }
+
+  .tv-empty-cta {
+    margin: 0;
+    font-size: 16px;
+    line-height: 1.5;
+    color: rgba(255, 255, 255, 0.78);
+  }
+
+  .tv-qr-poster {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    padding: clamp(22px, 3vw, 34px);
+    border-radius: 26px;
+    background: linear-gradient(160deg, rgba(22, 30, 36, 0.94), rgba(10, 14, 20, 0.96));
+    border: 1.5px solid rgba(30, 215, 96, 0.45);
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.55), 0 0 60px rgba(30, 215, 96, 0.14);
+    text-align: center;
+  }
+
+  .tv-qr-cta h2 {
+    margin: 0;
+    font-size: clamp(20px, 2vw, 26px);
+    font-weight: 800;
+    color: #ffffff;
+  }
+
+  .tv-qr-cta p {
+    margin: 8px 0 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.78);
+  }
+
+  .tv-qr-stage {
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    border-radius: 22px;
+    background: #ffffff;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
+    min-width: 260px;
+    min-height: 260px;
+    color: #111827;
+  }
+
+  .tv-qr-stage :global(svg) {
+    display: block;
+    width: clamp(230px, 26vw, 340px);
+    max-width: 100%;
+    height: auto;
+  }
+
+  .tv-qr-url {
+    display: block;
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  @media (max-width: 960px) {
+    .tv-stage {
+      grid-template-columns: 1fr;
+    }
+
+    .tv-track-hero {
+      flex-direction: column;
+      text-align: center;
+    }
+
+    .tv-status-pill {
+      margin-inline: auto;
     }
   }
 </style>
