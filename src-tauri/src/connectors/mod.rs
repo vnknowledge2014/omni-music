@@ -1352,6 +1352,7 @@ impl OmniGapEngine {
         handles: Arc<OmniRuntimeHandles>,
     ) -> GapResult<Self> {
         let engine = Self::new(stores, clock)?;
+        engine.set_runtime_handles(Arc::downgrade(&handles));
         register_omni_music_branches(&engine, handles).await?;
         engine.attach_configured_embeddings().await;
         Ok(engine)

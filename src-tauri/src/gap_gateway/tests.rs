@@ -3790,16 +3790,27 @@ async fn test_v124_submit_task_delegate_librarian_and_live_subscription_stream()
         );
     });
 
-    let first_frame = tokio::time::timeout(Duration::from_secs(3), sub_stream.next())
-        .await
-        .expect("timed out waiting for live subscription event")
-        .expect("subscription stream ended before emitting frame");
-    assert!(
-        first_frame.errors.is_empty(),
-        "live subscription errors: {:?}",
-        first_frame.errors
-    );
-    let ev = &first_frame.data.unwrap()["playbackStateChanged"];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let ev = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for playback-state subscription event"
+        );
+        let frame = tokio::time::timeout(remaining, sub_stream.next())
+            .await
+            .expect("timed out waiting for live subscription event")
+            .expect("subscription stream ended before emitting playback-state frame");
+        assert!(
+            frame.errors.is_empty(),
+            "live subscription errors: {:?}",
+            frame.errors
+        );
+        let candidate = frame.data.unwrap()["playbackStateChanged"].clone();
+        if candidate["event"] == "playback-state" {
+            break candidate;
+        }
+    };
     assert_eq!(ev["event"], "playback-state");
     assert_eq!(ev["device_id"], "sub-live-dev-1");
 }
@@ -5442,6 +5453,184 @@ endpoint = "unix:///tmp/omni.sock"
     let peer = cfg.branches[0].peer.as_ref().expect("peer spec");
     assert_eq!(peer.transport, gap_core::config::PeerTransportKind::Unix);
     assert_eq!(peer.endpoint, "unix:///tmp/omni.sock");
+}
+
+#[test]
+fn resolve_ngc_peer_uds_socket_path_uses_gap_run_and_falls_back() {
+    let clean_home = std::path::Path::new("/Users/mike");
+    assert_eq!(
+        super::peer_inbound::resolve_ngc_peer_uds_socket_path(Some(clean_home)),
+        std::path::PathBuf::from("/Users/mike/.gap/run/omni-music.sock")
+    );
+    let spaced_home = std::path::Path::new("/Users/My Name");
+    assert_eq!(
+        super::peer_inbound::resolve_ngc_peer_uds_socket_path(Some(spaced_home)),
+        std::env::temp_dir().join("omni-music-ngc.sock")
+    );
+    let long_home_str = format!("/tmp/{}", "a".repeat(90));
+    assert_eq!(
+        super::peer_inbound::resolve_ngc_peer_uds_socket_path(Some(std::path::Path::new(&long_home_str))),
+        std::env::temp_dir().join("omni-music-ngc.sock")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ngc_peer_uds_describe_query_mutate_and_host_desktop_deny_e2e() {
+    use futures_util::StreamExt as _;
+    use gap_core::clock::SystemClock;
+    use gap_core::error::NgcErrorCode;
+    use gap_ngc_sdk::connector::CallScope;
+    use gap_ngc_sdk::uds::UdsConnectorClient;
+    use gap_proto::ngc::v1::{
+        query_response, DescribeRequest, HealthRequest, MutateRequest, MutationOutcome,
+        QueryRequest, ServingStatus,
+    };
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = tempfile::Builder::new()
+        .prefix("omngc")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir for UDS sun_path");
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("g")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    let sock_path = dir.path().join("omni-music.sock");
+    let endpoint = engine
+        .enable_ngc_peer_uds(sock_path.clone())
+        .await
+        .expect("enable NGC-over-UDS peer listener");
+    assert_eq!(endpoint, format!("unix://{}", sock_path.display()));
+    assert!(sock_path.exists());
+    let (enabled, bound) = engine.ngc_peer_uds_status();
+    assert!(enabled);
+    assert_eq!(bound.as_deref(), Some(endpoint.as_str()));
+
+    let client = UdsConnectorClient::connect(&sock_path)
+        .await
+        .expect("connect UdsConnectorClient");
+    let scope = || CallScope::for_test(Instant::now() + Duration::from_secs(10));
+
+    // 1. Health reports SERVING.
+    let health = client
+        .health(HealthRequest::default(), &scope())
+        .await
+        .expect("health over NGC UDS");
+    assert_eq!(health.status, ServingStatus::Serving as i32);
+
+    // 2. Describe exposes omni-music-hub, gap/0.1 wire version, and non-host:desktop subset.
+    let desc = client
+        .describe(DescribeRequest::default(), &scope())
+        .await
+        .expect("describe over NGC UDS")
+        .description
+        .expect("ConnectorDescription");
+    assert_eq!(desc.connector_id, crate::gap_gateway::OMNI_NODE_ID);
+    assert_eq!(desc.ngc_version, gap_proto::NGC_WIRE_VERSION);
+    assert!(
+        desc.operations.len() > 100 && desc.operations.len() < 148,
+        "peer Describe must expose non-host:desktop subset, got {}",
+        desc.operations.len()
+    );
+    assert!(desc.operations.iter().any(|op| op.name == "library.getTracks"));
+    assert!(desc.operations.iter().any(|op| op.name == "library.createPlaylist"));
+    assert!(
+        !desc.operations.iter().any(|op| op.name == "system.getServerInfo"),
+        "host:desktop ops must be hidden from peer Describe"
+    );
+
+    let make_ctx = |req_id: &str, idem: &str| {
+        Some(gap_proto::ngc::v1::CallContext {
+            tenant_id: crate::gap_gateway::OMNI_TENANT_ID.to_owned(),
+            request_id: req_id.to_owned(),
+            remaining_cost_units: 500,
+            hop_count: 1,
+            trace_path: vec!["local-supergraph".to_owned()],
+            idempotency_key: idem.to_owned(),
+            ..Default::default()
+        })
+    };
+
+    // 3. Query library.getTracks succeeds with zero Bearer token (`FED-027`).
+    let mut stream = client
+        .query(
+            QueryRequest {
+                ctx: make_ctx("ngc-uds-q1", ""),
+                operation: "library.getTracks".to_owned(),
+                ..QueryRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("query library.getTracks over NGC UDS");
+    let mut saw_rows = false;
+    let mut saw_complete = false;
+    while let Some(item) = stream.next().await {
+        let resp = item.expect("stream item ok");
+        match resp.chunk {
+            Some(query_response::Chunk::Rows(_)) => saw_rows = true,
+            Some(query_response::Chunk::Complete(_)) => saw_complete = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_rows || saw_complete,
+        "expected Rows or Complete chunk from library.getTracks"
+    );
+
+    // 4. Mutate library.createPlaylist succeeds over NGC UDS.
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "name".to_owned(),
+        serde_json::Value::String("NGC UDS Mix".to_owned()),
+    );
+    let mut_resp = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("ngc-uds-m1", "ngc-uds-pl-1"),
+                operation: "library.createPlaylist".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&args)),
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("mutate library.createPlaylist over NGC UDS");
+    assert_eq!(mut_resp.outcome, MutationOutcome::OutcomeApplied as i32);
+
+    // 5. host:desktop operation MUST be denied even over same-UID UDS.
+    let denied = client
+        .query(
+            QueryRequest {
+                ctx: make_ctx("ngc-uds-q2", ""),
+                operation: "system.getServerInfo".to_owned(),
+                ..QueryRequest::default()
+            },
+            &scope(),
+        )
+        .await;
+    let err = match denied {
+        Err(e) => e,
+        Ok(mut s) => match s.next().await {
+            Some(Err(e)) => e,
+            other => panic!("expected PermissionDenied for system.getServerInfo, got {other:?}"),
+        },
+    };
+    assert_eq!(err.code, NgcErrorCode::PermissionDenied);
+
+    client.close();
+    engine.shutdown_transports().await;
+    assert!(!engine.ngc_peer_uds_status().0);
+    assert!(!sock_path.exists(), "shutdown_transports must remove NGC UDS socket");
 }
 
 

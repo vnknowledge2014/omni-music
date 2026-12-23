@@ -789,6 +789,16 @@
     }
   }
 
+  async function handleToggleAutoPlayQueue(checked: boolean) {
+    if (!currentRoom) return
+    try {
+      await roomSync.setAutoPlayQueue(checked)
+      toasts.success(i18n.t('rooms.auto_play_queue'))
+    } catch (e: any) {
+      toasts.error(String(e?.message || e))
+    }
+  }
+
   async function handleRepeatMode(mode: RoomRepeatMode) {
     if (!currentRoom) return
     try {
@@ -1382,6 +1392,21 @@
               role="switch"
               checked={!!currentRoom.meta.sync_volume}
               onchange={(e) => handleToggleSyncVolume((e.target as HTMLInputElement).checked)}
+            />
+            <span class="toggle-slider"></span>
+          </span>
+        </label>
+
+        <label class="control-toggle" title={i18n.t('rooms.auto_play_queue_desc')}>
+          <Play size={15} aria-hidden="true" />
+          <span>{i18n.t('rooms.auto_play_queue')}</span>
+          <span class="toggle-switch">
+            <input
+              type="checkbox"
+              role="switch"
+              data-testid="room-autoplay-queue-toggle"
+              checked={!!currentRoom.meta.auto_play_queue}
+              onchange={(e) => handleToggleAutoPlayQueue((e.target as HTMLInputElement).checked)}
             />
             <span class="toggle-slider"></span>
           </span>

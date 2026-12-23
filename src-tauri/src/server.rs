@@ -1710,6 +1710,14 @@ pub fn start(
                                 log::warn!("GAP Local IPC not started: {}", err);
                             }
                         }
+                        match bg_engine.enable_default_ngc_peer_uds().await {
+                            Ok(ep) => {
+                                log::info!("GAP NGC Peer UDS listening on {}", ep);
+                            }
+                            Err(err) => {
+                                log::warn!("GAP NGC Peer UDS not started: {}", err);
+                            }
+                        }
                     }
                     if startup_settings.gap_offline_lan_pqc_enabled {
                         let lan_port = startup_settings

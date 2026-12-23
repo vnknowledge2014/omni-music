@@ -5,7 +5,29 @@
 //! the audio engine for non-seekable HTTP streams.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Opt-in flag controlling whether `yt-dlp` may fall back to `--cookies-from-browser`
+/// (which triggers macOS Keychain prompts for `Chrome Safe Storage`). Disabled by default.
+static YOUTUBE_BROWSER_COOKIES_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_youtube_browser_cookies_enabled(enabled: bool) {
+    YOUTUBE_BROWSER_COOKIES_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn youtube_browser_cookies_enabled() -> bool {
+    if let Ok(raw) = std::env::var("OMNI_YTDLP_BROWSER_COOKIES") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm == "1" || norm == "true" {
+            return true;
+        }
+        if norm == "0" || norm == "false" {
+            return false;
+        }
+    }
+    YOUTUBE_BROWSER_COOKIES_ENABLED.load(Ordering::Acquire)
+}
 
 use rodio::{Decoder, Source};
 use tokio::sync::Mutex;
@@ -26,6 +48,11 @@ const STREAM_EXTRACT_STRATEGIES: &[StreamExtractStrategy] = &[
     StreamExtractStrategy {
         name: "default",
         player_client: None,
+        browser_cookies: None,
+    },
+    StreamExtractStrategy {
+        name: "tv",
+        player_client: Some("tv"),
         browser_cookies: None,
     },
     StreamExtractStrategy {
@@ -69,6 +96,15 @@ const STREAM_EXTRACT_STRATEGIES: &[StreamExtractStrategy] = &[
         browser_cookies: Some("safari"),
     },
 ];
+
+fn active_stream_extract_strategies(
+    allow_browser_cookies: bool,
+) -> Vec<&'static StreamExtractStrategy> {
+    STREAM_EXTRACT_STRATEGIES
+        .iter()
+        .filter(|s| allow_browser_cookies || s.browser_cookies.is_none())
+        .collect()
+}
 
 const STREAM_FORMAT_NORMAL: &str =
     "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/18/best[protocol^=http]/best";
@@ -610,8 +646,9 @@ pub async fn resolve_stream_url(video_id: &str) -> Result<String, String> {
     };
     let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
     let mut last_error = String::new();
+    let strategies = active_stream_extract_strategies(youtube_browser_cookies_enabled());
 
-    for (attempt, strategy) in STREAM_EXTRACT_STRATEGIES.iter().enumerate() {
+    for (attempt, strategy) in strategies.into_iter().enumerate() {
         if let Some(browser) = strategy.browser_cookies {
             if !is_browser_cookies_accessible(browser) {
                 log::debug!(
@@ -818,11 +855,12 @@ pub async fn download_temp_stream_for_channel(
     });
 
     // Try cookie-less clients first (fast and free of TCC/Keychain prompts),
-    // then accessible browser cookie profiles with Safari last.
+    // and only include browser cookie profiles when explicitly opted in.
     let mut last_error = String::new();
     let mut succeeded = false;
+    let strategies = active_stream_extract_strategies(youtube_browser_cookies_enabled());
 
-    for (attempt, strategy) in STREAM_EXTRACT_STRATEGIES.iter().enumerate() {
+    for (attempt, strategy) in strategies.into_iter().enumerate() {
         if let Some(browser) = strategy.browser_cookies {
             if !is_browser_cookies_accessible(browser) {
                 log::debug!(
@@ -1559,6 +1597,7 @@ mod tests {
             names,
             vec![
                 "default",
+                "tv",
                 "web_embedded",
                 "mweb",
                 "android",
@@ -1569,11 +1608,22 @@ mod tests {
                 "safari",
             ]
         );
-        for strat in &STREAM_EXTRACT_STRATEGIES[..4] {
+        for strat in &STREAM_EXTRACT_STRATEGIES[..5] {
             assert!(strat.browser_cookies.is_none());
         }
         assert_eq!(
             STREAM_EXTRACT_STRATEGIES.last().and_then(|s| s.browser_cookies),
+            Some("safari")
+        );
+
+        let cookieless = active_stream_extract_strategies(false);
+        assert_eq!(cookieless.len(), 5);
+        assert!(cookieless.iter().all(|s| s.browser_cookies.is_none()));
+
+        let with_cookies = active_stream_extract_strategies(true);
+        assert_eq!(with_cookies.len(), STREAM_EXTRACT_STRATEGIES.len());
+        assert_eq!(
+            with_cookies.last().and_then(|s| s.browser_cookies),
             Some("safari")
         );
     }

@@ -2338,26 +2338,48 @@
             </label>
           </div>
         </div>
-        {#if federationStatus?.local_ipc_endpoint}
+        {#if federationStatus?.local_ipc_endpoint || federationStatus?.ngc_peer_uds_endpoint}
           <div class="guest-card federation-card glass" data-testid="gap-local-ipc-card">
-            <div class="federation-endpoint-row">
-              <span class="federation-field-label">{i18n.t('settings.gap_local_ipc_endpoint')}</span>
-              <div class="guest-url-row">
-                <code class="guest-url-code" data-testid="gap-local-ipc-endpoint">{federationStatus.local_ipc_endpoint}</code>
-                <button
-                  type="button"
-                  class="api-key-btn"
-                  onclick={() => copyGapEndpoint('ipc', federationStatus?.local_ipc_endpoint ?? '')}
-                >
-                  {#if copiedEndpointKey === 'ipc'}
-                    <Check size={14} aria-hidden="true" />
-                  {:else}
-                    <Copy size={14} aria-hidden="true" />
-                  {/if}
-                  {i18n.t('settings.system_one_copy_cmd')}
-                </button>
+            {#if federationStatus?.local_ipc_endpoint}
+              <div class="federation-endpoint-row">
+                <span class="federation-field-label">{i18n.t('settings.gap_local_ipc_endpoint')}</span>
+                <div class="guest-url-row">
+                  <code class="guest-url-code" data-testid="gap-local-ipc-endpoint">{federationStatus.local_ipc_endpoint}</code>
+                  <button
+                    type="button"
+                    class="api-key-btn"
+                    onclick={() => copyGapEndpoint('ipc', federationStatus?.local_ipc_endpoint ?? '')}
+                  >
+                    {#if copiedEndpointKey === 'ipc'}
+                      <Check size={14} aria-hidden="true" />
+                    {:else}
+                      <Copy size={14} aria-hidden="true" />
+                    {/if}
+                    {i18n.t('settings.system_one_copy_cmd')}
+                  </button>
+                </div>
               </div>
-            </div>
+            {/if}
+            {#if federationStatus?.ngc_peer_uds_endpoint}
+              <div class="federation-endpoint-row">
+                <span class="federation-field-label">{i18n.t('settings.gap_ngc_peer_uds_endpoint')}</span>
+                <div class="guest-url-row">
+                  <code class="guest-url-code" data-testid="gap-ngc-peer-uds-endpoint">{federationStatus.ngc_peer_uds_endpoint}</code>
+                  <button
+                    type="button"
+                    class="api-key-btn"
+                    onclick={() => copyGapEndpoint('ngc-uds', federationStatus?.ngc_peer_uds_endpoint ?? '')}
+                  >
+                    {#if copiedEndpointKey === 'ngc-uds'}
+                      <Check size={14} aria-hidden="true" />
+                    {:else}
+                      <Copy size={14} aria-hidden="true" />
+                    {/if}
+                    {i18n.t('settings.system_one_copy_cmd')}
+                  </button>
+                </div>
+              </div>
+            {/if}
           </div>
         {/if}
 

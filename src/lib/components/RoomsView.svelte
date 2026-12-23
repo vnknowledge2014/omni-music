@@ -96,6 +96,7 @@
   let createRequestPolicy = $state<RoomRequestPolicy>('approval')
   let createIsPinned = $state(false)
   let createSyncVolume = $state(false)
+  let createAutoPlayQueue = $state(false)
   let createSubmitting = $state(false)
   let createError = $state('')
 
@@ -212,6 +213,7 @@
         requestPolicy: createRequestPolicy,
         isPinned: isAdmin ? createIsPinned : false,
         syncVolume: createSyncVolume,
+        autoPlayQueue: createAutoPlayQueue,
       })
 
       showCreateModal = false
@@ -225,6 +227,7 @@
       createRequestPolicy = 'approval'
       createIsPinned = false
       createSyncVolume = false
+      createAutoPlayQueue = false
 
       toasts.success(i18n.t('rooms.room_created'))
       // Hydrate newly created room directly (room_create already registered us as owner)
@@ -792,6 +795,13 @@
                     <span class="toggle-slider"></span>
                   </span>
                   <span><Volume2 size={14} aria-hidden="true" /> {i18n.t('rooms.sync_volume')}</span>
+                </label>
+                <label class="checkbox-label" title={i18n.t('rooms.auto_play_queue_desc')}>
+                  <span class="toggle-switch">
+                    <input type="checkbox" role="switch" data-testid="create-room-autoplay-queue-toggle" bind:checked={createAutoPlayQueue} />
+                    <span class="toggle-slider"></span>
+                  </span>
+                  <span><Play size={14} aria-hidden="true" /> {i18n.t('rooms.auto_play_queue')}</span>
                 </label>
               </div>
             </div>

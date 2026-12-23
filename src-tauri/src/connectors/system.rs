@@ -48,6 +48,7 @@ type AgentSettings {
     gap_offline_lan_port: Int
     guest_access_enabled: Boolean!
     federation_inbound_enabled: Boolean!
+    youtube_browser_cookies: Boolean
 }
 
 type ServerInfo {
@@ -127,6 +128,8 @@ type FederationStatus {
     peer_token: String
     local_ipc_enabled: Boolean!
     local_ipc_endpoint: String
+    ngc_peer_uds_enabled: Boolean!
+    ngc_peer_uds_endpoint: String
     offline_lan_enabled: Boolean!
     offline_lan_endpoint: String
     offline_lan_node_id: String
@@ -161,7 +164,9 @@ type Mutation {
         gapOfflineLanPqcEnabled: Boolean,
         gap_offline_lan_pqc_enabled: Boolean,
         gapOfflineLanPort: Int,
-        gap_offline_lan_port: Int
+        gap_offline_lan_port: Int,
+        youtubeBrowserCookies: Boolean,
+        youtube_browser_cookies: Boolean
     ): AgentSettings!
 
     revokePairedDeviceCmd(id: ID!): SystemAck!
@@ -300,6 +305,14 @@ impl SystemConnector {
         } else {
             None
         };
+        let (ngc_peer_uds_enabled, ngc_peer_uds_ep_raw) = eng
+            .as_ref()
+            .map_or((false, None), |e| e.ngc_peer_uds_status());
+        let ngc_peer_uds_endpoint = if meta.is_desktop_ipc {
+            ngc_peer_uds_ep_raw
+        } else {
+            None
+        };
         let offline_lan_enabled = transport_snap
             .as_ref()
             .is_some_and(|s| s.offline_lan.enabled);
@@ -325,6 +338,8 @@ impl SystemConnector {
             "peer_token": peer_token,
             "local_ipc_enabled": local_ipc_enabled,
             "local_ipc_endpoint": local_ipc_endpoint,
+            "ngc_peer_uds_enabled": ngc_peer_uds_enabled,
+            "ngc_peer_uds_endpoint": ngc_peer_uds_endpoint,
             "offline_lan_enabled": offline_lan_enabled,
             "offline_lan_endpoint": offline_lan_endpoint,
             "offline_lan_node_id": offline_lan_node_id,
@@ -611,10 +626,12 @@ impl Connector for SystemConnector {
                 );
                 let gap_offline_lan_port_raw =
                     arg_i32(&args, &["gapOfflineLanPort", "gap_offline_lan_port"]);
+                let youtube_browser_cookies =
+                    arg_bool(&args, &["youtubeBrowserCookies", "youtube_browser_cookies"]);
                 let touches_transport = gap_local_ipc_enabled.is_some()
                     || gap_offline_lan_pqc_enabled.is_some()
                     || gap_offline_lan_port_raw.is_some();
-                if touches_transport {
+                if touches_transport || youtube_browser_cookies.is_some() {
                     Self::require_desktop(&meta, "setAgentSettings(transport)")?;
                 }
                 let gap_offline_lan_port = match gap_offline_lan_port_raw {
@@ -639,6 +656,7 @@ impl Connector for SystemConnector {
                             "gapLocalIpcEnabled": gap_local_ipc_enabled,
                             "gapOfflineLanPqcEnabled": gap_offline_lan_pqc_enabled,
                             "gapOfflineLanPort": gap_offline_lan_port,
+                            "youtubeBrowserCookies": youtube_browser_cookies,
                         }
                     }));
                 }
@@ -675,10 +693,12 @@ impl Connector for SystemConnector {
                                 eng.enable_default_local_ipc()
                                     .await
                                     .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                                let _ = eng.enable_default_ngc_peer_uds().await;
                             } else {
                                 eng.disable_local_ipc()
                                     .await
                                     .map_err(|e| ngc_from_domain_err(e.to_string()))?;
+                                eng.disable_ngc_peer_uds().await;
                             }
                         }
                         if gap_offline_lan_pqc_enabled.is_some()
@@ -705,6 +725,15 @@ impl Connector for SystemConnector {
                             }
                         }
                     }
+                }
+                if let Some(yt_cookies) = youtube_browser_cookies {
+                    updated = crate::app_settings::set_youtube_browser_cookies_in_dir(
+                        &self.handles.app_data_dir(),
+                        self.handles.app_handle.as_ref(),
+                        yt_cookies,
+                    )
+                    .map_err(ngc_from_domain_err)?;
+                    crate::streamer::set_youtube_browser_cookies_enabled(yt_cookies);
                 }
                 if let Some(cache_enabled) = gap_response_cache_enabled {
                     if let Some(eng) = self.handles.gap_engine() {

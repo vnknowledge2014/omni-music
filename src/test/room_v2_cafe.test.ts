@@ -531,4 +531,43 @@ describe('Room v2 Café Multi-Tenant Hardening (Vitest)', () => {
       })
     })
   })
+
+  describe('auto_play_queue room configuration', () => {
+    it('forwards autoPlayQueue on createRoom and setAutoPlayQueue', async () => {
+      const service = new RoomSyncService()
+      const room = makeRoomData({ id: 'room-apq-1', auto_play_queue: true })
+      mockCall.mockResolvedValueOnce({
+        room,
+        member_token: 'tok-apq',
+        creator_token: 'ctok-apq',
+      })
+
+      await service.createRoom({
+        name: 'Auto Queue Room',
+        autoPlayQueue: true,
+      })
+      expect(mockCall).toHaveBeenCalledWith(
+        'room_create',
+        expect.objectContaining({
+          name: 'Auto Queue Room',
+          autoPlayQueue: true,
+          auto_play_queue: true,
+        }),
+      )
+
+      service.currentRoom = room
+      mockCall.mockResolvedValueOnce({ ...room.meta, auto_play_queue: false })
+      await service.setAutoPlayQueue(false)
+      expect(mockCall).toHaveBeenCalledWith(
+        'room_update',
+        expect.objectContaining({
+          roomId: 'room-apq-1',
+          room_id: 'room-apq-1',
+          autoPlayQueue: false,
+          auto_play_queue: false,
+        }),
+      )
+      expect(service.currentRoom?.meta.auto_play_queue).toBe(false)
+    })
+  })
 })

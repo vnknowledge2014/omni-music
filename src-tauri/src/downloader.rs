@@ -1352,10 +1352,60 @@ pub fn configure_ytdlp_tokio_command(cmd: &mut tokio::process::Command, ytdlp_bi
         .args(ytdlp_js_runtime_args(ytdlp_bin));
 }
 
+/// Parses a `yt-dlp --version` string (e.g. `2026.11.23` or `2026.11.23.post1`) into a
+/// comparable `(year, month, day)` tuple.
+pub fn parse_ytdlp_version_key(raw: &str) -> Option<(u32, u32, u32)> {
+    let first_line = raw.lines().next()?.trim();
+    let mut parts = first_line.split('.');
+    let y = parts.next()?.parse::<u32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let d_str = parts.next()?;
+    let d_digits: String = d_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if d_digits.is_empty() {
+        return None;
+    }
+    let d = d_digits.parse::<u32>().ok()?;
+    Some((y, m, d))
+}
+
+fn pick_newest_ytdlp_candidate(candidates: &[String]) -> Option<String> {
+    if candidates.len() <= 1 {
+        return candidates.first().cloned();
+    }
+    let mut best: Option<((u32, u32, u32), &String)> = None;
+    for cand in candidates {
+        let ver = Command::new(cand)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_ytdlp_version_key(&String::from_utf8_lossy(&o.stdout)));
+        if let Some(v) = ver {
+            if best.is_none_or(|(bv, _)| v > bv) {
+                best = Some((v, cand));
+            }
+        }
+    }
+    best.map(|(_, path)| path.clone())
+        .or_else(|| candidates.first().cloned())
+}
+
 /// Resolves `name` to an absolute path, checking well-known directories first
 /// (macOS GUI apps do not inherit a shell `$PATH`), then falling back to
-/// `which`/`where`.
+/// `which`/`where`. For `yt-dlp`, collects every installed candidate and picks
+/// the newest release so a stale `~/.local/bin/yt-dlp` cannot shadow a newer
+/// `/usr/local/bin/yt-dlp`.
 pub fn find_command(name: &str) -> Option<String> {
+    if name == "yt-dlp" && !cfg!(test) {
+        static YTDLP_CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        return YTDLP_CACHE.get_or_init(|| find_command_uncached("yt-dlp")).clone();
+    }
+    find_command_uncached(name)
+}
+
+fn find_command_uncached(name: &str) -> Option<String> {
     // Windows sets USERPROFILE, not HOME. The old fallback here was a hardcoded
     // developer path, which is wrong on every machine but one.
     let home = std::env::var("HOME")
@@ -1365,11 +1415,26 @@ pub fn find_command(name: &str) -> Option<String> {
     let program_files = std::env::var("ProgramFiles").unwrap_or_default();
     let windows = cfg!(target_os = "windows");
 
-    for prefix in command_search_prefixes(windows, &home, &local_appdata, &program_files) {
-        for cand in command_filenames(windows, name) {
-            let full = format!("{}{}", prefix, cand);
-            if std::path::Path::new(&full).exists() {
-                return Some(full);
+    if name == "yt-dlp" {
+        let mut candidates: Vec<String> = Vec::new();
+        for prefix in command_search_prefixes(windows, &home, &local_appdata, &program_files) {
+            for cand in command_filenames(windows, name) {
+                let full = format!("{}{}", prefix, cand);
+                if std::path::Path::new(&full).exists() && !candidates.contains(&full) {
+                    candidates.push(full);
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            return pick_newest_ytdlp_candidate(&candidates);
+        }
+    } else {
+        for prefix in command_search_prefixes(windows, &home, &local_appdata, &program_files) {
+            for cand in command_filenames(windows, name) {
+                let full = format!("{}{}", prefix, cand);
+                if std::path::Path::new(&full).exists() {
+                    return Some(full);
+                }
             }
         }
     }
@@ -3157,5 +3222,17 @@ mod tests {
                 r"C:\Windows\System32",
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_ytdlp_version_key_orders_newer_release_ahead_of_stale_local_bin() {
+        let stale = parse_ytdlp_version_key("2026.08.19\n");
+        let newer = parse_ytdlp_version_key("2026.11.23");
+        let post = parse_ytdlp_version_key("2026.11.23.post1");
+        assert_eq!(stale, Some((2026, 8, 19)));
+        assert_eq!(newer, Some((2026, 11, 23)));
+        assert_eq!(post, Some((2026, 11, 23)));
+        assert!(newer > stale);
+        assert_eq!(parse_ytdlp_version_key("not-a-version"), None);
     }
 }

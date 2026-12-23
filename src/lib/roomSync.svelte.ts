@@ -80,6 +80,7 @@ export interface RoomMeta {
   repeat_mode?: RoomRepeatMode
   request_policy?: RoomRequestPolicy
   sync_volume?: boolean
+  auto_play_queue?: boolean
   creator_device_id?: string
   creator_secret_hash?: string
   linked_playlist_id?: string
@@ -195,6 +196,8 @@ export interface CreateRoomParams {
   is_pinned?: boolean
   syncVolume?: boolean
   sync_volume?: boolean
+  autoPlayQueue?: boolean
+  auto_play_queue?: boolean
   repeatMode?: RoomRepeatMode
   repeat_mode?: RoomRepeatMode
 }
@@ -218,6 +221,8 @@ export interface UpdateRoomParams {
   is_pinned?: boolean
   syncVolume?: boolean
   sync_volume?: boolean
+  autoPlayQueue?: boolean
+  auto_play_queue?: boolean
   repeatMode?: RoomRepeatMode
   repeat_mode?: RoomRepeatMode
 }
@@ -2328,6 +2333,7 @@ export class RoomSyncService {
     const requestPolicy = params.requestPolicy ?? params.request_policy ?? 'approval'
     const isPinned = params.isPinned ?? params.is_pinned ?? false
     const syncVolume = params.syncVolume ?? params.sync_volume ?? false
+    const autoPlayQueue = params.autoPlayQueue ?? params.auto_play_queue ?? false
     const repeatMode = params.repeatMode ?? params.repeat_mode ?? 'off'
     const selfId = deviceId()
     const res = await call<any>('room_create', {
@@ -2345,6 +2351,8 @@ export class RoomSyncService {
       is_pinned: isPinned,
       syncVolume,
       sync_volume: syncVolume,
+      autoPlayQueue,
+      auto_play_queue: autoPlayQueue,
       repeatMode,
       repeat_mode: repeatMode,
       ownerDeviceId: selfId,
@@ -2441,6 +2449,7 @@ export class RoomSyncService {
     const requestPolicy = params.requestPolicy ?? params.request_policy
     const isPinned = params.isPinned ?? params.is_pinned
     const syncVolume = params.syncVolume ?? params.sync_volume
+    const autoPlayQueue = params.autoPlayQueue ?? params.auto_play_queue
     const repeatMode = params.repeatMode ?? params.repeat_mode
     const selfId = this.effectiveDeviceId()
     const memberToken = this.getMemberToken(roomId)
@@ -2461,6 +2470,8 @@ export class RoomSyncService {
       is_pinned: isPinned,
       syncVolume,
       sync_volume: syncVolume,
+      autoPlayQueue,
+      auto_play_queue: autoPlayQueue,
       repeatMode,
       repeat_mode: repeatMode,
       coverUrl,
@@ -3081,6 +3092,12 @@ export class RoomSyncService {
     const id = roomId || this.currentRoom?.meta.id
     if (!id) return { ok: false }
     return this.updateRoom(id, { syncVolume, sync_volume: syncVolume }) as any
+  }
+
+  async setAutoPlayQueue(autoPlayQueue: boolean, roomId?: string): Promise<{ ok: boolean }> {
+    const id = roomId || this.currentRoom?.meta.id
+    if (!id) return { ok: false }
+    return this.updateRoom(id, { autoPlayQueue, auto_play_queue: autoPlayQueue }) as any
   }
 
   async queueAddBatch(roomIdOrIds: string | string[], trackIdsParam?: string[]): Promise<{ ok: boolean }> {

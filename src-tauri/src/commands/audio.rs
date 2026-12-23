@@ -215,9 +215,11 @@ pub async fn audio_play(
         // If not cached, stop only this channel's audio immediately so the user knows it's loading
         let _ = engine.stop_channel(ch);
 
-        // Fast path: progressive stream. If it cannot start quickly or safely,
-        // fall back to downloading the whole track first (unless cancelled by a newer play).
-        if let Err(e) = play_progressively(
+        // Fast path: progressive stream. If a cached URL fails, retry once with a
+        // freshly resolved URL before falling back to downloading the whole track
+        // (unless cancelled by a newer play).
+        let had_cached_url = streamer::cached_stream_url(video_id).is_some();
+        let mut prog_res = play_progressively(
             &engine,
             &streamer,
             ch,
@@ -226,8 +228,28 @@ pub async fn audio_play(
             start_offset,
             play_gen,
         )
-        .await
-        {
+        .await;
+        if let Err(ref e) = prog_res {
+            let lower = e.to_ascii_lowercase();
+            if !lower.contains("cancel") && !lower.contains("abort") && had_cached_url {
+                log::warn!(
+                    "Progressive stream failed on cached URL for {}: {}; retrying with fresh URL",
+                    video_id,
+                    e
+                );
+                prog_res = play_progressively(
+                    &engine,
+                    &streamer,
+                    ch,
+                    video_id,
+                    crossfade_duration,
+                    start_offset,
+                    play_gen,
+                )
+                .await;
+            }
+        }
+        if let Err(e) = prog_res {
             let lower = e.to_ascii_lowercase();
             if lower.contains("cancel") || lower.contains("abort") {
                 return Err(e);

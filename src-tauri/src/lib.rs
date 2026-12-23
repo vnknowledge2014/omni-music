@@ -643,6 +643,9 @@ pub fn run() {
             .map_err(|e| format!("Failed to initialize OmniGapEngine: {e}"))?;
 
             let app_settings_loaded = app_settings::load(app.handle());
+            crate::streamer::set_youtube_browser_cookies_enabled(
+                app_settings_loaded.youtube_browser_cookies,
+            );
             if app_settings::resolve_gap_response_cache_enabled(&app_settings_loaded) {
                 let _ = gap_engine.set_response_cache_config(
                     gap_transport::ResponseCacheConfig::enabled_default(),

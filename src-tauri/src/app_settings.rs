@@ -95,6 +95,10 @@ pub struct AgentSettings {
     /// Fail-closed (`false`) by default (`FED-002`).
     #[serde(default)]
     pub federation_inbound_enabled: bool,
+    /// Allow `yt-dlp` to read browser cookies (`--cookies-from-browser`), which
+    /// may trigger macOS Keychain prompts for `Chrome Safe Storage`. Off by default.
+    #[serde(default)]
+    pub youtube_browser_cookies: bool,
 }
 
 fn default_gap_local_ipc_enabled() -> bool {
@@ -135,6 +139,7 @@ impl Default for AgentSettings {
             gap_offline_lan_port: None,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
+            youtube_browser_cookies: false,
         }
     }
 }
@@ -597,6 +602,22 @@ pub(crate) fn set_gap_transport_settings_in_dir(
     if let Some(p) = gap_offline_lan_port {
         current.gap_offline_lan_port = Some(p);
     }
+    save_in_dir(dir, &current)?;
+    if app.is_some() {
+        if let Ok(mut guard) = cache().lock() {
+            *guard = Some(current.clone());
+        }
+    }
+    Ok(current)
+}
+
+pub(crate) fn set_youtube_browser_cookies_in_dir(
+    dir: &std::path::Path,
+    app: Option<&AppHandle>,
+    enabled: bool,
+) -> Result<AgentSettings, String> {
+    let mut current = load_in_dir(dir);
+    current.youtube_browser_cookies = enabled;
     save_in_dir(dir, &current)?;
     if app.is_some() {
         if let Ok(mut guard) = cache().lock() {
@@ -1242,6 +1263,7 @@ mod tests {
             gap_offline_lan_port: Some(37712),
             guest_access_enabled: false,
             federation_inbound_enabled: true,
+            youtube_browser_cookies: false,
         };
         let back: AgentSettings =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -1304,6 +1326,7 @@ mod tests {
             gap_offline_lan_port: None,
             guest_access_enabled: true,
             federation_inbound_enabled: false,
+            youtube_browser_cookies: false,
         };
         let discovered = vec![OllamaDecisionModelInfo {
             name: "laya:322m-multilingual-bf16".into(),

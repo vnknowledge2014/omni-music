@@ -676,6 +676,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             is_pinned INTEGER NOT NULL DEFAULT 0,
             repeat_mode TEXT NOT NULL DEFAULT 'off',
             sync_volume INTEGER NOT NULL DEFAULT 0,
+            auto_play_queue INTEGER NOT NULL DEFAULT 0,
             request_policy TEXT NOT NULL DEFAULT 'approval',
             creator_device_id TEXT NOT NULL DEFAULT '',
             creator_secret_hash TEXT,
@@ -739,6 +740,10 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE rooms ADD COLUMN sync_volume INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE rooms ADD COLUMN auto_play_queue INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let _ = conn.execute(

@@ -4310,6 +4310,7 @@ mod tests {
             is_pinned: true,
             repeat_mode: "none".to_string(),
             sync_volume: false,
+            auto_play_queue: false,
             request_policy: "approval".to_string(),
             creator_device_id: "desktop".to_string(),
             creator_secret_hash: None,

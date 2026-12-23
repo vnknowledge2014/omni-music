@@ -305,7 +305,7 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
         'gap_execute',
         expect.objectContaining({
           operationName: 'get_federation_status',
-          query: expect.stringContaining('getFederationStatus { inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token local_ipc_enabled local_ipc_endpoint offline_lan_enabled offline_lan_endpoint offline_lan_node_id offline_lan_fingerprint offline_lan_paired_peers a2a_pqc_signed }'),
+          query: expect.stringContaining('getFederationStatus { inbound_enabled node_id max_hops http_path grpc_path peer_token_configured peer_token local_ipc_enabled local_ipc_endpoint ngc_peer_uds_enabled ngc_peer_uds_endpoint offline_lan_enabled offline_lan_endpoint offline_lan_node_id offline_lan_fingerprint offline_lan_paired_peers a2a_pqc_signed }'),
         }),
       )
       expect(tauriInvoke).toHaveBeenNthCalledWith(

@@ -491,6 +491,8 @@ export interface FederationStatus {
   peer_token?: string | null
   local_ipc_enabled?: boolean
   local_ipc_endpoint?: string | null
+  ngc_peer_uds_enabled?: boolean
+  ngc_peer_uds_endpoint?: string | null
   offline_lan_enabled?: boolean
   offline_lan_endpoint?: string | null
   offline_lan_node_id?: string | null

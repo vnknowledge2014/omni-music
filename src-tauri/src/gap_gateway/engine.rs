@@ -796,6 +796,12 @@ impl SnapshotOpEquivalence {
     }
 }
 
+struct NgcPeerUdsRuntime {
+    shutdown: tokio_util::sync::CancellationToken,
+    socket_path: std::path::PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
 pub(crate) struct OmniGapEngineInner {
     pub stores: OmniGapStores,
     pub clock: Arc<dyn Clock>,
@@ -832,6 +838,9 @@ pub(crate) struct OmniGapEngineInner {
     pub limits_config: gap_core::config::LimitsConfig,
     catalog: RwLock<EngineCatalogState>,
     pub embedded: Arc<tokio::sync::OnceCell<Arc<EmbeddedGateway>>>,
+    ngc_peer_uds_enabled: Arc<std::sync::atomic::AtomicBool>,
+    ngc_peer_uds_endpoint: RwLock<Option<String>>,
+    ngc_peer_uds_runtime: tokio::sync::Mutex<Option<NgcPeerUdsRuntime>>,
 }
 
 impl std::fmt::Debug for OmniGapEngine {
@@ -1006,6 +1015,9 @@ impl OmniGapEngine {
             limits_config,
             catalog: RwLock::new(EngineCatalogState::default()),
             embedded: Arc::new(tokio::sync::OnceCell::new()),
+            ngc_peer_uds_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ngc_peer_uds_endpoint: RwLock::new(None),
+            ngc_peer_uds_runtime: tokio::sync::Mutex::new(None),
         });
 
         let step_runner = Arc::new(EngineGapqlRunner {
@@ -1442,9 +1454,169 @@ impl OmniGapEngine {
         Some((node_id, fp_hex, paired_peers))
     }
 
-    /// Gracefully stops all embedded transport listeners (`local_ipc`, `offline_lan`, `http_server`)
-    /// and removes the Unix socket file.
+    /// Resolves the canonical NGC-over-UDS peer socket path (`~/.gap/run/omni-music.sock`).
+    #[must_use]
+    pub fn default_ngc_peer_uds_socket_path(&self) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        crate::gap_gateway::peer_inbound::resolve_ngc_peer_uds_socket_path(home.as_deref())
+    }
+
+    /// Returns `(enabled, bound_endpoint_uri)` for the NGC-over-UDS peer listener (`FED-020`).
+    #[must_use]
+    pub fn ngc_peer_uds_status(&self) -> (bool, Option<String>) {
+        let enabled = self
+            .inner
+            .ngc_peer_uds_enabled
+            .load(std::sync::atomic::Ordering::Acquire);
+        let endpoint = self
+            .inner
+            .ngc_peer_uds_endpoint
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        (enabled, endpoint)
+    }
+
+    /// Starts the NGC-over-UDS NDJSON-RPC 2.0 peer listener at `socket_path` wrapping
+    /// [`crate::gap_gateway::peer_inbound::OmniPeerBackend`] so external GAP Supergraphs can
+    /// mount Omni Music purely over `[branches.peer] transport = "unix"` (`FED-020`, `FED-027`).
+    #[cfg(unix)]
+    pub async fn enable_ngc_peer_uds(
+        self: &Arc<Self>,
+        socket_path: std::path::PathBuf,
+    ) -> GapResult<String> {
+        let mut guard = self.inner.ngc_peer_uds_runtime.lock().await;
+        if let Some(ref existing) = *guard {
+            if existing.socket_path == socket_path
+                && self
+                    .inner
+                    .ngc_peer_uds_enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(format!("unix://{}", socket_path.display()));
+            }
+        }
+        if let Some(old) = guard.take() {
+            self.inner
+                .ngc_peer_uds_enabled
+                .store(false, std::sync::atomic::Ordering::Release);
+            old.shutdown.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), old.task).await;
+            let _ = std::fs::remove_file(&old.socket_path);
+        }
+
+        let Some(handles) = self.runtime_handles() else {
+            return Err(GapError::new(
+                ErrorCode::Internal,
+                "runtime handles unavailable for NGC-over-UDS peer listener",
+            ));
+        };
+
+        let listener = gap_ngc_sdk::uds::bind_secure_uds(&socket_path).map_err(|err| {
+            GapError::new(
+                ErrorCode::Internal,
+                format!("failed to bind NGC-over-UDS socket {}: {err}", socket_path.display()),
+            )
+        })?;
+        let owner_uid = gap_ngc_sdk::uds::socket_owner_uid(&socket_path).map_err(|err| {
+            let _ = std::fs::remove_file(&socket_path);
+            GapError::new(
+                ErrorCode::Internal,
+                format!("failed to inspect NGC-over-UDS socket owner: {err}"),
+            )
+        })?;
+
+        let peer_token_hash = Arc::new(RwLock::new(
+            handles
+                .federation_peer_token()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    self.register_secret(&raw);
+                    gap_sec::crypto::hex_encode(&gap_sec::crypto::blake3_hash(raw.as_bytes()))
+                }),
+        ));
+
+        self.inner
+            .ngc_peer_uds_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let core = crate::gap_gateway::peer_inbound::build_uds_peer_server_core(
+            Arc::clone(self),
+            handles,
+            Arc::clone(&self.inner.clock),
+            Arc::clone(&self.inner.ngc_peer_uds_enabled),
+            peer_token_hash,
+            owner_uid,
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let task_sock = socket_path.clone();
+        let enabled_flag = Arc::clone(&self.inner.ngc_peer_uds_enabled);
+        let task = tokio::spawn(async move {
+            let _ = gap_ngc_sdk::uds::serve_uds_with_listener(
+                listener,
+                owner_uid,
+                core,
+                gap_ngc_sdk::uds::UdsServeOptions::default(),
+                task_shutdown,
+            )
+            .await;
+            enabled_flag.store(false, std::sync::atomic::Ordering::Release);
+            let _ = std::fs::remove_file(&task_sock);
+        });
+
+        let endpoint = format!("unix://{}", socket_path.display());
+        if let Ok(mut ep_guard) = self.inner.ngc_peer_uds_endpoint.write() {
+            *ep_guard = Some(endpoint.clone());
+        }
+        *guard = Some(NgcPeerUdsRuntime {
+            shutdown,
+            socket_path,
+            task,
+        });
+        Ok(endpoint)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn enable_ngc_peer_uds(
+        self: &Arc<Self>,
+        _socket_path: std::path::PathBuf,
+    ) -> GapResult<String> {
+        Err(GapError::new(
+            ErrorCode::UnsupportedFeature,
+            "NGC-over-UDS peer listener requires Unix domain sockets",
+        ))
+    }
+
+    /// Starts the NGC-over-UDS listener at [`Self::default_ngc_peer_uds_socket_path`].
+    pub async fn enable_default_ngc_peer_uds(self: &Arc<Self>) -> GapResult<String> {
+        let sock_path = self.default_ngc_peer_uds_socket_path();
+        self.enable_ngc_peer_uds(sock_path).await
+    }
+
+    /// Stops the NGC-over-UDS peer listener cleanly and removes its socket file.
+    pub async fn disable_ngc_peer_uds(&self) {
+        self.inner
+            .ngc_peer_uds_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut ep_guard) = self.inner.ngc_peer_uds_endpoint.write() {
+            *ep_guard = None;
+        }
+        let runtime = {
+            let mut guard = self.inner.ngc_peer_uds_runtime.lock().await;
+            guard.take()
+        };
+        if let Some(rt) = runtime {
+            rt.shutdown.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.task).await;
+            let _ = std::fs::remove_file(&rt.socket_path);
+        }
+    }
+
+    /// Gracefully stops all embedded transport listeners (`local_ipc`, `ngc_peer_uds`, `offline_lan`, `http_server`)
+    /// and removes the Unix socket files.
     pub async fn shutdown_transports(&self) {
+        self.disable_ngc_peer_uds().await;
         if let Some(gw) = self.inner.embedded.get() {
             let _ = gw.set_transport_modes(TransportModesConfig::default()).await;
         }

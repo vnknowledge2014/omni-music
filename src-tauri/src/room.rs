@@ -108,6 +108,8 @@ pub struct RoomMeta {
     pub repeat_mode: String, // "off" | "all" | "one"
     #[serde(default)]
     pub sync_volume: bool,
+    #[serde(default)]
+    pub auto_play_queue: bool,
     #[serde(default = "default_request_policy")]
     pub request_policy: String, // "approval" | "auto" | "off"
     #[serde(default)]
@@ -481,6 +483,29 @@ impl Default for RoomState {
     }
 }
 
+/// Automatically promote and start playing the first queued track when `auto_play_queue`
+/// is enabled and the room is idle (`track.is_none()` or waiting on a `preloaded_from_queue`
+/// track). Never unpauses a track that was manually paused.
+fn maybe_auto_play_from_queue(room: &mut RoomData) -> bool {
+    if !room.meta.auto_play_queue || room.playback.is_playing || room.playback.queue.is_empty() {
+        return false;
+    }
+    if room.playback.track.is_some() && !room.playback.preloaded_from_queue {
+        return false;
+    }
+    let next = room.playback.queue.remove(0);
+    for (i, e) in room.playback.queue.iter_mut().enumerate() {
+        e.position = i as i32;
+    }
+    room.playback.track = Some(RoomPlayback::track_json_from_entry(&next));
+    room.playback.position_seconds = 0.0;
+    room.playback.preloaded_from_queue = false;
+    room.playback.is_playing = true;
+    room.playback.started_at = None;
+    room.playback.loading_deadline = Some(Instant::now() + Duration::from_secs(8));
+    true
+}
+
 impl RoomState {
     pub fn new() -> Self {
         Self::default()
@@ -625,7 +650,8 @@ impl RoomState {
                 "SELECT id, name, description, visibility, password_hash, owner_device_id,
                         owner_name, cover_url, max_members, playback_mode, created_at,
                         is_pinned, repeat_mode, sync_volume, request_policy,
-                        creator_device_id, creator_secret_hash, linked_playlist_id
+                        creator_device_id, creator_secret_hash, linked_playlist_id,
+                        COALESCE(auto_play_queue, 0)
                  FROM rooms",
             )
             .map_err(|e| e.to_string())?;
@@ -641,6 +667,7 @@ impl RoomState {
                 let creator_device_id: String = row.get(15).unwrap_or_default();
                 let creator_secret_hash: Option<String> = row.get(16).ok();
                 let linked_playlist_id: Option<String> = row.get(17).ok();
+                let auto_play_queue: bool = row.get::<_, i32>(18).map(|v| v != 0).unwrap_or(false);
 
                 Ok(RoomMeta {
                     id: row.get(0)?,
@@ -658,6 +685,7 @@ impl RoomState {
                     is_pinned,
                     repeat_mode,
                     sync_volume,
+                    auto_play_queue,
                     request_policy,
                     creator_device_id,
                     creator_secret_hash,
@@ -1691,6 +1719,7 @@ pub(crate) async fn room_create_ctx(
     is_pinned: Option<bool>,
     repeat_mode: Option<String>,
     sync_volume: Option<bool>,
+    auto_play_queue: Option<bool>,
     request_policy: Option<String>,
     linked_playlist_id: Option<String>,
     _caller_permission: Option<String>,
@@ -1736,6 +1765,7 @@ pub(crate) async fn room_create_ctx(
 
     let rep_mode = repeat_mode.unwrap_or_else(|| "off".to_string());
     let sync_vol = sync_volume.unwrap_or(false);
+    let auto_play = auto_play_queue.unwrap_or(false);
     let req_policy = request_policy.unwrap_or_else(|| "approval".to_string());
 
     let member_token = uuid::Uuid::new_v4().to_string();
@@ -1770,6 +1800,7 @@ pub(crate) async fn room_create_ctx(
         is_pinned: pinned,
         repeat_mode: rep_mode,
         sync_volume: sync_vol,
+        auto_play_queue: auto_play,
         request_policy: req_policy,
         creator_device_id: owner_id.clone(),
         creator_secret_hash,
@@ -1805,8 +1836,8 @@ pub(crate) async fn room_create_ctx(
     // Persist to DB if available
     ctx.with_db(|conn| {
         let _ = conn.execute(
-            "INSERT INTO rooms (id, name, description, visibility, password_hash, owner_device_id, owner_name, cover_url, max_members, playback_mode, created_at, is_pinned, repeat_mode, sync_volume, request_policy, creator_device_id, creator_secret_hash, linked_playlist_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO rooms (id, name, description, visibility, password_hash, owner_device_id, owner_name, cover_url, max_members, playback_mode, created_at, is_pinned, repeat_mode, sync_volume, auto_play_queue, request_policy, creator_device_id, creator_secret_hash, linked_playlist_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![
                 &meta.id,
                 &meta.name,
@@ -1822,6 +1853,7 @@ pub(crate) async fn room_create_ctx(
                 if meta.is_pinned { 1 } else { 0 },
                 &meta.repeat_mode,
                 if meta.sync_volume { 1 } else { 0 },
+                if meta.auto_play_queue { 1 } else { 0 },
                 &meta.request_policy,
                 &meta.creator_device_id,
                 &meta.creator_secret_hash,
@@ -1883,12 +1915,13 @@ pub async fn room_create(
     is_pinned: Option<bool>,
     repeat_mode: Option<String>,
     sync_volume: Option<bool>,
+    auto_play_queue: Option<bool>,
     request_policy: Option<String>,
     linked_playlist_id: Option<String>,
     _caller_permission: Option<String>,
 
 ) -> Result<RoomCreateResult, String> {
-    room_create_ctx(RoomCtx::App(&app), &state, name, description, visibility, password, max_members, playback_mode, owner_device_id, owner_name, cover_url, is_pinned, repeat_mode, sync_volume, request_policy, linked_playlist_id, _caller_permission).await
+    room_create_ctx(RoomCtx::App(&app), &state, name, description, visibility, password, max_members, playback_mode, owner_device_id, owner_name, cover_url, is_pinned, repeat_mode, sync_volume, auto_play_queue, request_policy, linked_playlist_id, _caller_permission).await
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn room_update_ctx(
@@ -1907,6 +1940,7 @@ pub(crate) async fn room_update_ctx(
     is_pinned: Option<bool>,
     repeat_mode: Option<String>,
     sync_volume: Option<bool>,
+    auto_play_queue: Option<bool>,
     request_policy: Option<String>,
     linked_playlist_id: Option<String>,
     _caller_permission: Option<String>,
@@ -1949,7 +1983,7 @@ pub(crate) async fn room_update_ctx(
         None
     };
 
-    let (meta, playback_clone) = {
+    let (meta, playback_clone, q_clone, auto_started) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
         let room = rooms_map.get_mut(&room_id).ok_or_else(|| "Room not found".to_string())?;
         verify_member_token(room, dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
@@ -2013,6 +2047,13 @@ pub(crate) async fn room_update_ctx(
         if let Some(sv) = sync_volume {
             room.meta.sync_volume = sv;
         }
+        let mut auto_started = false;
+        if let Some(apq) = auto_play_queue {
+            room.meta.auto_play_queue = apq;
+            if apq {
+                auto_started = maybe_auto_play_from_queue(room);
+            }
+        }
         if let Some(rp) = request_policy {
             let rp_low = rp.to_lowercase();
             if rp_low == "approval" || rp_low == "auto" || rp_low == "off" {
@@ -2023,12 +2064,12 @@ pub(crate) async fn room_update_ctx(
             room.meta.linked_playlist_id = Some(lp);
         }
 
-        (room.meta.clone(), room.playback.clone())
+        (room.meta.clone(), room.playback.clone(), room.playback.queue.clone(), auto_started)
     };
 
     ctx.with_db(|conn| {
         let _ = conn.execute(
-            "UPDATE rooms SET name = ?, description = ?, visibility = ?, password_hash = ?, cover_url = ?, max_members = ?, playback_mode = ?, is_pinned = ?, repeat_mode = ?, sync_volume = ?, request_policy = ?, linked_playlist_id = ?
+            "UPDATE rooms SET name = ?, description = ?, visibility = ?, password_hash = ?, cover_url = ?, max_members = ?, playback_mode = ?, is_pinned = ?, repeat_mode = ?, sync_volume = ?, auto_play_queue = ?, request_policy = ?, linked_playlist_id = ?
              WHERE id = ?",
             (
                 &meta.name,
@@ -2041,14 +2082,21 @@ pub(crate) async fn room_update_ctx(
                 if meta.is_pinned { 1 } else { 0 },
                 &meta.repeat_mode,
                 if meta.sync_volume { 1 } else { 0 },
+                if meta.auto_play_queue { 1 } else { 0 },
                 &meta.request_policy,
                 &meta.linked_playlist_id,
                 &meta.id,
             ),
         );
+        if auto_started {
+            let _ = sync_queue_to_db(conn, &room_id, &q_clone);
+        }
     });
 
     emit_room_state_ctx(ctx, &room_id, &playback_clone);
+    if auto_started {
+        emit_queue_changed_ctx(ctx, &room_id, &q_clone);
+    }
     emit_meta_changed_ctx(ctx, &room_id, &meta);
     Ok(meta)
 }
@@ -2073,12 +2121,13 @@ pub async fn room_update(
     is_pinned: Option<bool>,
     repeat_mode: Option<String>,
     sync_volume: Option<bool>,
+    auto_play_queue: Option<bool>,
     request_policy: Option<String>,
     linked_playlist_id: Option<String>,
     _caller_permission: Option<String>,
 
 ) -> Result<RoomMeta, String> {
-    room_update_ctx(RoomCtx::App(&app), &state, room_id, name, description, visibility, password, max_members, playback_mode, cover_url, device_id, member_token, is_pinned, repeat_mode, sync_volume, request_policy, linked_playlist_id, _caller_permission).await
+    room_update_ctx(RoomCtx::App(&app), &state, room_id, name, description, visibility, password, max_members, playback_mode, cover_url, device_id, member_token, is_pinned, repeat_mode, sync_volume, auto_play_queue, request_policy, linked_playlist_id, _caller_permission).await
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn room_delete_ctx(
@@ -3100,7 +3149,7 @@ pub(crate) async fn room_queue_add_ctx(
         read_track_info_ctx(ctx, &track_id);
     let now = now_epoch_secs();
 
-    let (q_clone, pb_clone, pos) = {
+    let (q_clone, pb_clone, pos, auto_started) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
         let room = rooms_map.get_mut(&room_id).ok_or_else(|| "Room not found".to_string())?;
         verify_member_token(room, &dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
@@ -3137,15 +3186,20 @@ pub(crate) async fn room_queue_add_ctx(
             }));
             room.playback.preloaded_from_queue = true;
         }
+        let auto_started = maybe_auto_play_from_queue(room);
 
-        (room.playback.queue.clone(), room.playback.clone(), pos)
+        (room.playback.queue.clone(), room.playback.clone(), pos, auto_started)
     };
 
     with_db_conn_ctx(ctx, |conn| {
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-            (&room_id, &track_id, pos, &dev_id, now),
-        );
+        if auto_started {
+            let _ = sync_queue_to_db(conn, &room_id, &q_clone);
+        } else {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
+                (&room_id, &track_id, pos, &dev_id, now),
+            );
+        }
     });
 
     emit_room_state_ctx(ctx, &room_id, &pb_clone);
@@ -3251,6 +3305,7 @@ pub(crate) async fn room_queue_add_batch_ctx(
             room.playback.track = Some(RoomPlayback::track_json_from_entry(first));
             room.playback.preloaded_from_queue = true;
         }
+        let _ = maybe_auto_play_from_queue(room);
 
         (added_count, skipped_count, room.playback.queue.clone(), room.playback.clone())
     };
@@ -3568,6 +3623,7 @@ pub(crate) async fn room_queue_add_playlist_ctx(
             room.playback.track = Some(RoomPlayback::track_json_from_entry(first));
             room.playback.preloaded_from_queue = true;
         }
+        let _ = maybe_auto_play_from_queue(room);
 
         (added_count, skipped_count, room.playback.queue.clone(), room.playback.clone())
     };
@@ -3828,6 +3884,7 @@ enum RequestAddOutcome {
     Auto {
         pos: i32,
         now: i64,
+        auto_started: bool,
         q_clone: Vec<QueueEntry>,
         pb_clone: RoomPlayback,
     },
@@ -3935,10 +3992,12 @@ pub(crate) async fn room_request_add_ctx(
                 }));
                 room.playback.preloaded_from_queue = true;
             }
+            let auto_started = maybe_auto_play_from_queue(room);
 
             RequestAddOutcome::Auto {
                 pos,
                 now,
+                auto_started,
                 q_clone: room.playback.queue.clone(),
                 pb_clone: room.playback.clone(),
             }
@@ -4005,14 +4064,19 @@ pub(crate) async fn room_request_add_ctx(
         RequestAddOutcome::Auto {
             pos,
             now,
+            auto_started,
             q_clone,
             pb_clone,
         } => {
             with_db_conn_ctx(ctx, |conn| {
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-                    (&room_id, &track_id, pos, &dev_id, now),
-                );
+                if auto_started {
+                    let _ = sync_queue_to_db(conn, &room_id, &q_clone);
+                } else {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
+                        (&room_id, &track_id, pos, &dev_id, now),
+                    );
+                }
             });
             emit_room_state_ctx(ctx, &room_id, &pb_clone);
             emit_queue_changed_ctx(ctx, &room_id, &q_clone);
@@ -4275,6 +4339,7 @@ pub(crate) async fn room_request_approve_ctx(
             room.playback.track = Some(RoomPlayback::track_json_from_entry(first));
             room.playback.preloaded_from_queue = true;
         }
+        let _ = maybe_auto_play_from_queue(room);
 
         (
             room.playback.queue.clone(),
@@ -4579,6 +4644,7 @@ mod tests {
             is_pinned,
             repeat_mode: "off".into(),
             sync_volume: false,
+            auto_play_queue: false,
             request_policy: "approval".into(),
             creator_device_id: "owner-1".into(),
             creator_secret_hash: None,
@@ -5084,6 +5150,121 @@ mod tests {
         for h in handles {
             h.join().expect("lock ordering worker panicked");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_room_auto_play_queue_toggle_and_manual_pause_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni_room_apq_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::DbState::open(&dir.join("library.db"), 2).unwrap();
+        {
+            let conn = db.writer().unwrap();
+            let _ = conn.execute("INSERT OR IGNORE INTO artists (id, name) VALUES ('a1', 'Artist')", []);
+            let _ = conn.execute("INSERT OR IGNORE INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'a1')", []);
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO tracks (id, title, album_id, duration, file_path, source_type) VALUES ('t1', 'Song 1', 'al1', 180, '/tmp/s1.mp3', 'file')",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO tracks (id, title, album_id, duration, file_path, source_type) VALUES ('t2', 'Song 2', 'al1', 200, '/tmp/s2.mp3', 'file')",
+                [],
+            );
+        }
+
+        let state = RoomState::new();
+        let ctx = RoomCtx::Headless {
+            db: Some(&db),
+            emit: None,
+        };
+
+        // 1. Default auto_play_queue = false: adding a track preloads paused.
+        let created_off = room_create_ctx(
+            ctx, &state, "Idle Off".into(), None, None, None, None, None,
+            Some("owner-1".into()), Some("Owner".into()), None, None, None, None,
+            Some(false), None, None, None,
+        ).await.unwrap();
+        room_queue_add_ctx(
+            ctx, &state, created_off.room_id.clone(), "t1".into(),
+            Some("owner-1".into()), Some(created_off.member_token.clone()), None,
+        ).await.unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let r = rooms.get(&created_off.room_id).unwrap();
+            assert!(!r.meta.auto_play_queue);
+            assert!(!r.playback.is_playing);
+            assert!(r.playback.preloaded_from_queue);
+            assert_eq!(r.playback.queue.len(), 1);
+        }
+
+        // 2. Toggling auto_play_queue = true via room_update immediately promotes & starts playback.
+        room_update_ctx(
+            ctx, &state, created_off.room_id.clone(),
+            None, None, None, None, None, None, None,
+            Some("owner-1".into()), Some(created_off.member_token.clone()),
+            None, None, None, Some(true), None, None, None,
+        ).await.unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let r = rooms.get(&created_off.room_id).unwrap();
+            assert!(r.meta.auto_play_queue);
+            assert!(r.playback.is_playing);
+            assert!(!r.playback.preloaded_from_queue);
+            assert!(r.playback.queue.is_empty());
+        }
+        {
+            let conn = db.reader().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM room_queue WHERE room_id = ?1",
+                    [&created_off.room_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "popped auto-play track must not remain orphaned in room_queue");
+        }
+
+        // 3. With auto_play_queue = true from creation, adding a track starts playing immediately.
+        let created_on = room_create_ctx(
+            ctx, &state, "Auto On".into(), None, None, None, None, None,
+            Some("owner-2".into()), Some("Owner".into()), None, None, None, None,
+            Some(true), None, None, None,
+        ).await.unwrap();
+        room_queue_add_ctx(
+            ctx, &state, created_on.room_id.clone(), "t1".into(),
+            Some("owner-2".into()), Some(created_on.member_token.clone()), None,
+        ).await.unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let r = rooms.get(&created_on.room_id).unwrap();
+            assert!(r.playback.is_playing);
+            assert!(!r.playback.preloaded_from_queue);
+            assert!(r.playback.queue.is_empty());
+        }
+
+        // 4. Manual pause must NOT be overridden when another song is added.
+        {
+            let mut rooms = state.rooms.lock().unwrap();
+            let r = rooms.get_mut(&created_on.room_id).unwrap();
+            r.playback.is_playing = false;
+            r.playback.preloaded_from_queue = false;
+            r.playback.position_seconds = 12.0;
+        }
+        room_queue_add_ctx(
+            ctx, &state, created_on.room_id.clone(), "t2".into(),
+            Some("owner-2".into()), Some(created_on.member_token.clone()), None,
+        ).await.unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let r = rooms.get(&created_on.room_id).unwrap();
+            assert!(!r.playback.is_playing, "must not unpause manually paused track");
+            assert_eq!(r.playback.queue.len(), 1);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

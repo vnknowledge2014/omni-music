@@ -1916,6 +1916,9 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "localIpc": {
                     "enabled": transport_snap.as_ref().is_some_and(|s| s.local_ipc.enabled),
                 },
+                "ngcPeerUds": {
+                    "enabled": gateway.engine.ngc_peer_uds_status().0,
+                },
                 "offlineLanPqc": {
                     "enabled": transport_snap.as_ref().is_some_and(|s| s.offline_lan.enabled),
                     "pairedPeers": transport_snap.as_ref().map_or(0, |s| s.paired_peers),

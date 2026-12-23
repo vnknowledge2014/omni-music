@@ -472,22 +472,165 @@ impl PeerIdentityVerifier for OmniPeerIdentityVerifier {
     }
 }
 
+/// Kernel-authenticated Unix Domain Socket (`unix://`, `FED-020`) peer identity verifier.
+///
+/// Connections reach this verifier only after `gap_ngc_sdk::uds::serve_uds_with_listener`
+/// verifies kernel `SO_PEERCRED`/`LOCAL_PEERCRED` (`peer_uid == owner_uid`) on a `0700` dir /
+/// `0600` non-symlink socket. Per `FED-027` (`UdsPeerTransport` zero-bearer-passthrough), an
+/// absent bearer token is accepted for same-UID local Supergraphs; if a bearer token IS sent,
+/// it MUST match `peer_token_hash` in constant time. Never grants `host:desktop` or `tasks:decide`.
+pub struct OmniUdsPeerIdentityVerifier {
+    uds_enabled: Arc<AtomicBool>,
+    peer_token_hash: Arc<RwLock<Option<String>>>,
+}
+
+impl OmniUdsPeerIdentityVerifier {
+    #[must_use]
+    pub fn new(
+        uds_enabled: Arc<AtomicBool>,
+        peer_token_hash: Arc<RwLock<Option<String>>>,
+    ) -> Self {
+        Self {
+            uds_enabled,
+            peer_token_hash,
+        }
+    }
+}
+
+impl fmt::Debug for OmniUdsPeerIdentityVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OmniUdsPeerIdentityVerifier")
+            .field("uds_enabled", &self.uds_enabled.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerIdentityVerifier for OmniUdsPeerIdentityVerifier {
+    fn verify<'a>(
+        &'a self,
+        input: PeerAuthInput<'a>,
+    ) -> BoxFuture<'a, NgcResult<AuthenticatedPeer>> {
+        let enabled = self.uds_enabled.load(Ordering::Acquire);
+        let expected_hash_opt = self
+            .peer_token_hash
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|s| s.to_ascii_lowercase());
+        let bearer = input.bearer_token.map(str::to_owned);
+        let claimed_tenant = input.claimed_tenant_id.trim().to_owned();
+        let claimed_subject = input
+            .claimed_principal
+            .map(|p| p.id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let claimed_delegation = input
+            .claimed_principal
+            .map(|p| p.delegation_chain.clone())
+            .unwrap_or_default();
+
+        Box::pin(async move {
+            if !enabled {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::PermissionDenied,
+                    "NGC-over-UDS local peer listener is disabled",
+                ));
+            }
+            if !claimed_tenant.is_empty() && claimed_tenant != OMNI_TENANT_ID {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::PermissionDenied,
+                    "tenant mismatch between UDS peer credential and CallContext",
+                ));
+            }
+            if claimed_subject
+                .as_deref()
+                .is_some_and(is_reserved_local_principal_id)
+                || claimed_delegation
+                    .iter()
+                    .any(|actor| is_reserved_local_principal_id(actor))
+            {
+                return Err(forbidden_error());
+            }
+
+            if let Some(token) = bearer {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::Unauthenticated,
+                        "empty peer bearer token",
+                    ));
+                }
+                let Some(expected_hash) = expected_hash_opt else {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::Unauthenticated,
+                        "peer bearer token is not configured",
+                    ));
+                };
+                let actual_hash = hex_encode(&blake3_hash(trimmed.as_bytes()));
+                if !ct_eq(expected_hash.as_bytes(), actual_hash.as_bytes()) {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::Unauthenticated,
+                        "invalid peer bearer credentials",
+                    ));
+                }
+                let subject = sanitize_unverified_peer_subject(claimed_subject);
+                return Ok(AuthenticatedPeer {
+                    subject,
+                    tenant_id: OMNI_TENANT_ID.to_owned(),
+                    spiffe_id: None,
+                    scopes: peer_default_scopes(),
+                    delegation_chain: claimed_delegation,
+                    verified_via_mtls: false,
+                    verified_via_token: true,
+                });
+            }
+
+            let subject = claimed_subject
+                .map(|s| sanitize_unverified_peer_subject(Some(s)))
+                .unwrap_or_else(|| "uds-peer".to_owned());
+            Ok(AuthenticatedPeer {
+                subject,
+                tenant_id: OMNI_TENANT_ID.to_owned(),
+                spiffe_id: None,
+                scopes: peer_default_scopes(),
+                delegation_chain: claimed_delegation,
+                verified_via_mtls: false,
+                verified_via_token: false,
+            })
+        })
+    }
+}
+
 /// Cedar policy authorizer + Ed25519 `ApprovalProof` verifier (`FED-008`, `FED-010`, `FED-011`).
 #[derive(Clone)]
 pub struct OmniPeerPolicyAuthorizer {
     inbound_enabled: Arc<AtomicBool>,
     engine: Arc<OmniGapEngine>,
     replay_guard: Arc<ApprovalReplayGuard>,
+    transport_origin: TransportOrigin,
+    peer_uid: Option<u32>,
 }
 
 impl OmniPeerPolicyAuthorizer {
     /// Creates a policy authorizer evaluating `engine.policy()` and `ApprovalProof` replay guard.
     #[must_use]
     pub fn new(inbound_enabled: Arc<AtomicBool>, engine: Arc<OmniGapEngine>) -> Self {
+        Self::new_with_origin(inbound_enabled, engine, TransportOrigin::HttpServer, None)
+    }
+
+    /// Creates a policy authorizer stamping a specific [`TransportOrigin`] and optional Unix UID.
+    #[must_use]
+    pub fn new_with_origin(
+        inbound_enabled: Arc<AtomicBool>,
+        engine: Arc<OmniGapEngine>,
+        transport_origin: TransportOrigin,
+        peer_uid: Option<u32>,
+    ) -> Self {
         Self {
             inbound_enabled,
             engine,
             replay_guard: Arc::new(ApprovalReplayGuard::new()),
+            transport_origin,
+            peer_uid,
         }
     }
 }
@@ -544,6 +687,7 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
             let mut principal = Principal::new(peer_clone.subject.clone(), kind, tenant.clone());
             let effective_scopes = filter_peer_scopes(&peer_clone.scopes);
             principal.scopes = effective_scopes.iter().cloned().collect();
+            let principal = principal.with_transport_origin(self.transport_origin, self.peer_uid, None);
 
             let authz_action = match action {
                 PeerAction::Mutate => AuthzAction::Mutate,
@@ -2372,6 +2516,76 @@ impl NgcPeerBackend for OmniPeerBackend {
             signature,
         })
     }
+}
+
+/// ServerCore type exposed over NGC-over-UDS (`~/.gap/run/omni-music.sock`, `FED-020`).
+pub type OmniUdsPeerCore = gap_ngc_sdk::core::ServerCore<
+    NgcPeerService<
+        OmniPeerBackend,
+        OmniUdsPeerIdentityVerifier,
+        OmniPeerPolicyAuthorizer,
+        OmniPeerReceiptHook,
+    >,
+>;
+
+/// Resolves the canonical NGC-over-UDS socket path (`$HOME/.gap/run/omni-music.sock`, `FED-020`),
+/// falling back to `temp_dir/omni-music-ngc.sock` if `HOME` contains whitespace or exceeds
+/// safe Unix `sun_path` length bounds.
+#[must_use]
+pub fn resolve_ngc_peer_uds_socket_path(
+    home_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(home) = home_dir {
+        let candidate = home.join(".gap").join("run").join("omni-music.sock");
+        let cand_str = candidate.to_string_lossy();
+        if !cand_str.chars().any(char::is_whitespace) && cand_str.len() <= 96 {
+            return candidate;
+        }
+    }
+    std::env::temp_dir().join("omni-music-ngc.sock")
+}
+
+/// Builds a kernel-authenticated NGC-over-UDS [`ServerCore`] reusing [`OmniPeerBackend`],
+/// [`OmniPeerPolicyAuthorizer`] (stamped with [`TransportOrigin::LocalUnixSocket`]), and
+/// [`OmniPeerReceiptHook`] so external GAP Supergraphs can mount Omni Music purely over
+/// `[branches.peer] transport = "unix"` without touching HTTP `:37711`.
+#[must_use]
+pub fn build_uds_peer_server_core(
+    engine: Arc<OmniGapEngine>,
+    handles: Arc<OmniRuntimeHandles>,
+    clock: Arc<dyn Clock>,
+    uds_enabled: Arc<AtomicBool>,
+    peer_token_hash: Arc<RwLock<Option<String>>>,
+    owner_uid: u32,
+) -> Arc<OmniUdsPeerCore> {
+    let peer_cfg = NgcPeerConfig {
+        inbound_enabled: true,
+        node_id: OMNI_NODE_ID.to_owned(),
+        max_hops: OMNI_MAX_HOPS,
+        require_client_cert: false,
+        allow_insecure_no_auth: false,
+        subgraph_query_enabled: true,
+        ..NgcPeerConfig::default()
+    };
+    let verifier = Arc::new(OmniUdsPeerIdentityVerifier::new(
+        Arc::clone(&uds_enabled),
+        peer_token_hash,
+    ));
+    let authorizer = Arc::new(OmniPeerPolicyAuthorizer::new_with_origin(
+        uds_enabled,
+        Arc::clone(&engine),
+        TransportOrigin::LocalUnixSocket,
+        Some(owner_uid),
+    ));
+    let backend = Arc::new(OmniPeerBackend::new(
+        Arc::clone(&engine),
+        handles,
+        Arc::clone(&clock),
+    ));
+    let receipt_hook = Arc::new(OmniPeerReceiptHook::new(engine, Arc::clone(&clock)));
+    let service =
+        NgcPeerService::with_components(peer_cfg, backend, verifier, authorizer, receipt_hook);
+    service.into_server_core(SdkServerConfig::default().with_clock(clock))
 }
 
 /// Fail-closed inbound HTTP (`/gap/ngc/v1/*`) + gRPC (`/gap.ngc.v1.Connector/*`) federation gateway.

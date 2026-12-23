@@ -53,6 +53,7 @@ fn make_room_meta(id: &str, name: &str, max_members: i32, is_private: bool) -> R
         is_pinned: false,
         repeat_mode: "off".to_string(),
         sync_volume: false,
+        auto_play_queue: false,
         request_policy: "approval".to_string(),
         creator_device_id: "owner-device".to_string(),
         creator_secret_hash: None,

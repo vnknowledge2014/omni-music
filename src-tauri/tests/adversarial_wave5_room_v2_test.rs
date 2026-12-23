@@ -70,6 +70,7 @@ fn make_test_room(id: &str, is_pinned: bool) -> RoomData {
         is_pinned,
         repeat_mode: "off".to_string(),
         sync_volume: false,
+        auto_play_queue: false,
         request_policy: "approval".to_string(),
         creator_device_id: "host_device".to_string(),
         creator_secret_hash: None,

@@ -38,6 +38,7 @@ type RoomMeta {
     is_pinned: Boolean!
     repeat_mode: String!
     sync_volume: Boolean!
+    auto_play_queue: Boolean!
     request_policy: String!
     creator_device_id: ID!
     linked_playlist_id: ID
@@ -90,6 +91,7 @@ type RoomListEntry {
     is_pinned: Boolean!
     repeat_mode: String!
     sync_volume: Boolean!
+    auto_play_queue: Boolean!
     request_policy: String!
     creator_device_id: ID!
     linked_playlist_id: ID
@@ -305,6 +307,8 @@ type Mutation {
         repeat_mode: String,
         syncVolume: Boolean,
         sync_volume: Boolean,
+        autoPlayQueue: Boolean,
+        auto_play_queue: Boolean,
         requestPolicy: String,
         request_policy: String,
         linkedPlaylistId: ID,
@@ -334,6 +338,8 @@ type Mutation {
         repeat_mode: String,
         syncVolume: Boolean,
         sync_volume: Boolean,
+        autoPlayQueue: Boolean,
+        auto_play_queue: Boolean,
         requestPolicy: String,
         request_policy: String,
         linkedPlaylistId: ID,
@@ -1145,6 +1151,7 @@ impl Connector for RoomsConnector {
                             arg_bool(&args, &["isPinned", "is_pinned"]),
                             arg_str(&args, &["repeatMode", "repeat_mode"]),
                             arg_bool(&args, &["syncVolume", "sync_volume"]),
+                            arg_bool(&args, &["autoPlayQueue", "auto_play_queue"]),
                             arg_str(&args, &["requestPolicy", "request_policy"]),
                             arg_str(&args, &["linkedPlaylistId", "linked_playlist_id"]),
                             caller_perm,
@@ -1210,6 +1217,7 @@ impl Connector for RoomsConnector {
                             arg_bool(&args, &["isPinned", "is_pinned"]),
                             arg_str(&args, &["repeatMode", "repeat_mode"]),
                             arg_bool(&args, &["syncVolume", "sync_volume"]),
+                            arg_bool(&args, &["autoPlayQueue", "auto_play_queue"]),
                             arg_str(&args, &["requestPolicy", "request_policy"]),
                             arg_str(&args, &["linkedPlaylistId", "linked_playlist_id"]),
                             caller_perm,
