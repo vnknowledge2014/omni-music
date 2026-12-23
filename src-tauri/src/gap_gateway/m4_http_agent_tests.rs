@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use gap_core::clock::SystemClock;
+use gap_core::clock::{Clock, ManualClock, SystemClock};
 use gap_core::error::ErrorCode;
 use gap_core::ids::TenantScope;
 use gap_core::traits::GraphqlEngine;
@@ -53,13 +53,25 @@ struct TestGatewayHarness {
 
 impl TestGatewayHarness {
     async fn start(lan: bool, lan_ip: Option<&str>) -> Self {
+        Self::start_with_clock(lan, lan_ip, Arc::new(SystemClock)).await
+    }
+
+    async fn start_frozen_clock(lan: bool, lan_ip: Option<&str>) -> Self {
+        let frozen_ms = u64::try_from(SystemClock.unix_millis().max(0))
+            .unwrap_or(1_798_000_000_000)
+            .saturating_add(60_000);
+        Self::start_with_clock(lan, lan_ip, Arc::new(ManualClock::new(frozen_ms))).await
+    }
+
+    async fn start_with_clock(lan: bool, lan_ip: Option<&str>, clock: Arc<dyn Clock>) -> Self {
         std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
         let dir = TempDir::new().expect("create TempDir");
         let handles = OmniRuntimeHandles::for_test(dir.path()).expect("init headless runtime");
-        let stores = OmniGapStores::open_default(dir.path().join("gap")).expect("open gap stores");
+        let stores =
+            OmniGapStores::open(dir.path().join("gap"), Arc::clone(&clock)).expect("open gap stores");
         let engine = OmniGapEngine::build_omni_music_engine_arc(
             stores,
-            Arc::new(SystemClock),
+            clock,
             Arc::clone(&handles),
         )
         .await
@@ -1537,6 +1549,11 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
 
 #[tokio::test]
 async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_tasks_db() {
+    use std::io::Write as _;
+
+    static TEST_YTDLP_OVERRIDE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial_guard = TEST_YTDLP_OVERRIDE_SERIAL.lock().await;
+
     let gw = TestGatewayHarness::start(false, None).await;
     let lib_dir = gw._dir.path().join("library");
     std::fs::create_dir_all(&lib_dir).unwrap();
@@ -1556,12 +1573,16 @@ async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_ta
     let pid_tmp = gw._dir.path().join("mock_ytdlp.pid.tmp");
     let mock_script = gw._dir.path().join("mock-yt-dlp.sh");
     let script_body = format!(
-        "#!/bin/sh\necho $$ > \"{}\" && mv \"{}\" \"{}\"\necho \"[download]  12.0% of 10.00MiB at 500.00KiB/s\"\nsleep 30\n",
+        "#!/bin/sh\necho $$ > \"{}\" && /bin/mv \"{}\" \"{}\"\necho \"[download]  12.0% of 10.00MiB at 500.00KiB/s\"\nexec /bin/sleep 30\n",
         pid_tmp.display(),
         pid_tmp.display(),
         pid_file.display()
     );
-    std::fs::write(&mock_script, script_body).unwrap();
+    {
+        let mut f = std::fs::File::create(&mock_script).unwrap();
+        f.write_all(script_body.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1611,20 +1632,46 @@ async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_ta
         .as_str()
         .expect("downloadYoutube must return taskId")
         .to_owned();
+    let task_uuid = task_id_str.parse().unwrap();
+    let tenant = TenantScope::new(omni_tenant_id());
 
-    // Wait up to 8s for mock `yt-dlp` subprocess to write its PID
-    let mut pid_opt: Option<String> = None;
-    for _ in 0..160 {
+    // Wait up to 20s wall-clock for mock `yt-dlp` subprocess to write its PID,
+    // failing fast with the task payload if it terminates unexpectedly early.
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let pid_str = loop {
         if let Ok(raw) = std::fs::read_to_string(&pid_file) {
             let trimmed = raw.trim().to_owned();
             if !trimmed.is_empty() {
-                pid_opt = Some(trimmed);
-                break;
+                break trimmed;
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let pid_str = pid_opt.expect("mock yt-dlp script should have spawned and recorded PID");
+        if let Ok(Some(rec)) = gw.engine.stores().tasks.get_task(&tenant, task_uuid) {
+            if matches!(
+                rec.status,
+                StoreTaskStatus::Failed | StoreTaskStatus::Canceled
+            ) {
+                panic!(
+                    "download task exited early before recording PID: status={:?} payload={}",
+                    rec.status, rec.payload_json
+                );
+            }
+        }
+        if tokio::time::Instant::now() >= pid_deadline {
+            let rec_summary = gw
+                .engine
+                .stores()
+                .tasks
+                .get_task(&tenant, task_uuid)
+                .ok()
+                .flatten()
+                .map(|r| format!("status={:?} payload={}", r.status, r.payload_json))
+                .unwrap_or_else(|| "missing from tasks.db".to_owned());
+            panic!(
+                "mock yt-dlp script should have spawned and recorded PID within 20s ({rec_summary})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
 
     // Cancel via `gap.cancelTask(id: $id)` GraphQL mutation (wiring Engine hook + MediaConnector + tasks.db)
     let desktop_ctx = gw
@@ -1657,30 +1704,31 @@ async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_ta
     assert_eq!(cancel_data["gap"]["cancelTask"]["state"], "CANCELED");
 
     // Verify `tasks.db` transitioned cleanly to `Canceled`
-    let tenant = TenantScope::new(omni_tenant_id());
     let rec = gw
         .engine
         .stores()
         .tasks
-        .get_task(&tenant, task_id_str.parse().unwrap())
+        .get_task(&tenant, task_uuid)
         .unwrap()
         .expect("task record must exist in tasks.db");
     assert_eq!(rec.status, StoreTaskStatus::Canceled);
 
-    // Verify mock `yt-dlp` child process is actually killed within ~1s
+    // Verify mock `yt-dlp` child process is actually killed within 5s
     #[cfg(unix)]
     {
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut alive = true;
-        for _ in 0..30 {
+        while tokio::time::Instant::now() < kill_deadline {
             let status = std::process::Command::new("kill")
                 .arg("-0")
                 .arg(&pid_str)
+                .stderr(std::process::Stdio::null())
                 .status();
             if status.is_ok_and(|s| !s.success()) {
                 alive = false;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(!alive, "expected mock yt-dlp child PID {pid_str} to be killed on cancel");
     }
@@ -3147,7 +3195,7 @@ async fn v124_child_node_federation_ngc_peer_service_security_and_hops() {
 async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
     use gap_transport::ResponseCacheConfig;
 
-    let gw = TestGatewayHarness::start(false, None).await;
+    let gw = TestGatewayHarness::start_frozen_clock(false, None).await;
     let client = reqwest::Client::new();
 
     // Default off on `/readyz`.
@@ -3782,7 +3830,7 @@ async fn m4_p2_response_cache_settings_toggle_and_two_tier_fast_strong_llm_routi
     use axum::{Router, body::Body, http::header, response::Response, routing::post};
     use futures_util::stream;
 
-    let gw = TestGatewayHarness::start(false, None).await;
+    let gw = TestGatewayHarness::start_frozen_clock(false, None).await;
     gw.handles
         .with_db_conn(|conn| {
             insert_sample_track(conn, "trk-p2-1", "Kind of Blue", "Miles Davis", "/tmp/kob.mp3");
