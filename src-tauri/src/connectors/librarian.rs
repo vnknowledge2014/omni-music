@@ -653,10 +653,10 @@ impl Connector for LibrarianConnector {
                 ex("Xem bộ nhớ dài hạn của trợ lý AI", "query { getAgentMemories { id type content } }"),
                 ex("查看AI长时记忆条目", "query { getAgentMemories { id type content } }"),
             ], "", false, vec!["id"]),
-            op_desc("analyzeTrack", ProtoOpKind::Query, SideEffectHint::SeNone, "Analyze mood, story, instrumentation, and themes of a song via LLM/audio.", vec![
-                ex("Analyze musical meaning of a song", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm system_one { mood mood_confidence } } } }"),
-                ex("Phân tích ý nghĩa và cảm xúc bài hát", "query { analyzeTrack(title: \"Lạc Trôi\", artist: \"Sơn Tùng M-TP\") { analysis { suggestion vibe sentiment bpm } } }"),
-                ex("深度解析歌曲情感与音乐背景", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm } } }"),
+            op_desc("analyzeTrack", ProtoOpKind::Query, SideEffectHint::SeNone, "Analyze song meaning, themes, story, mood, instrumentation, and BPM via LLM/audio without fetching large synced lyrics payloads. Prefer this over media.fetchLyrics when asked about a song's meaning or vibe.", vec![
+                ex("Analyze song meaning, themes, and mood", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm system_one { mood mood_confidence } } } }"),
+                ex("Phân tích ý nghĩa, câu chuyện và cảm xúc bài hát", "query { analyzeTrack(title: \"Lạc Trôi\", artist: \"Sơn Tùng M-TP\") { analysis { suggestion vibe sentiment bpm } } }"),
+                ex("深度解析歌曲含义、主题、情感与音乐背景（无需拉取完整同步歌词）", "query { analyzeTrack(title: \"Yellow\", artist: \"Coldplay\") { analysis { suggestion vibe sentiment bpm } } }"),
             ], "", false, vec![]),
             op_desc("analyzeEq", ProtoOpKind::Query, SideEffectHint::SeNone, "Compute optimal 10-band EQ curve tailored to a song's genre and production.", vec![
                 ex("Analyze recommended EQ profile for a song", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\", genre: \"Progressive Rock\") { bands reason system_one_confidence } }"),

@@ -139,6 +139,10 @@ pub struct QueueEntry {
     pub added_by: String,
     pub added_at: i64,
     #[serde(default)]
+    pub requester_name: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub artist: String,
@@ -236,6 +240,8 @@ impl RoomPlayback {
             "file_path": entry.file_path,
             "source_type": entry.source_type,
             "video_id": entry.video_id,
+            "requester_name": entry.requester_name,
+            "note": entry.note,
         })
     }
 }
@@ -258,6 +264,14 @@ pub struct RoomListEntry {
     pub report_count: usize,
     #[serde(default)]
     pub reports: Vec<RoomReportEntry>,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub current_track_id: Option<String>,
+    #[serde(default)]
+    pub current_track_title: Option<String>,
+    #[serde(default)]
+    pub current_track_artist: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +318,8 @@ impl RoomData {
             let file_path = curr.get("file_path").and_then(|v| v.as_str()).map(|s| s.to_string());
             let source_type = curr.get("source_type").and_then(|v| v.as_str()).map(|s| s.to_string());
             let video_id = curr.get("video_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let requester_name = curr.get("requester_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let note = curr.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
             let finished_entry = QueueEntry {
                 id: tid.clone(),
@@ -311,6 +327,8 @@ impl RoomData {
                 position: 0,
                 added_by: "system".to_string(),
                 added_at: now_epoch_secs(),
+                requester_name,
+                note,
                 title,
                 artist,
                 duration,
@@ -376,6 +394,8 @@ impl RoomData {
                 let file_path = curr.get("file_path").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let source_type = curr.get("source_type").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let video_id = curr.get("video_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let requester_name = curr.get("requester_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let note = curr.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
                 self.playback.queue.insert(
                     0,
@@ -385,6 +405,8 @@ impl RoomData {
                         position: 0,
                         added_by: "system".to_string(),
                         added_at: now_epoch_secs(),
+                        requester_name,
+                        note,
                         title,
                         artist,
                         duration,
@@ -399,16 +421,7 @@ impl RoomData {
                 }
             }
 
-            self.playback.track = Some(json!({
-                "id": prev_entry.id,
-                "title": prev_entry.title,
-                "artist": prev_entry.artist,
-                "duration": prev_entry.duration,
-                "cover_url": prev_entry.cover_url,
-                "file_path": prev_entry.file_path,
-                "source_type": prev_entry.source_type,
-                "video_id": prev_entry.video_id,
-            }));
+            self.playback.track = Some(RoomPlayback::track_json_from_entry(&prev_entry));
             self.playback.position_seconds = 0.0;
             if self.playback.is_playing {
                 self.playback.started_at = None;
@@ -712,7 +725,9 @@ impl RoomState {
                             ), '') AS artist,
                             COALESCE(t.duration, 0),
                             COALESCE(t.cover_url, ''),
-                            t.file_path, t.source_type, t.video_id
+                            t.file_path, t.source_type, t.video_id,
+                            COALESCE(q.requester_name, ''),
+                            COALESCE(q.note, '')
                      FROM room_queue q
                      LEFT JOIN tracks t ON q.track_id = t.id
                      WHERE q.room_id = ?
@@ -762,6 +777,8 @@ impl RoomState {
                         position: row.get(2)?,
                         added_by: row.get(3)?,
                         added_at: row.get(4)?,
+                        requester_name: row.get(12).unwrap_or_default(),
+                        note: row.get(13).unwrap_or_default(),
                         title: row.get(5)?,
                         artist: row.get(6)?,
                         duration: row.get(7)?,
@@ -1120,8 +1137,8 @@ pub fn sync_queue_to_db(conn: &Connection, room_id: &str, queue: &[QueueEntry]) 
         .map_err(|e| e.to_string())?;
     for (idx, entry) in queue.iter().enumerate() {
         tx.execute(
-            "INSERT INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-            rusqlite::params![room_id, &entry.track_id, idx as i32, &entry.added_by, entry.added_at],
+            "INSERT INTO room_queue (room_id, track_id, position, added_by, added_at, requester_name, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![room_id, &entry.track_id, idx as i32, &entry.added_by, entry.added_at, &entry.requester_name, &entry.note],
         ).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -1629,6 +1646,8 @@ pub fn start_room_ticker(app: tauri::AppHandle, state: RoomState) {
                                             position: 0,
                                             added_by: "system".to_string(),
                                             added_at: now_epoch_secs(),
+                                            requester_name: finished.get("requester_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                            note: finished.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                                             title: finished.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                                             artist: finished.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                                             duration: finished.get("duration").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1651,16 +1670,7 @@ pub fn start_room_ticker(app: tauri::AppHandle, state: RoomState) {
                                         for (i, e) in room.playback.queue.iter_mut().enumerate() {
                                             e.position = i as i32;
                                         }
-                                        room.playback.track = Some(json!({
-                                            "id": next.id,
-                                            "title": next.title,
-                                            "artist": next.artist,
-                                            "duration": next.duration,
-                                            "cover_url": next.cover_url,
-                                            "file_path": next.file_path,
-                                            "source_type": next.source_type,
-                                            "video_id": next.video_id,
-                                        }));
+                                        room.playback.track = Some(RoomPlayback::track_json_from_entry(&next));
                                         room.playback.position_seconds = 0.0;
                                         room.playback.started_at = None;
                                         room.playback.loading_deadline = Some(Instant::now() + Duration::from_secs(8));
@@ -2247,11 +2257,30 @@ pub(crate) fn room_list_from_state(
     let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
     let mut list: Vec<RoomListEntry> = rooms_map
         .values()
-        .map(|r| RoomListEntry {
-            meta: r.meta.clone(),
-            member_count: r.members.len(),
-            report_count: r.reports.len(),
-            reports: r.reports.clone(),
+        .map(|r| {
+            let current_track = r.playback.track.as_ref();
+            RoomListEntry {
+                meta: r.meta.clone(),
+                member_count: r.members.len(),
+                report_count: r.reports.len(),
+                reports: r.reports.clone(),
+                is_playing: r.playback.is_playing,
+                current_track_id: current_track
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                current_track_title: current_track
+                    .and_then(|t| t.get("title"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                current_track_artist: current_track
+                    .and_then(|t| t.get("artist"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            }
         })
         .collect();
     list.sort_by(|a, b| {
@@ -2284,6 +2313,36 @@ pub(crate) fn room_get_from_state(
     // reconcileActiveRoom after visibilitychange) get the accurate playback position
     // rather than the stale base offset (started_at is #[serde(skip)] so it cannot
     // be inferred from the serialized struct alone).
+    snapshot.playback.position_seconds = room.playback.current_position();
+    Ok(snapshot)
+}
+
+pub(crate) fn room_get_by_name_from_state(
+    state: &RoomState,
+    room_name: &str,
+) -> Result<RoomData, String> {
+    let needle = room_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err("Room not found".to_string());
+    }
+    let rooms_map = state.rooms.lock().map_err(lock_err_str)?;
+    let exact_match = rooms_map
+        .values()
+        .find(|r| r.meta.name.trim().to_lowercase() == needle);
+    let room = if let Some(r) = exact_match {
+        r
+    } else {
+        let mut partial: Vec<&RoomData> = rooms_map
+            .values()
+            .filter(|r| r.meta.name.to_lowercase().contains(&needle))
+            .collect();
+        if partial.len() == 1 {
+            partial.pop().unwrap()
+        } else {
+            return Err("Room not found".to_string());
+        }
+    };
+    let mut snapshot = room.clone();
     snapshot.playback.position_seconds = room.playback.current_position();
     Ok(snapshot)
 }
@@ -3149,19 +3208,26 @@ pub(crate) async fn room_queue_add_ctx(
         read_track_info_ctx(ctx, &track_id);
     let now = now_epoch_secs();
 
-    let (q_clone, pb_clone, pos, auto_started) = {
+    let (q_clone, pb_clone, pos, auto_started, requester_name) = {
         let mut rooms_map = state.rooms.lock().map_err(lock_err_str)?;
         let room = rooms_map.get_mut(&room_id).ok_or_else(|| "Room not found".to_string())?;
         verify_member_token(room, &dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
         check_room_action_with_caller(room, Some(&dev_id), "queue_add", _caller_permission.as_deref())?;
 
         let pos = room.playback.queue.len() as i32;
+        let requester_name = room
+            .members
+            .get(&dev_id)
+            .map(|m| m.device_name.clone())
+            .unwrap_or_default();
         let entry = QueueEntry {
             id: track_id.clone(),
             track_id: track_id.clone(),
             position: pos,
             added_by: dev_id.clone(),
             added_at: now,
+            requester_name,
+            note: String::new(),
             title: title.clone(),
             artist: artist.clone(),
             duration,
@@ -3171,24 +3237,15 @@ pub(crate) async fn room_queue_add_ctx(
             video_id: video_id.clone(),
         };
 
-        room.playback.queue.push(entry);
+        room.playback.queue.push(entry.clone());
 
         if room.playback.track.is_none() {
-            room.playback.track = Some(json!({
-                "id": track_id,
-                "title": title,
-                "artist": artist,
-                "duration": duration,
-                "cover_url": cover_url,
-                "file_path": file_path,
-                "source_type": source_type,
-                "video_id": video_id,
-            }));
+            room.playback.track = Some(RoomPlayback::track_json_from_entry(&entry));
             room.playback.preloaded_from_queue = true;
         }
         let auto_started = maybe_auto_play_from_queue(room);
 
-        (room.playback.queue.clone(), room.playback.clone(), pos, auto_started)
+        (room.playback.queue.clone(), room.playback.clone(), pos, auto_started, entry.requester_name)
     };
 
     with_db_conn_ctx(ctx, |conn| {
@@ -3196,8 +3253,8 @@ pub(crate) async fn room_queue_add_ctx(
             let _ = sync_queue_to_db(conn, &room_id, &q_clone);
         } else {
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-                (&room_id, &track_id, pos, &dev_id, now),
+                "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at, requester_name, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (&room_id, &track_id, pos, &dev_id, now, &requester_name, ""),
             );
         }
     });
@@ -3289,6 +3346,12 @@ pub(crate) async fn room_queue_add_batch_ctx(
                 position: pos,
                 added_by: dev_id.clone(),
                 added_at: now,
+                requester_name: room
+                    .members
+                    .get(&dev_id)
+                    .map(|m| m.device_name.clone())
+                    .unwrap_or_default(),
+                note: String::new(),
                 title,
                 artist,
                 duration,
@@ -3607,6 +3670,12 @@ pub(crate) async fn room_queue_add_playlist_ctx(
                 position: pos,
                 added_by: dev_id.clone(),
                 added_at: now,
+                requester_name: room
+                    .members
+                    .get(&dev_id)
+                    .map(|m| m.device_name.clone())
+                    .unwrap_or_default(),
+                note: String::new(),
                 title,
                 artist,
                 duration,
@@ -3884,6 +3953,8 @@ enum RequestAddOutcome {
     Auto {
         pos: i32,
         now: i64,
+        requester_name: String,
+        note: String,
         auto_started: bool,
         q_clone: Vec<QueueEntry>,
         pb_clone: RoomPlayback,
@@ -3963,12 +4034,15 @@ pub(crate) async fn room_request_add_ctx(
             }
 
             let pos = room.playback.queue.len() as i32;
+            let req_note = note.as_deref().unwrap_or("").trim().to_string();
             let entry = QueueEntry {
                 id: track_id.clone(),
                 track_id: track_id.clone(),
                 position: pos,
                 added_by: dev_id.clone(),
                 added_at: now,
+                requester_name: dev_name.clone(),
+                note: req_note.clone(),
                 title: title.clone(),
                 artist: artist.clone(),
                 duration,
@@ -3977,19 +4051,10 @@ pub(crate) async fn room_request_add_ctx(
                 source_type: source_type.clone(),
                 video_id: video_id.clone(),
             };
-            room.playback.queue.push(entry);
+            room.playback.queue.push(entry.clone());
 
             if room.playback.track.is_none() {
-                room.playback.track = Some(json!({
-                    "id": track_id,
-                    "title": title,
-                    "artist": artist,
-                    "duration": duration,
-                    "cover_url": cover_url,
-                    "file_path": file_path,
-                    "source_type": source_type,
-                    "video_id": video_id,
-                }));
+                room.playback.track = Some(RoomPlayback::track_json_from_entry(&entry));
                 room.playback.preloaded_from_queue = true;
             }
             let auto_started = maybe_auto_play_from_queue(room);
@@ -3997,6 +4062,8 @@ pub(crate) async fn room_request_add_ctx(
             RequestAddOutcome::Auto {
                 pos,
                 now,
+                requester_name: dev_name,
+                note: req_note,
                 auto_started,
                 q_clone: room.playback.queue.clone(),
                 pb_clone: room.playback.clone(),
@@ -4064,6 +4131,8 @@ pub(crate) async fn room_request_add_ctx(
         RequestAddOutcome::Auto {
             pos,
             now,
+            requester_name,
+            note,
             auto_started,
             q_clone,
             pb_clone,
@@ -4073,8 +4142,8 @@ pub(crate) async fn room_request_add_ctx(
                     let _ = sync_queue_to_db(conn, &room_id, &q_clone);
                 } else {
                     let _ = conn.execute(
-                        "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-                        (&room_id, &track_id, pos, &dev_id, now),
+                        "INSERT OR REPLACE INTO room_queue (room_id, track_id, position, added_by, added_at, requester_name, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (&room_id, &track_id, pos, &dev_id, now, &requester_name, &note),
                     );
                 }
             });
@@ -4300,6 +4369,8 @@ pub(crate) async fn room_request_approve_ctx(
         position: 0,
         added_by: req.requested_by,
         added_at: now_epoch_secs(),
+        requester_name: req.requester_name,
+        note: req.note,
         title,
         artist,
         duration,
@@ -4777,6 +4848,8 @@ mod tests {
                 position: i,
                 added_by: "guest".into(),
                 added_at: 1000,
+                requester_name: String::new(),
+                note: String::new(),
                 title: format!("Track {}", i),
                 artist: "Artist".into(),
                 duration: 180,
@@ -4923,6 +4996,8 @@ mod tests {
                 position: idx as i32,
                 added_by: "owner-1".into(),
                 added_at: 1000,
+                requester_name: String::new(),
+                note: String::new(),
                 title: format!("Song {}", tid),
                 artist: "Artist".into(),
                 duration: 180,
@@ -5264,6 +5339,197 @@ mod tests {
             assert!(!r.playback.is_playing, "must not unpause manually paused track");
             assert_eq!(r.playback.queue.len(), 1);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_room_request_note_persists_through_auto_approve_queue_and_playback() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni_room_note_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        let db = crate::db::DbState::open(&db_path, 2).unwrap();
+        {
+            let conn = db.writer().unwrap();
+            crate::db::init_db(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO artists (id, name) VALUES ('art-1', 'Test Artist')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO albums (id, title, artist_id) VALUES ('alb-1', 'Test Album', 'art-1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, title, album_id, duration, cover_url, file_path, source_type) VALUES ('t1', 'First Song', 'alb-1', 180, '', '/tmp/1.mp3', 'file')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO track_artists (track_id, artist_id) VALUES ('t1', 'art-1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, title, album_id, duration, cover_url, file_path, source_type) VALUES ('t2', 'Second Song', 'alb-1', 200, '', '/tmp/2.mp3', 'file')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO track_artists (track_id, artist_id) VALUES ('t2', 'art-1')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let state = RoomState::new();
+        let ctx = RoomCtx::Headless {
+            db: Some(&db),
+            emit: None,
+        };
+
+        let created = room_create_ctx(
+            ctx,
+            &state,
+            "Cosmos Station".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("owner-1".into()),
+            Some("Host".into()),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            Some("approval".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let guest = room_join_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            None,
+            Some("Bàn 5".into()),
+            Some("guest-5".into()),
+            Some("127.0.0.1".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let guest_token = guest["member_token"].as_str().unwrap().to_string();
+
+        // 1. Guest requests t1 in approval mode with a note, then owner approves it.
+        let req_res = room_request_add_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            "t1".into(),
+            Some("Chúc mừng sinh nhật bàn 5!".into()),
+            Some("guest-5".into()),
+            Some(guest_token.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        let req_id = req_res["request_id"].as_str().unwrap().to_string();
+        room_request_approve_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            req_id,
+            None,
+            None,
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let r = rooms.get(&created.room_id).unwrap();
+            let track = r.playback.track.as_ref().unwrap();
+            assert_eq!(track["note"].as_str(), Some("Chúc mừng sinh nhật bàn 5!"));
+            assert_eq!(track["requester_name"].as_str(), Some("Bàn 5"));
+        }
+
+        // 2. Owner switches policy to auto; guest requests t2 with a note -> goes straight into queue.
+        room_update_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+            None,
+            None,
+            None,
+            Some("auto".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let auto_res = room_request_add_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            "t2".into(),
+            Some("  Tặng cả quán buổi tối  ".into()),
+            Some("guest-5".into()),
+            Some(guest_token),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_res["status"].as_str(), Some("approved_auto"));
+
+        // 3. Verify room_list_from_state + room_get_by_name_from_state + SQLite reload preserve note & requester_name.
+        let listed = room_list_from_state(&state, None).unwrap();
+        assert!(listed[0].is_playing);
+        assert_eq!(listed[0].current_track_id.as_deref(), Some("t1"));
+        assert_eq!(listed[0].current_track_title.as_deref(), Some("First Song"));
+
+        let fetched = room_get_by_name_from_state(&state, "cosmos station").unwrap();
+        assert_eq!(fetched.playback.queue.len(), 1);
+        assert_eq!(fetched.playback.queue[0].requester_name, "Bàn 5");
+        assert_eq!(fetched.playback.queue[0].note, "Tặng cả quán buổi tối");
+
+        let reloaded = RoomState::new();
+        {
+            let conn = db.reader().unwrap();
+            reloaded.load_from_db(&conn).unwrap();
+        }
+        let reloaded_room = room_get_by_name_from_state(&reloaded, "COSMOS").unwrap();
+        assert_eq!(reloaded_room.playback.queue.len(), 1);
+        assert_eq!(reloaded_room.playback.queue[0].requester_name, "Bàn 5");
+        assert_eq!(reloaded_room.playback.queue[0].note, "Tặng cả quán buổi tối");
+        assert_eq!(
+            reloaded_room.playback.track.as_ref().unwrap()["note"].as_str(),
+            Some("Tặng cả quán buổi tối")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

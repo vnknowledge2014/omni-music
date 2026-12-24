@@ -879,6 +879,7 @@
     "transfer_host_confirm": "Bạn có chắc muốn chuyển quyền Chủ phòng cho {name}?",
     "host_transferred": "Đã chuyển quyền Chủ phòng thành công",
     "requested_by": "Đề xuất bởi {name}",
+    "dedication_from": "Lời nhắn từ {name}",
     "reopened_preset_success": "Đã mở lại phòng",
     "preset_deleted": "Đã xóa mẫu phòng",
     "options": "Tùy chọn",

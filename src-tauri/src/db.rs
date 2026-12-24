@@ -689,6 +689,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             position INTEGER NOT NULL,
             added_by TEXT NOT NULL DEFAULT '',
             added_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            requester_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (room_id, position),
             FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
             FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
@@ -760,6 +762,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE rooms ADD COLUMN linked_playlist_id TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE room_queue ADD COLUMN requester_name TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE room_queue ADD COLUMN note TEXT NOT NULL DEFAULT ''",
         [],
     );
 

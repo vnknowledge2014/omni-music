@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use apollo_compiler::ast::Value as AstValue;
+use apollo_compiler::ast::{OperationType, Value as AstValue};
 use apollo_compiler::schema::ExtendedType;
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Request, Response, StatusCode};
@@ -23,6 +23,7 @@ use gap_core::clock::{Clock, SystemClock};
 use gap_core::context::{Principal, PrincipalKind, RequestContext};
 use gap_core::error::{ErrorCode, GapError, NgcErrorCode, NgcErrorInfo};
 use gap_core::ids::{BranchUid, TaskId, TenantId, TenantScope};
+use gap_core::joingraph::{JoinCardinality, JoinEdge};
 use gap_core::snapshot::{
     BranchDescriptor, BranchStatus, FieldCoordinate, OpKind, OperationDescriptor, SideEffectLevel,
     Snapshot, TrustTier,
@@ -1742,7 +1743,16 @@ impl NgcPeerBackend for OmniPeerBackend {
                     .map_err(branch_query_err_to_ngc)
             })
             .await?;
-            Ok(apply_selection_to_query_stream(stream, selection))
+            let hydrated = hydrate_peer_joins_on_stream(
+                stream,
+                Arc::clone(&snap),
+                Arc::clone(&engine),
+                ctx_clone,
+                od.id.name().to_owned(),
+                selection.clone(),
+            )
+            .await?;
+            Ok(apply_selection_to_query_stream(hydrated, selection))
         })
     }
 
@@ -1825,7 +1835,16 @@ impl NgcPeerBackend for OmniPeerBackend {
                     .map_err(branch_query_err_to_ngc)
             })
             .await?;
-            let stream = apply_selection_to_query_stream(raw_stream, selection);
+            let hydrated_stream = hydrate_peer_joins_on_stream(
+                raw_stream,
+                Arc::clone(&snap),
+                Arc::clone(&engine),
+                ctx_clone,
+                od.id.name().to_owned(),
+                selection.clone(),
+            )
+            .await?;
+            let stream = apply_selection_to_query_stream(hydrated_stream, selection);
 
             let collected = ForeachCollector::new(inputs.len())
                 .collect_stream(stream)
@@ -1926,7 +1945,9 @@ impl NgcPeerBackend for OmniPeerBackend {
             let futs = parsed_subqueries.into_iter().enumerate().map(
                 |(idx, (op_str, sub_args, sub_sel))| {
                     let snap_c = Arc::clone(&snap);
+                    let engine_c = Arc::clone(&engine);
                     let reg_c = Arc::clone(&registry);
+                    let ctx_c = ctx_clone.clone();
                     let caller_c = base_caller.clone();
                     let base_ctx = Some(ctx_clone.forwarded_ctx.clone());
                     let scope = call_scope_from_peer_ctx(&ctx_clone);
@@ -1959,9 +1980,10 @@ impl NgcPeerBackend for OmniPeerBackend {
                         if let Err(info) = check_peer_branch_usable(&snap_c, uid) {
                             return (vec![make_err_chunk(&info)], false, 0_u64, 0_u32);
                         }
+                        let op_name = od.id.name().to_owned();
                         let sub_req = QueryRequest {
                             ctx: base_ctx,
-                            operation: od.id.name().to_owned(),
+                            operation: op_name.clone(),
                             arguments: Some(json_map_to_prost_struct(&sub_args)),
                             selection: effective_sel.clone(),
                             predicate: None,
@@ -1982,8 +2004,23 @@ impl NgcPeerBackend for OmniPeerBackend {
                                 return (vec![make_err_chunk(&info)], false, 0_u64, 1_u32);
                             }
                         };
+                        let hydrated_sub_stream = match hydrate_peer_joins_on_stream(
+                            raw_sub_stream,
+                            snap_c,
+                            engine_c,
+                            ctx_c,
+                            op_name,
+                            effective_sel.clone(),
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(info) => {
+                                return (vec![make_err_chunk(&info)], false, 0_u64, 1_u32);
+                            }
+                        };
                         let sub_stream =
-                            apply_selection_to_query_stream(raw_sub_stream, effective_sel);
+                            apply_selection_to_query_stream(hydrated_sub_stream, effective_sel);
 
                         match ForeachCollector::new(1).collect_stream(sub_stream).await {
                             Ok(collected) => {
@@ -3347,6 +3384,375 @@ fn build_selection_for_type(snap: &Snapshot, ty_name: &str, depth: usize) -> Str
         Some(ExtendedType::Interface(_) | ExtendedType::Union(_)) => " { __typename }".to_owned(),
         _ => String::new(),
     }
+}
+
+struct PeerJoinSpec {
+    lhs_path: Vec<String>,
+    field_name: String,
+    edge: JoinEdge,
+    rhs_selection: Option<ProtoSelection>,
+}
+
+fn query_op_return_type<'a>(snap: &'a Snapshot, op_name: &str) -> Option<&'a str> {
+    let query_root_name = snap.schema.root_operation(OperationType::Query)?;
+    let ExtendedType::Object(root_obj) = snap.schema.types.get(query_root_name.as_str())? else {
+        return None;
+    };
+    let fdef = root_obj.fields.get(op_name)?;
+    Some(fdef.ty.inner_named_type().as_str())
+}
+
+fn type_has_field(snap: &Snapshot, ty_name: &str, field_name: &str) -> bool {
+    matches!(
+        snap.schema.types.get(ty_name),
+        Some(ExtendedType::Object(obj)) if obj.fields.contains_key(field_name)
+    )
+}
+
+fn collect_requested_peer_joins(
+    snap: &Snapshot,
+    lhs_type_name: &str,
+    selection: &ProtoSelection,
+    prefix_path: &[String],
+    out: &mut Vec<PeerJoinSpec>,
+) {
+    let lhs_obj = match snap.schema.types.get(lhs_type_name) {
+        Some(ExtendedType::Object(obj)) => Some(obj),
+        _ => None,
+    };
+    for field in &selection.fields {
+        if let Some(edge) = snap.joins.lookup(lhs_type_name, &field.name) {
+            out.push(PeerJoinSpec {
+                lhs_path: prefix_path.to_vec(),
+                field_name: field.name.clone(),
+                edge: edge.clone(),
+                rhs_selection: field.children.clone(),
+            });
+            continue;
+        }
+        if let Some(ref child_sel) = field.children {
+            if !child_sel.fields.is_empty() {
+                if let Some(obj) = lhs_obj {
+                    if let Some(fdef) = obj.fields.get(field.name.as_str()) {
+                        let child_ty = fdef.ty.inner_named_type().as_str();
+                        let mut next_prefix = prefix_path.to_vec();
+                        next_prefix.push(field.name.clone());
+                        collect_requested_peer_joins(snap, child_ty, child_sel, &next_prefix, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_lhs_maps<'a>(
+    val: &'a JsonValue,
+    path: &[String],
+    out: &mut Vec<&'a JsonMap<String, JsonValue>>,
+) {
+    match val {
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_lhs_maps(item, path, out);
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some((head, tail)) = path.split_first() {
+                if let Some(child) = map.get(head) {
+                    collect_lhs_maps(child, tail, out);
+                }
+            } else {
+                out.push(map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lhs_maps_mut<'a>(
+    val: &'a mut JsonValue,
+    path: &[String],
+    out: &mut Vec<&'a mut JsonMap<String, JsonValue>>,
+) {
+    match val {
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_lhs_maps_mut(item, path, out);
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some((head, tail)) = path.split_first() {
+                if let Some(child) = map.get_mut(head) {
+                    collect_lhs_maps_mut(child, tail, out);
+                }
+            } else {
+                out.push(map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_join_key_tuple(
+    map: &JsonMap<String, JsonValue>,
+    edge: &JoinEdge,
+) -> Option<(String, Vec<JsonValue>)> {
+    let mut vals = Vec::with_capacity(edge.keys.len());
+    for kp in &edge.keys {
+        let val = map.get(&kp.source_field)?;
+        if val.is_null() {
+            return None;
+        }
+        vals.push(val.clone());
+    }
+    let canon = serde_json::to_string(&vals).ok()?;
+    Some((canon, vals))
+}
+
+fn hydrate_peer_joins_on_values<'a>(
+    snap: Arc<Snapshot>,
+    engine: Arc<OmniGapEngine>,
+    peer_ctx: InboundPeerContext,
+    lhs_root_type: String,
+    specs: Vec<PeerJoinSpec>,
+    roots: &'a mut [JsonValue],
+) -> BoxFuture<'a, NgcResult<()>> {
+    Box::pin(async move {
+        let perm = peer_ctx
+            .peer
+            .as_ref()
+            .map_or("read", |p| derive_permission_from_scopes(&p.scopes));
+        let registry = engine.registry();
+
+        for spec in specs {
+            let wrap_value_key = !type_has_field(&snap, &lhs_root_type, "value");
+            let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+            let mut unique_keys: Vec<Vec<JsonValue>> = Vec::new();
+            for root in roots.iter() {
+                let target_root = if wrap_value_key {
+                    root.as_object()
+                        .filter(|m| m.len() == 1)
+                        .and_then(|m| m.get("value"))
+                        .unwrap_or(root)
+                } else {
+                    root
+                };
+                let mut lhs_maps = Vec::new();
+                collect_lhs_maps(target_root, &spec.lhs_path, &mut lhs_maps);
+                for map in lhs_maps {
+                    if let Some((canon, vals)) = extract_join_key_tuple(map, &spec.edge) {
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            key_to_idx.entry(canon)
+                        {
+                            let idx = unique_keys.len();
+                            e.insert(idx);
+                            unique_keys.push(vals);
+                        }
+                    }
+                }
+            }
+
+            let mut resolved_by_idx: Vec<Vec<JsonValue>> = vec![Vec::new(); unique_keys.len()];
+            if !unique_keys.is_empty() {
+                let target_branch_id = spec.edge.target_operation.branch().clone();
+                let target_op_name = spec.edge.target_operation.name().to_owned();
+                if let Some((target_uid, _)) = snap
+                    .branches
+                    .iter()
+                    .find(|(_, bd)| bd.id == target_branch_id)
+                {
+                    if check_peer_branch_usable(&snap, *target_uid).is_ok() {
+                        let foreach: Vec<gap_proto::ngc::v1::VariableSet> = unique_keys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, tuple)| {
+                                let mut m = JsonMap::new();
+                                for (kp, kval) in spec.edge.keys.iter().zip(tuple.iter()) {
+                                    m.insert(kp.target_argument.clone(), kval.clone());
+                                }
+                                gap_proto::ngc::v1::VariableSet {
+                                    index: u32::try_from(i).unwrap_or(u32::MAX),
+                                    values: Some(json_map_to_prost_struct(&m)),
+                                }
+                            })
+                            .collect();
+                        let join_req = QueryRequest {
+                            ctx: Some(peer_ctx.forwarded_ctx.clone()),
+                            operation: target_op_name.clone(),
+                            foreach,
+                            ..QueryRequest::default()
+                        };
+                        let caller = peer_caller_ctx(&peer_ctx, perm);
+                        let scope = call_scope_from_peer_ctx(&peer_ctx);
+                        let reg_c = Arc::clone(&registry);
+                        let target_uid_val = *target_uid;
+                        let open_res = scope_caller_ctx(caller, async move {
+                            reg_c
+                                .open_query(&target_uid_val, join_req, scope)
+                                .await
+                                .map_err(branch_query_err_to_ngc)
+                        })
+                        .await;
+                        if let Ok(join_stream) = open_res {
+                            if let Ok(collected) = ForeachCollector::new(unique_keys.len())
+                                .collect_stream(join_stream)
+                                .await
+                            {
+                                let rhs_ret_ty = query_op_return_type(&snap, &target_op_name);
+                                let rhs_unwrap_value = rhs_ret_ty
+                                    .is_some_and(|ty| !type_has_field(&snap, ty, "value"));
+                                let mut flat_rhs_rows: Vec<JsonValue> = Vec::new();
+                                let mut slot_ranges: Vec<(usize, usize)> =
+                                    Vec::with_capacity(collected.slots.len());
+                                for slot in collected.slots {
+                                    let start = flat_rhs_rows.len();
+                                    if let Ok(rows) = slot {
+                                        for r in rows {
+                                            let m = prost_struct_to_map(Some(&r));
+                                            let val = if rhs_unwrap_value && m.len() == 1 {
+                                                m.get("value")
+                                                    .cloned()
+                                                    .unwrap_or(JsonValue::Object(m))
+                                            } else {
+                                                JsonValue::Object(m)
+                                            };
+                                            flat_rhs_rows.push(val);
+                                        }
+                                    }
+                                    slot_ranges.push((start, flat_rhs_rows.len()));
+                                }
+
+                                if let (Some(rhs_sel), Some(rhs_ty)) =
+                                    (spec.rhs_selection.as_ref(), rhs_ret_ty)
+                                {
+                                    if !rhs_sel.fields.is_empty() && !flat_rhs_rows.is_empty() {
+                                        let mut sub_specs = Vec::new();
+                                        collect_requested_peer_joins(
+                                            &snap,
+                                            rhs_ty,
+                                            rhs_sel,
+                                            &[],
+                                            &mut sub_specs,
+                                        );
+                                        if !sub_specs.is_empty() {
+                                            hydrate_peer_joins_on_values(
+                                                Arc::clone(&snap),
+                                                Arc::clone(&engine),
+                                                peer_ctx.clone(),
+                                                rhs_ty.to_owned(),
+                                                sub_specs,
+                                                &mut flat_rhs_rows,
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+
+                                for (slot_idx, (start, end)) in
+                                    slot_ranges.into_iter().enumerate()
+                                {
+                                    if slot_idx < resolved_by_idx.len() {
+                                        resolved_by_idx[slot_idx] =
+                                            flat_rhs_rows[start..end].to_vec();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for root in roots.iter_mut() {
+                let target_root = if wrap_value_key {
+                    let is_wrapped = root
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.contains_key("value"));
+                    if is_wrapped {
+                        root.as_object_mut()
+                            .and_then(|m| m.get_mut("value"))
+                            .unwrap()
+                    } else {
+                        root
+                    }
+                } else {
+                    root
+                };
+                let mut lhs_maps = Vec::new();
+                collect_lhs_maps_mut(target_root, &spec.lhs_path, &mut lhs_maps);
+                for map in lhs_maps {
+                    let matched = extract_join_key_tuple(map, &spec.edge)
+                        .and_then(|(canon, _)| key_to_idx.get(&canon).copied())
+                        .and_then(|idx| resolved_by_idx.get(idx))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let attached = match spec.edge.cardinality {
+                        JoinCardinality::OneToOne | JoinCardinality::ManyToOne => {
+                            matched.first().cloned().unwrap_or(JsonValue::Null)
+                        }
+                        JoinCardinality::OneToMany | JoinCardinality::ManyToMany => {
+                            JsonValue::Array(matched.to_vec())
+                        }
+                    };
+                    map.insert(spec.field_name.clone(), attached);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+async fn hydrate_peer_joins_on_stream(
+    mut stream: BoxStream<QueryResponse>,
+    snap: Arc<Snapshot>,
+    engine: Arc<OmniGapEngine>,
+    peer_ctx: InboundPeerContext,
+    op_name: String,
+    selection: Option<ProtoSelection>,
+) -> NgcResult<BoxStream<QueryResponse>> {
+    let Some(sel) = selection.as_ref().filter(|s| !s.fields.is_empty()) else {
+        return Ok(stream);
+    };
+    let Some(root_ty) = query_op_return_type(&snap, &op_name).map(str::to_owned) else {
+        return Ok(stream);
+    };
+    let mut specs = Vec::new();
+    collect_requested_peer_joins(&snap, &root_ty, sel, &[], &mut specs);
+    if specs.is_empty() {
+        return Ok(stream);
+    }
+
+    let mut items: Vec<NgcResult<QueryResponse>> = Vec::new();
+    let mut locations: Vec<(usize, usize)> = Vec::new();
+    let mut roots: Vec<JsonValue> = Vec::new();
+    while let Some(item) = stream.next().await {
+        if let Ok(QueryResponse {
+            chunk: Some(query_response::Chunk::Rows(ref chunk)),
+        }) = item
+        {
+            let item_idx = items.len();
+            for (row_idx, row) in chunk.rows.iter().enumerate() {
+                locations.push((item_idx, row_idx));
+                roots.push(JsonValue::Object(prost_struct_to_map(Some(row))));
+            }
+        }
+        items.push(item);
+    }
+
+    if !roots.is_empty() {
+        hydrate_peer_joins_on_values(snap, engine, peer_ctx, root_ty, specs, &mut roots).await?;
+        for ((item_idx, row_idx), val) in locations.into_iter().zip(roots) {
+            if let Some(Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(ref mut chunk)),
+            })) = items.get_mut(item_idx)
+            {
+                if let JsonValue::Object(m) = val {
+                    chunk.rows[row_idx] = json_map_to_prost_struct(&m);
+                }
+            }
+        }
+    }
+
+    Ok(Box::pin(futures_util::stream::iter(items)) as BoxStream<QueryResponse>)
 }
 
 fn apply_selection_to_query_stream(

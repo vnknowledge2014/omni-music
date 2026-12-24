@@ -58,6 +58,8 @@ type RoomQueueEntry {
     position: Int!
     added_by: String!
     added_at: Int!
+    requester_name: String!
+    note: String!
     title: String!
     artist: String!
     duration: Int!
@@ -98,10 +100,16 @@ type RoomListEntry {
     member_count: Int!
     report_count: Int!
     reports: [RoomReportEntry!]!
+    is_playing: Boolean!
+    current_track_id: ID
+    current_track_title: String
+    current_track_artist: String
 }
 
 type RoomPlayback {
     trackId: ID
+    current_track_note: String
+    current_track_requester_name: String
     position_seconds: Float!
     is_playing: Boolean!
     volume: Float!
@@ -280,7 +288,7 @@ type RoomEvent {
 
 type Query {
     roomList(deviceId: ID, device_id: ID): [RoomListEntry!]!
-    roomGet(roomId: ID, room_id: ID): RoomData
+    roomGet(roomId: ID, room_id: ID, roomName: String, room_name: String): RoomData
     roomRequestList(roomId: ID, room_id: ID): [RoomRequestEntry!]!
     getRoomShareInfo: RoomShareInfo!
 }
@@ -751,10 +759,28 @@ impl RoomsConnector {
             .and_then(|t| t.get("id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let current_track_note = playback
+            .track
+            .as_ref()
+            .and_then(|t| t.get("note"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let current_track_requester_name = playback
+            .track
+            .as_ref()
+            .and_then(|t| t.get("requester_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let queue_val = serde_json::to_value(&playback.queue).map_err(|e| e.to_string())?;
         let history_val = serde_json::to_value(&playback.history).map_err(|e| e.to_string())?;
         Ok(json!({
             "trackId": track_id,
+            "current_track_note": current_track_note,
+            "current_track_requester_name": current_track_requester_name,
             "position_seconds": playback.position_seconds,
             "is_playing": playback.is_playing,
             "volume": playback.volume,
@@ -805,12 +831,39 @@ impl RoomsConnector {
         else {
             return;
         };
-        let track_id = pb
-            .remove("track")
-            .and_then(|t| t.get("id").and_then(Value::as_str).map(str::to_owned));
+        let removed_track = pb.remove("track");
+        let track_id = removed_track
+            .as_ref()
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let current_track_note = removed_track
+            .as_ref()
+            .and_then(|t| t.get("note"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let current_track_requester_name = removed_track
+            .as_ref()
+            .and_then(|t| t.get("requester_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         pb.insert(
             "trackId".to_owned(),
             track_id.map(Value::String).unwrap_or(Value::Null),
+        );
+        pb.insert(
+            "current_track_note".to_owned(),
+            current_track_note.map(Value::String).unwrap_or(Value::Null),
+        );
+        pb.insert(
+            "current_track_requester_name".to_owned(),
+            current_track_requester_name
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
     }
 }
@@ -822,16 +875,16 @@ impl Connector for RoomsConnector {
         _scope: CallScope,
     ) -> NgcResult<DescribeResponse> {
         let operations = vec![
-            op_desc("roomList", ProtoOpKind::Query, SideEffectHint::SeNone, "List active Collaborative & Cafe listening rooms.", vec![
-                ex("List listening rooms", "query { roomList { id name member_count is_pinned } }"),
-                ex("Liệt kê các phòng nghe nhạc đang mở", "query { roomList { id name member_count } }"),
-                ex("列出所有活跃音乐房间", "query { roomList { id name member_count } }"),
+            op_desc("roomList", ProtoOpKind::Query, SideEffectHint::SeNone, "List active Collaborative & Cafe listening rooms including current playback status (is_playing, current_track_id, current_track_title, current_track_artist).", vec![
+                ex("List listening rooms with now-playing summary", "query { roomList { id name member_count is_pinned is_playing current_track_id current_track_title current_track_artist } }"),
+                ex("Liệt kê các phòng nghe nhạc và bài đang phát", "query { roomList { id name member_count is_playing current_track_title current_track_artist } }"),
+                ex("列出所有活跃音乐房间及当前播放歌曲", "query { roomList { id name member_count is_playing current_track_title current_track_artist } }"),
             ], "", false, vec!["id"]),
-            op_desc("roomGet", ProtoOpKind::Query, SideEffectHint::SeNone, "Get full room state including members, playback (with @join track), and requests.", vec![
-                ex("Get room details and current playing track", "query { roomGet(roomId: \"r1\") { meta { id name } playback { trackId track { id title } } } }"),
-                ex("Xem chi tiết phòng nghe nhạc", "query { roomGet(roomId: \"r1\") { meta { name } playback { is_playing track { title } } } }"),
-                ex("获取房间详情与正在播放的歌曲", "query { roomGet(roomId: \"r1\") { meta { name } playback { track { title } } } }"),
-            ], "", false, vec!["roomId"]),
+            op_desc("roomGet", ProtoOpKind::Query, SideEffectHint::SeNone, "Get full room state by roomId or case-insensitive roomName, including members, playback (with hydrated @join track, current_track_note, current_track_requester_name), queue notes, and requests.", vec![
+                ex("Get room details and current playing track by roomName", "query { roomGet(roomName: \"Cosmos Station\") { meta { id name } playback { is_playing trackId current_track_note current_track_requester_name track { id title artist } queue { title artist requester_name note } } } }"),
+                ex("Xem chi tiết phòng nghe nhạc và lời nhắn bài hát theo tên hoặc ID", "query { roomGet(roomName: \"Cosmos Station\") { meta { name } playback { is_playing current_track_note current_track_requester_name track { title artist } } } }"),
+                ex("按房间ID或名称获取房间详情、正在播放的歌曲与点歌留言", "query { roomGet(roomName: \"Cosmos Station\") { meta { name } playback { is_playing current_track_note current_track_requester_name track { title artist } } } }"),
+            ], "", false, vec!["roomId", "roomName"]),
             op_desc("roomRequestList", ProtoOpKind::Query, SideEffectHint::SeNone, "List pending song requests in a listening room.", vec![
                 ex("List song requests in a room", "query { roomRequestList(roomId: \"r1\") { id track_id title upvotes } }"),
                 ex("Xem danh sách yêu cầu bài hát trong phòng", "query { roomRequestList(roomId: \"r1\") { id title } }"),
@@ -1068,8 +1121,18 @@ impl Connector for RoomsConnector {
                 ok_object_stream(rows)
             }
             "roomGet" => {
-                let room_id = req_str(&args, &["roomId", "room_id"])?;
-                match crate::room::room_get_from_state(&room_state, room_id) {
+                let room_id = arg_str(&args, &["roomId", "room_id"]);
+                let room_name = arg_str(&args, &["roomName", "room_name"]);
+                let result = if let Some(rid) = room_id.filter(|s| !s.trim().is_empty()) {
+                    crate::room::room_get_from_state(&room_state, rid)
+                } else if let Some(rname) = room_name.filter(|s| !s.trim().is_empty()) {
+                    crate::room::room_get_by_name_from_state(&room_state, &rname)
+                } else {
+                    return Err(ngc_invalid(
+                        "roomGet requires `roomId` or `roomName`".to_owned(),
+                    ));
+                };
+                match result {
                     Ok(data) => {
                         let row = Self::room_data_to_row(data).map_err(ngc_invalid)?;
                         ok_single_object_stream(Some(row))

@@ -87,6 +87,10 @@ export interface RoomMeta {
   member_count?: number
   report_count?: number
   reports?: RoomReportEntry[]
+  is_playing?: boolean
+  current_track_id?: string | null
+  current_track_title?: string | null
+  current_track_artist?: string | null
 }
 
 export interface RoomReportEntry {
@@ -112,6 +116,8 @@ export interface QueueEntry {
   position: number
   added_by: string
   added_at: number
+  requester_name?: string
+  note?: string
   title: string
   artist: string
   duration: number
@@ -160,10 +166,14 @@ export interface RoomTrack {
   file_path?: string
   source_type?: string
   video_id?: string
+  requester_name?: string
+  note?: string
 }
 
 export interface RoomPlayback {
   track: RoomTrack | null
+  current_track_note?: string | null
+  current_track_requester_name?: string | null
   position_seconds: number
   is_playing: boolean
   volume: number
@@ -1849,6 +1859,9 @@ export class RoomSyncService {
       }
       this.currentRoom.playback = {
         track: p.track,
+        current_track_note: p.track?.note ?? p.current_track_note ?? null,
+        current_track_requester_name:
+          p.track?.requester_name ?? p.current_track_requester_name ?? null,
         position_seconds: p.position_seconds,
         is_playing: p.is_playing,
         volume: p.volume,

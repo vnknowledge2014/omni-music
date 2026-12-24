@@ -190,4 +190,26 @@ describe('RoomView Share QR Button & Exact Share Link Parity', () => {
     expect(tvSvg).not.toMatch(/<script/i)
     expect(tvSvg).not.toMatch(/\bon[a-z]+\s*=/i)
   })
+
+  it('renders song request notes and requesters in Now Playing, Queue, and TV Mode and selects them in gapOperations', () => {
+    const viewSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/components/RoomView.svelte'),
+      'utf8',
+    )
+    expect(viewSrc).toContain('data-testid="room-now-playing-note"')
+    expect(viewSrc).toContain('data-testid="room-queue-item-note"')
+    expect(viewSrc).toContain('data-testid="room-tv-now-playing-note"')
+    expect(viewSrc).toContain('data-testid="room-tv-next-note"')
+    expect(viewSrc).toContain("i18n.t('rooms.dedication_from'")
+    expect(viewSrc).toContain('entry.requester_name || entry.added_by')
+
+    const opsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/gapOperations.ts'),
+      'utf8',
+    )
+    expect(opsSrc).toContain('requester_name note')
+    expect(opsSrc).toContain('current_track_note current_track_requester_name')
+    expect(opsSrc).toContain('is_playing current_track_id current_track_title current_track_artist')
+    expect(opsSrc).toContain("a('roomName', 'String', camelAliases('roomName'))")
+  })
 })

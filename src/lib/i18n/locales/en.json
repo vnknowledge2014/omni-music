@@ -879,6 +879,7 @@
     "transfer_host_confirm": "Transfer room host to {name}?",
     "host_transferred": "Host transferred successfully",
     "requested_by": "Requested by {name}",
+    "dedication_from": "Note from {name}",
     "reopened_preset_success": "Room reopened",
     "preset_deleted": "Preset deleted",
     "options": "Options",

@@ -88,13 +88,13 @@ const ROOM_META_FIELDS =
 const ROOM_META_SELECTION = `{ ${ROOM_META_FIELDS} }`
 const ROOM_MEMBER_SELECTION = '{ device_id device_name role joined_at last_seen_at }'
 const ROOM_QUEUE_ENTRY_SELECTION =
-  '{ id track_id position added_by added_at title artist duration cover_url file_path source_type video_id }'
+  '{ id track_id position added_by added_at requester_name note title artist duration cover_url file_path source_type video_id }'
 const ROOM_REPORT_ENTRY_SELECTION =
   '{ id room_id reporter_device_id reporter_name reason created_at }'
-const ROOM_LIST_ENTRY_SELECTION = `{ ${ROOM_META_FIELDS} member_count report_count reports ${ROOM_REPORT_ENTRY_SELECTION} }`
+const ROOM_LIST_ENTRY_SELECTION = `{ ${ROOM_META_FIELDS} member_count report_count is_playing current_track_id current_track_title current_track_artist reports ${ROOM_REPORT_ENTRY_SELECTION} }`
 const ROOM_REQUEST_SELECTION =
   '{ id room_id track_id requested_by requester_name note upvotes created_at title artist duration cover_url }'
-const ROOM_PLAYBACK_SELECTION = `{ trackId track ${TRACK_SELECTION} position_seconds is_playing volume queue ${ROOM_QUEUE_ENTRY_SELECTION} history ${ROOM_QUEUE_ENTRY_SELECTION} }`
+const ROOM_PLAYBACK_SELECTION = `{ trackId current_track_note current_track_requester_name track ${TRACK_SELECTION} position_seconds is_playing volume queue ${ROOM_QUEUE_ENTRY_SELECTION} history ${ROOM_QUEUE_ENTRY_SELECTION} }`
 const ROOM_DATA_SELECTION = `{ meta ${ROOM_META_SELECTION} members ${ROOM_MEMBER_SELECTION} playback ${ROOM_PLAYBACK_SELECTION} requests ${ROOM_REQUEST_SELECTION} reports ${ROOM_REPORT_ENTRY_SELECTION} }`
 const ROOM_SHARE_INFO_SELECTION = '{ baseUrl port lan lanIp guestEnabled guestToken }'
 const ROOM_CREATE_SELECTION = `{ room ${ROOM_DATA_SELECTION} role member_token memberToken creator_token creatorToken room_id roomId meta ${ROOM_META_SELECTION} members ${ROOM_MEMBER_SELECTION} playback ${ROOM_PLAYBACK_SELECTION} requests ${ROOM_REQUEST_SELECTION} reports ${ROOM_REPORT_ENTRY_SELECTION} }`
@@ -1233,7 +1233,10 @@ const OPS_LIST: readonly GapOperationDef[] = [
     cmd: 'room_get',
     kind: 'query',
     gqlField: 'roomGet',
-    args: [a('roomId', 'ID', camelAliases('roomId'))],
+    args: [
+      a('roomId', 'ID', camelAliases('roomId')),
+      a('roomName', 'String', camelAliases('roomName')),
+    ],
     selection: ROOM_DATA_SELECTION,
     normalizeResult: normalizeRoomGet,
   },

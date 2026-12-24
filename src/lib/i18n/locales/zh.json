@@ -879,6 +879,7 @@
     "transfer_host_confirm": "确定将房主转让给 {name}？",
     "host_transferred": "房主已成功转让",
     "requested_by": "由 {name} 点歌",
+    "dedication_from": "来自 {name} 的留言",
     "reopened_preset_success": "已重新打开房间",
     "preset_deleted": "已删除房间模板",
     "options": "选项",

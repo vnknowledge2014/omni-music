@@ -728,6 +728,8 @@ fn test_adversarial_room_previous_history_and_repeat_all_sqlite_sync() {
         position: 0,
         added_by: "host".to_string(),
         added_at: 1700000010,
+        requester_name: String::new(),
+        note: String::new(),
         title: "Afternoon Rain".to_string(),
         artist: "Acoustic Duo".to_string(),
         duration: 180,

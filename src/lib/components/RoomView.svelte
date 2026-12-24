@@ -46,6 +46,7 @@
     HardDrive,
     Cloud,
     Loader2,
+    MessageSquareQuote,
     Pencil,
     AlertTriangle,
   } from '@lucide/svelte'
@@ -369,6 +370,12 @@
   // Playback state
   const playback = $derived(currentRoom?.playback)
   const track = $derived(playback?.track)
+  const currentTrackNote = $derived(
+    (track?.note || playback?.current_track_note || '').trim(),
+  )
+  const currentTrackRequester = $derived(
+    (track?.requester_name || playback?.current_track_requester_name || '').trim(),
+  )
   const isPlaying = $derived(playback?.is_playing ?? false)
   const queue = $derived(playback?.queue ?? [])
   const members = $derived(Object.values(currentRoom?.members ?? {}))
@@ -1638,6 +1645,19 @@
         <div class="track-info">
           <h2 class="track-title">{track?.title || i18n.t('rooms.not_playing')}</h2>
           <p class="track-artist">{track?.artist || ''}</p>
+          {#if currentTrackNote}
+            <div class="room-dedication-pill" data-testid="room-now-playing-note">
+              <MessageSquareQuote size={14} aria-hidden="true" />
+              <div class="room-dedication-copy">
+                {#if currentTrackRequester}
+                  <span class="room-dedication-from">
+                    {i18n.t('rooms.dedication_from', { name: currentTrackRequester })}
+                  </span>
+                {/if}
+                <span class="room-dedication-text">“{currentTrackNote}”</span>
+              </div>
+            </div>
+          {/if}
         </div>
 
         <!-- Scrubber -->
@@ -2030,10 +2050,16 @@
                 <div class="track-details">
                   <span class="title">{entry.title}</span>
                   <span class="artist">{entry.artist}</span>
+                  {#if entry.note?.trim()}
+                    <span class="queue-item-note" data-testid="room-queue-item-note">
+                      <MessageSquareQuote size={12} aria-hidden="true" />
+                      <span>“{entry.note.trim()}”</span>
+                    </span>
+                  {/if}
                 </div>
 
-                {#if entry.added_by}
-                  <span class="added-by">{i18n.t('rooms.added_by', { name: entry.added_by })}</span>
+                {#if entry.requester_name || entry.added_by}
+                  <span class="added-by">{i18n.t('rooms.added_by', { name: entry.requester_name || entry.added_by })}</span>
                 {/if}
 
                 <span class="duration">{formatDuration(entry.duration)}</span>
@@ -3266,6 +3292,19 @@
                 {#if track?.artist}
                   <p class="tv-track-artist">{track.artist}</p>
                 {/if}
+                {#if currentTrackNote}
+                  <div class="tv-dedication-banner" data-testid="room-tv-now-playing-note">
+                    <MessageSquareQuote size={20} aria-hidden="true" />
+                    <div class="tv-dedication-copy">
+                      {#if currentTrackRequester}
+                        <span class="tv-dedication-from">
+                          {i18n.t('rooms.dedication_from', { name: currentTrackRequester })}
+                        </span>
+                      {/if}
+                      <p class="tv-dedication-text">“{currentTrackNote}”</p>
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
 
@@ -3289,6 +3328,14 @@
                       <div class="tv-next-info">
                         <strong>{entry.title}</strong>
                         <span>{entry.artist}</span>
+                        {#if entry.note?.trim()}
+                          <span class="tv-next-note" data-testid="room-tv-next-note">
+                            <MessageSquareQuote size={13} aria-hidden="true" />
+                            <span>
+                              {entry.requester_name ? `${entry.requester_name}: ` : ''}“{entry.note.trim()}”
+                            </span>
+                          </span>
+                        {/if}
                       </div>
                       <span class="tv-next-dur">{formatDuration(Number(entry.duration) || 0)}</span>
                     </li>
@@ -3878,6 +3925,46 @@
     text-overflow: ellipsis;
   }
 
+  .room-dedication-pill {
+    margin-top: 8px;
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 8px;
+    max-width: 100%;
+    padding: 7px 12px;
+    border-radius: 12px;
+    background: rgba(251, 191, 36, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.3);
+    color: #fef3c7;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+
+  .room-dedication-pill :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: #fbbf24;
+  }
+
+  .room-dedication-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .room-dedication-from {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #fde68a;
+  }
+
+  .room-dedication-text {
+    font-style: italic;
+    overflow-wrap: anywhere;
+  }
+
   .scrubber-row {
     display: flex;
     align-items: center;
@@ -4085,6 +4172,25 @@
   .track-details .artist {
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .queue-item-note {
+    margin-top: 3px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    font-size: 12px;
+    font-style: italic;
+    color: #fde68a;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .queue-item-note :global(svg) {
+    flex-shrink: 0;
+    color: #fbbf24;
   }
 
   .added-by {
@@ -5338,6 +5444,47 @@
     overflow-wrap: anywhere;
   }
 
+  .tv-dedication-banner {
+    margin-top: 6px;
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 12px;
+    max-width: 100%;
+    padding: 12px 16px;
+    border-radius: 16px;
+    background: linear-gradient(135deg, rgba(251, 191, 36, 0.18), rgba(245, 158, 11, 0.08));
+    border: 1px solid rgba(251, 191, 36, 0.4);
+    color: #fef3c7;
+  }
+
+  .tv-dedication-banner :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: #fbbf24;
+  }
+
+  .tv-dedication-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .tv-dedication-from {
+    font-size: clamp(12px, 1.1vw, 14px);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: #fde68a;
+  }
+
+  .tv-dedication-text {
+    margin: 0;
+    font-size: clamp(15px, 1.6vw, 22px);
+    font-style: italic;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+
   .tv-progress-wrap {
     display: flex;
     flex-direction: column;
@@ -5417,6 +5564,24 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .tv-next-note {
+    margin-top: 2px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    font-style: italic;
+    color: #fde68a;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-next-note :global(svg) {
+    flex-shrink: 0;
+    color: #fbbf24;
   }
 
   .tv-next-info span {

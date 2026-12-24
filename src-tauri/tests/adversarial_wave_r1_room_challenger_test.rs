@@ -284,6 +284,8 @@ fn test_adversarial_queue_in_memory_reorder_and_out_of_bounds() {
             position: i,
             added_by: "user".into(),
             added_at: 1000,
+            requester_name: String::new(),
+            note: String::new(),
             title: format!("Title {}", i),
             artist: "Artist".into(),
             duration: 200,

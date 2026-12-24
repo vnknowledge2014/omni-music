@@ -5665,5 +5665,262 @@ async fn ngc_peer_uds_describe_query_mutate_and_host_desktop_deny_e2e() {
     assert!(!sock_path.exists(), "shutdown_transports must remove NGC UDS socket");
 }
 
+#[tokio::test]
+async fn ngc_peer_uds_room_get_hydrates_join_track_and_room_name_lookup_e2e() {
+    use futures_util::StreamExt as _;
+    use gap_core::clock::SystemClock;
+    use gap_ngc_sdk::connector::CallScope;
+    use gap_ngc_sdk::uds::UdsConnectorClient;
+    use gap_proto::ngc::v1::{
+        query_response, QueryRequest, Selection as ProtoSelection,
+        SelectionField as ProtoSelectionField,
+    };
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = tempfile::Builder::new()
+        .prefix("omjoin")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir for UDS sun_path");
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let db = crate::db::DbState::open(&handles.db_path(), 2).unwrap();
+    {
+        let conn = db.writer().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO artists (id, name) VALUES ('art-1', 'Saja Boys')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO albums (id, title, artist_id) VALUES ('alb-1', 'OST', 'art-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, title, album_id, duration, cover_url, file_path, source_type) VALUES ('trk-j1', 'Your Idol', 'alb-1', 191, '', '/tmp/your_idol.mp3', 'file')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO track_artists (track_id, artist_id) VALUES ('trk-j1', 'art-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, title, album_id, duration, cover_url, file_path, source_type) VALUES ('trk-j2', 'Soda Pop', 'alb-1', 180, '', '/tmp/soda_pop.mp3', 'file')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO track_artists (track_id, artist_id) VALUES ('trk-j2', 'art-1')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let room_state = handles.room_state();
+    let rctx = crate::room::RoomCtx::Headless {
+        db: Some(&db),
+        emit: None,
+    };
+    let created = crate::room::room_create_ctx(
+        rctx,
+        &room_state,
+        "Cosmos Station".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("owner-1".into()),
+        Some("Host".into()),
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+        Some("auto".into()),
+        None,
+        None,
+    )
+    .await
+    .expect("create Cosmos Station room");
+    let guest = crate::room::room_join_ctx(
+        rctx,
+        &room_state,
+        created.room_id.clone(),
+        None,
+        Some("Bàn số 5".into()),
+        Some("guest-5".into()),
+        Some("127.0.0.1".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("guest joins");
+    let guest_tok = guest["member_token"].as_str().unwrap().to_owned();
+    crate::room::room_request_add_ctx(
+        rctx,
+        &room_state,
+        created.room_id.clone(),
+        "trk-j1".into(),
+        Some("Tặng bàn số 5 sinh nhật vui vẻ!".into()),
+        Some("guest-5".into()),
+        Some(guest_tok.clone()),
+        None,
+    )
+    .await
+    .expect("request trk-j1 with note");
+    crate::room::room_request_add_ctx(
+        rctx,
+        &room_state,
+        created.room_id.clone(),
+        "trk-j2".into(),
+        Some("Chúc mọi người buổi tối chill".into()),
+        Some("guest-5".into()),
+        Some(guest_tok),
+        None,
+    )
+    .await
+    .expect("request trk-j2 with note");
+
+    let stores = OmniGapStores::open_default(dir.path().join("g")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    let sock_path = dir.path().join("omni-join.sock");
+    engine
+        .enable_ngc_peer_uds(sock_path.clone())
+        .await
+        .expect("enable NGC UDS");
+
+    let client = UdsConnectorClient::connect(&sock_path)
+        .await
+        .expect("connect UDS");
+    let scope = || CallScope::for_test(Instant::now() + Duration::from_secs(10));
+    let make_ctx = |req_id: &str| {
+        Some(gap_proto::ngc::v1::CallContext {
+            tenant_id: crate::gap_gateway::OMNI_TENANT_ID.to_owned(),
+            request_id: req_id.to_owned(),
+            remaining_cost_units: 500,
+            hop_count: 1,
+            trace_path: vec!["local-supergraph".to_owned()],
+            ..Default::default()
+        })
+    };
+
+    // 1. rooms.roomList returns is_playing & current_track_*
+    let mut list_stream = client
+        .query(
+            QueryRequest {
+                ctx: make_ctx("join-list-1"),
+                operation: "rooms.roomList".to_owned(),
+                ..QueryRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("roomList query");
+    let mut list_rows = Vec::new();
+    while let Some(item) = list_stream.next().await {
+        if let Some(query_response::Chunk::Rows(chunk)) = item.unwrap().chunk {
+            for row in chunk.rows {
+                list_rows.push(crate::connectors::prost_struct_to_map(Some(&row)));
+            }
+        }
+    }
+    assert_eq!(list_rows.len(), 1);
+    assert_eq!(list_rows[0]["is_playing"], json!(true));
+    assert_eq!(list_rows[0]["current_track_id"], json!("trk-j1"));
+    assert_eq!(list_rows[0]["current_track_title"], json!("Your Idol"));
+    assert_eq!(list_rows[0]["current_track_artist"], json!("Saja Boys"));
+
+    // 2. rooms.roomGet(roomName: "cosmos station") hydrates @join track + notes without requiring roomId!
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "roomName".to_owned(),
+        serde_json::Value::String("cosmos station".to_owned()),
+    );
+    let sel_leaf = |name: &str| ProtoSelectionField {
+        name: name.to_owned(),
+        alias: String::new(),
+        args: None,
+        children: None,
+    };
+    let sel_node = |name: &str, fields: Vec<ProtoSelectionField>| ProtoSelectionField {
+        name: name.to_owned(),
+        alias: String::new(),
+        args: None,
+        children: Some(ProtoSelection { fields }),
+    };
+    let selection = ProtoSelection {
+        fields: vec![
+            sel_node("meta", vec![sel_leaf("id"), sel_leaf("name")]),
+            sel_node(
+                "playback",
+                vec![
+                    sel_leaf("is_playing"),
+                    sel_leaf("trackId"),
+                    sel_leaf("current_track_note"),
+                    sel_leaf("current_track_requester_name"),
+                    sel_node("track", vec![sel_leaf("id"), sel_leaf("title"), sel_leaf("artist")]),
+                    sel_node(
+                        "queue",
+                        vec![sel_leaf("title"), sel_leaf("requester_name"), sel_leaf("note")],
+                    ),
+                ],
+            ),
+        ],
+    };
+
+    let mut get_stream = client
+        .query(
+            QueryRequest {
+                ctx: make_ctx("join-get-1"),
+                operation: "rooms.roomGet".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&args)),
+                selection: Some(selection),
+                ..QueryRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("roomGet by roomName query");
+    let mut get_rows = Vec::new();
+    while let Some(item) = get_stream.next().await {
+        if let Some(query_response::Chunk::Rows(chunk)) = item.unwrap().chunk {
+            for row in chunk.rows {
+                get_rows.push(crate::connectors::prost_struct_to_map(Some(&row)));
+            }
+        }
+    }
+    assert_eq!(get_rows.len(), 1);
+    let pb = get_rows[0]["playback"].as_object().expect("playback object");
+    assert_eq!(pb["is_playing"], json!(true));
+    assert_eq!(pb["trackId"], json!("trk-j1"));
+    assert_eq!(
+        pb["current_track_note"],
+        json!("Tặng bàn số 5 sinh nhật vui vẻ!")
+    );
+    assert_eq!(pb["current_track_requester_name"], json!("Bàn số 5"));
+    assert_eq!(pb["track"]["id"], json!("trk-j1"));
+    assert_eq!(pb["track"]["title"], json!("Your Idol"));
+    assert_eq!(pb["track"]["artist"], json!("Saja Boys"));
+    assert_eq!(pb["queue"][0]["title"], json!("Soda Pop"));
+    assert_eq!(pb["queue"][0]["requester_name"], json!("Bàn số 5"));
+    assert_eq!(pb["queue"][0]["note"], json!("Chúc mọi người buổi tối chill"));
+
+    client.close();
+    engine.shutdown_transports().await;
+}
+
 
 
