@@ -437,8 +437,8 @@ impl RoomData {
         } else {
             self.playback.position_seconds = 0.0;
             if self.playback.is_playing {
-                self.playback.started_at = None;
-                self.playback.loading_deadline = Some(Instant::now() + Duration::from_secs(8));
+                self.playback.started_at = Some(Instant::now());
+                self.playback.loading_deadline = None;
             } else {
                 self.playback.started_at = None;
                 self.playback.loading_deadline = None;
@@ -2810,11 +2810,7 @@ pub(crate) async fn room_play_ctx(
                 room.playback.track = Some(RoomPlayback::track_json_from_entry(&next));
                 room.playback.position_seconds = 0.0;
                 room.playback.preloaded_from_queue = false;
-            } else if room.playback.preloaded_from_queue
-                || (room.playback.position_seconds < 0.5
-                    && room.playback.started_at.is_none()
-                    && room.playback.history.is_empty())
-            {
+            } else if room.playback.preloaded_from_queue {
                 room.playback.preloaded_from_queue = false;
                 let active_id = room
                     .playback
@@ -3015,7 +3011,21 @@ pub(crate) async fn room_seek_ctx(
     verify_member_token(room, dev_id, member_token.as_deref(), _caller_permission.as_deref())?;
     check_room_action_with_caller(room, Some(dev_id), "playback", _caller_permission.as_deref())?;
 
-    room.playback.position_seconds = seconds.max(0.0);
+    if !seconds.is_finite() {
+        return Err("Invalid seek position".to_string());
+    }
+    let track_dur = room
+        .playback
+        .track
+        .as_ref()
+        .and_then(|t| t.get("duration"))
+        .and_then(|d| d.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let clamped = match track_dur {
+        Some(dur) => seconds.clamp(0.0, dur),
+        None => seconds.max(0.0),
+    };
+    room.playback.position_seconds = clamped;
     room.playback.loading_deadline = None;
     if room.playback.is_playing {
         room.playback.started_at = Some(Instant::now());
@@ -5532,5 +5542,154 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_room_player_audit_previous_play_seek_and_membership_err_code() {
+        // 1. Membership errors must classify as PermissionDenied (403), never Unauthenticated (401).
+        let err_info = crate::connectors::ngc_from_domain_err(
+            "Authentication required: device 'mobile-1' is not a member of room".to_string(),
+        );
+        assert_eq!(err_info.code, gap_core::error::NgcErrorCode::PermissionDenied);
+
+        let err_tok = crate::connectors::ngc_from_domain_err(
+            "Invalid or missing room member token".to_string(),
+        );
+        assert_eq!(err_tok.code, gap_core::error::NgcErrorCode::PermissionDenied);
+
+        // 2. step_previous_track restarting current track (pos > 3.0) starts clock immediately.
+        let state = RoomState::new();
+        let ctx = RoomCtx::Headless {
+            db: None,
+            emit: None,
+        };
+        let created = room_create_ctx(
+            ctx,
+            &state,
+            "Audit Room".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("owner-1".into()),
+            Some("Host".into()),
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut rooms = state.rooms.lock().unwrap();
+            let room = rooms.get_mut(&created.room_id).unwrap();
+            let dup = QueueEntry {
+                id: "trk-1".into(),
+                track_id: "trk-1".into(),
+                position: 0,
+                added_by: "guest".into(),
+                added_at: 1000,
+                requester_name: String::new(),
+                note: String::new(),
+                title: "Song 1".into(),
+                artist: "Artist".into(),
+                duration: 180,
+                cover_url: String::new(),
+                file_path: None,
+                source_type: None,
+                video_id: None,
+            };
+            room.playback.track = Some(RoomPlayback::track_json_from_entry(&dup));
+            room.playback.queue = vec![dup];
+            room.playback.preloaded_from_queue = false;
+            room.playback.is_playing = true;
+            room.playback.position_seconds = 10.0;
+            room.playback.started_at = Some(Instant::now());
+            room.playback.loading_deadline = None;
+
+            room.step_previous_track(None);
+            assert_eq!(room.playback.position_seconds, 0.0);
+            assert!(
+                room.playback.started_at.is_some(),
+                "restarting active track must keep server clock running"
+            );
+            assert!(
+                room.playback.loading_deadline.is_none(),
+                "restarting active track must not freeze clock for 8s"
+            );
+
+            // Prepare for room_play_ctx duplicate queue[0] preservation test
+            room.playback.is_playing = false;
+            room.playback.started_at = None;
+            room.playback.position_seconds = 0.0;
+            room.playback.preloaded_from_queue = false;
+        }
+
+        // 3. room_play_ctx must NOT pop queue[0] when preloaded_from_queue == false.
+        room_play_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let room = rooms.get(&created.room_id).unwrap();
+            assert_eq!(
+                room.playback.queue.len(),
+                1,
+                "explicitly queued duplicate of active track must be preserved"
+            );
+        }
+
+        // 4. room_seek_ctx rejects non-finite positions and clamps past duration.
+        assert!(room_seek_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            f64::NAN,
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+        )
+        .await
+        .is_err());
+        assert!(room_seek_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            f64::INFINITY,
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+        )
+        .await
+        .is_err());
+        room_seek_ctx(
+            ctx,
+            &state,
+            created.room_id.clone(),
+            999.0,
+            Some("owner-1".into()),
+            Some(created.member_token.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let room = rooms.get(&created.room_id).unwrap();
+            assert_eq!(room.playback.position_seconds, 180.0);
+        }
     }
 }

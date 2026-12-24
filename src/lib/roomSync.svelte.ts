@@ -264,6 +264,7 @@ function isAbortLikeAudioError(message: string): boolean {
 }
 
 const MEDIA_ERROR_RETRY_COOLDOWN_MS = 5000
+const MAX_MEDIA_ERROR_RETRIES = 3
 
 export class RoomAudioEngine {
   private webAudio: WebAudioPlayer | null = null
@@ -273,11 +274,13 @@ export class RoomAudioEngine {
   private autoplayBlocked = false
   private lastFailedTrackId: string | null = null
   private lastFailureAt = 0
+  private mediaErrorRetryCount = 0
   private hasEnded = false
   private localPosition = 0
   private loadingTrackId: string | null = null
   private resumeInFlight = false
   private playInFlight = false
+  private desktopSeekInFlight = false
   private nativeTrackLoaded = false
   private lastAppliedVolume: number | null = null
   private loadGen = 0
@@ -329,6 +332,16 @@ export class RoomAudioEngine {
     this.callbacks?.onAutoplayBlockedChange?.(blocked)
   }
 
+  private recordMediaFailure(trackId: string | null = this.currentTrackId) {
+    if (this.lastFailedTrackId === trackId) {
+      this.mediaErrorRetryCount += 1
+    } else {
+      this.lastFailedTrackId = trackId
+      this.mediaErrorRetryCount = 1
+    }
+    this.lastFailureAt = Date.now()
+  }
+
   isAutoplayBlocked(): boolean {
     return this.autoplayBlocked
   }
@@ -371,8 +384,7 @@ export class RoomAudioEngine {
           console.warn('[room-audio] desktop room-audio-error:', event.payload)
           this.nativeTrackLoaded = false
           this.isLocallyPlaying = false
-          this.lastFailedTrackId = this.currentTrackId
-          this.lastFailureAt = Date.now()
+          this.recordMediaFailure(this.currentTrackId)
           const msg = formatAudioErrorMessage(event.payload)
           if (msg && !isAbortLikeAudioError(msg)) {
             this.callbacks?.onError?.(msg, this.currentTrackId)
@@ -460,6 +472,9 @@ export class RoomAudioEngine {
         this.currentTrackId = track.id
         this.currentFilePath = path
         this.hasEnded = false
+        this.lastFailedTrackId = null
+        this.lastFailureAt = 0
+        this.mediaErrorRetryCount = 0
 
         const target = this.latestTarget ?? { remotePosition, isPlaying }
         if (target.isPlaying) {
@@ -490,9 +505,27 @@ export class RoomAudioEngine {
       return
     }
 
+    const sameFailedTrack = this.lastFailedTrackId === track.id
+    const retryBackoffMs =
+      MEDIA_ERROR_RETRY_COOLDOWN_MS * Math.pow(2, Math.max(0, this.mediaErrorRetryCount - 1))
+    const exhaustedRetries =
+      sameFailedTrack && this.mediaErrorRetryCount >= MAX_MEDIA_ERROR_RETRIES
     const inMediaErrorCooldown =
-      this.lastFailedTrackId === track.id &&
-      Date.now() - this.lastFailureAt < MEDIA_ERROR_RETRY_COOLDOWN_MS
+      sameFailedTrack &&
+      (exhaustedRetries || Date.now() - this.lastFailureAt < retryBackoffMs)
+
+    // When actual audio reaches EOF slightly earlier than metadata `duration`,
+    // stay quiet until the server advances rather than reloading the track in a loop.
+    if (
+      isPlaying &&
+      !this.autoplayBlocked &&
+      this.currentFilePath &&
+      this.hasEnded &&
+      remotePosition >= 2.0
+    ) {
+      this.localPosition = remotePosition
+      return
+    }
 
     // Repeat-One / Previous-after-EOF recovery: once Web `<audio>` fires `ended`
     // or Desktop `rodio::Sink` empties at EOF, `seek(0)` alone produces silence.
@@ -503,7 +536,8 @@ export class RoomAudioEngine {
       !this.autoplayBlocked &&
       !inMediaErrorCooldown &&
       this.currentFilePath &&
-      (this.hasEnded || (remotePosition < 1.5 && localPos > 5 && !this.isLocallyPlaying))
+      ((this.hasEnded && remotePosition < 2.0) ||
+        (remotePosition < 1.5 && localPos > 5 && !this.isLocallyPlaying))
     ) {
       await this.play(this.currentFilePath, remotePosition)
       return
@@ -572,6 +606,15 @@ export class RoomAudioEngine {
           this.seek(remotePosition)
         }
       } else if (absDrift > DRIFT_TOLERANCE_SECONDS) {
+        if (this.desktopSeekInFlight) return
+        if (this.currentFilePath?.startsWith('yt:')) {
+          const now = Date.now()
+          const inSeekCooldown =
+            now - Math.max(this.lastSyncSeekAt, this.lastPlayStartedAt) < SYNC_HARD_SEEK_COOLDOWN_MS
+          if (inSeekCooldown && absDrift <= 6.0) {
+            return
+          }
+        }
         this.seek(remotePosition)
       }
     }
@@ -603,14 +646,14 @@ export class RoomAudioEngine {
           this.lastPlayStartedAt = Date.now()
           ;(this.webAudio as any)?.setPlaybackRate?.(1.0)
           this.lastFailedTrackId = null
+          this.mediaErrorRetryCount = 0
           this.setAutoplayBlocked(false)
         } catch (e) {
           this.isLocallyPlaying = false
           if (isAutoplayBlockedErr(e)) {
             this.setAutoplayBlocked(true)
           } else {
-            this.lastFailedTrackId = this.currentTrackId
-            this.lastFailureAt = Date.now()
+            this.recordMediaFailure(this.currentTrackId)
             console.warn('[room-audio] webAudio play error:', e)
             const msg = formatAudioErrorMessage(e)
             if (msg && !isAbortLikeAudioError(msg)) {
@@ -646,6 +689,7 @@ export class RoomAudioEngine {
           this.isLocallyPlaying = true
           this.lastPlayStartedAt = Date.now()
           this.lastFailedTrackId = null
+          this.mediaErrorRetryCount = 0
           try {
             this.callbacks?.onPlaybackReady?.(this.currentTrackId)
           } catch {}
@@ -653,8 +697,7 @@ export class RoomAudioEngine {
           if (seq !== this.playSeq) return
           this.nativeTrackLoaded = false
           this.isLocallyPlaying = false
-          this.lastFailedTrackId = this.currentTrackId
-          this.lastFailureAt = Date.now()
+          this.recordMediaFailure(this.currentTrackId)
           console.warn('[room-audio] desktop audio_play error:', e)
           const msg = formatAudioErrorMessage(e)
           if (msg && !isAbortLikeAudioError(msg)) {
@@ -702,13 +745,14 @@ export class RoomAudioEngine {
   pause() {
     this.playSeq++
     this.desiredPaused = true
+    const wasInFlight = this.playInFlight
     this.playInFlight = false
     this.isLocallyPlaying = false
     this.setAutoplayBlocked(false)
     if (this.webAudio) {
       ;(this.webAudio as any).setPlaybackRate?.(1.0)
       this.webAudio.pause()
-    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || this.playInFlight)) {
+    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || wasInFlight)) {
       call('audio_pause', { channel: 'room' }).catch(() => {})
     }
   }
@@ -720,6 +764,7 @@ export class RoomAudioEngine {
   suspend() {
     this.playSeq++
     this.desiredPaused = true
+    const wasInFlight = this.playInFlight
     this.playInFlight = false
     this.isLocallyPlaying = false
     this.setAutoplayBlocked(false)
@@ -729,7 +774,7 @@ export class RoomAudioEngine {
     if (this.webAudio) {
       ;(this.webAudio as any).setPlaybackRate?.(1.0)
       this.webAudio.pause()
-    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || this.playInFlight)) {
+    } else if (isTauri() && !this.pendingTauriLoad && (this.nativeTrackLoaded || wasInFlight)) {
       call('audio_pause', { channel: 'room' }).catch(() => {})
     }
   }
@@ -790,14 +835,14 @@ export class RoomAudioEngine {
         this.lastPlayStartedAt = Date.now()
         ;(this.webAudio as any)?.setPlaybackRate?.(1.0)
         this.lastFailedTrackId = null
+        this.mediaErrorRetryCount = 0
         this.setAutoplayBlocked(false)
       } catch (e) {
         this.isLocallyPlaying = false
         if (isAutoplayBlockedErr(e)) {
           this.setAutoplayBlocked(true)
         } else {
-          this.lastFailedTrackId = this.currentTrackId
-          this.lastFailureAt = Date.now()
+          this.recordMediaFailure(this.currentTrackId)
           console.warn('[room-audio] webAudio resume error:', e)
         }
         return
@@ -879,11 +924,13 @@ export class RoomAudioEngine {
         : Boolean(this.currentFilePath))
     if (hasLoaded && this.currentTrackId === track.id) {
       this.lastFailedTrackId = null
+      this.mediaErrorRetryCount = 0
       await this.resume(targetPosition)
       return this.isLocallyPlaying
     }
 
     this.lastFailedTrackId = null
+    this.mediaErrorRetryCount = 0
     this.setAutoplayBlocked(false)
     await this.syncPlayback(track, targetPosition, true, clampedVolume, resolveFilePath)
     return this.isLocallyPlaying
@@ -899,7 +946,13 @@ export class RoomAudioEngine {
       if (this.pendingTauriLoad) {
         this.pendingTauriLoad.startAt = seconds
       } else {
-        call('audio_seek', { seconds, channel: 'room' }).catch(() => {})
+        this.lastSyncSeekAt = Date.now()
+        this.desktopSeekInFlight = true
+        Promise.resolve(call('audio_seek', { seconds, channel: 'room' }))
+          .catch(() => {})
+          .finally(() => {
+            this.desktopSeekInFlight = false
+          })
       }
     }
   }
@@ -925,6 +978,7 @@ export class RoomAudioEngine {
     this.nativeTrackLoaded = false
     this.playInFlight = false
     this.resumeInFlight = false
+    this.desktopSeekInFlight = false
     this.lastAppliedVolume = null
     this.minAcceptedPosGen = this.nativeGenCounter + 1
     this.loadingTrackId = null
@@ -933,6 +987,7 @@ export class RoomAudioEngine {
     this.isLocallyPlaying = false
     this.lastFailedTrackId = null
     this.lastFailureAt = 0
+    this.mediaErrorRetryCount = 0
     this.lastSyncSeekAt = 0
     this.lastPlayStartedAt = 0
     this.setAutoplayBlocked(false)
@@ -1021,8 +1076,7 @@ export class RoomSyncService {
       Boolean(this.currentRoom?.meta.is_pinned)
   )
   effectiveVolume = $derived<number>(
-    this.currentRoom?.meta.sync_volume &&
-      (this.myRole === 'owner' || this.myRole === 'dj' || this.isCafePinnedAdmin)
+    this.currentRoom?.meta.sync_volume
       ? (this.currentRoom?.playback.volume ?? 80)
       : this.localHeadphoneVolume
   )
@@ -1063,6 +1117,23 @@ export class RoomSyncService {
       if (this.currentRoom && this.playbackSource === 'room' && !this.localRoomAudioMuted) {
         this.lastLocalPosTickAt = Date.now()
         this.localCurrentTime = pos
+      }
+    },
+    onEnded: () => {
+      if (
+        !this.currentRoom ||
+        this.playbackSource !== 'room' ||
+        this.localRoomAudioMuted ||
+        !this.canControlPlayback ||
+        !this.isPlaying ||
+        this.duration > 0
+      ) {
+        return
+      }
+      if (this.repeatMode === 'one') {
+        void this.seek(0).catch(() => {})
+      } else {
+        void this.skip().catch(() => {})
       }
     },
     onPlaybackReady: (trackId) => {
@@ -1112,7 +1183,96 @@ export class RoomSyncService {
   private pendingJoinRoomId: string | null = null
   private memberTokens = new Map<string, string>()
   private creatorTokens = new Map<string, string>()
+  private lastJoinPasswordByRoom = new Map<string, string>()
+  private silentRejoinInFlight: Promise<boolean> | null = null
+  private lastPrefetchedNextVideoId: string | null = null
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null
+
+  private suspendPersonalAudioForRoom() {
+    try {
+      if (typeof (audioState as any).suspendForRoom === 'function') {
+        ;(audioState as any).suspendForRoom()
+      } else {
+        audioState.stop()
+      }
+    } catch (e) {
+      console.warn('[room-sync] error suspending personal audio for room:', e)
+    }
+  }
+
+  private async attemptSilentRejoin(
+    roomId: string,
+    freshRoom?: RoomData | null,
+  ): Promise<boolean> {
+    if (this.silentRejoinInFlight) return this.silentRejoinInFlight
+    const storedPassword = this.lastJoinPasswordByRoom.get(roomId)
+    const creatorToken = this.getCreatorToken(roomId)
+    const isAdmin = isTauri() || (authState.canWrite && !safeIsGuestMode())
+    const isPrivate = (freshRoom ?? this.currentRoom)?.meta.visibility === 'private'
+    if (isPrivate && !storedPassword && !creatorToken && !isAdmin) {
+      return false
+    }
+
+    const gen = this.roomActionGen
+    const selfId = this.effectiveDeviceId()
+    const run = (async () => {
+      try {
+        const res = await call<{ role: RoomRole; room: RoomData; member_token?: string }>(
+          'room_join',
+          {
+            roomId,
+            room_id: roomId,
+            password: storedPassword || undefined,
+            deviceName: deviceName(),
+            device_name: deviceName(),
+            deviceId: selfId,
+            device_id: selfId,
+            creatorToken,
+            creator_token: creatorToken,
+            adminBypass: isAdmin,
+            admin_bypass: isAdmin,
+          },
+        )
+        if (gen !== this.roomActionGen || !this.currentRoom || this.currentRoom.meta.id !== roomId) {
+          return false
+        }
+        if (res.member_token) {
+          this.setMemberToken(roomId, res.member_token)
+        }
+        let nextRoom = res.room
+        if (
+          nextRoom?.playback &&
+          !nextRoom.playback.track &&
+          ((nextRoom.playback as any).trackId || (nextRoom.playback as any).track_id)
+        ) {
+          if (freshRoom?.playback?.track) {
+            nextRoom = { ...freshRoom, members: res.room.members }
+          } else {
+            const hydrated = await this.getRoom(roomId).catch(() => null)
+            if (hydrated?.playback?.track) {
+              nextRoom = hydrated
+            }
+          }
+        }
+        if (gen !== this.roomActionGen || !this.currentRoom || this.currentRoom.meta.id !== roomId) {
+          return false
+        }
+        this.activeMemberDeviceId = selfId
+        this.currentRoom = nextRoom
+        this.myRole = res.role
+        this.startHeartbeat(roomId)
+        return true
+      } catch {
+        return false
+      }
+    })().finally(() => {
+      if (this.silentRejoinInFlight === run) {
+        this.silentRejoinInFlight = null
+      }
+    })
+    this.silentRejoinInFlight = run
+    return run
+  }
 
   effectiveDeviceId(): string {
     return this.activeMemberDeviceId || deviceId()
@@ -1181,6 +1341,10 @@ export class RoomSyncService {
           member_token: this.getMemberToken(roomId),
         })
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e ?? '')
+        if (/not a member of room|not in room|room member token/i.test(msg)) {
+          void this.attemptSilentRejoin(roomId)
+        }
         console.warn('[room-sync] heartbeat failed:', e)
       }
     }, 25_000)
@@ -1499,7 +1663,10 @@ export class RoomSyncService {
           freshRoom.meta.owner_device_id !== selfId &&
           freshRoom.meta.owner_device_id !== deviceId()
         ) {
-          this.cleanupRoomLocal()
+          const rejoined = await this.attemptSilentRejoin(roomId, freshRoom)
+          if (!rejoined) {
+            this.cleanupRoomLocal()
+          }
           return
         }
         this.currentRoom = freshRoom
@@ -1585,16 +1752,16 @@ export class RoomSyncService {
           navigator.mediaSession.playbackState = effectivelyPlaying ? 'playing' : 'paused'
           if (!isTauri() && typeof navigator.mediaSession.setActionHandler === 'function') {
             navigator.mediaSession.setActionHandler('play', () => {
-              void this.play().catch(() => {})
+              this.handleMediaAction('play')
             })
             navigator.mediaSession.setActionHandler('pause', () => {
-              void this.pause().catch(() => {})
+              this.handleMediaAction('pause')
             })
             navigator.mediaSession.setActionHandler('nexttrack', () => {
-              void this.skip().catch(() => {})
+              this.handleMediaAction('next')
             })
             navigator.mediaSession.setActionHandler('previoustrack', () => {
-              void this.previous().catch(() => {})
+              this.handleMediaAction('previous')
             })
           }
         }
@@ -1828,11 +1995,17 @@ export class RoomSyncService {
       setRoomMembershipFlag(true)
       const pb = this.currentRoom.playback
       if (pb) {
+        const elapsed =
+          pb.is_playing && this.lastRoomTickAt > 0
+            ? Math.min(2.0, Math.max(0, (Date.now() - this.lastRoomTickAt) / 1000))
+            : 0
+        const targetPos = pb.position_seconds + elapsed
+        this.localCurrentTime = targetPos
         const shouldSyncVolume = !!this.currentRoom.meta.sync_volume
         const effectiveVolume = shouldSyncVolume ? pb.volume : this.localHeadphoneVolume
         void this.audioEngine.syncPlayback(
           pb.track,
-          pb.position_seconds,
+          targetPos,
           pb.is_playing,
           effectiveVolume,
           (id) => this.resolveFilePath(id, pb.track),
@@ -1906,8 +2079,15 @@ export class RoomSyncService {
       // Pre-fetch next track to reduce transition latency
       const nextEntry = p.queue?.[0]
       if (nextEntry && nextEntry.id !== p.track?.id) {
-        // Fire-and-forget: resolve the file path and prefetch stream URL
-        void this.resolveFilePath(nextEntry.id, null)
+        void this.resolveFilePath(nextEntry.id, nextEntry).then((resolved) => {
+          if (!isTauri()) return
+          const nextVid =
+            nextEntry.video_id || (resolved?.startsWith('yt:') ? resolved.slice(3) : '')
+          if (nextVid && nextVid !== this.lastPrefetchedNextVideoId) {
+            this.lastPrefetchedNextVideoId = nextVid
+            Promise.resolve(call('prefetch_stream', { videoId: nextVid })).catch(() => {})
+          }
+        })
       }
     }).then((u) => this.unlisteners.push(u))
 
@@ -2258,6 +2438,8 @@ export class RoomSyncService {
     this.lastRoomTickAt = 0
     this.lastOsTrackId = null
     this.lastOsPlaying = null
+    this.lastPrefetchedNextVideoId = null
+    this.lastJoinPasswordByRoom.clear()
     this.localHeadphoneVolume = 100
     this.localRoomAudioMuted = false
     this.playbackSource = 'room'
@@ -2397,11 +2579,7 @@ export class RoomSyncService {
     this.isConnecting = true
     this.lastError = null
     try {
-      try {
-        audioState.stop()
-      } catch (err) {
-        console.warn('Error stopping personal audio playback:', err)
-      }
+      this.suspendPersonalAudioForRoom()
       this.playbackSource = 'room'
       this.localRoomAudioMuted = false
       setRoomSyncActive(true)
@@ -2580,12 +2758,8 @@ export class RoomSyncService {
     this.isConnecting = true
     this.lastError = null
     try {
-      // Mutual exclusion: stop personal audio before joining
-      try {
-        audioState.stop()
-      } catch (err) {
-        console.warn('Error stopping personal audio playback:', err)
-      }
+      // Mutual exclusion: suspend personal audio before joining so switching back keeps context
+      this.suspendPersonalAudioForRoom()
 
       // Silence device sync snapshot publishing
       this.playbackSource = 'room'
@@ -2617,6 +2791,9 @@ export class RoomSyncService {
 
       if (res.member_token) {
         this.setMemberToken(res.room.meta.id, res.member_token)
+      }
+      if (password && password.trim()) {
+        this.lastJoinPasswordByRoom.set(res.room.meta.id, password)
       }
 
       // Mutations do not execute cross-branch @join fields; if the room has an
@@ -2706,6 +2883,9 @@ export class RoomSyncService {
     this.stopHeartbeat()
     this.roomActionGen++
     this.pendingJoinRoomId = null
+    if (id) {
+      this.lastJoinPasswordByRoom.delete(id)
+    }
     if (!id) {
       this.cleanupRoomLocal()
       return { ok: true }
@@ -2764,15 +2944,7 @@ export class RoomSyncService {
 
   // 10. room_play
   async play(roomId?: string): Promise<{ ok: boolean }> {
-    try {
-      if (audioState.isPlaying || typeof (audioState as any).suspendForRoom !== 'function') {
-        audioState.stop()
-      } else {
-        ;(audioState as any).suspendForRoom()
-      }
-    } catch (e) {
-      console.warn('[room-sync] error stopping personal audio on room play:', e)
-    }
+    this.suspendPersonalAudioForRoom()
     this.playbackSource = 'room'
     if (this.localRoomAudioMuted) {
       this.localRoomAudioMuted = false

@@ -1670,7 +1670,7 @@
             step="0.1"
             aria-label={i18n.t('player.playback_progress')}
             value={progressPct}
-            disabled={!canControlPlayback}
+            disabled={!canControlPlayback || !track || duration <= 0}
             onpointerdown={beginRoomScrub}
             ontouchstart={beginRoomScrub}
             ontouchmove={(e) => updateRoomScrub(e.currentTarget)}
@@ -1745,30 +1745,29 @@
           </button>
 
           {#if currentRoom.meta.sync_volume}
-            {#if canControlPlayback}
-              <div class="volume-control" title={i18n.t('rooms.sync_volume')}>
-                <button
-                  type="button"
-                  class="icon-btn small"
-                  aria-label={i18n.t('player.volume')}
-                  onclick={() => roomSync.toggleLocalMute()}
-                >
-                  {#if roomSync.localRoomAudioMuted}
-                    <VolumeX size={18} aria-hidden="true" />
-                  {:else}
-                    <Volume2 size={18} aria-hidden="true" />
-                  {/if}
-                </button>
-                <input
-                  type="range"
-                  min="0"
-                  max="100"
-                  aria-label={i18n.t('player.volume')}
-                  value={playback?.volume ?? 80}
-                  oninput={(e) => roomSync.setVolume(Number((e.target as HTMLInputElement).value))}
-                />
-              </div>
-            {/if}
+            <div class="volume-control" title={i18n.t('rooms.sync_volume')}>
+              <button
+                type="button"
+                class="icon-btn small"
+                aria-label={i18n.t('player.volume')}
+                onclick={() => roomSync.toggleLocalMute()}
+              >
+                {#if roomSync.localRoomAudioMuted}
+                  <VolumeX size={18} aria-hidden="true" />
+                {:else}
+                  <Volume2 size={18} aria-hidden="true" />
+                {/if}
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                aria-label={i18n.t('player.volume')}
+                disabled={!canControlPlayback}
+                value={playback?.volume ?? 80}
+                oninput={(e) => roomSync.setVolume(Number((e.target as HTMLInputElement).value))}
+              />
+            </div>
           {:else}
             <div class="volume-control" title={i18n.t('rooms.sync_volume_desc')}>
               <button
@@ -3286,7 +3285,13 @@
               <div class="tv-track-meta">
                 <div class="tv-status-pill">
                   <span class="pulse-dot" class:paused={!isPlaying}></span>
-                  <span>{isPlaying ? i18n.t('rooms.syncing') : i18n.t('rooms.not_playing')}</span>
+                  <span>
+                    {isPlaying
+                      ? i18n.t('rooms.syncing')
+                      : track
+                        ? i18n.t('player.pause')
+                        : i18n.t('rooms.not_playing')}
+                  </span>
                 </div>
                 <h2 class="tv-track-title">{track?.title || i18n.t('rooms.not_playing')}</h2>
                 {#if track?.artist}
@@ -3322,7 +3327,7 @@
               <h3>{i18n.t('rooms.tv_up_next')}</h3>
               {#if tvUpNext.length > 0}
                 <ol class="tv-next-list">
-                  {#each tvUpNext as entry, idx (entry.id)}
+                  {#each tvUpNext as entry, idx (entry.id + '-' + idx)}
                     <li class="tv-next-item">
                       <span class="tv-next-index">{idx + 1}</span>
                       <div class="tv-next-info">

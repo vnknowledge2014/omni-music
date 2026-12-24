@@ -293,6 +293,10 @@ const LONG_RUNNING_HTTP_COMMANDS = new Set([
   'youtube_mix',
 ])
 
+function isRoomMembershipError(msg: string): boolean {
+  return /not a member of room|not in room|room member token/i.test(msg)
+}
+
 async function executeGapHttp(
   opLabel: string,
   payload: {
@@ -346,10 +350,24 @@ async function executeGapHttp(
   }
 
   let { usedToken, res } = await executeAttempt()
-  if (res.status === 401 && signalAuthFailure(usedToken)) {
-    // Either a stale local token was swapped for the shared room invite's fallback `?token=`,
-    // or a sibling concurrent request already promoted a newer token while in flight.
-    ;({ usedToken, res } = await executeAttempt())
+  if (res.status === 401) {
+    let previewDetail = ''
+    try {
+      if (typeof res.clone === 'function') {
+        const previewBody = await res.clone().json()
+        const previewErr = extractGapEnvelopeError(previewBody, res.status)
+        previewDetail =
+          previewErr?.message ||
+          (previewBody && typeof previewBody.error === 'string' ? previewBody.error : '')
+      }
+    } catch {
+      /* non-JSON error body */
+    }
+    if (!isRoomMembershipError(previewDetail) && signalAuthFailure(usedToken)) {
+      // Either a stale local token was swapped for the shared room invite's fallback `?token=`,
+      // or a sibling concurrent request already promoted a newer token while in flight.
+      ;({ usedToken, res } = await executeAttempt())
+    }
   }
 
   if (!res.ok) {
@@ -367,7 +385,10 @@ async function executeGapHttp(
     } catch {
       /* non-JSON error body */
     }
-    if (res.status === 401 || effectiveStatus === 401) {
+    if (
+      (res.status === 401 || effectiveStatus === 401) &&
+      !isRoomMembershipError(detail)
+    ) {
       // A stale or absent token must not surface as "0 tracks" — tell the app.
       signalAuthFailure(usedToken)
     }
@@ -388,7 +409,7 @@ async function executeGapHttp(
     (!body?.data ||
       (opLabel !== 'batch' && (body.data.res === undefined || body.data.res === null)))
   ) {
-    if (gapErr.status === 401) {
+    if (gapErr.status === 401 && !isRoomMembershipError(gapErr.message)) {
       signalAuthFailure(usedToken)
     }
     throw new BackendError(gapErr.message, gapErr.status)

@@ -295,7 +295,12 @@
     isScrubbing = false
   }
 
+  const isVolumeSliderLocked = $derived(
+    isRoomMode && roomSync.isVolumeSynced && !roomSync.canControlPlayback,
+  )
+
   const handleVolumeInput = (event: Event) => {
+    if (isVolumeSliderLocked) return
     const target = event.target as HTMLInputElement
     const val = Number(target.value)
     if (isRoomMode) {
@@ -992,15 +997,16 @@
         max="100"
         step="1"
         aria-label={isRoomMode
-          ? roomSync.isVolumeSynced && roomSync.canControlPlayback
+          ? roomSync.isVolumeSynced
             ? i18n.t('player.room_volume_synced')
             : i18n.t('player.room_volume_local')
           : i18n.t('player.volume')}
         title={isRoomMode
-          ? roomSync.isVolumeSynced && roomSync.canControlPlayback
+          ? roomSync.isVolumeSynced
             ? i18n.t('player.room_volume_synced')
             : i18n.t('player.room_volume_local')
           : i18n.t('player.volume')}
+        disabled={isVolumeSliderLocked}
         value={activeVolume}
         oninput={handleVolumeInput}
       />

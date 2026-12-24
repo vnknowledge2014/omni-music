@@ -110,4 +110,64 @@ describe('backend transport resilience', () => {
     )
     await expect(longPromise).resolves.toBe('hello back')
   })
+
+  it('does NOT fire AUTH_FAILED_EVENT or wipe omni_server_token on room-membership errors', async () => {
+    setAuthToken('valid-guest-token')
+    let authFailedFired = false
+    window.addEventListener('omni-auth-failed', () => {
+      authFailedFired = true
+    })
+
+    // Case 1: HTTP 401 carrying room-membership expiry message
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              errors: [
+                {
+                  message:
+                    "Authentication required: device 'dev-mobile-1' is not a member of room",
+                  extensions: { code: 'GAP_UNAUTHENTICATED' },
+                },
+              ],
+            }),
+            { status: 401 },
+          ),
+      ),
+    )
+    await expect(call('room_heartbeat', { roomId: 'r1', deviceId: 'dev-mobile-1' })).rejects.toThrow(
+      BackendError,
+    )
+    expect(authFailedFired).toBe(false)
+    expect(consumePendingAuthFailure()).toBe(false)
+    expect(localStorage.getItem('omni_server_token')).toBe('valid-guest-token')
+
+    // Case 2: HTTP 200 GraphQL envelope carrying GAP_UNAUTHENTICATED room member token error
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: { res: null },
+              errors: [
+                {
+                  message: 'Invalid or missing room member token',
+                  extensions: { code: 'GAP_UNAUTHENTICATED' },
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      ),
+    )
+    await expect(call('room_heartbeat', { roomId: 'r1', deviceId: 'dev-mobile-1' })).rejects.toThrow(
+      BackendError,
+    )
+    expect(authFailedFired).toBe(false)
+    expect(consumePendingAuthFailure()).toBe(false)
+    expect(localStorage.getItem('omni_server_token')).toBe('valid-guest-token')
+  })
 })

@@ -635,11 +635,17 @@ pub(crate) fn ngc_internal(msg: impl Into<String>) -> NgcErrorInfo {
 
 pub(crate) fn ngc_from_domain_err(msg: String) -> NgcErrorInfo {
     let trimmed = msg.trim();
-    if trimmed.starts_with("403:") || trimmed.to_ascii_lowercase().contains("forbidden") {
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("403:")
+        || lower.contains("forbidden")
+        || lower.contains("not a member of room")
+        || lower.contains("not in room")
+        || lower.contains("room member token")
+    {
         NgcErrorInfo::new(NgcErrorCode::PermissionDenied, msg)
-    } else if trimmed.starts_with("401:") || trimmed.to_ascii_lowercase().contains("authentication required") {
+    } else if trimmed.starts_with("401:") || lower.contains("authentication required") {
         NgcErrorInfo::new(NgcErrorCode::Unauthenticated, msg)
-    } else if trimmed.starts_with("429:") || trimmed.to_ascii_lowercase().contains("rate limit") {
+    } else if trimmed.starts_with("429:") || lower.contains("rate limit") {
         NgcErrorInfo::new(NgcErrorCode::ResourceExhausted, msg)
     } else {
         NgcErrorInfo::new(NgcErrorCode::InvalidArgument, msg)
