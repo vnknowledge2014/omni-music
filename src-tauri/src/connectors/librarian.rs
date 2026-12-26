@@ -25,7 +25,7 @@ use crate::connectors::{
     CallerMeta, OmniRuntimeHandles, arg_i64, arg_str, arg_string_vec, arg_u32, arg_usize,
     caller_meta_and_sanitize, describe_ok, ex, mutate_dry_run_ok, mutate_ok, ngc_forbidden,
     ngc_from_domain_err, ngc_invalid, ok_foreach_stream, ok_object_stream, ok_single_object_stream,
-    op_desc, prost_struct_to_map, req_str, strip_branch,
+    op_desc, prost_struct_to_map, req_str, strip_branch, with_op_annotations,
 };
 use crate::gap_gateway::omni_tenant_id;
 
@@ -98,6 +98,7 @@ type AgentChatResult {
     reply: String!
     sessionId: ID!
     ownerDeviceId: ID!
+    targetDeviceId: ID
 }
 
 type DeleteChatSessionResult {
@@ -200,6 +201,8 @@ type Mutation {
         api_key: String,
         deviceId: ID,
         device_id: ID,
+        targetDeviceId: ID,
+        target_device_id: ID,
         roomMemberToken: String,
         room_member_token: String
     ): AgentChatResult!
@@ -663,11 +666,24 @@ impl Connector for LibrarianConnector {
                 ex("Đề xuất cấu hình EQ phù hợp cho bài hát", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") { bands reason } }"),
                 ex("为歌曲智能分析10段均衡器曲线", "query { analyzeEq(title: \"Time\", artist: \"Pink Floyd\") { bands reason } }"),
             ], "", false, vec![]),
-            op_desc("agentChat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Send prompt to the 5-meta-tool System-1/System-2 AI Music Librarian.", vec![
-                ex("Ask AI Music Librarian a question or task", "mutation { agentChat(sessionId: \"s1\", prompt: \"Recommend chill songs\") { reply sessionId ownerDeviceId } }"),
-                ex("Nhắn tin hoặc giao việc cho AI Music Librarian", "mutation { agentChat(sessionId: \"s1\", prompt: \"Tạo playlist nhạc Acoustic\") { reply sessionId } }"),
-                ex("向AI音乐管家发送对话或指令", "mutation { agentChat(sessionId: \"s1\", prompt: \"推荐几首放松的歌\") { reply sessionId } }"),
-            ], "", true, vec!["sessionId"]),
+            with_op_annotations(
+                op_desc("agentChat", ProtoOpKind::Mutation, SideEffectHint::SeNone, "Send prompt to the 5-meta-tool System-1/System-2 AI Music Librarian. `deviceId` identifies the isolated chat session owner (`\"desktop\"` is reserved/forbidden for non-desktop and federated peer callers under Guardrail C2 — omit `deviceId` when calling from a peer). Use optional `targetDeviceId` to select the playback/UI/room target device (e.g. `\"desktop\"`; defaults to `\"desktop\"` for write-scoped `peer:*` callers).", vec![
+                    ex("Ask AI Music Librarian a question or task", "mutation { agentChat(sessionId: \"s1\", prompt: \"Recommend chill songs\") { reply sessionId ownerDeviceId targetDeviceId } }"),
+                    ex("Delegate playback or UI control from a federated peer to Desktop (omit deviceId)", "mutation { agentChat(prompt: \"Play Backstreet Boys\", targetDeviceId: \"desktop\") { reply sessionId ownerDeviceId targetDeviceId } }"),
+                    ex("Nhắn tin hoặc giao việc cho AI Music Librarian", "mutation { agentChat(sessionId: \"s1\", prompt: \"Tạo playlist nhạc Acoustic\") { reply sessionId ownerDeviceId targetDeviceId } }"),
+                    ex("向AI音乐管家发送对话或指令", "mutation { agentChat(sessionId: \"s1\", prompt: \"推荐几首放松的歌\") { reply sessionId ownerDeviceId targetDeviceId } }"),
+                ], "", true, vec!["sessionId"]),
+                &[
+                    (
+                        "deviceId_semantics",
+                        "Isolated chat session owner (`ownerDeviceId`). `\"desktop\"` is forbidden for non-desktop/peer callers (Guardrail C2); omit `deviceId` when calling from a federated peer.",
+                    ),
+                    (
+                        "targetDeviceId_semantics",
+                        "Playback/UI/room action target device (e.g. `\"desktop\"` or paired device ID). Defaults to `\"desktop\"` for write-scoped `peer:*` callers; non-write and guest callers cannot target `\"desktop\"` or `\"host\"`.",
+                    ),
+                ],
+            ),
             op_desc("deleteChatSession", ProtoOpKind::Mutation, SideEffectHint::SeIrreversible, "Delete a chat session owned by caller device_id.", vec![
                 ex("Delete an owned chat session", "mutation { deleteChatSession(sessionId: \"s1\") { ok sessionId } }"),
                 ex("Xoá lịch sử phiên trò chuyện", "mutation { deleteChatSession(sessionId: \"s1\") { ok sessionId } }"),
@@ -1092,12 +1108,10 @@ impl Connector for LibrarianConnector {
                 let prompt = req_str(&args, &["prompt", "message"])?;
                 let session_id = arg_str(&args, &["sessionId", "session_id"]).unwrap_or_default();
                 let dev_id = Self::resolve_device_id(&args, &meta);
-                if request.dry_run {
-                    return mutate_dry_run_ok(json!({
-                        "wouldChatSession": session_id,
-                        "deviceId": dev_id
-                    }));
-                }
+                let requested_target_dev =
+                    arg_str(&args, &["targetDeviceId", "target_device_id"])
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
 
                 let context_json = arg_str(&args, &["contextJson", "context_json"]);
                 let agent_model =
@@ -1120,6 +1134,53 @@ impl Connector for LibrarianConnector {
                     &resolved_dev,
                 );
 
+                let client_ip = meta
+                    .client_ip
+                    .parse::<std::net::IpAddr>()
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                let mut caller = if meta.is_desktop_ipc {
+                    crate::gap_gateway::caller_ctx::OmniCallerCtx::desktop(client_ip)
+                } else if meta.is_guest {
+                    crate::gap_gateway::caller_ctx::OmniCallerCtx::guest(client_ip)
+                } else if let Some(ref pdev) = meta.paired_device_id {
+                    crate::gap_gateway::caller_ctx::OmniCallerCtx::paired(
+                        pdev.clone(),
+                        meta.permission.clone(),
+                        client_ip,
+                    )
+                } else if meta.permission == "write" {
+                    crate::gap_gateway::caller_ctx::OmniCallerCtx::admin_web(client_ip)
+                } else {
+                    crate::gap_gateway::caller_ctx::OmniCallerCtx::paired(
+                        "anonymous",
+                        meta.permission.clone(),
+                        client_ip,
+                    )
+                };
+                if !meta.is_desktop_ipc
+                    && caller.paired_device_id.is_none()
+                    && !resolved_dev.is_empty()
+                    && !resolved_dev.eq_ignore_ascii_case("desktop")
+                    && resolved_dev != "anonymous"
+                {
+                    caller.paired_device_id = Some(resolved_dev.clone());
+                }
+                let resolved_target_dev = crate::agent::resolve_agent_chat_target_device(
+                    requested_target_dev.as_deref(),
+                    &resolved_dev,
+                    &caller,
+                )
+                .map_err(ngc_from_domain_err)?;
+                caller.action_target_device_id = Some(resolved_target_dev.clone());
+
+                if request.dry_run {
+                    return mutate_dry_run_ok(json!({
+                        "wouldChatSession": norm_sid,
+                        "deviceId": resolved_dev,
+                        "targetDeviceId": resolved_target_dev
+                    }));
+                }
+
                 let has_configured_settings =
                     self.handles.app_data_dir().join("settings.json").is_file();
                 let should_invoke_gap_chat = self.handles.gap_engine().is_some()
@@ -1130,37 +1191,6 @@ impl Connector for LibrarianConnector {
 
                 if should_invoke_gap_chat {
                     if let Some(engine) = self.handles.gap_engine() {
-                        let client_ip = meta
-                            .client_ip
-                            .parse::<std::net::IpAddr>()
-                            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-                        let mut caller = if meta.is_desktop_ipc {
-                            crate::gap_gateway::caller_ctx::OmniCallerCtx::desktop(client_ip)
-                        } else if meta.is_guest {
-                            crate::gap_gateway::caller_ctx::OmniCallerCtx::guest(client_ip)
-                        } else if let Some(ref pdev) = meta.paired_device_id {
-                            crate::gap_gateway::caller_ctx::OmniCallerCtx::paired(
-                                pdev.clone(),
-                                meta.permission.clone(),
-                                client_ip,
-                            )
-                        } else if meta.permission == "write" {
-                            crate::gap_gateway::caller_ctx::OmniCallerCtx::admin_web(client_ip)
-                        } else {
-                            crate::gap_gateway::caller_ctx::OmniCallerCtx::paired(
-                                "anonymous",
-                                meta.permission.clone(),
-                                client_ip,
-                            )
-                        };
-                        if !meta.is_desktop_ipc
-                            && caller.paired_device_id.is_none()
-                            && !resolved_dev.is_empty()
-                            && !resolved_dev.eq_ignore_ascii_case("desktop")
-                            && resolved_dev != "anonymous"
-                        {
-                            caller.paired_device_id = Some(resolved_dev.clone());
-                        }
                         let room_member_token =
                             arg_str(&args, &["roomMemberToken", "room_member_token"])
                                 .map(|s| s.trim().to_owned())
@@ -1183,6 +1213,7 @@ impl Connector for LibrarianConnector {
                                 api_base_url,
                                 api_key,
                                 device_id: dev_id,
+                                target_device_id: Some(resolved_target_dev.clone()),
                                 caller,
                                 clarification_auto: false,
                             },
@@ -1195,7 +1226,8 @@ impl Connector for LibrarianConnector {
                             json!({
                                 "reply": reply,
                                 "sessionId": norm_sid,
-                                "ownerDeviceId": resolved_dev
+                                "ownerDeviceId": resolved_dev,
+                                "targetDeviceId": resolved_target_dev
                             }),
                             "",
                         );
@@ -1226,6 +1258,7 @@ impl Connector for LibrarianConnector {
                     json!({
                         "sessionId": norm_sid,
                         "ownerDeviceId": resolved_dev,
+                        "targetDeviceId": resolved_target_dev,
                         "reply": "Headless agent session validated"
                     }),
                     "",

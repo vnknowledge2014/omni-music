@@ -493,6 +493,7 @@ impl OmniA2aTaskBackend {
             api_base_url: String::new(),
             api_key: String::new(),
             device_id,
+            target_device_id: None,
             caller,
             clarification_auto,
         };

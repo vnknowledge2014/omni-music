@@ -41,6 +41,9 @@ pub struct OmniCallerCtx {
     pub taint_risk_score: i64,
     /// Out-of-band room member token supplied via transport header/arg (never exposed to LLM or Cedar attrs).
     pub room_member_token: Option<String>,
+    /// Verified target device for playback/UI/room actions delegated through `agentChat`,
+    /// distinct from `paired_device_id` / chat session owner (`ownerDeviceId`).
+    pub action_target_device_id: Option<String>,
 }
 
 impl std::fmt::Debug for OmniCallerCtx {
@@ -56,6 +59,7 @@ impl std::fmt::Debug for OmniCallerCtx {
                 "room_member_token",
                 &self.room_member_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("action_target_device_id", &self.action_target_device_id)
             .finish()
     }
 }
@@ -72,6 +76,7 @@ impl OmniCallerCtx {
             is_desktop_ipc: true,
             taint_risk_score: 0,
             room_member_token: None,
+            action_target_device_id: None,
         }
     }
 
@@ -86,6 +91,7 @@ impl OmniCallerCtx {
             is_desktop_ipc: false,
             taint_risk_score: 0,
             room_member_token: None,
+            action_target_device_id: None,
         }
     }
 
@@ -100,6 +106,7 @@ impl OmniCallerCtx {
             is_desktop_ipc: false,
             taint_risk_score: 0,
             room_member_token: None,
+            action_target_device_id: None,
         }
     }
 
@@ -114,6 +121,7 @@ impl OmniCallerCtx {
             is_desktop_ipc: false,
             taint_risk_score: 0,
             room_member_token: None,
+            action_target_device_id: None,
         }
     }
 
@@ -378,6 +386,7 @@ pub fn caller_ctx_from_request(ctx: &RequestContext) -> OmniCallerCtx {
         is_desktop_ipc,
         taint_risk_score,
         room_member_token: None,
+        action_target_device_id: None,
     }
 }
 

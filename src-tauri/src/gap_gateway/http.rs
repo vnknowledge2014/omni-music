@@ -1773,6 +1773,20 @@ async fn execute_ag_ui_chat_sse(
             .and_then(JsonValue::as_str)
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("auto"));
 
+    let target_device_id = body
+        .get("targetDeviceId")
+        .or_else(|| body.get("target_device_id"))
+        .or_else(|| {
+            body.get("forwardedProps").and_then(|fp| {
+                fp.get("targetDeviceId")
+                    .or_else(|| fp.get("target_device_id"))
+            })
+        })
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let (mut caller, device_id) = match resolve_agui_chat_caller(caller, &body, &redactor) {
         Ok(res) => res,
         Err(err) => {
@@ -1810,6 +1824,7 @@ async fn execute_ag_ui_chat_sse(
             api_base_url,
             api_key,
             device_id,
+            target_device_id,
             caller,
             clarification_auto,
         };

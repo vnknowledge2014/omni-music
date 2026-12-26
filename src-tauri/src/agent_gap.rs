@@ -60,8 +60,54 @@ pub struct AgentChatInput {
     pub api_base_url: String,
     pub api_key: String,
     pub device_id: Option<String>,
+    pub target_device_id: Option<String>,
     pub caller: crate::gap_gateway::caller_ctx::OmniCallerCtx,
     pub clarification_auto: bool,
+}
+
+/// Resolves and authorizes the action target device (`targetDeviceId`) for `agentChat`,
+/// keeping chat session ownership (`caller_dev` / `ownerDeviceId`) strictly isolated.
+///
+/// Write-scoped federated peers (`peer:*`) have no local speakers, so omitting `targetDeviceId`
+/// defaults playback/queue/UI/room actions to `"desktop"` while non-write and guest callers
+/// remain strictly forbidden from targeting `"desktop"` or `"host"`.
+pub fn resolve_agent_chat_target_device(
+    explicit_target: Option<&str>,
+    caller_dev: &str,
+    caller: &crate::gap_gateway::caller_ctx::OmniCallerCtx,
+) -> Result<String, String> {
+    let trimmed = explicit_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw) = trimmed {
+        if caller.is_guest || (!caller.is_desktop_ipc && caller.permission != "write") {
+            if raw.eq_ignore_ascii_case("desktop") || raw.eq_ignore_ascii_case("host") {
+                return Err(
+                    "403: Remote non-write caller cannot target desktop host speakers".to_owned(),
+                );
+            }
+            if let Some(ref paired_id) = caller.paired_device_id {
+                if raw != paired_id {
+                    return Err(format!(
+                        "403: Paired {} caller cannot control another device ({raw})",
+                        caller.permission
+                    ));
+                }
+            }
+        }
+        return Ok(if raw.eq_ignore_ascii_case("desktop") {
+            "desktop".to_owned()
+        } else {
+            raw.to_owned()
+        });
+    }
+
+    if !caller.is_desktop_ipc && caller.permission == "write" && caller_dev.starts_with("peer:") {
+        return Ok("desktop".to_owned());
+    }
+
+    Ok(caller_dev.to_owned())
 }
 
 fn default_allow_free_text() -> bool {
@@ -1613,8 +1659,9 @@ async fn execute_gap_meta_tool_with_room_token(
     if name == "gap_mutate" {
         let mutation_query = args.get("query").and_then(Value::as_str).unwrap_or("");
         let req_dev_id = caller
-            .paired_device_id
+            .action_target_device_id
             .as_deref()
+            .or(caller.paired_device_id.as_deref())
             .unwrap_or(if caller.is_desktop_ipc { "desktop" } else { "" });
 
         if let Some(Value::Object(data_map)) = structured.and_then(|s| s.get("data")) {
@@ -2168,6 +2215,7 @@ async fn try_system_one_fast_path_with_gap(
     prompt: &str,
     context_json: Option<&str>,
     caller_dev: &str,
+    action_target_dev: &str,
     session_id: &str,
     agui_tx: Option<&tokio::sync::mpsc::Sender<gap_agui::AgUiEvent>>,
 ) -> SystemOneFastPathOutcome {
@@ -2210,8 +2258,8 @@ async fn try_system_one_fast_path_with_gap(
     }
 
     let mut vars = serde_json::Map::new();
-    let target_dev = if !caller_dev.is_empty() {
-        Some(caller_dev.to_owned())
+    let target_dev = if !action_target_dev.is_empty() {
+        Some(action_target_dev.to_owned())
     } else {
         None
     };
@@ -3933,6 +3981,13 @@ pub async fn agent_chat_with_gap(
         Some(&caller_perm),
     )?
     .to_string();
+    let action_target_dev = resolve_agent_chat_target_device(
+        input.target_device_id.as_deref(),
+        &caller_dev,
+        &input.caller,
+    )?;
+    let mut effective_caller = input.caller.clone();
+    effective_caller.action_target_device_id = Some(action_target_dev.clone());
     let api_key = crate::secrets::resolve_api_key(&input.api_key);
     engine.register_secret(&api_key);
     if let Some(ref tok) = input.caller.room_member_token {
@@ -3995,7 +4050,11 @@ pub async fn agent_chat_with_gap(
     );
     let room_st = handles.room_state();
     if let Ok(rooms_guard) = room_st.rooms.lock() {
-        resolved_ctx = enrich_context_with_active_room(resolved_ctx, &rooms_guard, &caller_dev);
+        resolved_ctx =
+            enrich_context_with_active_room(resolved_ctx, &rooms_guard, &action_target_dev);
+        if action_target_dev != caller_dev {
+            resolved_ctx = enrich_context_with_active_room(resolved_ctx, &rooms_guard, &caller_dev);
+        }
     }
     if let Some(ref json_str) = resolved_ctx {
         let _ = json_str;
@@ -4064,8 +4123,13 @@ pub async fn agent_chat_with_gap(
             &user_turn_id,
             0,
             "user_prompt",
-            &json!({ "prompt": &prompt, "is_external": is_external, "device_id": &caller_dev })
-                .to_string(),
+            &json!({
+                "prompt": &prompt,
+                "is_external": is_external,
+                "device_id": &caller_dev,
+                "target_device_id": &action_target_dev,
+            })
+            .to_string(),
         );
         if let Ok(recs) = crate::db::get_chat_history(conn, &session_id, 20) {
             history_len = recs.len();
@@ -4095,6 +4159,11 @@ pub async fn agent_chat_with_gap(
     if let Some(ref json_str) = resolved_ctx {
         context_str.push_str(&format!("\nApp Context (Current Track/State): {}", json_str));
     }
+    if action_target_dev != caller_dev {
+        context_str.push_str(&format!(
+            "\nAction Target Device: targetDeviceId=\"{action_target_dev}\" (isolated chat session owner: \"{caller_dev}\"). Pass targetDeviceId: \"{action_target_dev}\" on clientPlaybackAction, clientQueueAction, clientNavigateUi, clientSleepTimer, and clientRoomAction."
+        ));
+    }
 
     if is_external && caller_perm == "write" {
         handles.emit_event(
@@ -4112,10 +4181,11 @@ pub async fn agent_chat_with_gap(
         match try_system_one_fast_path_with_gap(
             &handles,
             &engine,
-            &input.caller,
+            &effective_caller,
             &prompt,
             resolved_ctx.as_deref(),
             &caller_dev,
+            &action_target_dev,
             &session_id,
             agui_tx.as_ref(),
         )
@@ -4197,7 +4267,7 @@ pub async fn agent_chat_with_gap(
         });
     }
 
-    let mut loop_caller = input.caller.clone();
+    let mut loop_caller = effective_caller.clone();
     if session_tainted {
         loop_caller.taint_risk_score = loop_caller.taint_risk_score.max(100);
     }
@@ -4724,6 +4794,7 @@ pub async fn agent_chat_with_permission_gap(
             api_base_url,
             api_key,
             device_id,
+            target_device_id: None,
             caller,
             clarification_auto: false,
         },

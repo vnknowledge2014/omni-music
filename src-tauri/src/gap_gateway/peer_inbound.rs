@@ -215,6 +215,18 @@ fn filter_peer_scopes(scopes: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn normalize_peer_device_id(subject: &str) -> String {
+    let mut rest = subject.trim();
+    while let Some(stripped) = rest.strip_prefix("peer:") {
+        rest = stripped.trim();
+    }
+    if rest.is_empty() {
+        "peer:anonymous".to_owned()
+    } else {
+        format!("peer:{rest}")
+    }
+}
+
 fn peer_caller_ctx(ctx: &InboundPeerContext, permission: &str) -> OmniCallerCtx {
     let peer_sub = ctx
         .peer
@@ -225,7 +237,7 @@ fn peer_caller_ctx(ctx: &InboundPeerContext, permission: &str) -> OmniCallerCtx 
         _ => "read",
     };
     let mut caller = OmniCallerCtx::paired(
-        format!("peer:{peer_sub}"),
+        normalize_peer_device_id(peer_sub),
         perm,
         IpAddr::from([127, 0, 0, 1]),
     );
@@ -286,11 +298,14 @@ fn is_reserved_local_principal_id(raw: &str) -> bool {
 fn sanitize_unverified_peer_subject(claimed: Option<String>) -> String {
     match claimed {
         Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.starts_with("peer:") {
-                trimmed.to_owned()
+            let mut rest = raw.trim();
+            while let Some(stripped) = rest.strip_prefix("peer:") {
+                rest = stripped.trim();
+            }
+            if rest.is_empty() {
+                "peer:federated".to_owned()
             } else {
-                format!("peer:{trimmed}")
+                format!("peer:{rest}")
             }
         }
         None => "peer:federated".to_owned(),
@@ -3879,4 +3894,45 @@ fn parse_json_selection(raw: Option<&JsonValue>) -> Option<ProtoSelection> {
         });
     }
     Some(ProtoSelection { fields })
+}
+
+#[cfg(test)]
+mod peer_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn peer_subject_and_device_id_never_duplicate_prefix() {
+        for (raw, expected_sanitized, expected_device) in [
+            ("uds-peer", "peer:uds-peer", "peer:uds-peer"),
+            (
+                "supergraph-operator",
+                "peer:supergraph-operator",
+                "peer:supergraph-operator",
+            ),
+            (
+                "peer:supergraph-operator",
+                "peer:supergraph-operator",
+                "peer:supergraph-operator",
+            ),
+            (
+                "peer:peer:supergraph-operator",
+                "peer:supergraph-operator",
+                "peer:supergraph-operator",
+            ),
+            ("peer:", "peer:federated", "peer:anonymous"),
+            ("", "peer:federated", "peer:anonymous"),
+        ] {
+            assert_eq!(
+                sanitize_unverified_peer_subject(Some(raw.to_owned())),
+                expected_sanitized,
+                "sanitize_unverified_peer_subject({raw:?})"
+            );
+            assert_eq!(
+                normalize_peer_device_id(raw),
+                expected_device,
+                "normalize_peer_device_id({raw:?})"
+            );
+        }
+        assert_eq!(sanitize_unverified_peer_subject(None), "peer:federated");
+    }
 }

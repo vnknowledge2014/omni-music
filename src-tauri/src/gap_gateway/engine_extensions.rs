@@ -1695,6 +1695,15 @@ impl OmniDelegatedStepClient {
                     .and_then(|m| m.get("contextJson").or_else(|| m.get("context_json")).and_then(JsonValue::as_str))
                     .map(str::to_owned),
                 device_id: caller.paired_device_id.clone(),
+                target_device_id: msg_obj
+                    .and_then(|m| {
+                        m.get("targetDeviceId")
+                            .or_else(|| m.get("target_device_id"))
+                            .and_then(JsonValue::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 caller: caller.clone(),
                 clarification_auto: false,
             };

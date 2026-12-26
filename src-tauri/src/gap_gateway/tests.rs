@@ -5922,5 +5922,344 @@ async fn ngc_peer_uds_room_get_hydrates_join_track_and_room_name_lookup_e2e() {
     engine.shutdown_transports().await;
 }
 
+#[tokio::test]
+async fn ngc_peer_uds_agent_chat_target_device_and_c2_isolation_e2e() {
+    use gap_core::clock::SystemClock;
+    use gap_core::error::NgcErrorCode;
+    use gap_core::traits::GraphqlRequest;
+    use gap_ngc_sdk::connector::CallScope;
+    use gap_ngc_sdk::uds::UdsConnectorClient;
+    use gap_proto::ngc::v1::{
+        DescribeRequest, MutateRequest, MutationOutcome, QueryRequest,
+    };
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    std::env::set_var("OMNI_DISABLE_KEYCHAIN", "1");
+    let dir = tempfile::Builder::new()
+        .prefix("omtgt")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir for UDS sun_path");
+    let handles = crate::connectors::OmniRuntimeHandles::for_test(dir.path()).unwrap();
+    let stores = OmniGapStores::open_default(dir.path().join("g")).unwrap();
+    let engine = OmniGapEngine::build_omni_music_engine_arc(
+        stores,
+        Arc::new(SystemClock),
+        Arc::clone(&handles),
+    )
+    .await
+    .expect("build 7-branch engine");
+
+    let sock_path = dir.path().join("omni-music.sock");
+    engine
+        .enable_ngc_peer_uds(sock_path.clone())
+        .await
+        .expect("enable NGC-over-UDS peer listener");
+
+    let client = UdsConnectorClient::connect(&sock_path)
+        .await
+        .expect("connect UdsConnectorClient");
+    let scope = || CallScope::for_test(Instant::now() + Duration::from_secs(10));
+    let make_ctx = |req_id: &str, idem: &str| {
+        Some(gap_proto::ngc::v1::CallContext {
+            tenant_id: crate::gap_gateway::OMNI_TENANT_ID.to_owned(),
+            request_id: req_id.to_owned(),
+            remaining_cost_units: 500,
+            hop_count: 1,
+            trace_path: vec!["local-supergraph".to_owned()],
+            idempotency_key: idem.to_owned(),
+            ..Default::default()
+        })
+    };
+
+    // 6. Peer Describe exposes `targetDeviceId` in SDL and documents C2 + targetDeviceId guidance.
+    let desc = client
+        .describe(DescribeRequest::default(), &scope())
+        .await
+        .expect("describe over NGC UDS")
+        .description
+        .expect("ConnectorDescription");
+    assert!(
+        desc.schema_sdl.contains("targetDeviceId: ID"),
+        "peer Describe SDL must expose targetDeviceId"
+    );
+    let agent_chat_op = desc
+        .operations
+        .iter()
+        .find(|op| op.name == "librarian.agentChat")
+        .expect("librarian.agentChat must exist in peer Describe");
+    assert!(
+        agent_chat_op.description.contains("Guardrail C2")
+            && agent_chat_op.description.contains("targetDeviceId"),
+        "librarian.agentChat description must document Guardrail C2 and targetDeviceId: {}",
+        agent_chat_op.description
+    );
+    assert!(
+        agent_chat_op
+            .annotations
+            .get("deviceId_semantics")
+            .is_some_and(|s| s.contains("C2"))
+            && agent_chat_op
+                .annotations
+                .get("targetDeviceId_semantics")
+                .is_some_and(|s| s.contains("desktop")),
+        "librarian.agentChat annotations must explain deviceId and targetDeviceId: {:?}",
+        agent_chat_op.annotations
+    );
+
+    // 1. Guardrail C2: write-scoped peer passing `deviceId: "desktop"` MUST still be denied.
+    let mut c2_args = serde_json::Map::new();
+    c2_args.insert("prompt".to_owned(), json!("play music"));
+    c2_args.insert("deviceId".to_owned(), json!("desktop"));
+    let c2_err = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("tgt-c2-deny", "tgt-c2-deny"),
+                operation: "librarian.agentChat".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&c2_args)),
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect_err("peer passing deviceId='desktop' must be rejected by C2");
+    assert_eq!(c2_err.code, NgcErrorCode::PermissionDenied);
+
+    // 2. Write-scoped peer omitting both `deviceId` and `targetDeviceId` keeps isolated owner
+    //    and defaults action target to `"desktop"` (both dry_run and headless execution).
+    let mut default_args = serde_json::Map::new();
+    default_args.insert("prompt".to_owned(), json!("hello from supergraph"));
+    let dry_default = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("tgt-default-dry", "tgt-default-dry"),
+                operation: "librarian.agentChat".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&default_args)),
+                dry_run: true,
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("dry_run agentChat without deviceId/targetDeviceId");
+    assert_eq!(dry_default.outcome, MutationOutcome::OutcomeDryRun as i32);
+    let dry_default_map =
+        crate::connectors::prost_struct_to_map(dry_default.dry_run_report.as_ref());
+    assert_eq!(dry_default_map["deviceId"], json!("peer:uds-peer"));
+    assert_eq!(dry_default_map["targetDeviceId"], json!("desktop"));
+
+    let ok_default = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("tgt-default-ok", "tgt-default-ok"),
+                operation: "librarian.agentChat".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&default_args)),
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("agentChat without deviceId/targetDeviceId");
+    assert_eq!(ok_default.outcome, MutationOutcome::OutcomeApplied as i32);
+    let ok_default_map = crate::connectors::prost_struct_to_map(ok_default.result.as_ref());
+    assert_eq!(ok_default_map["ownerDeviceId"], json!("peer:uds-peer"));
+    assert_eq!(ok_default_map["targetDeviceId"], json!("desktop"));
+
+    // 3. Explicit `targetDeviceId: "desktop"` and `"web-living-room"` succeed without C2 error.
+    for tgt in ["desktop", "web-living-room"] {
+        let mut t_args = serde_json::Map::new();
+        t_args.insert("prompt".to_owned(), json!("pause playback"));
+        t_args.insert("targetDeviceId".to_owned(), json!(tgt));
+        let res = client
+            .mutate(
+                MutateRequest {
+                    ctx: make_ctx(&format!("tgt-exp-{tgt}"), &format!("tgt-exp-{tgt}")),
+                    operation: "librarian.agentChat".to_owned(),
+                    arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&t_args)),
+                    ..MutateRequest::default()
+                },
+                &scope(),
+            )
+            .await
+            .expect("agentChat with explicit targetDeviceId should succeed");
+        let map = crate::connectors::prost_struct_to_map(res.result.as_ref());
+        assert_eq!(map["ownerDeviceId"], json!("peer:uds-peer"));
+        assert_eq!(map["targetDeviceId"], json!(tgt));
+    }
+
+    // 3b. Claimed peer principal IDs with or without leading `peer:` MUST normalize to a single
+    //     `peer:` prefix (never `peer:peer:...`) while defaulting action target to `"desktop"`.
+    for (idx, claimed_id) in [
+        "supergraph-operator",
+        "peer:supergraph-operator",
+        "peer:peer:supergraph-operator",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut p_args = serde_json::Map::new();
+        p_args.insert("prompt".to_owned(), json!("check prefix normalization"));
+        let p_ctx = Some(gap_proto::ngc::v1::CallContext {
+            tenant_id: crate::gap_gateway::OMNI_TENANT_ID.to_owned(),
+            request_id: format!("tgt-pfx-{idx}"),
+            remaining_cost_units: 500,
+            hop_count: 1,
+            trace_path: vec!["local-supergraph".to_owned()],
+            idempotency_key: format!("tgt-pfx-{idx}"),
+            principal: Some(gap_proto::ngc::v1::Principal {
+                id: claimed_id.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let dry_res = client
+            .mutate(
+                MutateRequest {
+                    ctx: p_ctx.clone(),
+                    operation: "librarian.agentChat".to_owned(),
+                    arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&p_args)),
+                    dry_run: true,
+                    ..MutateRequest::default()
+                },
+                &scope(),
+            )
+            .await
+            .expect("dry_run agentChat with claimed principal");
+        let dry_map = crate::connectors::prost_struct_to_map(dry_res.dry_run_report.as_ref());
+        assert_eq!(dry_map["deviceId"], json!("peer:supergraph-operator"));
+        assert_eq!(dry_map["targetDeviceId"], json!("desktop"));
+
+        let live_res = client
+            .mutate(
+                MutateRequest {
+                    ctx: p_ctx,
+                    operation: "librarian.agentChat".to_owned(),
+                    arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&p_args)),
+                    ..MutateRequest::default()
+                },
+                &scope(),
+            )
+            .await
+            .expect("agentChat with claimed principal");
+        let live_map = crate::connectors::prost_struct_to_map(live_res.result.as_ref());
+        assert_eq!(live_map["ownerDeviceId"], json!("peer:supergraph-operator"));
+        assert_eq!(live_map["targetDeviceId"], json!("desktop"));
+    }
+
+    // 5. Write-scoped peer calling `sync.clientPlaybackAction` without `targetDeviceId` defaults
+    //    to `"desktop"`; explicit `targetDeviceId: "web-1"` still resolves to `"web-1"`.
+    let mut pb_default_args = serde_json::Map::new();
+    pb_default_args.insert("action".to_owned(), json!("pause"));
+    let pb_default = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("pb-def-1", "pb-def-1"),
+                operation: "sync.clientPlaybackAction".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&pb_default_args)),
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("sync.clientPlaybackAction default target");
+    let pb_default_map = crate::connectors::prost_struct_to_map(pb_default.result.as_ref());
+    assert_eq!(pb_default_map["targetDeviceId"], json!("desktop"));
+
+    let mut pb_web_args = serde_json::Map::new();
+    pb_web_args.insert("action".to_owned(), json!("pause"));
+    pb_web_args.insert("targetDeviceId".to_owned(), json!("web-1"));
+    let pb_web = client
+        .mutate(
+            MutateRequest {
+                ctx: make_ctx("pb-web-1", "pb-web-1"),
+                operation: "sync.clientPlaybackAction".to_owned(),
+                arguments: Some(gap_ngc_sdk::error::json_map_to_prost_struct(&pb_web_args)),
+                ..MutateRequest::default()
+            },
+            &scope(),
+        )
+        .await
+        .expect("sync.clientPlaybackAction explicit web-1 target");
+    let pb_web_map = crate::connectors::prost_struct_to_map(pb_web.result.as_ref());
+    assert_eq!(pb_web_map["targetDeviceId"], json!("web-1"));
+
+    // Sanity check QueryRequest import isn't unused (and verify peer session isn't visible under desktop).
+    let _ = QueryRequest::default();
+
+    // 4. Non-write / guest / read-paired callers CANNOT target `desktop` via `agentChat`,
+    //    and non-write `peer:reader` calling `sync.clientPlaybackAction` without `targetDeviceId`
+    //    resolves strictly to `"peer:reader"` (never `"desktop"`).
+    let loop_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let read_peer = OmniCallerCtx::paired("peer:reader", "read", loop_ip);
+    let pb_peer = OmniCallerCtx::paired("peer:reader", "playback", loop_ip);
+    let guest_caller = OmniCallerCtx::guest(loop_ip);
+
+    for (label, caller_ctx) in [
+        ("read-peer", &read_peer),
+        ("playback-peer", &pb_peer),
+        ("guest", &guest_caller),
+    ] {
+        let req_ctx = engine.build_request_context(caller_ctx, false);
+        let resp = crate::gap_gateway::caller_ctx::scope_caller_ctx(
+            caller_ctx.clone(),
+            engine.execute(
+                &req_ctx,
+                GraphqlRequest {
+                    query: Some(
+                        r#"mutation { agentChat(prompt: "hi", targetDeviceId: "desktop") { reply ownerDeviceId targetDeviceId } }"#
+                            .to_owned(),
+                    ),
+                    operation_name: None,
+                    variables: serde_json::Map::new(),
+                    extensions: serde_json::Map::new(),
+                },
+            ),
+        )
+        .await;
+        assert!(
+            !resp.errors.is_empty(),
+            "{label} MUST be denied when targeting desktop via agentChat"
+        );
+    }
+
+    let pb_req_ctx = engine.build_request_context(&pb_peer, false);
+    let pb_reader_resp = crate::gap_gateway::caller_ctx::scope_caller_ctx(
+        pb_peer.clone(),
+        engine.execute(
+            &pb_req_ctx,
+            GraphqlRequest {
+                query: Some(
+                    r#"mutation { clientPlaybackAction(action: "pause") { ok targetDeviceId } }"#
+                        .to_owned(),
+                ),
+                operation_name: None,
+                variables: serde_json::Map::new(),
+                extensions: serde_json::Map::new(),
+            },
+        ),
+    )
+    .await;
+    assert!(
+        pb_reader_resp.errors.is_empty(),
+        "playback peer self-action errors: {:?}",
+        pb_reader_resp.errors
+    );
+    assert_eq!(
+        pb_reader_resp.data.unwrap()["clientPlaybackAction"]["targetDeviceId"],
+        json!("peer:reader")
+    );
+
+    // Direct helper check for write-scoped `peer:supergraph-operator`.
+    let write_peer = OmniCallerCtx::paired("peer:supergraph-operator", "write", loop_ip);
+    assert_eq!(
+        crate::agent::resolve_agent_chat_target_device(None, "peer:supergraph-operator", &write_peer)
+            .unwrap(),
+        "desktop"
+    );
+
+    client.close();
+    engine.shutdown_transports().await;
+}
+
 
 

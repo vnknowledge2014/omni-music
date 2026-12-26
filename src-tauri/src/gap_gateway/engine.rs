@@ -358,6 +358,7 @@ fn derive_caller_ctx_from_call_ctx(call_ctx: Option<&CallContext>) -> Option<Omn
         is_desktop_ipc: false,
         taint_risk_score: 0,
         room_member_token: None,
+        action_target_device_id: None,
     })
 }
 

@@ -1219,6 +1219,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_base_url: llm_url_a,
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
+            target_device_id: None,
             caller: OmniCallerCtx::desktop(loop_ip()),
             clarification_auto: false,
         },
@@ -1288,6 +1289,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_base_url: llm_url_b,
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
+            target_device_id: None,
             caller: OmniCallerCtx::desktop(loop_ip()),
             clarification_auto: false,
         },
@@ -1365,6 +1367,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
             api_base_url: llm_url_c,
             api_key: String::new(),
             device_id: Some("desktop".to_owned()),
+            target_device_id: None,
             caller: OmniCallerCtx::desktop(loop_ip()),
             clarification_auto: false,
         },
@@ -5412,6 +5415,139 @@ async fn readyz_reports_v201_transports_pqc_and_a2a_check_approvals() {
         A2aPart::Data { data, .. } => data.get("pendingApprovals").is_some(),
         _ => false,
     }));
+}
+
+#[tokio::test]
+async fn peer_agent_chat_target_device_routes_system_two_and_isolates_history() {
+    let gw = TestGatewayHarness::start(false, None).await;
+    let mut events_rx = gw.handles.events_tx.subscribe();
+    let peer_caller = OmniCallerCtx::paired("peer:supergraph-operator", "write", loop_ip());
+
+    for (idx, (explicit_target, expected_target)) in [
+        (None, "desktop"),
+        (Some("desktop"), "desktop"),
+        (Some("web-living-room"), "web-living-room"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (llm_url, _calls, _task) = start_mock_llm_server(vec![
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": format!("call_peer_pb_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": "gap_mutate",
+                                // LLM intentionally omits `targetDeviceId` so runtime must inherit
+                                // `action_target_device_id` on `effective_caller`.
+                                "arguments": json!({
+                                    "query": r#"mutation { clientPlaybackAction(action: "pause") { ok event targetDeviceId } }"#
+                                }).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Paused playback."
+                    }
+                }]
+            }),
+        ])
+        .await;
+
+        let sid = format!("peer-tgt-sess-{idx}");
+        let reply = agent_chat_with_gap(
+            Arc::clone(&gw.handles),
+            Arc::clone(&gw.engine),
+            AgentChatInput {
+                session_id: sid.clone(),
+                prompt: "Pause playback right now".to_owned(),
+                context_json: Some("{}".to_owned()),
+                agent_model: "openai/mock-peer".to_owned(),
+                api_base_url: llm_url,
+                api_key: String::new(),
+                device_id: None,
+                target_device_id: explicit_target.map(str::to_owned),
+                caller: peer_caller.clone(),
+                clarification_auto: true,
+            },
+            None,
+        )
+        .await
+        .expect("peer agentChat with System-2 tool call should succeed");
+        assert!(reply.contains("Paused"), "unexpected reply: {reply}");
+
+        let mut pb_target: Option<String> = None;
+        while let Ok((ev, payload)) = events_rx.try_recv() {
+            if ev == "agent-playback-control" {
+                pb_target = payload
+                    .get("target_device_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        assert_eq!(
+            pb_target.as_deref(),
+            Some(expected_target),
+            "case {idx} must route agent-playback-control to {expected_target}"
+        );
+
+        let (owner_dev, traj_payload) = gw
+            .handles
+            .with_db_conn(|conn| {
+                let owner: String = conn
+                    .query_row(
+                        "SELECT owner_device_id FROM chat_sessions WHERE id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let traj: String = conn
+                    .query_row(
+                        "SELECT payload_json FROM agent_trajectory_events WHERE session_id = ?1 AND event_type = 'user_prompt' LIMIT 1",
+                        [&sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok((owner, traj))
+            })
+            .expect("verify session ownership and trajectory");
+        assert_eq!(owner_dev, "peer:supergraph-operator");
+        let traj_json: Value = serde_json::from_str(&traj_payload).unwrap();
+        assert_eq!(traj_json["device_id"], json!("peer:supergraph-operator"));
+        assert_eq!(traj_json["target_device_id"], json!(expected_target));
+    }
+
+    // Non-write peer MUST be denied when passing `target_device_id: Some("desktop")`.
+    let pb_peer = OmniCallerCtx::paired("peer:reader", "playback", loop_ip());
+    let err = agent_chat_with_gap(
+        Arc::clone(&gw.handles),
+        Arc::clone(&gw.engine),
+        AgentChatInput {
+            session_id: "peer-tgt-denied".to_owned(),
+            prompt: "Pause playback".to_owned(),
+            context_json: None,
+            agent_model: "openai/mock-peer".to_owned(),
+            api_base_url: "http://127.0.0.1:1".to_owned(),
+            api_key: String::new(),
+            device_id: None,
+            target_device_id: Some("desktop".to_owned()),
+            caller: pb_peer,
+            clarification_auto: true,
+        },
+        None,
+    )
+    .await
+    .expect_err("non-write peer must not target desktop");
+    assert!(err.starts_with("403:"), "expected 403 error, got: {err}");
 }
 
 

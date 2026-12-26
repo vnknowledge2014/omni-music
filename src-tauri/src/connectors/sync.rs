@@ -431,7 +431,14 @@ impl SyncConnector {
                 "device_id",
             ],
         )
-        .map(|s| s.trim().to_owned())
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("desktop") {
+                "desktop".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        })
         .filter(|s| !s.is_empty());
 
         if let Some(paired_id) = meta.paired_device_id.as_deref() {
@@ -447,7 +454,28 @@ impl SyncConnector {
                     ));
                 }
             }
-            return Ok(Some(explicit.unwrap_or_else(|| paired_id.to_owned())));
+            if let Some(ref action_target) = meta.action_target_device_id {
+                if (action_target != paired_id
+                    || action_target.eq_ignore_ascii_case("desktop")
+                    || action_target.eq_ignore_ascii_case("host"))
+                    && meta.permission != "write"
+                {
+                    return Err(format!(
+                        "403: Paired {} caller cannot control another device ({action_target})",
+                        meta.permission
+                    ));
+                }
+            }
+            let resolved = explicit
+                .or_else(|| meta.action_target_device_id.clone())
+                .unwrap_or_else(|| {
+                    if meta.permission == "write" && paired_id.starts_with("peer:") {
+                        "desktop".to_owned()
+                    } else {
+                        paired_id.to_owned()
+                    }
+                });
+            return Ok(Some(resolved));
         }
 
         if meta.is_guest || (meta.permission != "write" && !meta.is_desktop_ipc) {
@@ -472,7 +500,7 @@ impl SyncConnector {
             return Ok(explicit);
         }
 
-        Ok(explicit)
+        Ok(explicit.or_else(|| meta.action_target_device_id.clone()))
     }
 
     fn parse_playback_snapshot(
