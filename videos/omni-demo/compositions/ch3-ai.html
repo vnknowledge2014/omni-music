@@ -1,0 +1,150 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #0b0c0e;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .ch-head {
+      position: absolute;
+      left: 96px;
+      right: 96px;
+      top: 44px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 5;
+    }
+    .ch-badge {
+      background: #ff4a1f;
+      color: #141518;
+      padding: 10px 20px;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .ch-title {
+      margin: 0;
+      font-size: 40px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+    }
+    .viewport {
+      position: absolute;
+      left: 96px;
+      top: 120px;
+      width: 1728px;
+      height: 888px;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .ui-layer {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: right top;
+      display: block;
+    }
+    .trace-card {
+      position: absolute;
+      left: 136px;
+      bottom: 104px;
+      width: 820px;
+      padding: 36px;
+      border-radius: 16px;
+      background: #141518;
+      color: #eff0f1;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .prompt-line {
+      margin: 0;
+      padding: 18px 22px;
+      background: #222429;
+      font-size: 28px;
+      font-weight: 600;
+    }
+    .steps-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .step-chip {
+      padding: 16px 18px;
+      background: #1f2227;
+      font-size: 24px;
+      font-weight: 700;
+      text-align: center;
+    }
+    .step-chip.ok {
+      background: #ff4a1f;
+      color: #141518;
+    }
+    .undo-note {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 600;
+      color: #4ade80;
+    }
+    .cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 56px;
+      height: 56px;
+      z-index: 10;
+      pointer-events: none;
+    }
+  </style>
+  <div id="root" data-composition-id="ch3-ai" data-width="1920" data-height="1080">
+    <div class="ch-head">
+      <h2 class="ch-title">GAP v2.2.0 AI Librarian &amp; Cordis Undo</h2>
+      <span class="ch-badge">Chapter 3 · 0:20</span>
+    </div>
+    <div class="viewport">
+      <img class="ui-layer" id="c3-ai" src="assets/screens/ui-ai.png" alt="Omni Music AI Librarian chat sidebar and playlist" />
+    </div>
+    <div class="trace-card" id="c3-card">
+      <p class="prompt-line" id="c3-prompt">“Queue acoustic hits for Cosmos Station”</p>
+      <div class="steps-row">
+        <div class="step-chip" id="c3-s1">System-1 · 6ms</div>
+        <div class="step-chip ok" id="c3-s2">Cedar · ALLOW</div>
+        <div class="step-chip" id="c3-s3">Ed25519 sealed</div>
+      </div>
+      <p class="undo-note" id="c3-undo">Cordis physical ID3/FLAC tag snapshot saved for lossless undo.</p>
+    </div>
+    <svg class="cursor" id="c3-cursor" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M5 3L31 16L18 19L13 31L5 3Z" fill="#eff0f1" stroke="#141518" stroke-width="2.5" stroke-linejoin="round" />
+    </svg>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(".ch-head", { y: -24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0.05);
+      tl.fromTo("#c3-ai", { scale: 1.04 }, { scale: 1.0, duration: 0.85, ease: "power3.out" }, 0.0);
+      tl.fromTo("#c3-cursor", { x: 980, y: 520, opacity: 0 }, { x: 1620, y: 880, opacity: 1, duration: 1.4, ease: "power3.inOut" }, 0.7);
+      tl.to("#c3-cursor", { scale: 0.78, duration: 0.1, ease: "power2.in" }, 2.15);
+      tl.to("#c3-cursor", { scale: 1.0, duration: 0.14, ease: "power2.out" }, 2.25);
+      tl.to("#c3-ai", { scale: 1.06, x: -30, y: -8, duration: 1.9, ease: "power3.inOut" }, 2.35);
+      tl.to("#c3-cursor", { opacity: 0, duration: 0.35 }, 3.4);
+
+      tl.fromTo("#c3-card", { y: 60, opacity: 0 }, { y: 0, opacity: 1, duration: 0.55, ease: "power3.out" }, 2.8);
+      tl.fromTo("#c3-prompt", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.9, ease: "power2.out" }, 3.3);
+      tl.fromTo("#c3-s1", { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.36, ease: "power3.out" }, 4.4);
+      tl.fromTo("#c3-s2", { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.36, ease: "power3.out" }, 4.9);
+      tl.fromTo("#c3-s3", { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.36, ease: "power3.out" }, 5.4);
+      tl.fromTo("#c3-undo", { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.45, ease: "power3.out" }, 6.1);
+
+      tl.to("#c3-ai", { scale: 1.0, x: 0, y: 0, duration: 1.2, ease: "power3.inOut" }, 7.9);
+      tl.to("#c3-card", { opacity: 0, y: 20, duration: 0.4 }, 9.2);
+      tl.to(".ch-head", { opacity: 0, duration: 0.35 }, 9.4);
+      window.__timelines["ch3-ai"] = tl;
+    })();
+  </script>
+</template>

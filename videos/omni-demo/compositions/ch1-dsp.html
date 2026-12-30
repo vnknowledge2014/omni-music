@@ -1,0 +1,171 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #0b0c0e;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .ch-head {
+      position: absolute;
+      left: 96px;
+      right: 96px;
+      top: 44px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 5;
+    }
+    .ch-badge {
+      background: #ff4a1f;
+      color: #141518;
+      padding: 10px 20px;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .ch-title {
+      margin: 0;
+      font-size: 40px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+    }
+    .viewport {
+      position: absolute;
+      left: 96px;
+      top: 120px;
+      width: 1728px;
+      height: 888px;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .ui-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: left top;
+    }
+    .overlay-card {
+      position: absolute;
+      right: 136px;
+      bottom: 108px;
+      width: 520px;
+      padding: 32px;
+      border-radius: 16px;
+      background: #141518;
+      color: #eff0f1;
+      z-index: 6;
+    }
+    .overlay-card h3 {
+      margin: 0 0 8px;
+      font-size: 36px;
+      font-weight: 900;
+      letter-spacing: -0.03em;
+    }
+    .overlay-card p {
+      margin: 0 0 22px;
+      font-size: 26px;
+      color: #c7cbd4;
+    }
+    .eq-row {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 8px;
+      height: 112px;
+      align-items: end;
+      margin-bottom: 18px;
+    }
+    .eq-slot {
+      height: 100%;
+      background: #27292e;
+      display: flex;
+      align-items: flex-end;
+    }
+    .eq-bar-d {
+      width: 100%;
+      height: 100%;
+      background: #ff4a1f;
+      transform-origin: bottom center;
+    }
+    .pre-gain {
+      font-size: 26px;
+      font-weight: 700;
+      color: #ff6d47;
+      margin: 0;
+    }
+    .cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 56px;
+      height: 56px;
+      z-index: 10;
+      pointer-events: none;
+    }
+  </style>
+  <div id="root" data-composition-id="ch1-dsp" data-width="1920" data-height="1080">
+    <div class="ch-head">
+      <h2 class="ch-title">Dual-Channel Audio &amp; 10-Band Rust DSP</h2>
+      <span class="ch-badge">Chapter 1 · 0:00</span>
+    </div>
+    <div class="viewport">
+      <img class="ui-layer" id="c1-lib" src="assets/screens/ui-library.png" alt="Omni Music library view" />
+      <img class="ui-layer" id="c1-eq" src="assets/screens/ui-eq.png" alt="Omni Music 10-band equalizer view" style="opacity:0;" />
+    </div>
+    <div class="overlay-card" id="c1-card">
+      <h3>AutoEQ: Harman</h3>
+      <p>Isolated Personal &amp; Room rodio sinks</p>
+      <div class="eq-row">
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b0"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b1"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b2"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b3"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b4"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b5"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b6"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b7"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b8"></div></div>
+        <div class="eq-slot"><div class="eq-bar-d" id="d1b9"></div></div>
+      </div>
+      <p class="pre-gain">-2.5 dB pre-gain · 5s idle sleep</p>
+    </div>
+    <svg class="cursor" id="c1-cursor" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M5 3L31 16L18 19L13 31L5 3Z" fill="#eff0f1" stroke="#141518" stroke-width="2.5" stroke-linejoin="round" />
+    </svg>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      const flat = [0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5];
+      const target = [0.80,0.72,0.58,0.48,0.54,0.66,0.78,0.72,0.62,0.56];
+
+      tl.fromTo(".ch-head", { y: -24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0.05);
+      // Big Apple cursor enters and clicks Equalizer in left sidebar
+      tl.fromTo("#c1-cursor", { x: 860, y: 780, opacity: 0 }, { x: 182, y: 584, opacity: 1, duration: 1.5, ease: "power3.inOut" }, 0.65);
+      tl.to("#c1-cursor", { scale: 0.78, duration: 0.1, ease: "power2.in" }, 2.25);
+      tl.to("#c1-cursor", { scale: 1.0, duration: 0.14, ease: "power2.out" }, 2.35);
+
+      // Switch to real EQ view right on the click
+      tl.to("#c1-eq", { opacity: 1, duration: 0.25 }, 2.35);
+      tl.fromTo("#c1-eq", { scale: 1.0 }, { scale: 1.06, x: 0, y: 0, duration: 3.6, ease: "power2.inOut" }, 2.65);
+      tl.to("#c1-cursor", { x: 640, y: 310, duration: 1.1, ease: "power3.inOut" }, 2.7);
+      tl.to("#c1-cursor", { opacity: 0, duration: 0.35 }, 4.2);
+
+      // Pop AutoEQ spec card and animate 10-band curve
+      tl.fromTo("#c1-card", { y: 56, opacity: 0 }, { y: 0, opacity: 1, duration: 0.55, ease: "power3.out" }, 3.4);
+      target.forEach((v, i) => {
+        tl.fromTo(`#d1b${i}`, { scaleY: flat[i] }, { scaleY: v, duration: 0.65, ease: "power3.out" }, 4.0 + i * 0.06);
+      });
+      // Pull back to full view at 7.6s
+      tl.to("#c1-eq", { scale: 1.0, x: 0, y: 0, duration: 1.1, ease: "power3.inOut" }, 7.6);
+      tl.to("#c1-card", { y: 24, opacity: 0, duration: 0.4, ease: "power2.in" }, 9.2);
+      tl.to(".ch-head", { opacity: 0, duration: 0.35 }, 9.4);
+      window.__timelines["ch1-dsp"] = tl;
+    })();
+  </script>
+</template>

@@ -1,0 +1,91 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #060708;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .converge {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 40px;
+    }
+    .lockup {
+      display: flex;
+      align-items: center;
+      gap: 40px;
+    }
+    .brand-icon {
+      width: 168px;
+      height: 168px;
+      border-radius: 34px;
+      display: block;
+    }
+    .brand-name {
+      margin: 0;
+      font-size: 132px;
+      font-weight: 900;
+      letter-spacing: -0.05em;
+      line-height: 0.92;
+    }
+    .end-tag {
+      margin: 0;
+      font-size: 46px;
+      font-weight: 700;
+      color: #ff4a1f;
+      letter-spacing: -0.02em;
+    }
+    .end-meta {
+      margin: 0;
+      font-size: 28px;
+      font-weight: 600;
+      color: #b7bac2;
+    }
+    .end-bars {
+      display: flex;
+      gap: 10px;
+      height: 18px;
+      align-items: center;
+    }
+    .end-bars span {
+      width: 48px;
+      height: 8px;
+      background: #ff4a1f;
+    }
+    .end-bars span.light {
+      background: #eff0f1;
+    }
+  </style>
+  <div id="root" data-composition-id="s07-endcard" data-width="1920" data-height="1080">
+    <div class="converge">
+      <div class="lockup">
+        <img class="brand-icon" id="ec-icon" src="assets/omni-music-icon.png" alt="Omni Music icon" />
+        <h2 class="brand-name" id="ec-name">Omni Music.</h2>
+      </div>
+      <div class="end-bars" id="ec-bars">
+        <span></span><span class="light"></span><span></span><span class="light"></span><span></span><span class="light"></span><span></span><span class="light"></span>
+      </div>
+      <p class="end-tag" id="ec-tag">Own every track. v0.1.0</p>
+      <p class="end-meta" id="ec-meta">AGPL-3.0-only · GAP v2.2.0 · vnknowledge2014.github.io/omni_music</p>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#ec-icon", { scale: 0.65, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.45, ease: "back.out(1.6)" }, 0.0);
+      tl.fromTo("#ec-name", { x: -40, clipPath: "inset(0 100% 0 0)" }, { x: 0, clipPath: "inset(0 0% 0 0)", duration: 0.55, ease: "power4.out" }, 0.14);
+      tl.fromTo("#ec-bars span", { scaleX: 0, opacity: 0 }, { scaleX: 1, opacity: 1, stagger: 0.04, duration: 0.32, ease: "power3.out" }, 0.45);
+      tl.fromTo("#ec-tag", { y: 24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.34, ease: "power3.out" }, 0.22);
+      tl.fromTo("#ec-meta", { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.32, ease: "power3.out" }, 0.28);
+      window.__timelines["s07-endcard"] = tl;
+    })();
+  </script>
+</template>

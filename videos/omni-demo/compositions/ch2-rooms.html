@@ -1,0 +1,154 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #0b0c0e;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .ch-head {
+      position: absolute;
+      left: 96px;
+      right: 96px;
+      top: 44px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 5;
+    }
+    .ch-badge {
+      background: #ff4a1f;
+      color: #141518;
+      padding: 10px 20px;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .ch-title {
+      margin: 0;
+      font-size: 40px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+    }
+    .viewport {
+      position: absolute;
+      left: 96px;
+      top: 120px;
+      width: 1728px;
+      height: 888px;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .ui-layer {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center top;
+      display: block;
+    }
+    .req-card {
+      position: absolute;
+      left: 136px;
+      bottom: 104px;
+      width: 620px;
+      padding: 32px;
+      border-radius: 16px;
+      background: #141518;
+      color: #eff0f1;
+      z-index: 6;
+    }
+    .req-kicker {
+      margin: 0 0 6px;
+      font-size: 24px;
+      font-weight: 700;
+      color: #ff6d47;
+    }
+    .req-card h3 {
+      margin: 0 0 8px;
+      font-size: 36px;
+      font-weight: 900;
+      letter-spacing: -0.03em;
+    }
+    .req-meta {
+      margin: 0;
+      font-size: 26px;
+      color: #c7cbd4;
+    }
+    .pll-card {
+      position: absolute;
+      right: 136px;
+      bottom: 104px;
+      padding: 28px 34px;
+      border-radius: 16px;
+      background: #ff4a1f;
+      color: #141518;
+      z-index: 6;
+    }
+    .pll-num {
+      margin: 0;
+      font-size: 62px;
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      line-height: 0.95;
+    }
+    .pll-label {
+      margin: 6px 0 0;
+      font-size: 26px;
+      font-weight: 700;
+    }
+    .cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 56px;
+      height: 56px;
+      z-index: 10;
+      pointer-events: none;
+    }
+  </style>
+  <div id="root" data-composition-id="ch2-rooms" data-width="1920" data-height="1080">
+    <div class="ch-head">
+      <h2 class="ch-title">Listening Rooms v2 &amp; Café Guest QR</h2>
+      <span class="ch-badge">Chapter 2 · 0:10</span>
+    </div>
+    <div class="viewport">
+      <img class="ui-layer" id="c2-room" src="assets/screens/ui-room.png" alt="Cosmos Station room with guest QR code" />
+    </div>
+    <div class="req-card" id="c2-req">
+      <p class="req-kicker">Guest Song Request · +5 votes</p>
+      <h3>Subway Rain &amp; Rhodes</h3>
+      <p class="req-meta">Queued from phone browser via QR — no app install required.</p>
+    </div>
+    <div class="pll-card" id="c2-pll">
+      <p class="pll-num">±0.14s</p>
+      <p class="pll-label">Web PLL · 4 devices synced</p>
+    </div>
+    <svg class="cursor" id="c2-cursor" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M5 3L31 16L18 19L13 31L5 3Z" fill="#eff0f1" stroke="#141518" stroke-width="2.5" stroke-linejoin="round" />
+    </svg>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(".ch-head", { y: -24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0.05);
+      tl.fromTo("#c2-room", { scale: 1.04 }, { scale: 1.0, duration: 0.85, ease: "power3.out" }, 0.0);
+      // Cursor glides to the QR code panel inside Cosmos Station
+      tl.fromTo("#c2-cursor", { x: 460, y: 620, opacity: 0 }, { x: 1170, y: 315, opacity: 1, duration: 1.6, ease: "power3.inOut" }, 0.85);
+      tl.to("#c2-cursor", { scale: 0.78, duration: 0.1, ease: "power2.in" }, 2.55);
+      tl.to("#c2-cursor", { scale: 1.0, duration: 0.14, ease: "power2.out" }, 2.65);
+      // Push closer to show QR code and live playback
+      tl.to("#c2-room", { scale: 1.18, x: -160, y: 40, duration: 2.2, ease: "power3.inOut" }, 2.75);
+      tl.to("#c2-cursor", { opacity: 0, duration: 0.35 }, 3.8);
+      // Show live guest request & PLL lock cards
+      tl.fromTo("#c2-req", { x: -60, opacity: 0 }, { x: 0, opacity: 1, duration: 0.55, ease: "power3.out" }, 3.9);
+      tl.fromTo("#c2-pll", { scale: 0.82, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.5, ease: "back.out(1.4)" }, 4.6);
+      tl.to("#c2-room", { scale: 1.0, x: 0, y: 0, duration: 1.3, ease: "power3.inOut" }, 7.5);
+      tl.to(["#c2-req", "#c2-pll"], { opacity: 0, y: 20, duration: 0.4, ease: "power2.in" }, 9.2);
+      tl.to(".ch-head", { opacity: 0, duration: 0.35 }, 9.4);
+      window.__timelines["ch2-rooms"] = tl;
+    })();
+  </script>
+</template>

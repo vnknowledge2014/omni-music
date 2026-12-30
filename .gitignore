@@ -66,3 +66,5 @@ playwright-report/
 .agent/
 .claude/
 .taste-skill/
+videos/**/*.wav
+videos/**/.hyperframes/

@@ -1,0 +1,86 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #060708;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+    }
+    .beat-card {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      padding: 0 180px;
+      opacity: 0;
+    }
+    .beat-card.light {
+      background: #eff0f1;
+      color: #141518;
+    }
+    .beat-card.dark {
+      background: #060708;
+      color: #eff0f1;
+    }
+    .beat-card.orange {
+      background: #ff4a1f;
+      color: #141518;
+    }
+    .beat-title {
+      margin: 0;
+      font-size: 136px;
+      font-weight: 900;
+      letter-spacing: -0.05em;
+      line-height: 0.94;
+    }
+    .beat-sub {
+      margin: 26px 0 0;
+      font-size: 46px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .beat-accent {
+      color: #ff4a1f;
+    }
+  </style>
+  <div id="root" data-composition-id="s06-montage" data-width="1920" data-height="1080">
+    <div class="beat-card dark" id="bt1">
+      <h2 class="beat-title">Chromaprint.</h2>
+      <p class="beat-sub beat-accent">Auto-upgrade streams to local lossless.</p>
+    </div>
+    <div class="beat-card light" id="bt2">
+      <h2 class="beat-title">Cordis Undo.</h2>
+      <p class="beat-sub">Physical ID3, Vorbis &amp; FLAC rollback.</p>
+    </div>
+    <div class="beat-card dark" id="bt3">
+      <h2 class="beat-title">PAKE v2.</h2>
+      <p class="beat-sub beat-accent">Zero-cleartext LAN device pairing.</p>
+    </div>
+    <div class="beat-card orange" id="bt4">
+      <h2 class="beat-title">One hub.</h2>
+      <p class="beat-sub">macOS · Linux · NixOS · Windows</p>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      const beats = ["#bt1", "#bt2", "#bt3", "#bt4"];
+      const step = 0.875;
+      beats.forEach((sel, idx) => {
+        const start = idx * step;
+        tl.set(sel, { autoAlpha: 1 }, start);
+        tl.fromTo(sel + " .beat-title", { scale: 1.08, y: 24 }, { scale: 1, y: 0, duration: 0.24, ease: "power3.out" }, start);
+        tl.fromTo(sel + " .beat-sub", { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.22, ease: "power2.out" }, start + 0.08);
+        if (idx < beats.length - 1) {
+          tl.set(sel, { autoAlpha: 0 }, start + step);
+        }
+      });
+      window.__timelines["s06-montage"] = tl;
+    })();
+  </script>
+</template>

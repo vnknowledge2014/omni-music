@@ -1,0 +1,111 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #0d0f12;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .ai-bg {
+      position: absolute;
+      right: 112px;
+      top: 108px;
+      width: 980px;
+      height: 864px;
+      border-radius: 20px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .ai-bg img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      object-position: center center;
+      display: block;
+    }
+    .left-col {
+      position: absolute;
+      left: 112px;
+      top: 120px;
+      width: 680px;
+      display: flex;
+      flex-direction: column;
+      gap: 32px;
+    }
+    .spec-num {
+      margin: 0;
+      font-size: 230px;
+      font-weight: 900;
+      letter-spacing: -0.055em;
+      line-height: 0.85;
+      color: #ff4a1f;
+    }
+    .spec-caption {
+      margin: 0;
+      font-size: 52px;
+      font-weight: 900;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+    .spec-sub {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 600;
+      color: #c2c6cf;
+    }
+    .pipeline {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      margin-top: 12px;
+    }
+    .pipe-step {
+      padding: 20px 26px;
+      background: #1c1f24;
+      font-size: 30px;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .pipe-step.accent {
+      background: #ff4a1f;
+      color: #141518;
+    }
+  </style>
+  <div id="root" data-composition-id="s05-gap" data-width="1920" data-height="1080">
+    <div class="left-col">
+      <div>
+        <p class="spec-num" id="g-num">148</p>
+        <h2 class="spec-caption" id="g-cap">typed GAP-QL ops.</h2>
+        <p class="spec-sub" id="g-sub">0 opaque JSON · GAP v2.2.0</p>
+      </div>
+      <div class="pipeline">
+        <div class="pipe-step" id="p1"><span>5 Meta-Tools</span><span>MCP / A2A lite</span></div>
+        <div class="pipe-step accent" id="p2"><span>Cedar RBAC</span><span>Rule-of-Two</span></div>
+        <div class="pipe-step" id="p3"><span>Ed25519 Receipt</span><span>Verified undo</span></div>
+      </div>
+    </div>
+    <div class="ai-bg" id="ai-win">
+      <img id="ai-img" src="assets/screens/ui-ai.png" alt="Omni Music AI Librarian and playlists interface" />
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#g-num", { scale: 0.72, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.5, ease: "back.out(1.4)" }, 0.05);
+      tl.fromTo("#g-cap", { y: 30, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, ease: "power3.out" }, 0.25);
+      tl.fromTo("#g-sub", { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.4, ease: "power3.out" }, 0.42);
+      tl.fromTo("#ai-win", { x: 90, opacity: 0 }, { x: 0, opacity: 1, duration: 0.6, ease: "power4.out" }, 0.12);
+      tl.fromTo("#ai-img", { scale: 1.0 }, { scale: 1.04, duration: 4.1, ease: "none" }, 0.25);
+      tl.fromTo("#p1", { x: -48, opacity: 0 }, { x: 0, opacity: 1, duration: 0.38, ease: "power3.out" }, 0.75);
+      tl.fromTo("#p2", { x: -48, opacity: 0 }, { x: 0, opacity: 1, duration: 0.38, ease: "power3.out" }, 1.25);
+      tl.fromTo("#p3", { x: -48, opacity: 0 }, { x: 0, opacity: 1, duration: 0.38, ease: "power3.out" }, 1.75);
+      tl.to([".left-col", "#ai-win"], { opacity: 0, scale: 0.96, duration: 0.32, ease: "power3.in" }, 4.65);
+      window.__timelines["s05-gap"] = tl;
+    })();
+  </script>
+</template>

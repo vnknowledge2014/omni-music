@@ -2,16 +2,27 @@
   const I18N = {
     en: {
       "skip": "Skip to main content",
+      "nav.film": "Film",
+      "nav.demo": "Demo",
+      "nav.dsp": "DSP",
+      "nav.arch": "Architecture",
+      "nav.install": "Install",
+      "nav.rooms": "Rooms",
       "hero.title": "Sound that stays yours.",
-      "hero.sub": "A local-first desktop and LAN music hub with 10-band Rust DSP, synchronized Listening Rooms, and a Cedar-guarded Graph Agent Protocol v2.2.0 AI Librarian.",
+      "hero.sub": "A local-first desktop and LAN music hub for macOS, Linux, NixOS, and Windows with 10-band Rust DSP, synchronized Listening Rooms, and a Cedar-guarded GAP v2.2.0 AI Librarian.",
+      "hero.watch": "Watch Keynote Film",
       "hero.cta": "Download v0.1.0",
-      "hero.secondary": "Try live DSP",
       "hero.pause": "Pause",
       "hero.play": "Play",
-      "nav.arch": "Architecture",
-      "nav.features": "Capabilities",
-      "nav.rooms": "Rooms",
-      "nav.faq": "FAQ",
+      "hero.sound": "Play with sound (0:27)",
+      "demo.title": "See every feature work.",
+      "demo.sub": "Three guided 10-second chapters recorded against the real Svelte 5 interface of Omni Music.",
+      "demo.c1Title": "Dual-Channel 10-Band DSP",
+      "demo.c1Desc": "Switch isolated Personal and Room sinks and apply Harman AutoEQ with anti-clipping pre-gain.",
+      "demo.c2Title": "Listening Rooms & Café QR",
+      "demo.c2Desc": "Scan the live QR code, queue guest song requests, and lock devices via Web PLL sync.",
+      "demo.c3Title": "GAP v2.2.0 AI Librarian",
+      "demo.c3Desc": "System-1 routing, Cedar RBAC verification, Ed25519 receipt sealing, and Cordis tag undo.",
       "showcase.titlePersonal": "Play personal audio",
       "showcase.titleRoom": "Sync room audio",
       "showcase.descPersonal": "Switch between isolated Personal and Room sinks on the dedicated Dual-Channel Rust DSP thread, or audition a 10-band Biquad IIR curve below.",
@@ -61,29 +72,40 @@
       "faq.title": "Common questions",
       "faq.q1": "Does Omni Music work offline without cloud accounts?",
       "faq.a1": "Yes. Local playback, 10-band Rust DSP, SQLite FTS5 search, 7 self-hosted fonts, and listening rooms over your home LAN work offline with no account or telemetry.",
-      "faq.q2": "How does an AI agent control Omni Music safely?",
-      "faq.a2": "Every internal and external call passes through 7 Native Graph Connectors (148 typed GAP-QL ops) checked by default-deny Cedar policy, TransportOrigin provenance, Rule-of-Two taint tracking, and Ed25519 approval for destructive actions.",
-      "faq.q3": "Can café guests join a Listening Room without installing an app?",
-      "faq.a3": "Yes. Guests scan a rotatable QR code on desktop or TV screens to open the web client over LAN or Cloudflare Tunnel, request songs, upvote the queue, and hear synchronized playback via the 3-zone Web PLL drift controller.",
-      "faq.q4": "Which AI models are supported for the Librarian and System-1?",
-      "faq.a4": "System-2 connects to local Ollama, OpenAI-compatible gateways, or native Anthropic endpoints. Optional System-1 (Laya ONNX on port 8788, Gemini Decision, or Jev) handles fast intent routing in milliseconds.",
-      "faq.q5": "Is there a CLI or MCP server for external agents?",
-      "faq.a5a": "Yes. Omni Music exposes 5 fixed GAP meta-tools over HTTP /mcp and NGC-over-UDS at ",
-      "faq.a5b": ", alongside the companion OmniMusicCLI with 22 subcommands and stdio MCP bridging.",
-      "faq.q6": "What happens if the AI edits song tags I wanted to keep?",
-      "faq.a6a": "Before mutating physical ID3, Vorbis, or MP4 tags, Omni Music snapshots original metadata via lofty into ",
-      "faq.a6b": " so Cordis Undo restores both SQLite rows and audio files on disk.",
-      "faq.q7": "What is the test coverage and license?",
-      "faq.a7": "Omni Music is licensed under AGPL-3.0-only and verified with 540 Rust library tests, 58 Vitest suites (765 tests), and 889 symmetric en/vi/zh locale keys.",
+      "faq.q2": "How do I install and run Omni Music on NixOS?",
+      "faq.a2a": "Run the AppImage release via ",
+      "faq.a2b": " (enable ",
+      "faq.a2c": "), or build from source using the repo's ",
+      "faq.a2d": " with ",
+      "faq.a2e": ". On Wayland or NVIDIA, prepend ",
+      "faq.q3": "How does an AI agent control Omni Music safely?",
+      "faq.a3": "Every internal and external call passes through 7 Native Graph Connectors (148 typed GAP-QL ops) checked by default-deny Cedar policy, TransportOrigin provenance, Rule-of-Two taint tracking, and Ed25519 approval for destructive actions.",
+      "faq.q4": "Can café guests join a Listening Room without installing an app?",
+      "faq.a4": "Yes. Guests scan a rotatable QR code on desktop or TV screens to open the web client over LAN or Cloudflare Tunnel, request songs, upvote the queue, and hear synchronized playback via the 3-zone Web PLL drift controller.",
+      "faq.q5": "Which AI models are supported for the Librarian and System-1?",
+      "faq.a5": "System-2 connects to local Ollama, OpenAI-compatible gateways, or native Anthropic endpoints. Optional System-1 (Laya ONNX on port 8788, Gemini Decision, or Jev) handles fast intent routing in milliseconds.",
+      "faq.q6": "Is there a CLI or MCP server for external agents?",
+      "faq.a6a": "Yes. Omni Music exposes 5 fixed GAP meta-tools over HTTP /mcp and NGC-over-UDS at ",
+      "faq.a6b": ", alongside the companion OmniMusicCLI with 22 subcommands and stdio MCP bridging.",
+      "faq.q7": "What happens if the AI edits song tags I wanted to keep?",
+      "faq.a7a": "Before mutating physical ID3, Vorbis, or MP4 tags, Omni Music snapshots original metadata via lofty into ",
+      "faq.a7b": " so Cordis Undo restores both SQLite rows and audio files on disk.",
+      "faq.q8": "What is the test coverage and license?",
+      "faq.a8": "Omni Music is licensed under AGPL-3.0-only and verified with 540 Rust library tests, 58 Vitest suites (765 tests), and 889 symmetric en/vi/zh locale keys.",
       "cta.title": "Own every track.",
-      "cta.sub": "Pick your platform to generate the local install command, or jump straight to GitHub Releases for signed builds.",
+      "cta.sub": "Pick macOS, Linux, NixOS, or Windows to generate your local setup command, or open the checklist for AppImage and Wayland notes.",
       "cta.dialogTitle": "Start Omni Music",
       "cta.hint": "Lowercase letters, numbers, or hyphens (up to 24 chars).",
       "cta.deviceLabel": "Room or device name",
+      "cta.noteMacos": "Builds and ad-hoc signs /Applications/Omni Music.app on Apple Silicon or Intel macOS.",
+      "cta.noteLinux": "Produces .deb and .AppImage bundles on Ubuntu 24.04 / Debian / Fedora.",
+      "cta.noteNixos": "Uses the repo's flake.nix devShell (WebKitGTK, ALSA, D-Bus, ffmpeg, yt-dlp). Or run a release with appimage-run.",
+      "cta.noteWindows": "Builds .msi and NSIS .exe installers on Windows x64.",
       "cta.copy": "Copy command",
-      "cta.guide": "Setup checklist",
+      "cta.guide": "Setup & NixOS guide",
       "cta.copied": "Command copied to clipboard.",
       "cta.copyFail": "Select and copy the command above manually.",
+      "cinema.title": "Omni Music Keynote Film (0:27)",
       "foot.product": "Product",
       "foot.dsp": "Dual-Channel DSP",
       "foot.docs": "Docs",
@@ -93,28 +115,43 @@
       "foot.uds": "Local UDS peer:",
       "foot.version": "Current build:",
       "foot.top": "Back to top",
-      "guide.title": "Local setup checklist",
+      "guide.title": "Local & NixOS setup checklist",
       "guide.s1": "Install Node.js 22+, Rust 1.98.1+, ffmpeg, and yt-dlp.",
       "guide.s2a": "Run",
       "guide.s2b": "and verify with",
-      "guide.s3a": "Launch desktop dev mode with",
-      "guide.s3b": "or package via",
-      "guide.s4": "Optional: connect Ollama or an OpenAI-compatible gateway in Settings, and toggle System-1 Laya ONNX when ready.",
+      "guide.s3a": "NixOS (source): enter",
+      "guide.s3b": "using",
+      "guide.s3c": "or run a release via",
+      "guide.s4a": "NixOS (AppImage): set",
+      "guide.s4b": "and use",
+      "guide.s4c": "on Wayland or NVIDIA.",
+      "guide.s5": "Optional: connect Ollama or an OpenAI-compatible gateway in Settings, and enable System-1 Laya ONNX when ready.",
       "guide.releases": "Open GitHub Releases",
       "guide.close": "Close"
     },
     vi: {
       "skip": "Chuyển đến nội dung chính",
+      "nav.film": "Phim",
+      "nav.demo": "Demo",
+      "nav.dsp": "DSP",
+      "nav.arch": "Kiến trúc",
+      "nav.install": "Cài đặt",
+      "nav.rooms": "Phòng nghe",
       "hero.title": "Âm nhạc thuộc về bạn.",
-      "hero.sub": "Trung tâm nhạc local-first cho máy tính và mạng LAN với Rust DSP 10 băng tần, Phòng nghe đồng bộ và AI Librarian theo chuẩn Graph Agent Protocol v2.2.0.",
+      "hero.sub": "Trung tâm nhạc local-first cho macOS, Linux, NixOS và Windows với Rust DSP 10 băng tần, Phòng nghe đồng bộ và AI Librarian theo chuẩn GAP v2.2.0.",
+      "hero.watch": "Xem Keynote Film",
       "hero.cta": "Tải v0.1.0",
-      "hero.secondary": "Thử DSP trực tiếp",
       "hero.pause": "Tạm dừng",
       "hero.play": "Tiếp tục",
-      "nav.arch": "Kiến trúc",
-      "nav.features": "Tính năng",
-      "nav.rooms": "Phòng nghe",
-      "nav.faq": "Hỏi đáp",
+      "hero.sound": "Phát có âm thanh (0:27)",
+      "demo.title": "Xem từng tính năng chạy thật.",
+      "demo.sub": "Ba chương hướng dẫn dài 10 giây quay trực tiếp trên giao diện Svelte 5 thật của Omni Music.",
+      "demo.c1Title": "DSP 10 băng tần hai kênh",
+      "demo.c1Desc": "Chuyển đổi kênh Cá nhân/Phòng nghe độc lập và bật Harman AutoEQ kèm pre-gain chống méo.",
+      "demo.c2Title": "Phòng nghe & QR quán cà phê",
+      "demo.c2Desc": "Quét mã QR trực tiếp, nhận bài khách đề xuất và khóa pha các thiết bị bằng Web PLL.",
+      "demo.c3Title": "AI Librarian GAP v2.2.0",
+      "demo.c3Desc": "Định tuyến System-1, kiểm duyệt Cedar RBAC, ký biên lai Ed25519 và hoàn tác thẻ Cordis.",
       "showcase.titlePersonal": "Phát nhạc cá nhân",
       "showcase.titleRoom": "Đồng bộ phòng nghe",
       "showcase.descPersonal": "Chuyển đổi giữa hai kênh âm thanh Cá nhân và Phòng nghe độc lập trên luồng Rust DSP, hoặc thử ngay đường cong Equalizer 10 băng tần bên dưới.",
@@ -164,29 +201,40 @@
       "faq.title": "Câu hỏi thường gặp",
       "faq.q1": "Omni Music có hoạt động ngoại tuyến không cần tài khoản không?",
       "faq.a1": "Có. Phát nhạc cục bộ, Rust DSP 10 băng tần, tìm kiếm SQLite FTS5, 7 font tự lưu trữ và phòng nghe LAN đều chạy ngoại tuyến không thu thập dữ liệu.",
-      "faq.q2": "AI agent điều khiển Omni Music an toàn bằng cách nào?",
-      "faq.a2": "Mọi lệnh nội bộ và từ xa đều đi qua 7 Native Graph Connectors (148 thao tác GAP-QL định kiểu) được bảo vệ bởi Cedar mặc định từ chối, kiểm tra TransportOrigin, Rule-of-Two và duyệt Ed25519.",
-      "faq.q3": "Khách quán cà phê có cần cài app để vào Phòng nghe không?",
-      "faq.a3": "Không. Khách chỉ cần quét mã QR trên màn hình Desktop hoặc TV để mở trình web qua LAN/Cloudflare Tunnel, đề xuất bài hát, bình chọn và nghe đồng bộ bằng Web PLL 3 vùng.",
-      "faq.q4": "Hỗ trợ những mô hình AI nào cho Librarian và System-1?",
-      "faq.a4": "System-2 hỗ trợ Ollama cục bộ, gateway tương thích OpenAI và API Anthropic gốc. System-1 tùy chọn (Laya ONNX cổng 8788, Gemini Decision, Jev) phân luồng lệnh nhanh trong mili-giây.",
-      "faq.q5": "Có CLI hay máy chủ MCP cho agent bên ngoài không?",
-      "faq.a5a": "Có. Ứng dụng mở 5 meta-tool GAP cố định qua HTTP /mcp và NGC-over-UDS tại ",
-      "faq.a5b": ", đi kèm OmniMusicCLI với 22 lệnh con và MCP stdio.",
-      "faq.q6": "Nếu AI sửa nhầm thông tin thẻ bài hát thì sao?",
-      "faq.a6a": "Trước khi ghi vào thẻ ID3, Vorbis hay MP4 trên ổ đĩa, Omni Music sao lưu dữ liệu gốc vào ",
-      "faq.a6b": " để Cordis hoàn tác cả SQLite lẫn tệp nhạc.",
-      "faq.q7": "Độ phủ kiểm thử và giấy phép ra sao?",
-      "faq.a7": "Phát hành theo giấy phép AGPL-3.0-only, được kiểm chứng bằng 540 bài test Rust, 58 bộ test Vitest (765 test) và 889 khóa ngôn ngữ đối xứng en/vi/zh.",
+      "faq.q2": "Cài đặt và chạy Omni Music trên NixOS như thế nào?",
+      "faq.a2a": "Chạy bản phát hành AppImage qua ",
+      "faq.a2b": " (bật ",
+      "faq.a2c": "), hoặc build từ mã nguồn bằng ",
+      "faq.a2d": " với ",
+      "faq.a2e": ". Trên Wayland hoặc NVIDIA, thêm ",
+      "faq.q3": "AI agent điều khiển Omni Music an toàn bằng cách nào?",
+      "faq.a3": "Mọi lệnh nội bộ và từ xa đều đi qua 7 Native Graph Connectors (148 thao tác GAP-QL định kiểu) được bảo vệ bởi Cedar mặc định từ chối, kiểm tra TransportOrigin, Rule-of-Two và duyệt Ed25519.",
+      "faq.q4": "Khách quán cà phê có cần cài app để vào Phòng nghe không?",
+      "faq.a4": "Không. Khách chỉ cần quét mã QR trên màn hình Desktop hoặc TV để mở trình web qua LAN/Cloudflare Tunnel, đề xuất bài hát, bình chọn và nghe đồng bộ bằng Web PLL 3 vùng.",
+      "faq.q5": "Hỗ trợ những mô hình AI nào cho Librarian và System-1?",
+      "faq.a5": "System-2 hỗ trợ Ollama cục bộ, gateway tương thích OpenAI và API Anthropic gốc. System-1 tùy chọn (Laya ONNX cổng 8788, Gemini Decision, Jev) phân luồng lệnh nhanh trong mili-giây.",
+      "faq.q6": "Có CLI hay máy chủ MCP cho agent bên ngoài không?",
+      "faq.a6a": "Có. Ứng dụng mở 5 meta-tool GAP cố định qua HTTP /mcp và NGC-over-UDS tại ",
+      "faq.a6b": ", đi kèm OmniMusicCLI với 22 lệnh con và MCP stdio.",
+      "faq.q7": "Nếu AI sửa nhầm thông tin thẻ bài hát thì sao?",
+      "faq.a7a": "Trước khi ghi vào thẻ ID3, Vorbis hay MP4 trên ổ đĩa, Omni Music sao lưu dữ liệu gốc vào ",
+      "faq.a7b": " để Cordis hoàn tác cả SQLite lẫn tệp nhạc.",
+      "faq.q8": "Độ phủ kiểm thử và giấy phép ra sao?",
+      "faq.a8": "Phát hành theo giấy phép AGPL-3.0-only, được kiểm chứng bằng 540 bài test Rust, 58 bộ test Vitest (765 test) và 889 khóa ngôn ngữ đối xứng en/vi/zh.",
       "cta.title": "Làm chủ từng bài hát.",
-      "cta.sub": "Chọn hệ điều hành để tạo lệnh cài đặt cục bộ, hoặc mở GitHub Releases để tải bản đóng gói.",
+      "cta.sub": "Chọn macOS, Linux, NixOS hoặc Windows để tạo lệnh cài đặt cục bộ, hoặc mở hướng dẫn chi tiết cho AppImage và Wayland.",
       "cta.dialogTitle": "Khởi động Omni Music",
       "cta.hint": "Chữ thường, số hoặc dấu gạch nối (tối đa 24 ký tự).",
       "cta.deviceLabel": "Tên phòng hoặc thiết bị",
+      "cta.noteMacos": "Đóng gói và ký ad-hoc /Applications/Omni Music.app cho cả Apple Silicon và Intel.",
+      "cta.noteLinux": "Xuất gói .deb và .AppImage trên Ubuntu 24.04 / Debian / Fedora.",
+      "cta.noteNixos": "Dùng devShell trong flake.nix (đủ WebKitGTK, ALSA, D-Bus, ffmpeg, yt-dlp) hoặc chạy bản release bằng appimage-run.",
+      "cta.noteWindows": "Xuất bộ cài .msi và NSIS .exe cho Windows x64.",
       "cta.copy": "Sao chép lệnh",
-      "cta.guide": "Danh sách kiểm tra",
+      "cta.guide": "Hướng dẫn cài & NixOS",
       "cta.copied": "Đã sao chép lệnh vào clipboard.",
       "cta.copyFail": "Hãy chọn và sao chép dòng lệnh phía trên thủ công.",
+      "cinema.title": "Omni Music Keynote Film (0:27)",
       "foot.product": "Sản phẩm",
       "foot.dsp": "DSP hai kênh",
       "foot.docs": "Tài liệu",
@@ -196,13 +244,17 @@
       "foot.uds": "Peer UDS cục bộ:",
       "foot.version": "Bản hiện tại:",
       "foot.top": "Lên đầu trang",
-      "guide.title": "Checklist cài đặt cục bộ",
+      "guide.title": "Checklist cài đặt cục bộ & NixOS",
       "guide.s1": "Cài Node.js 22+, Rust 1.98.1+, ffmpeg và yt-dlp.",
       "guide.s2a": "Chạy",
       "guide.s2b": "rồi kiểm chứng bằng",
-      "guide.s3a": "Chạy chế độ dev bằng",
-      "guide.s3b": "hoặc đóng gói bằng",
-      "guide.s4": "Tùy chọn: kết nối Ollama hoặc gateway OpenAI trong Cài đặt, bật System-1 Laya ONNX khi cần.",
+      "guide.s3a": "NixOS (mã nguồn): chạy",
+      "guide.s3b": "từ",
+      "guide.s3c": "hoặc chạy bản phát hành qua",
+      "guide.s4a": "NixOS (AppImage): bật",
+      "guide.s4b": "và thêm",
+      "guide.s4c": "trên Wayland hoặc NVIDIA.",
+      "guide.s5": "Tùy chọn: kết nối Ollama hoặc gateway OpenAI trong Cài đặt, bật System-1 Laya ONNX khi cần.",
       "guide.releases": "Mở GitHub Releases",
       "guide.close": "Đóng"
     }
@@ -215,35 +267,25 @@
     studio: [0.72, 0.64, 0.54, 0.48, 0.52, 0.62, 0.74, 0.68, 0.62, 0.56]
   };
 
-  const EQ_KEY = {
-    flat: "eq.readoutFlat",
-    vocal: "eq.readoutVocal",
-    bass: "eq.readoutBass",
-    studio: "eq.readoutStudio"
-  };
+  const EQ_KEY = { flat: "eq.readoutFlat", vocal: "eq.readoutVocal", bass: "eq.readoutBass", studio: "eq.readoutStudio" };
+  const OS_NOTE_KEY = { macos: "cta.noteMacos", linux: "cta.noteLinux", nixos: "cta.noteNixos", windows: "cta.noteWindows" };
 
   let currentLang = document.documentElement.lang === "vi" ? "vi" : "en";
   let currentPreset = "flat";
   let currentChannel = "personal";
   let currentOs = "macos";
-  let crossfadePaused = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let slideIdx = 0;
-  let slideTimer = null;
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const t = (key) => (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
 
   function applyLang(lang) {
     currentLang = lang === "vi" ? "vi" : "en";
     document.documentElement.lang = currentLang;
-    try {
-      localStorage.setItem("omni-lang", currentLang);
-    } catch (_) {}
+    try { localStorage.setItem("omni-lang", currentLang); } catch (_) {}
 
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const key = el.getAttribute("data-i18n");
-      if (key) {
-        el.textContent = t(key);
-      }
+      if (key) el.textContent = t(key);
     });
 
     const langLabel = document.getElementById("lang-label");
@@ -257,91 +299,128 @@
     }
     updateChannelUI();
     updatePresetUI(currentPreset);
-    updateCrossfadeLabel();
+    updateHeroVideoButton();
     updateThemeAria();
+    updateOsNote();
   }
 
   function updateThemeAria() {
     const themeBtn = document.getElementById("theme-toggle");
     if (!themeBtn) return;
     const isDark = document.documentElement.dataset.theme !== "light";
-    const label =
+    themeBtn.setAttribute(
+      "aria-label",
       currentLang === "vi"
-        ? isDark
-          ? "Chuyển sang giao diện sáng"
-          : "Chuyển sang giao diện tối"
-        : isDark
-          ? "Switch to light theme"
-          : "Switch to dark theme";
-    themeBtn.setAttribute("aria-label", label);
+        ? (isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối")
+        : (isDark ? "Switch to light theme" : "Switch to dark theme")
+    );
   }
 
-  // Theme toggle
   const themeBtn = document.getElementById("theme-toggle");
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
       const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
       document.documentElement.dataset.theme = next;
-      try {
-        localStorage.setItem("omni-theme", next);
-      } catch (_) {}
+      try { localStorage.setItem("omni-theme", next); } catch (_) {}
       updateThemeAria();
     });
   }
 
-  // Language toggle
   const langBtn = document.getElementById("lang-toggle");
   if (langBtn) {
-    langBtn.addEventListener("click", () => {
-      applyLang(currentLang === "en" ? "vi" : "en");
+    langBtn.addEventListener("click", () => applyLang(currentLang === "en" ? "vi" : "en"));
+  }
+
+  // Hero commercial video controls (WCAG 2.2.2) + full-screen sound modal
+  const heroVideo = document.getElementById("hero-video");
+  const heroToggle = document.getElementById("hero-video-toggle");
+  const heroLabel = document.getElementById("hero-video-label");
+  const heroSr = document.getElementById("hero-video-sr");
+  const cinemaDialog = document.getElementById("cinema-dialog");
+  const cinemaVideo = document.getElementById("cinema-video");
+  const openCinemaBtn = document.getElementById("open-cinema");
+  const soundOpenBtn = document.getElementById("hero-sound-open");
+  const closeCinemaBtn = document.getElementById("close-cinema");
+
+  function updateHeroVideoButton() {
+    if (!heroVideo || !heroToggle || !heroLabel) return;
+    const paused = heroVideo.paused;
+    heroToggle.classList.toggle("is-paused", paused);
+    heroLabel.textContent = paused ? t("hero.play") : t("hero.pause");
+    if (heroSr) heroSr.textContent = currentLang === "vi" ? " video giới thiệu" : " keynote video";
+  }
+
+  if (heroVideo && reducedMotion) {
+    heroVideo.removeAttribute("autoplay");
+    heroVideo.pause();
+  }
+
+  if (heroVideo && heroToggle) {
+    heroToggle.addEventListener("click", () => {
+      if (heroVideo.paused) {
+        heroVideo.play().catch(() => {});
+      } else {
+        heroVideo.pause();
+      }
+      updateHeroVideoButton();
+    });
+    heroVideo.addEventListener("play", updateHeroVideoButton);
+    heroVideo.addEventListener("pause", updateHeroVideoButton);
+  }
+
+  function openCinema() {
+    if (!cinemaDialog || typeof cinemaDialog.showModal !== "function") return;
+    if (heroVideo) heroVideo.pause();
+    cinemaDialog.showModal();
+    if (cinemaVideo) {
+      cinemaVideo.muted = false;
+      cinemaVideo.currentTime = 0;
+      cinemaVideo.play().catch(() => {});
+    }
+  }
+
+  if (openCinemaBtn) openCinemaBtn.addEventListener("click", openCinema);
+  if (soundOpenBtn) soundOpenBtn.addEventListener("click", openCinema);
+  if (closeCinemaBtn && cinemaDialog) {
+    closeCinemaBtn.addEventListener("click", () => cinemaDialog.close());
+  }
+  if (cinemaDialog && cinemaVideo) {
+    cinemaDialog.addEventListener("close", () => {
+      cinemaVideo.pause();
+      if (heroVideo && !reducedMotion) heroVideo.play().catch(() => {});
     });
   }
 
-  // Hero slow crossfade (WCAG 2.2.2 Pause/Play control, paused when hidden)
-  const slides = Array.from(document.querySelectorAll(".hero-photo"));
-  const cfBtn = document.getElementById("crossfade-toggle");
-  const cfLabel = document.getElementById("crossfade-label");
+  // 3-Chapter feature demo player
+  const demoVideo = document.getElementById("demo-video");
+  const chapterBtns = Array.from(document.querySelectorAll(".chapter-btn"));
 
-  function updateCrossfadeLabel() {
-    if (!cfBtn || !cfLabel) return;
-    cfBtn.classList.toggle("is-paused", crossfadePaused);
-    cfLabel.textContent = crossfadePaused ? t("hero.play") : t("hero.pause");
-    const sr = document.getElementById("crossfade-sr");
-    if (sr) {
-      sr.textContent = currentLang === "vi" ? " chuyển ảnh nền" : " gallery crossfade";
-    }
-  }
-
-  function advanceSlide() {
-    if (crossfadePaused || document.hidden || slides.length < 2) return;
-    slides[slideIdx].classList.remove("is-active");
-    slideIdx = (slideIdx + 1) % slides.length;
-    slides[slideIdx].classList.add("is-active");
-  }
-
-  function startSlideTimer() {
-    if (slideTimer) clearInterval(slideTimer);
-    if (!crossfadePaused && slides.length > 1) {
-      slideTimer = setInterval(advanceSlide, 5500);
-    }
-  }
-
-  if (cfBtn) {
-    cfBtn.addEventListener("click", () => {
-      crossfadePaused = !crossfadePaused;
-      updateCrossfadeLabel();
-      startSlideTimer();
+  function setActiveChapter(idx) {
+    chapterBtns.forEach((btn, i) => {
+      const on = i === idx;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
     });
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && slideTimer) {
-      clearInterval(slideTimer);
-      slideTimer = null;
-    } else if (!document.hidden && !crossfadePaused) {
-      startSlideTimer();
-    }
+  chapterBtns.forEach((btn, idx) => {
+    btn.addEventListener("click", () => {
+      const sec = Number(btn.getAttribute("data-chapter-time")) || 0;
+      setActiveChapter(idx);
+      if (demoVideo) {
+        demoVideo.currentTime = sec;
+        demoVideo.play().catch(() => {});
+      }
+    });
   });
+
+  if (demoVideo) {
+    demoVideo.addEventListener("timeupdate", () => {
+      const cur = demoVideo.currentTime || 0;
+      const idx = cur >= 20 ? 2 : cur >= 10 ? 1 : 0;
+      setActiveChapter(idx);
+    });
+  }
 
   // Showcase Dual-Channel switch + 10-band EQ presets
   const showcase = document.getElementById("showcase");
@@ -356,12 +435,10 @@
     if (!showcase) return;
     showcase.dataset.channel = currentChannel;
     if (showcaseTitle) {
-      showcaseTitle.textContent =
-        currentChannel === "room" ? t("showcase.titleRoom") : t("showcase.titlePersonal");
+      showcaseTitle.textContent = currentChannel === "room" ? t("showcase.titleRoom") : t("showcase.titlePersonal");
     }
     if (showcaseDesc) {
-      showcaseDesc.textContent =
-        currentChannel === "room" ? t("showcase.descRoom") : t("showcase.descPersonal");
+      showcaseDesc.textContent = currentChannel === "room" ? t("showcase.descRoom") : t("showcase.descPersonal");
     }
     document.querySelectorAll(".channel-option").forEach((opt) => {
       opt.classList.toggle("is-on", opt.getAttribute("data-opt") === currentChannel);
@@ -369,9 +446,7 @@
     if (channelSwitch) {
       channelSwitch.setAttribute(
         "aria-label",
-        currentLang === "vi"
-          ? "Cá nhân / Phòng nghe: Chuyển nguồn phát"
-          : "Personal / Room: Toggle playback source"
+        currentLang === "vi" ? "Cá nhân / Phòng nghe: Chuyển nguồn phát" : "Personal / Room: Toggle playback source"
       );
     }
   }
@@ -379,17 +454,13 @@
   function updatePresetUI(preset) {
     currentPreset = EQ_PRESETS[preset] ? preset : "flat";
     const gains = EQ_PRESETS[currentPreset];
-    eqFills.forEach((fill, idx) => {
-      fill.style.setProperty("--gain", String(gains[idx] ?? 0.5));
-    });
+    eqFills.forEach((fill, idx) => fill.style.setProperty("--gain", String(gains[idx] ?? 0.5)));
     presetBtns.forEach((btn) => {
       const active = btn.getAttribute("data-preset") === currentPreset;
       btn.classList.toggle("is-selected", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
-    if (eqSummary) {
-      eqSummary.textContent = t(EQ_KEY[currentPreset]);
-    }
+    if (eqSummary) eqSummary.textContent = t(EQ_KEY[currentPreset]);
   }
 
   if (channelSwitch) {
@@ -398,34 +469,28 @@
       updateChannelUI();
     });
   }
+  presetBtns.forEach((btn) => btn.addEventListener("click", () => updatePresetUI(btn.getAttribute("data-preset") || "flat")));
 
-  presetBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      updatePresetUI(btn.getAttribute("data-preset") || "flat");
-    });
-  });
-
-  // Bandwidth slider (0.65 KB/s SSE room-state metadata per listener)
+  // Bandwidth slider
   const slider = document.getElementById("listener-slider");
   const listenerCount = document.getElementById("listener-count");
   const bandwidthValue = document.getElementById("bandwidth-value");
-
   function updateBandwidth() {
     if (!slider || !listenerCount || !bandwidthValue) return;
     const count = Math.max(1, Math.min(100, Number(slider.value) || 24));
     listenerCount.textContent = String(count);
     bandwidthValue.textContent = (count * 0.65).toFixed(1);
   }
-
   if (slider) {
     slider.addEventListener("input", updateBandwidth);
     updateBandwidth();
   }
 
-  // Interactive setup command generator
+  // 4-Platform command generator (macOS, Linux, NixOS, Windows)
   const deviceInput = document.getElementById("device-name");
   const osBtns = Array.from(document.querySelectorAll(".os-btn"));
   const installCmd = document.getElementById("install-cmd");
+  const osNote = document.getElementById("os-note");
   const copyBtn = document.getElementById("copy-cmd");
   const copyStatus = document.getElementById("copy-status");
 
@@ -438,6 +503,10 @@
       .slice(0, 24) || "cosmos-station";
   }
 
+  function updateOsNote() {
+    if (osNote) osNote.textContent = t(OS_NOTE_KEY[currentOs] || "cta.noteMacos");
+  }
+
   function updateInstallCommand() {
     if (!installCmd) return;
     const slug = sanitizeRoomSlug(deviceInput ? deviceInput.value : "cosmos-station");
@@ -445,9 +514,12 @@
       installCmd.textContent = `OMNI_ROOM="${slug}" ./install.sh --build`;
     } else if (currentOs === "linux") {
       installCmd.textContent = `OMNI_ROOM="${slug}" npm run tauri build -- --bundles deb,appimage`;
+    } else if (currentOs === "nixos") {
+      installCmd.textContent = `OMNI_ROOM="${slug}" nix develop --command env WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run tauri dev`;
     } else {
       installCmd.textContent = `$env:OMNI_ROOM="${slug}"; npm run tauri build -- --bundles msi,nsis`;
     }
+    updateOsNote();
   }
 
   osBtns.forEach((btn) => {
@@ -457,10 +529,7 @@
       updateInstallCommand();
     });
   });
-
-  if (deviceInput) {
-    deviceInput.addEventListener("input", updateInstallCommand);
-  }
+  if (deviceInput) deviceInput.addEventListener("input", updateInstallCommand);
   updateInstallCommand();
 
   if (copyBtn && installCmd && copyStatus) {
@@ -478,7 +547,6 @@
   const guideDialog = document.getElementById("guide-dialog");
   const openGuideBtn = document.getElementById("open-guide");
   const closeGuideBtn = document.getElementById("close-guide");
-
   if (openGuideBtn && guideDialog && typeof guideDialog.showModal === "function") {
     openGuideBtn.addEventListener("click", () => guideDialog.showModal());
   }
@@ -486,17 +554,14 @@
     closeGuideBtn.addEventListener("click", () => guideDialog.close());
   }
 
-  // Staggered scroll reveals (never stuck hidden if JS or IO unavailable)
+  // Batched scroll reveals (no forced reflow)
   const revealItems = Array.from(document.querySelectorAll("[data-reveal]"));
-  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (!reducedMotion && "IntersectionObserver" in window && revealItems.length) {
     const viewportH = window.innerHeight || 900;
     const initiallyVisible = revealItems.map((el) => el.getBoundingClientRect().top < viewportH * 1.05);
     revealItems.forEach((el, idx) => {
-      el.style.setProperty("--delay", `${(idx % 4) * 70}ms`);
-      if (initiallyVisible[idx]) {
-        el.classList.add("is-visible");
-      }
+      el.style.setProperty("--delay", `${(idx % 4) * 65}ms`);
+      if (initiallyVisible[idx]) el.classList.add("is-visible");
     });
     document.documentElement.classList.add("js-anim");
     const io = new IntersectionObserver(
@@ -508,13 +573,18 @@
           }
         });
       },
-      { threshold: 0.12 }
+      { threshold: 0.1 }
     );
     revealItems.forEach((el) => {
       if (!el.classList.contains("is-visible")) io.observe(el);
     });
   }
 
+  // Initialize taste-skill GSAP ScrollTrigger + Lenis scenes when loaded
+  if (window.Stage && typeof window.Stage.init === "function") {
+    window.Stage.smooth();
+    window.Stage.init();
+  }
+
   applyLang(currentLang);
-  startSlideTimer();
 })();

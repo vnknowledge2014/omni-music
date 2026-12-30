@@ -12,6 +12,7 @@
 ## Download & Releases
 
 - Prebuilt desktop bundles for **macOS** (`arm64` / `x64` `.dmg`), **Linux** (`.deb`, `.AppImage`), and **Windows** (`.msi`, `.exe`) plus `SHA256SUMS.txt` are published automatically on [GitHub Releases](https://github.com/vnknowledge2014/omni_music/releases) whenever a `v*.*.*` tag is pushed.
+- **NixOS**: Run the `.AppImage` with `appimage-run` (or enable `programs.appimage.enable = true;`), or build from source inside the repo's reproducible `nix develop` shell ([`flake.nix`](flake.nix)).
 - Release notes are maintained in [`CHANGELOG.md`](CHANGELOG.md).
 - To bump versions across `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `web/index.html`, and `web/app.js`:
   ```bash
@@ -60,6 +61,26 @@
 3. **`ffmpeg`** & **`yt-dlp`** in `PATH`
 4. **Optional**: Python `3.10+` (`stable-ts`, `torch`) for AI synced lyrics; `@receptron/laya` (`npm install --no-save @receptron/laya`) for local System-1 ONNX; `OmniMusicCLI` (`omnimusic`).
 
+### NixOS Setup
+
+1. **Run a prebuilt `.AppImage` release**:
+   ```nix
+   # /etc/nixos/configuration.nix
+   programs.appimage.enable = true;
+   programs.appimage.binfmt = true;
+   environment.systemPackages = with pkgs; [ ffmpeg yt-dlp appimage-run ];
+   ```
+   ```bash
+   appimage-run ./Omni\ Music_*.AppImage
+   ```
+2. **Develop or build from source via [`flake.nix`](flake.nix)**:
+   ```bash
+   nix develop
+   npm install
+   WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run tauri dev
+   ```
+   *(Set `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Wayland or NVIDIA if WebKit renders blank. Vendored GAP crates require `rustc >= 1.98.1`.)*
+
 ## Setup, Verification & Build
 
 1. **Install dependencies**:
@@ -93,7 +114,8 @@
 
 ## Documentation
 
-- [`web/`](web/) — Static bilingual GitHub Pages product website (`DESIGN.md`, `llms.txt`, interactive DSP showcase, GAP `v2.2.0` SVG architecture diagram).
+- [`flake.nix`](flake.nix) — Reproducible NixOS `devShell` with WebKitGTK, GTK3, ALSA, D-Bus, OpenSSL, Node 22, Rust, `ffmpeg`, and `yt-dlp`.
+- [`web/`](web/) — Static bilingual GitHub Pages product website (`DESIGN.md`, `llms.txt`, Apple-style keynote commercial & 3-chapter demo videos, interactive DSP showcase, GAP `v2.2.0` SVG architecture diagram).
 - [`docs/architecture.md`](docs/architecture.md) — Architecture reference for GAP gateway, Cedar RBAC, Dual-Channel DSP, Listening Rooms v2, and `Obscura`.
 - [`docs/database_schema.md`](docs/database_schema.md) — `library.db` schema and the 4 isolated `{app_data_dir}/gap/` WAL stores.
 - [`docs/features_flow.md`](docs/features_flow.md) — End-to-end sequence flows for the AI Librarian, Rooms v2, PAKE v2, Smart Auto-EQ, and Cordis Undo.

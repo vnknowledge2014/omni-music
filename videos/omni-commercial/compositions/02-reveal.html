@@ -1,0 +1,84 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #0b0c0e;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .stage-frame {
+      position: absolute;
+      left: 112px;
+      top: 74px;
+      width: 1696px;
+      height: 828px;
+      border-radius: 20px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .shot-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center top;
+      display: block;
+      transform-origin: center center;
+    }
+    .caption-bar {
+      position: absolute;
+      left: 112px;
+      right: 112px;
+      bottom: 42px;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .caption-main {
+      margin: 0;
+      font-size: 62px;
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      line-height: 1;
+    }
+    .caption-sub {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 600;
+      color: #ff6d47;
+      letter-spacing: -0.01em;
+    }
+  </style>
+  <div id="root" data-composition-id="s02-reveal" data-width="1920" data-height="1080">
+    <div class="stage-frame" id="rev-frame">
+      <img class="shot-img" id="rev-img" src="assets/screens/ui-library.png" alt="Omni Music desktop library interface" />
+    </div>
+    <div class="caption-bar">
+      <h2 class="caption-main" id="rev-title">Local-first. Zero telemetry.</h2>
+      <p class="caption-sub" id="rev-meta">Tauri v2 · Svelte 5 · Rust</p>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#rev-frame",
+        { clipPath: "inset(18% 22% 18% 22% round 28px)", scale: 0.92, opacity: 0.3 },
+        { clipPath: "inset(0% 0% 0% 0% round 20px)", scale: 1, opacity: 1, duration: 0.72, ease: "power4.out" },
+        0.0
+      );
+      // Apple-calibrated slow push (~4.5%/s)
+      tl.fromTo("#rev-img",
+        { scale: 1.0, y: 0 },
+        { scale: 1.12, y: -24, duration: 3.4, ease: "none" },
+        0.4
+      );
+      tl.fromTo("#rev-title", { y: 36, opacity: 0 }, { y: 0, opacity: 1, duration: 0.48, ease: "power3.out" }, 0.45);
+      tl.fromTo("#rev-meta", { y: 24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0.65);
+      tl.to("#rev-frame", { scale: 1.04, opacity: 0.0, duration: 0.34, ease: "power2.in" }, 3.62);
+      tl.to(["#rev-title", "#rev-meta"], { opacity: 0, y: -18, duration: 0.28, ease: "power2.in" }, 3.65);
+      window.__timelines["s02-reveal"] = tl;
+    })();
+  </script>
+</template>

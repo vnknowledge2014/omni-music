@@ -1,0 +1,173 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #f2f3f5;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #141518;
+    }
+    .dsp-top {
+      position: absolute;
+      left: 120px;
+      right: 120px;
+      top: 76px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+    }
+    .dsp-heading {
+      margin: 0;
+      font-size: 86px;
+      font-weight: 900;
+      letter-spacing: -0.045em;
+      line-height: 0.94;
+    }
+    .dsp-specs {
+      display: flex;
+      gap: 28px;
+      align-items: baseline;
+    }
+    .spec-chip {
+      padding: 16px 26px;
+      background: #141518;
+      color: #eff0f1;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .spec-chip.orange {
+      background: #ff4a1f;
+      color: #141518;
+    }
+    .eq-window {
+      position: absolute;
+      left: 120px;
+      top: 224px;
+      width: 1260px;
+      height: 760px;
+      border-radius: 20px;
+      overflow: hidden;
+      background: #18191b;
+    }
+    .eq-img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      object-position: center center;
+      display: block;
+    }
+    .meter-card {
+      position: absolute;
+      right: 120px;
+      top: 224px;
+      width: 396px;
+      height: 760px;
+      border-radius: 20px;
+      background: #141518;
+      color: #eff0f1;
+      padding: 40px 36px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .meter-label {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0;
+    }
+    .meter-sub {
+      font-size: 28px;
+      font-weight: 400;
+      color: #b7bac2;
+      margin: 8px 0 0;
+    }
+    .meter-bars {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 10px;
+      height: 390px;
+      align-items: end;
+    }
+    .m-col {
+      height: 100%;
+      background: #27292e;
+      display: flex;
+      align-items: flex-end;
+      overflow: hidden;
+    }
+    .m-fill {
+      width: 100%;
+      height: 100%;
+      background: #ff4a1f;
+      transform-origin: bottom center;
+    }
+    .preset-name {
+      margin: 0;
+      font-size: 40px;
+      font-weight: 900;
+      color: #ff4a1f;
+      letter-spacing: -0.03em;
+    }
+  </style>
+  <div id="root" data-composition-id="s03-dsp" data-width="1920" data-height="1080">
+    <div class="dsp-top">
+      <h2 class="dsp-heading" id="dsp-h">10-band Rust DSP.</h2>
+      <div class="dsp-specs">
+        <span class="spec-chip orange" id="spec-cpu">0.0% idle CPU</span>
+        <span class="spec-chip" id="spec-sleep">5s CoreAudio sleep</span>
+      </div>
+    </div>
+    <div class="eq-window" id="eq-win">
+      <img class="eq-img" id="eq-img" src="assets/screens/ui-eq.png" alt="Omni Music 10-band Biquad EQ interface" />
+    </div>
+    <div class="meter-card" id="eq-meter">
+      <div>
+        <p class="meter-label">Biquad IIR</p>
+        <p class="meter-sub">Dual-Channel rodio + cpal</p>
+      </div>
+      <div class="meter-bars">
+        <div class="m-col"><div class="m-fill" id="mf0"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf1"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf2"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf3"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf4"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf5"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf6"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf7"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf8"></div></div>
+        <div class="m-col"><div class="m-fill" id="mf9"></div></div>
+      </div>
+      <p class="preset-name" id="eq-mode">AutoEQ · Harman</p>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      const flat = [0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5];
+      const bass = [0.92,0.84,0.70,0.56,0.46,0.44,0.50,0.56,0.62,0.54];
+      const vocal = [0.36,0.42,0.48,0.58,0.74,0.86,0.88,0.68,0.54,0.46];
+      const auto = [0.76,0.68,0.58,0.50,0.54,0.66,0.78,0.72,0.64,0.58];
+      const fills = Array.from({length:10}, (_,i) => `#mf${i}`);
+
+      tl.fromTo("#dsp-h", { y: 40, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, ease: "power3.out" }, 0.04);
+      tl.fromTo("#spec-cpu", { scale: 0.85, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.36, ease: "back.out(1.4)" }, 0.25);
+      tl.fromTo("#spec-sleep", { scale: 0.85, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.36, ease: "back.out(1.4)" }, 0.42);
+      tl.fromTo("#eq-win", { y: 60, opacity: 0 }, { y: 0, opacity: 1, duration: 0.55, ease: "power3.out" }, 0.12);
+      tl.fromTo("#eq-img", { scale: 1.0 }, { scale: 1.05, duration: 3.4, ease: "none" }, 0.2);
+      tl.fromTo("#eq-meter", { x: 80, opacity: 0 }, { x: 0, opacity: 1, duration: 0.52, ease: "power3.out" }, 0.22);
+
+      fills.forEach((f, i) => {
+        tl.fromTo(f, { scaleY: flat[i] }, { scaleY: bass[i], duration: 0.55, ease: "power3.out" }, 0.55);
+        tl.to(f, { scaleY: vocal[i], duration: 0.55, ease: "power3.inOut" }, 1.6);
+        tl.to(f, { scaleY: auto[i], duration: 0.6, ease: "power3.inOut" }, 2.65);
+      });
+      tl.to("#eq-win", { x: -120, opacity: 0, duration: 0.32, ease: "power3.in" }, 3.64);
+      tl.to("#eq-meter", { x: 120, opacity: 0, duration: 0.32, ease: "power3.in" }, 3.64);
+      window.__timelines["s03-dsp"] = tl;
+    })();
+  </script>
+</template>

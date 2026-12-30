@@ -26,13 +26,19 @@ jobs:
         run: node scripts/bump-version.mjs --check
       - name: Validate static site artifacts
         run: |
+          test -f flake.nix
           test -f web/index.html
           test -f web/styles.css
           test -f web/app.js
           test -f web/DESIGN.md
           test -f web/llms.txt
           test -f web/.nojekyll
+          test -f web/assets/omni-commercial.mp4
+          test -f web/assets/omni-demo.mp4
+          test -f web/assets/omni-commercial-poster.jpg
+          test -f web/assets/omni-demo-poster.jpg
           node --check web/app.js
+          node --check web/scenes/omni-scenes.js
           node --check scripts/bump-version.mjs
           python3 -c 'import pathlib; t = pathlib.Path("web/index.html").read_text(); assert "role=\"img\"" in t and "<title id=\"gap-arch-title\">" in t and "llms.txt" in t, "missing SVG or llms.txt reference"'
 

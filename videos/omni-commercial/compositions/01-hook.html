@@ -1,0 +1,92 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #060708;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .bars-wrap {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      height: 360px;
+    }
+    .eq-b {
+      width: 44px;
+      height: 320px;
+      background: #ff4a1f;
+      transform-origin: center center;
+      border-radius: 4px;
+    }
+    .eq-b.alt {
+      background: #eff0f1;
+    }
+    .hook-title {
+      position: absolute;
+      left: 192px;
+      right: 192px;
+      bottom: 170px;
+      margin: 0;
+      text-align: center;
+      font-size: 96px;
+      font-weight: 900;
+      letter-spacing: -0.045em;
+      line-height: 0.98;
+      color: #eff0f1;
+    }
+    .hook-accent {
+      color: #ff4a1f;
+    }
+  </style>
+  <div id="root" data-composition-id="s01-hook" data-width="1920" data-height="1080">
+    <div class="bars-wrap">
+      <div class="eq-b" id="hb0"></div>
+      <div class="eq-b" id="hb1"></div>
+      <div class="eq-b alt" id="hb2"></div>
+      <div class="eq-b" id="hb3"></div>
+      <div class="eq-b" id="hb4"></div>
+      <div class="eq-b alt" id="hb5"></div>
+      <div class="eq-b" id="hb6"></div>
+      <div class="eq-b" id="hb7"></div>
+      <div class="eq-b alt" id="hb8"></div>
+      <div class="eq-b" id="hb9"></div>
+    </div>
+    <h1 class="hook-title" id="hook-line">
+      <span id="w1">Your music.</span>
+      <span id="w2" class="hook-accent"> Not their cloud.</span>
+    </h1>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      const heights = [0.42, 0.72, 0.96, 0.62, 0.88, 1.0, 0.74, 0.56, 0.84, 0.46];
+      const bars = ["#hb0","#hb1","#hb2","#hb3","#hb4","#hb5","#hb6","#hb7","#hb8","#hb9"];
+      bars.forEach((sel, i) => {
+        const offset = (i - 4.5) * -68;
+        tl.fromTo(sel,
+          { x: offset, scaleY: i === 4 ? 0.12 : 0.01, opacity: i === 4 ? 1 : 0 },
+          { x: 0, scaleY: heights[i], opacity: 1, duration: 0.55, ease: "power3.out" },
+          0.08 + Math.abs(i - 4.5) * 0.04
+        );
+      });
+      // Beat-synced pulse at 1.0s and 1.5s (120 BPM)
+      bars.forEach((sel, i) => {
+        tl.to(sel, { scaleY: heights[(i + 3) % 10], duration: 0.35, ease: "power2.inOut" }, 1.0);
+        tl.to(sel, { scaleY: heights[(i + 6) % 10], duration: 0.35, ease: "power2.inOut" }, 1.5);
+        tl.to(sel, { scaleY: 0.18, y: -140, opacity: 0, duration: 0.45, ease: "power3.in" }, 2.02);
+      });
+      tl.fromTo("#w1", { y: 44, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, ease: "power3.out" }, 0.45);
+      tl.fromTo("#w2", { y: 44, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, ease: "power3.out" }, 0.98);
+      tl.to("#hook-line", { y: -36, opacity: 0, duration: 0.38, ease: "power3.in" }, 2.08);
+      window.__timelines["s01-hook"] = tl;
+    })();
+  </script>
+</template>

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>Omni Music — Keynote Commercial</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #060708;
+        color: #eff0f1;
+        font-family: "Inter", system-ui, sans-serif;
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #060708;
+      }
+      .clip {
+        position: absolute;
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+      }
+    </style>
+    <script src="assets/vendor/gsap.min.js"></script>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="27" data-width="1920" data-height="1080">
+      <div id="bg-base" style="position:absolute;inset:0;background:#060708;"></div>
+
+      <div id="scene-01" class="clip" data-composition-id="s01-hook" data-composition-src="compositions/01-hook.html" data-start="0" data-duration="2.5" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-02" class="clip" data-composition-id="s02-reveal" data-composition-src="compositions/02-reveal.html" data-start="2.5" data-duration="4.0" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-03" class="clip" data-composition-id="s03-dsp" data-composition-src="compositions/03-dsp.html" data-start="6.5" data-duration="4.0" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-04" class="clip" data-composition-id="s04-rooms" data-composition-src="compositions/04-rooms.html" data-start="10.5" data-duration="5.0" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-05" class="clip" data-composition-id="s05-gap" data-composition-src="compositions/05-gap.html" data-start="15.5" data-duration="5.0" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-06" class="clip" data-composition-id="s06-montage" data-composition-src="compositions/06-montage.html" data-start="20.5" data-duration="3.5" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+      <div id="scene-07" class="clip" data-composition-id="s07-endcard" data-composition-src="compositions/07-endcard.html" data-start="24.0" data-duration="3.0" data-track-index="1" data-track-kind="graphics" data-width="1920" data-height="1080"></div>
+
+      <!-- Mastered 120 BPM CC0 soundtrack (closing hit lands at 24.000s) -->
+      <audio id="bed" src="assets/audio/music.wav" data-start="0" data-duration="27" data-volume="0.92" data-track-index="2"></audio>
+
+      <!-- Beat-aligned transition SFX (transient 1 frame after cut) -->
+      <audio id="sfx-w1" src="assets/audio/sfx/whoosh.wav" data-start="2.48" data-duration="0.45" data-volume="0.45" data-track-index="3"></audio>
+      <audio id="sfx-s1" src="assets/audio/sfx/swish.wav" data-start="6.48" data-duration="0.22" data-volume="0.42" data-track-index="3"></audio>
+      <audio id="sfx-w2" src="assets/audio/sfx/whoosh.wav" data-start="10.48" data-duration="0.45" data-volume="0.45" data-track-index="3"></audio>
+      <audio id="sfx-s2" src="assets/audio/sfx/swish.wav" data-start="15.48" data-duration="0.22" data-volume="0.42" data-track-index="3"></audio>
+      <audio id="sfx-riser" src="assets/audio/sfx/riser.wav" data-start="22.0" data-duration="2.0" data-volume="0.35" data-track-index="3"></audio>
+
+      <audio id="sfx-c1" src="assets/audio/sfx/click.wav" data-start="20.53" data-duration="0.05" data-volume="0.38" data-track-index="4"></audio>
+      <audio id="sfx-c2" src="assets/audio/sfx/click.wav" data-start="21.41" data-duration="0.05" data-volume="0.38" data-track-index="4"></audio>
+      <audio id="sfx-c3" src="assets/audio/sfx/click.wav" data-start="22.28" data-duration="0.05" data-volume="0.38" data-track-index="4"></audio>
+      <audio id="sfx-c4" src="assets/audio/sfx/click.wav" data-start="23.16" data-duration="0.05" data-volume="0.38" data-track-index="4"></audio>
+    </div>
+    <script>
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = gsap.timeline({ paused: true });
+    </script>
+  </body>
+</html>

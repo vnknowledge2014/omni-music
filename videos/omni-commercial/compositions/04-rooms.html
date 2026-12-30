@@ -1,0 +1,134 @@
+<template>
+  <style>
+    #root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #060708;
+      overflow: hidden;
+      font-family: "Inter", system-ui, sans-serif;
+      color: #eff0f1;
+    }
+    .room-frame {
+      position: absolute;
+      left: 112px;
+      top: 170px;
+      width: 1696px;
+      height: 786px;
+      border-radius: 20px;
+      overflow: hidden;
+      background: #141517;
+    }
+    .room-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center top;
+      display: block;
+    }
+    .room-top {
+      position: absolute;
+      left: 112px;
+      right: 112px;
+      top: 62px;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .room-h {
+      margin: 0;
+      font-size: 74px;
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      line-height: 1;
+    }
+    .sync-pill {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 26px;
+      background: #ff4a1f;
+      color: #141518;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .sync-dot {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #141518;
+    }
+    .device-strip {
+      position: absolute;
+      left: 112px;
+      right: 112px;
+      bottom: 34px;
+      display: flex;
+      gap: 24px;
+      align-items: center;
+    }
+    .dev-tag {
+      padding: 12px 24px;
+      background: #1f2227;
+      color: #eff0f1;
+      font-size: 28px;
+      font-weight: 700;
+    }
+    .dev-tag.on {
+      background: #eff0f1;
+      color: #141518;
+    }
+    .sync-spec {
+      margin-left: auto;
+      font-size: 28px;
+      font-weight: 700;
+      color: #ff6d47;
+    }
+  </style>
+  <div id="root" data-composition-id="s04-rooms" data-width="1920" data-height="1080">
+    <div class="room-top">
+      <h2 class="room-h" id="room-h">Scan. Sync. Listen together.</h2>
+      <div class="sync-pill" id="sync-pill">
+        <span class="sync-dot" id="sync-dot"></span>
+        <span>Cosmos Station · LIVE</span>
+      </div>
+    </div>
+    <div class="room-frame" id="room-frame">
+      <img class="room-img" id="room-img" src="assets/screens/ui-room.png" alt="Cosmos Station synchronized listening room with guest QR code" />
+    </div>
+    <div class="device-strip">
+      <span class="dev-tag on" id="dv1">Desktop (rodio)</span>
+      <span class="dev-tag" id="dv2">Guest iPhone (QR)</span>
+      <span class="dev-tag" id="dv3">Lounge TV</span>
+      <span class="dev-tag" id="dv4">NixOS Browser</span>
+      <span class="sync-spec" id="sync-spec">±0.2s Web PLL · 1s SSE</span>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#room-h", { x: -50, opacity: 0 }, { x: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0.05);
+      tl.fromTo("#sync-pill", { scale: 0.8, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.4, ease: "back.out(1.5)" }, 0.25);
+      tl.fromTo("#room-frame",
+        { x: 110, opacity: 0, scale: 0.96 },
+        { x: 0, opacity: 1, scale: 1, duration: 0.62, ease: "power4.out" },
+        0.08
+      );
+      tl.fromTo("#room-img", { scale: 1.0 }, { scale: 1.14, x: -45, y: 12, duration: 4.1, ease: "none" }, 0.3);
+      tl.fromTo(["#dv1","#dv2","#dv3","#dv4"],
+        { y: 28, opacity: 0 },
+        { y: 0, opacity: 1, stagger: 0.16, duration: 0.4, ease: "power3.out" },
+        0.55
+      );
+      tl.fromTo("#sync-spec", { opacity: 0 }, { opacity: 1, duration: 0.4 }, 1.25);
+      // Beat-synced pulse on live dot
+      [1.0, 2.0, 3.0, 4.0].forEach((t) => {
+        tl.to("#sync-dot", { scale: 1.5, duration: 0.15, ease: "power2.out" }, t);
+        tl.to("#sync-dot", { scale: 1.0, duration: 0.25, ease: "power2.in" }, t + 0.15);
+      });
+      tl.to("#room-frame", { scale: 1.08, opacity: 0, duration: 0.35, ease: "power3.in" }, 4.62);
+      tl.to([".room-top", ".device-strip"], { opacity: 0, duration: 0.28 }, 4.64);
+      window.__timelines["s04-rooms"] = tl;
+    })();
+  </script>
+</template>
