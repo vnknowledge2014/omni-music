@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="omni-version" content="0.1.0" />
+    <title>Omni Music — Local-First Desktop &amp; LAN Music Hub</title>
+    <meta
+      name="description"
+      content="Omni Music is a local-first desktop and LAN music hub built with Tauri v2, Svelte 5, 10-band Rust DSP, synchronized Listening Rooms, and the Graph Agent Protocol v2.2.0 AI Librarian."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="canonical" href="https://vnknowledge2014.github.io/omni_music/" />
+    <link rel="icon" type="image/png" href="./assets/omni-music-icon.png" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Omni Music — Local-First Desktop &amp; LAN Music Hub" />
+    <meta
+      property="og:description"
+      content="10-band Rust DSP, synchronized LAN Listening Rooms, and a Cedar-guarded Graph Agent Protocol v2.2.0 AI Librarian."
+    />
+    <meta property="og:url" content="https://vnknowledge2014.github.io/omni_music/" />
+    <meta property="og:image" content="https://vnknowledge2014.github.io/omni_music/assets/studio-room.jpg" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=League+Spartan:wght@700&amp;family=Figtree:wght@400;600&amp;display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=League+Spartan:wght@700&amp;family=Figtree:wght@400;600&amp;display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
+
+    <link rel="stylesheet" href="./styles.css" />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("omni-theme");
+          if (saved === "light" || saved === "dark") {
+            document.documentElement.dataset.theme = saved;
+          } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            document.documentElement.dataset.theme = "light";
+          }
+          const lang = localStorage.getItem("omni-lang");
+          if (lang === "vi" || lang === "en") {
+            document.documentElement.lang = lang;
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main" data-i18n="skip">Skip to main content</a>
+
+    <main id="main">
+      <!-- 1. HERO: Striped card beside the room -->
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-card">
+          <div class="eq-band eq-band--hero" aria-hidden="true">
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+          </div>
+
+          <header class="hero-top">
+            <a class="wordmark" href="#main" aria-label="Omni Music home">
+              <img src="./assets/omni-music-icon.png" alt="Omni Music app icon" width="40" height="40" decoding="async" />
+              <span>Omni Music</span>
+            </a>
+
+            <div class="hero-utils">
+              <button
+                type="button"
+                class="util-btn"
+                id="lang-toggle"
+                aria-label="VI: Switch language to Vietnamese"
+              >
+                <span id="lang-label">VI</span>
+              </button>
+              <button
+                type="button"
+                class="util-btn"
+                id="theme-toggle"
+                aria-label="Switch to light theme"
+              >
+                <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4"></circle>
+                  <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="hero-body">
+            <h1 id="hero-title" data-reveal data-i18n="hero.title">Sound that stays yours.</h1>
+            <p class="hero-sub" data-reveal data-i18n="hero.sub">
+              A local-first desktop and LAN music hub with 10-band Rust DSP, synchronized Listening Rooms, and a Cedar-guarded Graph Agent Protocol v2.2.0 AI Librarian.
+            </p>
+            <div class="hero-actions" data-reveal>
+              <a class="btn btn--primary" href="#start" data-i18n="hero.cta">Download v0.1.0</a>
+              <a class="btn btn--ghost" href="#showcase" data-i18n="hero.secondary">Try live DSP</a>
+            </div>
+          </div>
+
+          <nav class="hero-links" aria-label="Primary sections">
+            <a href="#how" data-i18n="nav.arch">Architecture</a>
+            <a href="#features" data-i18n="nav.features">Capabilities</a>
+            <a href="#rooms" data-i18n="nav.rooms">Rooms</a>
+            <a href="#faq" data-i18n="nav.faq">FAQ</a>
+            <a href="https://github.com/vnknowledge2014/omni_music" rel="noreferrer">GitHub</a>
+          </nav>
+        </div>
+
+        <div class="hero-stage" aria-label="Studio photography gallery">
+          <img
+            class="hero-photo is-active"
+            src="./assets/studio-room.jpg"
+            width="1120"
+            height="745"
+            alt="Acoustic wooden studio control room with mixing console, reference monitors, and leather sofa"
+            fetchpriority="high"
+            decoding="sync"
+          />
+          <img
+            class="hero-photo"
+            src="./assets/console-mixer.jpg"
+            width="1120"
+            height="746"
+            alt="Close-up of an analog summing console with matte graphite faders and orange cut switches"
+            loading="lazy"
+            decoding="async"
+          />
+          <img
+            class="hero-photo"
+            src="./assets/studio-mic.jpg"
+            width="1120"
+            height="746"
+            alt="Silver condenser microphone mounted in a dark sound-treated recording booth"
+            loading="lazy"
+            decoding="async"
+          />
+
+          <button
+            type="button"
+            class="stage-control"
+            id="crossfade-toggle"
+          >
+            <svg class="icon icon-pause" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <rect x="6" y="4" width="4" height="16"></rect>
+              <rect x="14" y="4" width="4" height="16"></rect>
+            </svg>
+            <svg class="icon icon-play" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <polygon points="7,4 20,12 7,20"></polygon>
+            </svg>
+            <span id="crossfade-label" data-i18n="hero.pause">Pause</span><span class="sr-only" id="crossfade-sr"> gallery crossfade</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 2. SHOWCASE: One control, blown up -->
+      <section class="showcase" id="showcase" data-channel="personal" aria-labelledby="showcase-title">
+        <div class="showcase-copy" data-reveal>
+          <h2 id="showcase-title" data-i18n="showcase.titlePersonal">Play personal audio</h2>
+          <p data-i18n="showcase.descPersonal">
+            Switch between isolated Personal and Room sinks on the dedicated Dual-Channel Rust DSP thread, or audition a 10-band Biquad IIR curve below.
+          </p>
+          <div class="preset-strip" role="tablist" aria-label="10-band EQ presets">
+            <button type="button" class="preset-btn is-selected" role="tab" aria-selected="true" data-preset="flat" data-i18n="eq.flat">Reference</button>
+            <button type="button" class="preset-btn" role="tab" aria-selected="false" data-preset="vocal" data-i18n="eq.vocal">Vocal</button>
+            <button type="button" class="preset-btn" role="tab" aria-selected="false" data-preset="bass" data-i18n="eq.bass">Warm Bass</button>
+            <button type="button" class="preset-btn" role="tab" aria-selected="false" data-preset="studio" data-i18n="eq.studio">AutoEQ</button>
+          </div>
+          <p class="showcase-readout" id="eq-summary" aria-live="polite" data-i18n="eq.readoutFlat">
+            Active preset: Reference (0.0 dB anti-clipping pre-gain across 10 bands).
+          </p>
+        </div>
+
+        <div class="poster-control" data-ui>
+          <button
+            type="button"
+            class="channel-switch"
+            id="channel-switch"
+            aria-label="Personal / Room: Toggle playback source"
+          >
+            <span class="channel-option is-on" data-opt="personal" data-i18n="showcase.personal">Personal</span>
+            <span class="channel-option" data-opt="room" data-i18n="showcase.room">Room</span>
+          </button>
+
+          <div class="dsp-bars" id="dsp-bars" role="img" aria-label="10-band equalizer curve showing current gain per frequency band">
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+            <span class="dsp-col"><span class="dsp-fill" style="--gain: 0.50;"></span></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. HOW IT WORKS: One card, four fields + GAP v2.2.0 SVG diagram -->
+      <section class="how" id="how" aria-labelledby="how-title">
+        <div class="four-fields">
+          <article class="field-panel field-panel--1" data-reveal>
+            <h2 id="how-title" class="field-heading" data-i18n="how.title">How a track moves</h2>
+            <div class="track-card" data-ui>
+              <strong data-i18n="how.card1Title">Request queued</strong>
+              <p data-i18n="how.card1Meta">Desktop, Mobile QR, or AI</p>
+              <span class="mini-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+            </div>
+            <p class="field-clause" data-i18n="how.step1">First it enters through one typed GAP-QL door.</p>
+          </article>
+
+          <article class="field-panel field-panel--2" data-reveal>
+            <div class="track-card" data-ui>
+              <strong data-i18n="how.card2Title">Cedar evaluated</strong>
+              <p data-i18n="how.card2Meta">Origin + Rule-of-Two checked</p>
+              <span class="mini-bars mini-bars--2" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+            </div>
+            <p class="field-clause" data-i18n="how.step2">Then Cedar checks scope and provenance before execution.</p>
+          </article>
+
+          <article class="field-panel field-panel--3" data-reveal>
+            <div class="track-card" data-ui>
+              <strong data-i18n="how.card3Title">Connector runs</strong>
+              <p data-i18n="how.card3Meta">148 typed ops, 0 opaque JSON</p>
+              <span class="mini-bars mini-bars--3" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+            </div>
+            <p class="field-clause" data-i18n="how.step3">Next the Rust sink decodes, equalizes, and caches.</p>
+          </article>
+
+          <article class="field-panel field-panel--4" data-reveal>
+            <div class="track-card" data-ui>
+              <strong data-i18n="how.card4Title">Receipt sealed</strong>
+              <p data-i18n="how.card4Meta">Ed25519 + SSE room sync</p>
+              <span class="mini-bars mini-bars--4" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+            </div>
+            <p class="field-clause" data-i18n="how.step4">Finally every listener syncs and lossless undo stays ready.</p>
+          </article>
+        </div>
+
+        <div class="arch-band">
+          <div class="arch-head" data-reveal>
+            <h3 data-i18n="arch.title">GAP v2.2.0 control plane</h3>
+            <p>
+              <span data-i18n="arch.subA">One registered Tauri IPC command (</span><code>gap_execute</code><span data-i18n="arch.subB">) and one Axum port (</span><code>:37711</code><span data-i18n="arch.subC">) serve desktop, web, mobile QR, CLI, MCP, and A2A peers over 22 zero-fork vendored crates.</span>
+            </p>
+          </div>
+
+          <div class="svg-frame" data-reveal>
+            <svg
+              viewBox="0 0 920 300"
+              width="920"
+              height="300"
+              role="img"
+              aria-labelledby="gap-arch-title gap-arch-desc"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              <title id="gap-arch-title">Omni Music GAP v2.2.0 Control Plane</title>
+              <desc id="gap-arch-desc">Requests flow from Desktop, Web/LAN, Mobile QR, and CLI clients through the Cedar-guarded GAP Gateway to 7 Native Graph Connectors (148 typed ops), Dual-Channel Rust DSP, SSE Listening Rooms, the AI Librarian, and SQLite WAL stores.</desc>
+              <defs>
+                <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--diag-muted)"></path>
+                </marker>
+                <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--diag-accent)"></path>
+                </marker>
+              </defs>
+
+              <!-- Background -->
+              <rect x="0" y="0" width="920" height="300" rx="16" fill="var(--diag-bg)"></rect>
+
+              <!-- 1. Orthogonal arrows -->
+              <path d="M 192 88 L 264 88" stroke="var(--diag-accent)" stroke-width="2" fill="none" marker-end="url(#arrow-accent)"></path>
+              <path d="M 448 88 L 520 88" stroke="var(--diag-accent)" stroke-width="2" fill="none" marker-end="url(#arrow-accent)"></path>
+              <path d="M 696 88 L 756 88" stroke="var(--diag-muted)" stroke-width="2" fill="none" marker-end="url(#arrow-muted)"></path>
+              <path d="M 356 188 L 356 128" stroke="var(--diag-muted)" stroke-width="2" fill="none" marker-end="url(#arrow-muted)"></path>
+              <path d="M 608 128 L 608 188" stroke="var(--diag-muted)" stroke-width="2" fill="none" marker-end="url(#arrow-muted)"></path>
+              <path d="M 696 228 L 818 228 Q 826 228 826 220 L 826 128" stroke="var(--diag-muted)" stroke-width="2" fill="none" marker-end="url(#arrow-muted)"></path>
+
+              <!-- 2. Opaque label masks (declared before nodes, 6-10px gap from stroke) -->
+              <rect x="198" y="60" width="60" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="228" y="73" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">GAP-QL</text>
+
+              <rect x="456" y="60" width="56" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="484" y="73" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">CEDAR</text>
+
+              <rect x="702" y="60" width="48" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="726" y="73" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">IPC</text>
+
+              <rect x="364" y="148" width="64" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="396" y="161" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">5 TOOLS</text>
+
+              <rect x="616" y="148" width="64" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="648" y="161" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">WAL TX</text>
+
+              <rect x="726" y="200" width="64" height="18" rx="4" fill="var(--diag-bg)"></rect>
+              <text x="758" y="213" text-anchor="middle" font-size="11" font-weight="600" fill="var(--diag-ink)">SYNC EQ</text>
+
+              <!-- 3. Nodes (4px grid, single focal accent) -->
+              <g data-node="clients">
+                <rect x="24" y="48" width="168" height="80" rx="12" fill="var(--diag-card)"></rect>
+                <text x="40" y="80" font-size="15" font-weight="700" fill="var(--diag-ink)">Clients</text>
+                <text x="40" y="102" font-size="12" fill="var(--diag-muted)">Desktop, QR, CLI</text>
+              </g>
+
+              <g data-node="gateway">
+                <rect x="264" y="48" width="184" height="80" rx="12" fill="var(--diag-accent)"></rect>
+                <text x="280" y="80" font-size="15" font-weight="700" fill="var(--diag-accent-ink)">GAP Gateway</text>
+                <text x="280" y="102" font-size="12" fill="var(--diag-accent-ink)">Cedar + A2A lite + UDS</text>
+              </g>
+
+              <g data-node="connectors">
+                <rect x="520" y="48" width="176" height="80" rx="12" fill="var(--diag-card)"></rect>
+                <text x="536" y="80" font-size="15" font-weight="700" fill="var(--diag-ink)">7 Connectors</text>
+                <text x="536" y="102" font-size="12" fill="var(--diag-muted)">148 typed operations</text>
+              </g>
+
+              <g data-node="dsp">
+                <rect x="756" y="48" width="140" height="80" rx="12" fill="var(--diag-card)"></rect>
+                <text x="772" y="80" font-size="15" font-weight="700" fill="var(--diag-ink)">DSP &amp; Rooms</text>
+                <text x="772" y="102" font-size="12" fill="var(--diag-muted)">rodio + SSE 1s</text>
+              </g>
+
+              <g data-node="librarian">
+                <rect x="264" y="188" width="184" height="80" rx="12" fill="var(--diag-card)"></rect>
+                <text x="280" y="220" font-size="15" font-weight="700" fill="var(--diag-ink)">AI Librarian</text>
+                <text x="280" y="242" font-size="12" fill="var(--diag-muted)">System-1 + LLM loop</text>
+              </g>
+
+              <g data-node="stores">
+                <rect x="520" y="188" width="176" height="80" rx="12" fill="var(--diag-card)"></rect>
+                <text x="536" y="220" font-size="15" font-weight="700" fill="var(--diag-ink)">WAL Stores</text>
+                <text x="536" y="242" font-size="12" fill="var(--diag-muted)">library.db + 4 GAP DBs</text>
+              </g>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. FEATURES: Specimens on colour tiles -->
+      <section class="features" id="features" aria-labelledby="features-title">
+        <div class="features-lead" data-reveal>
+          <h2 id="features-title" data-i18n="features.title">Built like audio gear</h2>
+          <p data-i18n="features.sub">
+            Five local subsystems designed for low latency, lossless rollback, and zero cloud lock-in.
+          </p>
+        </div>
+
+        <div class="specimens">
+          <figure class="specimen" data-reveal>
+            <div class="specimen-tile specimen-tile--light">
+              <img
+                class="specimen-cutout"
+                src="./assets/headphones.jpg"
+                width="840"
+                height="672"
+                alt="Studio reference headphones with coiled cable isolated on a light background"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <figcaption>
+              <strong data-i18n="feat.1Title">Dual-Channel Rust DSP</strong>
+              <span data-i18n="feat.1Fact">10-band Biquad EQ with AutoEQ and 5s CoreAudio idle hibernation.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="specimen specimen--wide" data-reveal>
+            <div class="specimen-tile specimen-tile--dark">
+              <img
+                class="specimen-photo"
+                src="./assets/equalizer-hw.jpg"
+                width="1120"
+                height="369"
+                alt="Yamaha EQ-500 hardware graphic equalizer with glowing orange spectrum bars"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <figcaption>
+              <strong data-i18n="feat.2Title">Two-Phase Smart Auto-EQ</strong>
+              <span data-i18n="feat.2Fact">Instant System-1 curve lookup refined by cached 70/30 hybrid LLM tuning.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="specimen" data-reveal>
+            <div class="specimen-tile specimen-tile--surface">
+              <img
+                class="specimen-photo"
+                src="./assets/turntable.jpg"
+                width="960"
+                height="720"
+                alt="Direct-drive vinyl turntable tonearm resting over a record"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <figcaption>
+              <strong data-i18n="feat.3Title">Chromaprint Upgrade</strong>
+              <span data-i18n="feat.3Fact">Progressive YouTube streaming hot-swaps to matching local lossless files.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="specimen" data-reveal>
+            <div class="specimen-tile specimen-tile--light">
+              <img
+                class="specimen-photo"
+                src="./assets/vinyl-shelf.jpg"
+                width="960"
+                height="720"
+                alt="Rows of vinyl record sleeves sorted inside wooden crates"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <figcaption>
+              <strong data-i18n="feat.4Title">Cordis Physical Tag Undo</strong>
+              <span data-i18n="feat.4Fact">Snapshots original ID3, Vorbis, and MP4 tags before every AI mutation.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="specimen" data-reveal>
+            <div class="specimen-tile specimen-tile--dark">
+              <img
+                class="specimen-photo"
+                src="./assets/headphones-desk.webp"
+                width="1024"
+                height="668"
+                alt="Studio headphones resting beside a pop-filtered condenser microphone"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <figcaption>
+              <strong data-i18n="feat.5Title">PAKE v2 &amp; Shazam Mic</strong>
+              <span data-i18n="feat.5Fact">Zero-cleartext Crockford pairing, guest QR rooms, and mic identification.</span>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 5. STATS: Figure set by a slider -->
+      <section class="stats" id="rooms" aria-labelledby="stats-title">
+        <div class="stats-top" data-reveal>
+          <h2 id="stats-title" data-i18n="stats.title">How many listeners in your room?</h2>
+          <div class="slider-box" data-ui>
+            <div class="slider-meta">
+              <label for="listener-slider" data-i18n="stats.label">Connected listeners (LAN or Tunnel)</label>
+              <span id="listener-count">24</span>
+            </div>
+            <input
+              id="listener-slider"
+              type="range"
+              min="1"
+              max="100"
+              step="1"
+              value="24"
+              aria-describedby="stats-formula"
+            />
+          </div>
+        </div>
+
+        <div class="stats-bottom" data-reveal>
+          <p class="mega-figure">
+            <span id="bandwidth-value">15.6</span><span class="mega-unit">KB/s</span>
+          </p>
+          <p class="stats-formula" id="stats-formula" data-i18n="stats.formula">
+            Calculated at 0.65 KB/s per listener for 1s SSE room-state metadata sync and heartbeats; audio streams separately with a 1 MiB ranged relay cap.
+          </p>
+        </div>
+      </section>
+
+      <!-- 6. FAQ: Accordion of filled tiles -->
+      <section class="faq" id="faq" aria-labelledby="faq-title">
+        <div class="faq-head" data-reveal>
+          <h2 id="faq-title" data-i18n="faq.title">Common questions</h2>
+        </div>
+
+        <div class="faq-list">
+          <details name="omni-faq" class="faq-tile" open>
+            <summary>
+              <span data-i18n="faq.q1">Does Omni Music work offline without cloud accounts?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p data-i18n="faq.a1">
+                Yes. Local playback, 10-band Rust DSP, SQLite FTS5 search, 7 self-hosted fonts, and listening rooms over your home LAN work offline with no account or telemetry.
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q2">How does an AI agent control Omni Music safely?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p data-i18n="faq.a2">
+                Every internal and external call passes through 7 Native Graph Connectors (148 typed GAP-QL ops) checked by default-deny Cedar policy, TransportOrigin provenance, Rule-of-Two taint tracking, and Ed25519 approval for destructive actions.
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q3">Can café guests join a Listening Room without installing an app?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p data-i18n="faq.a3">
+                Yes. Guests scan a rotatable QR code on desktop or TV screens to open the web client over LAN or Cloudflare Tunnel, request songs, upvote the queue, and hear synchronized playback via the 3-zone Web PLL drift controller.
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q4">Which AI models are supported for the Librarian and System-1?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p data-i18n="faq.a4">
+                System-2 connects to local Ollama, OpenAI-compatible gateways, or native Anthropic endpoints. Optional System-1 (Laya ONNX on port 8788, Gemini Decision, or Jev) handles fast intent routing in milliseconds.
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q5">Is there a CLI or MCP server for external agents?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p>
+                <span data-i18n="faq.a5a">Yes. Omni Music exposes 5 fixed GAP meta-tools over HTTP /mcp and NGC-over-UDS at </span><code>~/.gap/run/omni-music.sock</code><span data-i18n="faq.a5b">, alongside the companion OmniMusicCLI with 22 subcommands and stdio MCP bridging.</span>
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q6">What happens if the AI edits song tags I wanted to keep?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p>
+                <span data-i18n="faq.a6a">Before mutating physical ID3, Vorbis, or MP4 tags, Omni Music snapshots original metadata via lofty into </span><code>agent_undo_log</code><span data-i18n="faq.a6b"> so Cordis Undo restores both SQLite rows and audio files on disk.</span>
+              </p>
+            </div>
+          </details>
+
+          <details name="omni-faq" class="faq-tile">
+            <summary>
+              <span data-i18n="faq.q7">What is the test coverage and license?</span>
+              <span class="faq-plus" aria-hidden="true"></span>
+            </summary>
+            <div class="faq-body">
+              <p data-i18n="faq.a7">
+                Omni Music is licensed under AGPL-3.0-only and verified with 540 Rust library tests, 58 Vitest suites (765 tests), and 889 symmetric en/vi/zh locale keys.
+              </p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- 7. CTA: First step, already open -->
+      <section class="cta" id="start" aria-labelledby="cta-title">
+        <div class="cta-left" data-reveal>
+          <h2 id="cta-title" data-i18n="cta.title">Own every track.</h2>
+          <p data-i18n="cta.sub">
+            Pick your platform to generate the local install command, or jump straight to GitHub Releases for signed builds.
+          </p>
+        </div>
+
+        <div class="cta-dialog" data-ui>
+          <h3 data-i18n="cta.dialogTitle">Start Omni Music</h3>
+          <p class="field-hint" id="device-hint" data-i18n="cta.hint">
+            Lowercase letters, numbers, or hyphens (up to 24 chars).
+          </p>
+          <label class="sr-only" for="device-name" data-i18n="cta.deviceLabel">Room or device name</label>
+          <input
+            id="device-name"
+            type="text"
+            maxlength="24"
+            value="cosmos-station"
+            aria-describedby="device-hint"
+            autocomplete="off"
+          />
+
+          <div class="os-switch" role="group" aria-label="Operating system">
+            <button type="button" class="os-btn is-selected" data-os="macos">macOS</button>
+            <button type="button" class="os-btn" data-os="linux">Linux</button>
+            <button type="button" class="os-btn" data-os="windows">Windows</button>
+          </div>
+
+          <pre class="cmd-box"><code id="install-cmd">./install.sh --build</code></pre>
+
+          <div class="dialog-actions">
+            <button type="button" class="btn btn--dark" id="copy-cmd" data-i18n="cta.copy">Copy command</button>
+            <button type="button" class="btn btn--outline-dark" id="open-guide" data-i18n="cta.guide">Setup checklist</button>
+          </div>
+          <p class="copy-status" id="copy-status" aria-live="polite"></p>
+        </div>
+      </section>
+    </main>
+
+    <!-- 8. FOOTER: The mark, built large -->
+    <footer class="footer">
+      <div class="eq-band eq-band--footer" aria-hidden="true">
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+      </div>
+
+      <div class="block-mark" aria-label="Omni Music">
+        <span class="mark-row">
+          <span class="mark-tile" style="--h: 72%;">O</span>
+          <span class="mark-tile" style="--h: 100%;">M</span>
+          <span class="mark-tile" style="--h: 82%;">N</span>
+          <span class="mark-tile" style="--h: 64%;">I</span>
+        </span>
+        <span class="mark-row">
+          <span class="mark-tile mark-tile--accent" style="--h: 92%;">M</span>
+          <span class="mark-tile" style="--h: 68%;">U</span>
+          <span class="mark-tile" style="--h: 100%;">S</span>
+          <span class="mark-tile" style="--h: 76%;">I</span>
+          <span class="mark-tile" style="--h: 86%;">C</span>
+        </span>
+      </div>
+
+      <div class="footer-grid">
+        <div class="footer-cols">
+          <div class="footer-col">
+            <h3 data-i18n="foot.product">Product</h3>
+            <a href="#showcase" data-i18n="foot.dsp">Dual-Channel DSP</a>
+            <a href="#how" data-i18n="nav.arch">Architecture</a>
+            <a href="#features" data-i18n="nav.features">Capabilities</a>
+            <a href="#rooms" data-i18n="nav.rooms">Rooms</a>
+          </div>
+          <div class="footer-col">
+            <h3 data-i18n="foot.docs">Docs</h3>
+            <a href="https://github.com/vnknowledge2014/omni_music/blob/main/docs/architecture.md" rel="noreferrer">Architecture</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/blob/main/docs/database_schema.md" rel="noreferrer">Schema</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/blob/main/docs/features_flow.md" rel="noreferrer">Feature flows</a>
+            <a href="./llms.txt">llms.txt</a>
+          </div>
+          <div class="footer-col">
+            <h3 data-i18n="foot.releases">Releases</h3>
+            <a href="https://github.com/vnknowledge2014/omni_music/releases" rel="noreferrer">GitHub Releases</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/blob/main/CHANGELOG.md" rel="noreferrer">Changelog</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/actions" rel="noreferrer">CI / CD</a>
+            <a href="./DESIGN.md">DESIGN.md</a>
+          </div>
+          <div class="footer-col">
+            <h3 data-i18n="foot.source">Source</h3>
+            <a href="https://github.com/vnknowledge2014/omni_music" rel="noreferrer">GitHub Repo</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/blob/main/LICENSE" rel="noreferrer">AGPL-3.0-only</a>
+            <a href="https://github.com/vnknowledge2014/omni_music/issues" rel="noreferrer">Issues</a>
+          </div>
+        </div>
+
+        <div class="footer-meta">
+          <p><span data-i18n="foot.endpoint">Default local hub:</span> <code>127.0.0.1:37711</code></p>
+          <p><span data-i18n="foot.uds">Local UDS peer:</span> <code>~/.gap/run/omni-music.sock</code></p>
+          <p><span data-i18n="foot.version">Current build:</span> v<span data-omni-version>0.1.0</span> · GAP v2.2.0</p>
+        </div>
+      </div>
+
+      <p class="credits">
+        Pictures:
+        <a href="https://commons.wikimedia.org/wiki/Special:Redirect/page/203190714" rel="noreferrer">“Ingridstudion kontrollrummet med mixerbord och soffa”</a> by Mattias Ek, Stadsmuseet i Stockholm (<a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a>);
+        <a href="https://commons.wikimedia.org/w/index.php?curid=68992458" rel="noreferrer">“SSL XLogic X-Desk SuperAnalogue summing mixer”</a> by g_sakketos (<a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en/" rel="noreferrer">CC0</a>);
+        <a href="https://commons.wikimedia.org/w/index.php?curid=104636156" rel="noreferrer">“Silver and black studio microphone condenser”</a> by Jonathan Velasquez (<a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en/" rel="noreferrer">CC0</a>);
+        <a href="https://commons.wikimedia.org/w/index.php?curid=39415848" rel="noreferrer">“Audio Technica ATH-M50 Headphones”</a> by Fletcher6 (<a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a>);
+        <a href="https://commons.wikimedia.org/w/index.php?curid=25059770" rel="noreferrer">“Yamaha EQ-500 Graphic Equalizer”</a> by Touho_T (<a href="https://creativecommons.org/licenses/by/2.0/" rel="noreferrer">CC BY 2.0</a>);
+        <a href="https://commons.wikimedia.org/w/index.php?curid=85142524" rel="noreferrer">“Kazantip, Popovka, Crimea, Technics turntable, Vinyl turntable”</a> by Vyacheslav Argenberg (<a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a>);
+        <a href="https://commons.wikimedia.org/wiki/File:Vinyl_Store.jpg" rel="noreferrer">“Vinyl Store”</a> by Celsoazevedo (<a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noreferrer">CC0</a>);
+        <a href="https://www.rawpixel.com/image/3288819/free-photo-image-cc0-creative-commons" rel="noreferrer">“Professional studio headphones resting condenser”</a> (<a href="https://creativecommons.org/publicdomain/zero/1.0/" rel="noreferrer">CC0</a>).
+      </p>
+
+      <div class="footer-bottom">
+        <span>Omni Music · AGPL-3.0-only · v<span data-omni-version>0.1.0</span></span>
+        <a class="btn btn--primary" href="#main" data-i18n="foot.top">Back to top</a>
+      </div>
+    </footer>
+
+    <!-- Native modal dialog for setup checklist -->
+    <dialog id="guide-dialog" closedby="any" aria-labelledby="guide-title">
+      <div class="guide-head">
+        <h2 id="guide-title" data-i18n="guide.title">Local setup checklist</h2>
+        <button type="button" class="util-btn" id="close-guide" aria-label="Close setup checklist">
+          <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M5 5l14 14M19 5L5 19"></path>
+          </svg>
+        </button>
+      </div>
+      <ol class="guide-list">
+        <li data-i18n="guide.s1">Install Node.js 22+, Rust 1.98.1+, ffmpeg, and yt-dlp.</li>
+        <li><span data-i18n="guide.s2a">Run</span> <code>npm install</code> <span data-i18n="guide.s2b">and verify with</span> <code>npm run check &amp;&amp; npm test</code>.</li>
+        <li><span data-i18n="guide.s3a">Launch desktop dev mode with</span> <code>npm run tauri dev</code> <span data-i18n="guide.s3b">or package via</span> <code>./install.sh --build</code>.</li>
+        <li data-i18n="guide.s4">Optional: connect Ollama or an OpenAI-compatible gateway in Settings, and toggle System-1 Laya ONNX when ready.</li>
+      </ol>
+      <div class="guide-actions">
+        <a class="btn btn--primary" href="https://github.com/vnknowledge2014/omni_music/releases" rel="noreferrer" data-i18n="guide.releases">Open GitHub Releases</a>
+        <form method="dialog">
+          <button type="submit" class="btn btn--ghost-dark" data-i18n="guide.close">Close</button>
+        </form>
+      </div>
+    </dialog>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

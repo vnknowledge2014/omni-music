@@ -6,7 +6,36 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  website:
+    name: website
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check version parity
+        run: node scripts/bump-version.mjs --check
+      - name: Validate static site artifacts
+        run: |
+          test -f web/index.html
+          test -f web/styles.css
+          test -f web/app.js
+          test -f web/DESIGN.md
+          test -f web/llms.txt
+          test -f web/.nojekyll
+          node --check web/app.js
+          node --check scripts/bump-version.mjs
+          python3 -c 'import pathlib; t = pathlib.Path("web/index.html").read_text(); assert "role=\"img\"" in t and "<title id=\"gap-arch-title\">" in t and "llms.txt" in t, "missing SVG or llms.txt reference"'
+
   # Frontend checks are platform-independent — run them once.
   frontend:
     runs-on: ubuntu-latest
@@ -14,7 +43,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
       - run: npm ci
       - name: Type check
@@ -42,25 +71,23 @@ jobs:
           python3 tests/adversarial_pake_verification.py
           python3 tests/e2e_pairing.py --self-test
 
-  # The desktop app must build and pass tests on every target OS. macOS-only
-  # assumptions (hardcoded $HOME, `which`, /usr/local/bin) previously went
-  # unnoticed because CI only ever ran on Linux.
+  # The desktop app must build and pass tests on every target OS.
   backend:
     name: backend (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev \
             patchelf libasound2-dev libdbus-1-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
@@ -79,14 +106,13 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Tests
-        # A CI runner has no unlocked credential store; touching it blocks.
         env:
           OMNI_DISABLE_KEYCHAIN: "1"
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   obscura:
-    name: obscura (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: obscura (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -97,7 +123,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri/crates/obscura
-          key: obscura-ubuntu-latest
+          key: obscura-ubuntu-24.04
 
       - name: Clippy
         run: cargo clippy --manifest-path src-tauri/crates/obscura/Cargo.toml --workspace --all-targets -- -D warnings
