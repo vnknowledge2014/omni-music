@@ -1701,7 +1701,7 @@ impl NgcPeerBackend for OmniPeerBackend {
                     meta: Some(MetaSummary {
                         node_categories: engine.catalog_node_categories(),
                         edge_predicates: vec!["track".to_owned(), "tracks".to_owned()],
-                        synopsis_hint: "Omni Music GAP v2.0.1 hub: library, EQ/audio, sync, listening rooms, media search/download, AI librarian, and system controls.".to_owned(),
+                        synopsis_hint: "Omni Music GAP v2.2.0 hub: library, EQ/audio, sync, listening rooms, media search/download, AI librarian, and system controls.".to_owned(),
                     }),
                     auth: Some(AuthRequirements {
                         scopes: effective_scopes,

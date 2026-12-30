@@ -13,6 +13,7 @@ use gap_a2a::wire::{
     A2aArtifact, A2aMessage, A2aPart, A2aRole, A2aStreamEvent, A2aTask, A2aTaskState,
     A2aTaskStatus, TraceExtension,
 };
+use gap_core::artifact::MediaStage;
 use gap_core::clock::{Clock, Timestamp};
 use gap_core::context::RequestContext;
 use gap_core::error::{ErrorCode, GapError, GapResult, MAX_ERROR_MESSAGE_CHARS};
@@ -36,6 +37,17 @@ const A2A_TASK_PAYLOAD_KIND: &str = "a2a_task";
 
 /// Metadata key set on tasks executed via `OmniA2aTaskBackend::handle_text_message` (`CMP-029`).
 const OMNI_AGENT_TASK_META_KEY: &str = "omniAgentTask";
+
+fn a2a_state_to_progress(state: A2aTaskState) -> (MediaStage, f32) {
+    match state {
+        A2aTaskState::Submitted => (MediaStage::Queued, 0.0),
+        A2aTaskState::Working => (MediaStage::Rendering, 50.0),
+        A2aTaskState::InputRequired | A2aTaskState::AuthRequired => (MediaStage::Verifying, 50.0),
+        A2aTaskState::Completed => (MediaStage::Completed, 100.0),
+        A2aTaskState::Failed | A2aTaskState::Rejected => (MediaStage::Failed, 100.0),
+        A2aTaskState::Canceled => (MediaStage::Cancelled, 100.0),
+    }
+}
 
 #[derive(Clone)]
 pub struct OmniA2aTextAgent {
@@ -1203,6 +1215,19 @@ impl A2aTaskBackend for OmniA2aTaskBackend {
                     metadata: BTreeMap::new(),
                 },
             ];
+            let (stage, percent) = a2a_state_to_progress(task.status.state);
+            let progress_ev = A2aStreamEvent::ProgressUpdate {
+                task_id: task.id.clone(),
+                context_id: task.context_id.clone(),
+                stage,
+                percent,
+                eta_secs: None,
+                preview_artifact: None,
+                checkpoint_token: None,
+                metadata: BTreeMap::new(),
+            };
+            progress_ev.validate()?;
+            events.push(progress_ev);
             for (idx, artifact) in task.artifacts.iter().enumerate() {
                 events.push(A2aStreamEvent::ArtifactUpdate {
                     task_id: task.id.clone(),

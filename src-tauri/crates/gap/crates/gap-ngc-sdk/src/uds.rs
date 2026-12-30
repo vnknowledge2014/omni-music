@@ -13,25 +13,33 @@ use std::collections::BTreeSet;
 #[cfg(not(unix))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
+#[cfg(unix)]
 use gap_proto::ngc::v1::{
     CancelTaskRequest, DescribeRequest, DescribeResponse, Event, ExplainResponse, GetTaskRequest,
     HealthRequest, HealthResponse, MutateRequest, MutateResponse, QueryRequest, QueryResponse,
     SketchRequest, SketchResponse, StartTaskRequest, SubscribeRequest, TaskStatus,
     WatchTaskRequest,
 };
+#[cfg(unix)]
 use tokio::io::{AsyncWriteExt as _, BufReader};
+#[cfg(unix)]
 use tokio::sync::Semaphore;
+#[cfg(unix)]
 use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 
-use crate::connector::{BoxStream, CallScope, Connector, NgcResult};
+#[cfg(unix)]
+use crate::connector::{BoxStream, CallScope};
+use crate::connector::{Connector, NgcResult};
 use crate::core::ServerCore;
+use crate::stdio::StdioClientConfig;
+#[cfg(unix)]
 use crate::stdio::{
-    JSONRPC_CONNECTOR_ERROR, StdioClientConfig, StdioRpcClient, encode_jsonrpc_error,
-    serve_stdio_with_shutdown,
+    JSONRPC_CONNECTOR_ERROR, StdioRpcClient, encode_jsonrpc_error, serve_stdio_with_shutdown,
 };
 
 /// Canonical machine-readable error code stamped in `NgcErrorInfo.details["gap_code"]`
@@ -1019,7 +1027,7 @@ mod non_unix_stub {
     }
 
     impl UdsConnectorClient {
-        /// Returns `InvalidArgument` on non-Unix hosts where Unix domain sockets do not exist.
+        /// Returns `Unimplemented` on non-Unix hosts where Unix domain sockets do not exist.
         ///
         /// # Errors
         /// Always returns `NgcErrorCode::Unimplemented`.
@@ -1030,6 +1038,32 @@ mod non_unix_stub {
                 "Unix domain sockets (unix://) are not supported on non-Unix hosts",
             ))
         }
+
+        /// Returns `Unimplemented` on non-Unix hosts where Unix domain sockets do not exist.
+        ///
+        /// # Errors
+        /// Always returns `NgcErrorCode::Unimplemented`.
+        pub async fn connect_with_config(
+            socket_path: &Path,
+            _config: StdioClientConfig,
+        ) -> NgcResult<Self> {
+            Self::connect(socket_path).await
+        }
+
+        /// Returns the configured socket path.
+        #[must_use]
+        pub fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+
+        /// Always returns `true` on non-Unix hosts.
+        #[must_use]
+        pub const fn is_closed(&self) -> bool {
+            true
+        }
+
+        /// No-op on non-Unix hosts.
+        pub fn close(&self) {}
     }
 }
 

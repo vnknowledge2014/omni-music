@@ -1047,7 +1047,7 @@ impl OmniGapEngine {
         Arc::clone(&self.inner.redactor)
     }
 
-    /// Returns the detected host [`gap_core::hw_profile::HardwareProfile`] (`GAP v2.0.1`, `M21`).
+    /// Returns the detected host [`gap_core::hw_profile::HardwareProfile`] (`GAP v2.2.0`, `M21`).
     #[must_use]
     pub fn hardware_profile(&self) -> Arc<gap_core::hw_profile::HardwareProfile> {
         Arc::clone(&self.inner.hardware_profile)
@@ -1074,7 +1074,7 @@ impl OmniGapEngine {
     }
 
     /// Evaluates batch operation visibility using the snapshot-pinned Cedar
-    /// [`ResourceEquivalenceIndex`] bitset (`GAP v2.0.1`, `M21`).
+    /// [`ResourceEquivalenceIndex`] bitset (`GAP v2.2.0`, `M21`).
     #[must_use]
     pub fn visible_operation_bitset(
         &self,
@@ -1090,7 +1090,7 @@ impl OmniGapEngine {
         Some((eq, bitset))
     }
 
-    /// Returns the gateway [`gap_core::config::LimitsConfig`] propagated to MCP/AG-UI facades (`GAP v2.0.1`, `M20 r7-r12`).
+    /// Returns the gateway [`gap_core::config::LimitsConfig`] propagated to MCP/AG-UI facades (`GAP v2.2.0`, `M20 r7-r12`).
     #[must_use]
     pub fn limits_config(&self) -> gap_core::config::LimitsConfig {
         self.inner.limits_config.clone()
@@ -1155,7 +1155,7 @@ impl OmniGapEngine {
         }
     }
 
-    /// Lazily constructs and caches the zero-fork `GAP v2.0.1` (`Milestone M21 + M20 r7-r12`) [`EmbeddedGateway`]
+    /// Lazily constructs and caches the zero-fork `GAP v2.2.0` (`Milestone M23 + M22 + v2.1.1`) [`EmbeddedGateway`]
     /// backed by `OMNI_CEDAR_POLICIES`, the registered in-process NGC connectors, [`OmniDecisionService`],
     /// and [`OmniA2aTextAgent`].
     pub async fn embedded_gateway(&self) -> GapResult<Arc<EmbeddedGateway>> {
@@ -2616,7 +2616,7 @@ impl OmniGapEngine {
 
         let now_ms = self.inner.clock.unix_millis();
 
-        // GAP v2.0.1 (`Milestone M21 + M20 r7-r12`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
+        // GAP v2.2.0 (`Milestone M23 + M22 + v2.1.1`, building on `RUN-108`) Pre-Parse ResponseCache Fast-Path: bypass AST parsing and Cedar
         // surface construction on repeated clean read-only queries with matching tenant, snapshot
         // generation, Cedar policy version, pre-execution visibility digest, and variables.
         let resp_cache = self.inner.response_cache.load();

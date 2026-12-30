@@ -79,7 +79,7 @@ futures-util = "0.3.34"
 prost-types = "0.14.6"
 tracing = "0.1.44"
 
-# Vendored Graph Agent Protocol (GAP) v2.0.1 (Milestone M21 + M20 r7-r12 + post-tag fixes, commit d39280a, fips204 0.5.2) crates (Apache-2.0)
+# Vendored Graph Agent Protocol (GAP) v2.2.0 (Milestone M23 + M22 + v2.1.1 cross-platform parity, commit cf8fba4, fips204 0.5.2) crates (Apache-2.0)
 gap-core = { path = "crates/gap/crates/gap-core" }
 gap-proto = { path = "crates/gap/crates/gap-proto" }
 gap-ql = { path = "crates/gap/crates/gap-ql" }

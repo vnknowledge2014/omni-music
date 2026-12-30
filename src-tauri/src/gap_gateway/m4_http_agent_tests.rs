@@ -457,7 +457,7 @@ async fn m4_http_mcp_a2a_agui_chat_sse_and_observability() {
         .unwrap();
     assert_eq!(readyz_resp.status(), StatusCode::OK);
     let readyz_json: Value = readyz_resp.json().await.unwrap();
-    assert_eq!(readyz_json["gapVersion"], "2.0.1");
+    assert_eq!(readyz_json["gapVersion"], "2.2.0");
     assert_eq!(readyz_json["embedIpc"], true);
     assert_eq!(readyz_json["gapbIpc"], true);
     assert_eq!(readyz_json["preParseResponseCache"], true);
@@ -3210,7 +3210,7 @@ async fn m4_http_response_cache_metrics_and_readyz_roundtrip() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz_off["gapVersion"], "2.0.1");
+    assert_eq!(readyz_off["gapVersion"], "2.2.0");
     assert_eq!(readyz_off["gapbIpc"], true);
     assert_eq!(readyz_off["preParseResponseCache"], true);
     assert_eq!(readyz_off["responseCacheEnabled"], false);
@@ -4883,7 +4883,7 @@ async fn v201_peer_describe_self_describing_rbac_and_distinct_403_reasons() {
     let gw = TestGatewayHarness::start(false, None).await;
     let client = reqwest::Client::new();
 
-    // 1. `/readyz` reports GAP v2.0.1
+    // 1. `/readyz` reports GAP v2.2.0
     let readyz: Value = client
         .get(format!("{}/readyz", gw.base_url))
         .send()
@@ -4892,7 +4892,7 @@ async fn v201_peer_describe_self_describing_rbac_and_distinct_403_reasons() {
         .json()
         .await
         .unwrap();
-    assert_eq!(readyz["gapVersion"], "2.0.1");
+    assert_eq!(readyz["gapVersion"], "2.2.0");
 
     // 2. Enable federation inbound with dedicated peer token
     let peer_token = "v201-peer-describe-test-token-456";
@@ -5548,6 +5548,168 @@ async fn peer_agent_chat_target_device_routes_system_two_and_isolates_history() 
     .await
     .expect_err("non-write peer must not target desktop");
     assert!(err.starts_with("403:"), "expected 403 error, got: {err}");
+}
+
+#[tokio::test]
+async fn v220_a2a_runtime_profile_lite_fleet_disabled_and_progress_update() {
+    use std::collections::BTreeMap;
+    use gap_a2a::inbound::{A2aTaskBackend as _, InboundSendRequest};
+    use gap_a2a::{
+        A2aMessage, A2aPart, A2aRole, A2aStreamEvent, AgentCard, FORBIDDEN_PROFILE_KEYS,
+        GAP_FLEET_INTROSPECTION_EXT_URI, GAP_RUNTIME_PROFILE_EXT_URI, TraceExtension,
+        verify_agent_card_mldsa65_signatures, verify_agent_card_signatures,
+    };
+    use gap_sec::json::JsonValue as GapJsonValue;
+
+    let gw = TestGatewayHarness::start(false, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/readyz` exposes `gapVersion: "2.2.0"` and `a2aRuntimeProfile: "lite"`.
+    let readyz: Value = client
+        .get(format!("{}/readyz", gw.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz["gapVersion"], "2.2.0");
+    assert_eq!(readyz["a2aRuntimeProfile"], "lite");
+
+    // 2. Authenticated `/.well-known/agent-card.json` is dual-signed, advertises zero-fingerprint
+    //    `runtime-profile/v1`, omits `fleet-introspection/v1`, and leaks no forbidden keys.
+    let card_resp = client
+        .get(format!("{}/.well-known/agent-card.json", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    let card_raw = card_resp.text().await.unwrap();
+    let card_json: Value = serde_json::from_str(&card_raw).unwrap();
+    let card = AgentCard::from_json_value(&GapJsonValue::parse(&card_raw).unwrap()).unwrap();
+    assert!(
+        verify_agent_card_signatures(&card, &gw.engine.stores().approval_verifying_key).unwrap()
+    );
+    assert!(
+        verify_agent_card_mldsa65_signatures(&card, &gw.engine.stores().a2a_pqc_verifying_key)
+            .unwrap()
+    );
+    let exts = card_json["capabilities"]["extensions"]
+        .as_array()
+        .expect("capabilities.extensions array");
+    assert!(
+        !exts
+            .iter()
+            .any(|e| e["uri"].as_str() == Some(GAP_FLEET_INTROSPECTION_EXT_URI)),
+        "lite profile must never advertise fleet-introspection extension"
+    );
+    let profile_ext = exts
+        .iter()
+        .find(|e| e["uri"].as_str() == Some(GAP_RUNTIME_PROFILE_EXT_URI))
+        .expect("AgentCard must advertise runtime-profile/v1 extension");
+    let params = &profile_ext["params"];
+    assert_eq!(params["profile"], "lite");
+    assert_eq!(params["locality"], "local_only");
+    assert_eq!(params["costTier"], "free");
+    assert_eq!(params["executionClass"], "hybrid");
+    let params_obj = params.as_object().expect("profile params object");
+    for k in params_obj.keys() {
+        let norm = k.replace(['_', '-'], "").to_ascii_lowercase();
+        assert!(
+            !FORBIDDEN_PROFILE_KEYS.contains(&norm.as_str()),
+            "forbidden fingerprint key leaked in RuntimeProfile: {k}"
+        );
+    }
+
+    // 3. `GET /a2a/v1/fleet/runtime` stays fail-closed (404) under lite profile.
+    let fleet_resp = client
+        .get(format!("{}/a2a/v1/fleet/runtime", gw.base_url))
+        .bearer_auth(&gw.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fleet_resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. `build_pqc_signed_agent_card` embeds RuntimeProfile and passes ML-DSA-65 verification.
+    let pqc_card = gw
+        .gap_http
+        .build_pqc_signed_agent_card("omni-music-mldsa65-1", &gw.engine.stores().a2a_pqc_signing_key)
+        .expect("build_pqc_signed_agent_card with RuntimeProfile");
+    assert!(
+        verify_agent_card_mldsa65_signatures(&pqc_card, &gw.engine.stores().a2a_pqc_verifying_key)
+            .unwrap()
+    );
+    let pqc_json: Value = serde_json::from_str(&pqc_card.to_json_value().to_jcs_string()).unwrap();
+    assert!(
+        pqc_json["capabilities"]["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["uri"].as_str() == Some(GAP_RUNTIME_PROFILE_EXT_URI)),
+        "PQC-signed AgentCard must include runtime-profile/v1"
+    );
+
+    // 5. `OmniA2aTaskBackend::subscribe_task` emits a valid `A2aStreamEvent::ProgressUpdate`.
+    let backend = crate::gap_gateway::a2a_backend::OmniA2aTaskBackend::new(
+        Arc::clone(&gw.engine),
+        Arc::clone(&gw.handles),
+        Arc::new(gap_core::clock::SystemClock),
+    );
+    let caller = OmniCallerCtx::admin_web(loop_ip());
+    let ctx = gw.engine.build_request_context(&caller, true);
+    let task = backend
+        .submit_gapql(
+            &ctx,
+            "query { getPlaylists { id name } }".to_owned(),
+            None,
+            &InboundSendRequest {
+                message: A2aMessage {
+                    message_id: "m-prog-1".to_owned(),
+                    context_id: Some("ctx-v220-progress".to_owned()),
+                    task_id: None,
+                    role: A2aRole::User,
+                    parts: vec![A2aPart::Data {
+                        data: GapJsonValue::Object(BTreeMap::from([(
+                            "gapql".to_owned(),
+                            GapJsonValue::String("query { getPlaylists { id name } }".to_owned()),
+                        )])),
+                        media_type: "application/json".to_owned(),
+                        metadata: BTreeMap::new(),
+                    }],
+                    metadata: BTreeMap::new(),
+                    extensions: Vec::new(),
+                    reference_task_ids: Vec::new(),
+                },
+                trace: TraceExtension::default(),
+                routing_tenant: None,
+                return_immediately: false,
+            },
+        )
+        .await
+        .expect("submit read task via A2A");
+    let stream_events = backend
+        .subscribe_task(&ctx, &task.id)
+        .await
+        .expect("subscribe_task");
+    let progress_ev = stream_events
+        .iter()
+        .find(|ev| matches!(ev, A2aStreamEvent::ProgressUpdate { .. }))
+        .expect("subscribe_task must emit ProgressUpdate");
+    progress_ev.validate().expect("ProgressUpdate must validate");
+    match progress_ev {
+        A2aStreamEvent::ProgressUpdate {
+            task_id: ev_tid,
+            stage,
+            percent,
+            ..
+        } => {
+            assert_eq!(ev_tid, &task.id);
+            assert_eq!(*stage, gap_core::artifact::MediaStage::Completed);
+            assert!((*percent - 100.0).abs() < f32::EPSILON);
+        }
+        _ => unreachable!(),
+    }
 }
 
 

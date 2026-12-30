@@ -13,11 +13,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCo
 use futures_util::StreamExt;
 use gap_a2a::{
     A2A_PROTOCOL_VERSION, A2aFacade, A2aFacadeConfig, AgentCard, AgentInterface,
-    AgentProtocolBinding, SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER, build_agent_card,
-    sign_agent_card_mldsa65,
+    AgentProtocolBinding, CostTier, ExecutionClass, FleetIntrospectionPolicy,
+    GAP_RUNTIME_PROFILE_EXT_URI, GAP_TRACE_EXT_URI, LocalityClass, RuntimeCapabilities,
+    RuntimeProfile, SCOPE_HOP_HEADER, SCOPE_TRACE_PATH_HEADER,
+    build_agent_card_with_profile_and_redactor, sign_agent_card_mldsa65,
 };
 use gap_agui::{AgUiConfig, AgUiEvent, AgUiFacade, RunOutcome};
 use gap_core::clock::{Clock, SystemClock};
+use gap_core::config::{A2aRuntimeProfile, A2aSectionConfig};
 use gap_core::context::{AttrValue, RequestContext};
 use gap_core::error::{ErrorCode, GapError, GapResult};
 use gap_core::ids::{IdempotencyKey, TaskId};
@@ -335,6 +338,33 @@ impl McpTaskBackend for OmniMcpTaskBackend {
 
 // ── Shared GAP HTTP Gateway Container ────────────────────────────────
 
+pub(crate) fn omni_runtime_profile() -> RuntimeProfile {
+    RuntimeProfile {
+        profile: A2aRuntimeProfile::Lite,
+        execution_class: ExecutionClass::Hybrid,
+        locality: LocalityClass::LocalOnly,
+        cost_tier: CostTier::Free,
+        latency_slo_ms: None,
+        reliability_bps: None,
+        capabilities: RuntimeCapabilities {
+            streaming: true,
+            resumable_tasks: true,
+            artifact_refs: true,
+            tool_calling: true,
+            structured_output: true,
+            max_context_tokens: None,
+            recommended_chunk_tokens: None,
+        },
+        extensions: vec![
+            GAP_TRACE_EXT_URI.to_owned(),
+            GAP_RUNTIME_PROFILE_EXT_URI.to_owned(),
+        ],
+        notes: Some(
+            "Local-first Omni Music GAP hub (deterministic GAP-QL and AI Librarian)".to_owned(),
+        ),
+    }
+}
+
 pub struct GapHttpGateway {
     pub engine: Arc<OmniGapEngine>,
     pub handles: Arc<OmniRuntimeHandles>,
@@ -501,7 +531,10 @@ impl GapHttpGateway {
             a2a_backend,
             Arc::clone(&engine),
             Arc::clone(&clock),
-        );
+        )
+        .with_runtime_profile(omni_runtime_profile())
+        .with_fleet_introspection(FleetIntrospectionPolicy::disabled())
+        .with_redactor(Arc::clone(&redactor));
         let peer = Arc::new(OmniPeerGateway::new(
             Arc::clone(&engine),
             Arc::clone(&handles),
@@ -525,18 +558,25 @@ impl GapHttpGateway {
         })
     }
 
-    /// Builds an [`AgentCard`] from the pinned snapshot and attaches a FIPS 204 `ML-DSA-65` JWS
-    /// signature (`ADR-041`, `SEC-113`) for PQC card verification readiness.
+    /// Builds an [`AgentCard`] from the pinned snapshot carrying the zero-fingerprint `lite`
+    /// [`RuntimeProfile`] extension and attaches a FIPS 204 `ML-DSA-65` JWS signature (`ADR-041`,
+    /// `ADR-060`, `SEC-113`).
     pub fn build_pqc_signed_agent_card(
         &self,
         kid: &str,
         pqc_key: &MlDsa65SigningKey,
     ) -> GapResult<AgentCard> {
         let snap = self.engine.pin_snapshot();
-        let mut card = build_agent_card(&snap, &self.a2a_card_config, None)?;
-        let sig = sign_agent_card_mldsa65(&card, kid, pqc_key)?;
-        card.signatures.push(sig);
-        Ok(card)
+        build_agent_card_with_profile_and_redactor(
+            &snap,
+            &self.a2a_card_config,
+            Some(&omni_runtime_profile()),
+            &A2aSectionConfig::default(),
+            None,
+            Some((kid, pqc_key)),
+            &self.redactor,
+            |_| true,
+        )
     }
 
     #[must_use]
@@ -1912,7 +1952,8 @@ pub async fn handle_readyz_http(gateway: Arc<GapHttpGateway>) -> Response<Body> 
                 "generation": pinned.generation,
                 "branches": pinned.branches.len(),
                 "federationInbound": gateway.peer.is_inbound_enabled(),
-                "gapVersion": "2.0.1",
+                "gapVersion": "2.2.0",
+                "a2aRuntimeProfile": "lite",
                 "snapshotCache": {
                     "fromCache": gateway.engine.snapshot_cache_from_cache(),
                 },
