@@ -161,18 +161,30 @@ test.describe('Sidebar 13-Item Geometry, Portal Backdrops, Dual Scrub Release & 
     await expect(page.locator('.modal-backdrop')).toHaveCount(0);
 
     // 2. PlayerBar sleep timer backdrop portals cleanly above Sidebar/ContextPane/MainView
+    //    and anchors the menu directly above its trigger button (not centered in the viewport).
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.locator('#tour-player-bar .btn-sleep button').click();
+    const sleepTrigger = page.locator('#tour-player-bar .btn-sleep button');
+    await sleepTrigger.click();
     await expect(page.locator('.sleep-timer-backdrop')).toBeVisible();
+    await expect(page.locator('.sleep-timer-menu')).toBeVisible();
 
     const sleepBounds = await page.evaluate(() => {
       const backdrop = document.querySelector('.sleep-timer-backdrop') as HTMLElement;
+      const menu = document.querySelector('.sleep-timer-menu') as HTMLElement;
+      const trigger = document.querySelector('#tour-player-bar .btn-sleep button') as HTMLElement;
+      const playerBar = document.querySelector('#tour-player-bar') as HTMLElement;
       const br = backdrop.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      const tr = trigger.getBoundingClientRect();
+      const pr = playerBar.getBoundingClientRect();
       return {
         isDirectBodyChild: backdrop.parentElement === document.body,
         vw: window.innerWidth,
         vh: window.innerHeight,
         br: { top: br.top, left: br.left, right: br.right, bottom: br.bottom },
+        mr: { left: mr.left, right: mr.right, bottom: mr.bottom, centerX: mr.left + mr.width / 2 },
+        tr: { centerX: tr.left + tr.width / 2 },
+        pr: { top: pr.top },
       };
     });
 
@@ -181,8 +193,38 @@ test.describe('Sidebar 13-Item Geometry, Portal Backdrops, Dual Scrub Release & 
     expect(sleepBounds.br.left).toBeLessThanOrEqual(1);
     expect(sleepBounds.br.right).toBeGreaterThanOrEqual(sleepBounds.vw - 1);
     expect(sleepBounds.br.bottom).toBeGreaterThanOrEqual(sleepBounds.vh - 1);
+    expect(sleepBounds.mr.left).toBeGreaterThanOrEqual(8);
+    expect(sleepBounds.mr.right).toBeLessThanOrEqual(sleepBounds.vw - 8);
+    expect(sleepBounds.mr.bottom).toBeLessThanOrEqual(sleepBounds.pr.top + 1);
+    expect(Math.abs(sleepBounds.mr.centerX - sleepBounds.tr.centerX)).toBeLessThanOrEqual(40);
 
     await page.locator('.sleep-timer-backdrop').click({ position: { x: 10, y: 10 } });
+    await expect(page.locator('.sleep-timer-backdrop')).toHaveCount(0);
+
+    // 3. Narrow desktop (900x700): Sleep Timer opened from More menu anchors to the right edge above PlayerBar.
+    await page.setViewportSize({ width: 900, height: 700 });
+    await page.locator('#tour-player-bar .btn-more').click();
+    await expect(page.locator('.more-menu')).toBeVisible();
+    await page.locator('.more-menu .more-menu-item', { hasText: /Hẹn giờ tắt|Sleep Timer|睡眠定时器/i }).click();
+    await expect(page.locator('.sleep-timer-menu')).toBeVisible();
+
+    const narrowSleepBounds = await page.evaluate(() => {
+      const menu = document.querySelector('.sleep-timer-menu') as HTMLElement;
+      const playerBar = document.querySelector('#tour-player-bar') as HTMLElement;
+      const mr = menu.getBoundingClientRect();
+      const pr = playerBar.getBoundingClientRect();
+      return {
+        vw: window.innerWidth,
+        mr: { left: mr.left, right: mr.right, bottom: mr.bottom },
+        pr: { top: pr.top },
+      };
+    });
+
+    expect(narrowSleepBounds.mr.right).toBeGreaterThanOrEqual(narrowSleepBounds.vw - 80);
+    expect(narrowSleepBounds.mr.right).toBeLessThanOrEqual(narrowSleepBounds.vw - 8);
+    expect(narrowSleepBounds.mr.bottom).toBeLessThanOrEqual(narrowSleepBounds.pr.top + 1);
+
+    await page.keyboard.press('Escape');
     await expect(page.locator('.sleep-timer-backdrop')).toHaveCount(0);
   });
 

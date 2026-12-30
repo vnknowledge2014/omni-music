@@ -188,7 +188,7 @@
             {:else}
               <div class="recent-cover-placeholder"><Music size={20} aria-hidden="true" /></div>
             {/if}
-            <span class="recent-title"><MarqueeText text={track.title} /></span>
+            <span class="recent-title"><MarqueeText text={track.title} hoverOnly={true} /></span>
             <button
               type="button"
               class="play-btn-small hover-scale press"
@@ -263,8 +263,8 @@
                 {/if}
               </button>
             </div>
-            <span class="album-title"><MarqueeText text={track.title} /></span>
-            <span class="album-artist"><MarqueeText text={track.artist} /></span>
+            <span class="album-title"><MarqueeText text={track.title} hoverOnly={true} /></span>
+            <span class="album-artist"><MarqueeText text={track.artist} hoverOnly={true} /></span>
           </div>
         {/each}
       </div>
@@ -320,8 +320,8 @@
                 {/if}
               </button>
             </div>
-            <span class="album-title"><MarqueeText text={track.title} /></span>
-            <span class="album-artist"><MarqueeText text={track.artist} /></span>
+            <span class="album-title"><MarqueeText text={track.title} hoverOnly={true} /></span>
+            <span class="album-artist"><MarqueeText text={track.artist} hoverOnly={true} /></span>
           </div>
         {/each}
       </div>
@@ -497,13 +497,20 @@
 
   .recent-title {
     flex: 1;
-    padding: 0 56px 0 14px;
+    min-width: 0;
+    padding: 0 14px;
     font-weight: 600;
     font-size: 14px;
     color: var(--text-h);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    transition: padding-right 0.18s ease;
+  }
+
+  .recent-card:hover .recent-title,
+  .recent-card.now-playing .recent-title {
+    padding-right: 54px;
   }
 
   .play-btn-small {

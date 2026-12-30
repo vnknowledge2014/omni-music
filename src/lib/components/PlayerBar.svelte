@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import { call, subscribe, isTauri } from '../backend'
   import { portalToBody } from '../actions/portal'
+  import { computePopoverAboveAnchor } from '../popoverPosition'
   import { safeLocalGet, safeLocalRemove, safeLocalSet } from '../storage'
   import { deviceId, isGuestMode } from '../deviceSync'
   import { roomSync } from '../roomSync.svelte'
@@ -30,6 +31,7 @@
     MonitorSpeaker,
     Radio,
     Headphones,
+    Check,
   } from '@lucide/svelte'
   import { audioState, formatDuration, resolveCoverUrl } from '../audio.svelte.ts'
   import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
@@ -356,6 +358,64 @@
   let sleepTimerMinutes = $state(0)
   let sleepTimerEndAt: number | null = $state(null)
   let sleepTimerInterval: ReturnType<typeof setInterval> | null = null
+  let playerBarEl = $state<HTMLElement | null>(null)
+  let sleepBtnEl = $state<HTMLButtonElement | null>(null)
+  let moreBtnEl = $state<HTMLButtonElement | null>(null)
+  let sleepMenuEl = $state<HTMLDivElement | null>(null)
+  let sleepTimerAnchorSource = $state<'sleep' | 'more'>('sleep')
+  let sleepTimerStyle = $state('')
+
+  function isVisibleTrigger(el: HTMLElement | null): el is HTMLElement {
+    if (!el) return false
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+
+  function updateSleepTimerPosition() {
+    if (typeof window === 'undefined') return
+    const preferred = sleepTimerAnchorSource === 'more' ? moreBtnEl : sleepBtnEl
+    const alternate = sleepTimerAnchorSource === 'more' ? sleepBtnEl : moreBtnEl
+    const anchorEl = isVisibleTrigger(preferred)
+      ? preferred
+      : isVisibleTrigger(alternate)
+        ? alternate
+        : null
+    const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : null
+    const playerBarTop = playerBarEl?.getBoundingClientRect().top ?? null
+    const menuWidth = sleepMenuEl?.offsetWidth || 172
+    const { left, bottom } = computePopoverAboveAnchor(
+      anchorRect,
+      menuWidth,
+      window.innerWidth || 1024,
+      window.innerHeight || 768,
+      { margin: 12, gap: 10, playerBarTop },
+    )
+    sleepTimerStyle = `left: ${left}px; bottom: ${bottom}px;`
+  }
+
+  async function toggleSleepTimer(source: 'sleep' | 'more') {
+    if (showSleepTimer && sleepTimerAnchorSource === source) {
+      showSleepTimer = false
+      return
+    }
+    sleepTimerAnchorSource = source
+    isMoreMenuOpen = false
+    showSleepTimer = true
+    updateSleepTimerPosition()
+    await tick()
+    updateSleepTimerPosition()
+  }
+
+  $effect(() => {
+    if (!showSleepTimer || typeof window === 'undefined') return
+    const onReposition = () => updateSleepTimerPosition()
+    window.addEventListener('resize', onReposition)
+    window.addEventListener('scroll', onReposition, true)
+    return () => {
+      window.removeEventListener('resize', onReposition)
+      window.removeEventListener('scroll', onReposition, true)
+    }
+  })
 
   function persistSleepTimer() {
     if (sleepTimerEndAt) {
@@ -534,10 +594,10 @@
       <div class="bottom-section">
         <div class="track-info-mini">
           <span class="track-title-mini">
-            <MarqueeText text={activeTitle} />
+            <MarqueeText text={activeTitle} hoverOnly={true} />
           </span>
           <span class="track-artist-mini">
-            <MarqueeText text={activeArtist} />
+            <MarqueeText text={activeArtist} hoverOnly={true} />
           </span>
         </div>
 
@@ -603,7 +663,7 @@
   </div>
 {:else}
   <!-- Standard Player Layout -->
-  <footer id="tour-player-bar" class="player-bar glass" class:in-room={roomSync.isInRoom}>
+  <footer id="tour-player-bar" class="player-bar glass" class:in-room={roomSync.isInRoom} bind:this={playerBarEl}>
     {#if roomSync.isInRoom}
       <div
         class="mobile-room-source-strip"
@@ -670,7 +730,7 @@
                 <HardDrive size="12" aria-hidden="true" /> {i18n.t('player.offline_badge')}
               </span>
             {/if}
-            <MarqueeText text={activeTitle} />
+            <MarqueeText text={activeTitle} hoverOnly={true} />
           </span>
           <div class="track-subline">
             {#if isRoomMode && roomSync.currentRoom}
@@ -725,7 +785,7 @@
                 <span>{i18n.t('rooms.tap_to_enable_audio')}</span>
               </button>
             {/if}
-            <span class="track-artist"><MarqueeText text={activeArtist} /></span>
+            <span class="track-artist"><MarqueeText text={activeArtist} hoverOnly={true} /></span>
           </div>
         </div>
         {#if authState.canWrite && activeTrackId}
@@ -745,8 +805,8 @@
           <div class="cover-placeholder"><Music size="24" aria-hidden="true" /></div>
         </div>
         <div class="track-info">
-          <span class="track-title"><MarqueeText text={i18n.t('player.not_playing')} /></span>
-          <span class="track-artist"><MarqueeText text={i18n.t('player.select_track')} /></span>
+          <span class="track-title"><MarqueeText text={i18n.t('player.not_playing')} hoverOnly={true} /></span>
+          <span class="track-artist"><MarqueeText text={i18n.t('player.select_track')} hoverOnly={true} /></span>
         </div>
       {/if}
     </div>
@@ -914,6 +974,7 @@
       {/if}
       <div style="position: relative;" class="btn-sleep">
         <button
+          bind:this={sleepBtnEl}
           type="button"
           class="icon-btn hover-lift press {sleepTimerMinutes > 0 ? 'active' : ''}"
           aria-label={i18n.t('player.sleep_timer')}
@@ -921,7 +982,7 @@
           title={sleepTimerMinutes > 0
             ? i18n.t('player.sleep_timer_left', { minutes: sleepTimerMinutes })
             : i18n.t('player.set_sleep_timer')}
-          onclick={() => (showSleepTimer = !showSleepTimer)}
+          onclick={() => void toggleSleepTimer('sleep')}
         >
           <Moon size="18" fill={sleepTimerMinutes > 0 ? 'currentColor' : 'none'} aria-hidden="true" />
         </button>
@@ -936,14 +997,34 @@
           onclick={() => (showSleepTimer = false)}
         ></div>
         <!-- Portal: mounted on document.body to escape the footer's backdrop-filter stacking context -->
-        <div use:portalToBody class="sleep-timer-portal fade-in">
-          <div class="sleep-timer-menu glass">
-            <div class="timer-title">{i18n.t('player.sleep_timer')}</div>
-            <button type="button" class="timer-option" onclick={() => startSleepTimer(0)}>{i18n.t('player.timer_off')}</button>
-            <button type="button" class="timer-option" onclick={() => startSleepTimer(15)}>{i18n.t('player.minutes', { count: 15 })}</button>
-            <button type="button" class="timer-option" onclick={() => startSleepTimer(30)}>{i18n.t('player.minutes', { count: 30 })}</button>
-            <button type="button" class="timer-option" onclick={() => startSleepTimer(45)}>{i18n.t('player.minutes', { count: 45 })}</button>
-            <button type="button" class="timer-option" onclick={() => startSleepTimer(60)}>{i18n.t('player.one_hour')}</button>
+        <div use:portalToBody class="sleep-timer-portal" style={sleepTimerStyle}>
+          <div bind:this={sleepMenuEl} class="sleep-timer-menu glass">
+            <div class="timer-title">
+              <span>{i18n.t('player.sleep_timer')}</span>
+              {#if sleepTimerMinutes > 0}
+                <span class="timer-remaining-pill">{sleepTimerMinutes}m</span>
+              {/if}
+            </div>
+            <button type="button" class="timer-option" class:active={sleepTimerMinutes === 0} onclick={() => startSleepTimer(0)}>
+              <span>{i18n.t('player.timer_off')}</span>
+              {#if sleepTimerMinutes === 0}
+                <Check size={14} aria-hidden="true" />
+              {/if}
+            </button>
+            {#each [15, 30, 45] as mins}
+              <button type="button" class="timer-option" class:active={sleepTimerMinutes > 0 && sleepTimerMinutes === mins} onclick={() => startSleepTimer(mins)}>
+                <span>{i18n.t('player.minutes', { count: mins })}</span>
+                {#if sleepTimerMinutes > 0 && sleepTimerMinutes === mins}
+                  <Check size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            {/each}
+            <button type="button" class="timer-option" class:active={sleepTimerMinutes > 0 && sleepTimerMinutes === 60} onclick={() => startSleepTimer(60)}>
+              <span>{i18n.t('player.one_hour')}</span>
+              {#if sleepTimerMinutes > 0 && sleepTimerMinutes === 60}
+                <Check size={14} aria-hidden="true" />
+              {/if}
+            </button>
           </div>
         </div>
       {/if}
@@ -1025,6 +1106,7 @@
 
       <div class="more-menu-wrapper" style="position: relative;">
         <button
+          bind:this={moreBtnEl}
           type="button"
           class="icon-btn btn-more hover-lift press {isMoreMenuOpen ? 'active' : ''}"
           aria-label={i18n.t('player.more_options')}
@@ -1088,10 +1170,7 @@
             <button
               type="button"
               class="more-menu-item"
-              onclick={() => {
-                showSleepTimer = !showSleepTimer
-                isMoreMenuOpen = false
-              }}
+              onclick={() => void toggleSleepTimer('more')}
             >
               <Moon
                 size="16"
@@ -1284,7 +1363,6 @@
     align-items: center;
     gap: 3px;
     padding: 1px 6px;
-    margin-right: 6px;
     border-radius: 4px;
     font-size: 10px;
     font-weight: 600;
@@ -1558,7 +1636,6 @@
     align-items: center;
     gap: 4px;
     padding: 1px 7px;
-    margin-right: 6px;
     border: none;
     border-radius: 4px;
     font-size: 10px;
@@ -1665,54 +1742,95 @@
 
   .sleep-timer-portal {
     position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 118px;
-    display: flex;
-    justify-content: center;
     z-index: 1000;
-    pointer-events: none;
   }
 
   .sleep-timer-menu {
-    pointer-events: auto;
-    width: 148px;
+    width: 172px;
     border-radius: 12px;
-    background: rgba(20, 22, 28, 0.96);
-    backdrop-filter: blur(24px);
-    -webkit-backdrop-filter: blur(24px);
+    background: var(--surface-menu, rgba(20, 22, 28, 0.96));
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
     border: 1px solid var(--glass-border-strong);
-    padding: 8px 0;
-    box-shadow: var(--shadow-lg);
+    padding: 6px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+    transform-origin: bottom center;
+    animation: sleepMenuPop 0.14s ease-out;
+  }
+
+  @keyframes sleepMenuPop {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sleep-timer-menu {
+      animation: none;
+    }
   }
 
   .timer-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
     font-size: 11px;
     font-weight: 600;
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    padding: 4px 12px 8px;
+    padding: 6px 10px 8px;
     border-bottom: 1px solid var(--glass-border);
     margin-bottom: 4px;
-    text-align: center;
+  }
+
+  .timer-remaining-pill {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: none;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    background: rgba(30, 215, 96, 0.16);
   }
 
   .timer-option {
-    display: block;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     width: 100%;
-    padding: 8px 12px;
+    padding: 8px 10px;
     border: none;
+    border-radius: 8px;
     background: transparent;
     color: var(--text-h);
     font-size: 13px;
+    font-weight: 500;
     text-align: left;
     cursor: pointer;
-    transition: background 0.2s;
+    transition:
+      background 0.15s ease,
+      color 0.15s ease;
   }
 
   .timer-option:hover {
     background: rgba(255, 255, 255, 0.1);
+  }
+
+  .timer-option.active {
+    color: var(--accent);
+    background: rgba(30, 215, 96, 0.12);
+  }
+
+  .timer-option.active:hover {
+    background: rgba(30, 215, 96, 0.18);
   }
 
   /* --- New Square Mini Player Styles --- */
@@ -2288,10 +2406,6 @@
     .scrubber .time {
       font-size: 10px;
       min-width: 28px;
-    }
-
-    .sleep-timer-portal {
-      bottom: 94px;
     }
   }
 
