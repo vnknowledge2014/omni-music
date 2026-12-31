@@ -1,17 +1,17 @@
 # Omni Music
 
-[![CI](https://github.com/vnknowledge2014/omni_music/actions/workflows/ci.yml/badge.svg)](https://github.com/vnknowledge2014/omni_music/actions/workflows/ci.yml)
-[![Pages](https://github.com/vnknowledge2014/omni_music/actions/workflows/pages.yml/badge.svg)](https://vnknowledge2014.github.io/omni_music/)
-[![Release](https://github.com/vnknowledge2014/omni_music/actions/workflows/release.yml/badge.svg)](https://github.com/vnknowledge2014/omni_music/releases)
+[![CI](https://github.com/vnknowledge2014/omni-music/actions/workflows/ci.yml/badge.svg)](https://github.com/vnknowledge2014/omni-music/actions/workflows/ci.yml)
+[![Pages](https://github.com/vnknowledge2014/omni-music/actions/workflows/pages.yml/badge.svg)](https://vnknowledge2014.github.io/omni-music/)
+[![Release](https://github.com/vnknowledge2014/omni-music/actions/workflows/release.yml/badge.svg)](https://github.com/vnknowledge2014/omni-music/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-ff4a1f)](LICENSE)
 
-**Product Website:** [https://vnknowledge2014.github.io/omni_music/](https://vnknowledge2014.github.io/omni_music/)
+**Product Website:** [https://vnknowledge2014.github.io/omni-music/](https://vnknowledge2014.github.io/omni-music/)
 
 **Omni Music** (`omni_spotify`) is a local-first, privacy-preserving hybrid desktop and LAN music hub built on the **Graph Agent Protocol (`GAP 0.1.0-rc.1` / `v2.2.0`, Milestone M23 + M22 + `v2.1.1` cross-platform parity, commit `cf8fba4`)** and powered by a dual-system AI architecture. Built with **Tauri v2**, **Svelte 5 (Runes)**, and **Rust**, it unifies audiophile local playback, progressive YouTube streaming with automatic lossless upgrade, Spotify Connect-style multi-device LAN sync, Collaborative Listening Rooms v2, `7` Native Graph Connectors (`148` typed GAP-QL operations, `0` opaque `JSON` scalars anywhere) guarded by **Cedar** policy (`OPS-056` `TransportOrigin` provenance + live **`SessionRiskTracker`** Rule-of-Two) + **Ed25519** human approval, LMAX Disruptor wait-free rings & `GAPB` v1 binary IPC, `NGC-over-UDS` (`~/.gap/run/omni-music.sock`), A2A `RuntimeProfile` (`lite`, zero-fingerprint, `FleetIntrospectionPolicy::disabled()`), and an autonomous **5-Meta-Tool GAP AI Librarian**.
 
 ## Download & Releases
 
-- Prebuilt desktop bundles for **macOS** (`arm64` / `x64` `.dmg`), **Linux** (`.deb`, `.AppImage`), and **Windows** (`.msi`, `.exe`) plus `SHA256SUMS.txt` are published automatically on [GitHub Releases](https://github.com/vnknowledge2014/omni_music/releases) whenever a `v*.*.*` tag is pushed.
+- Prebuilt desktop bundles for **macOS** (`arm64` / `x64` `.dmg`), **Linux** (`.deb`, `.AppImage`), and **Windows** (`.msi`, `.exe`) plus `SHA256SUMS.txt` are published automatically on [GitHub Releases](https://github.com/vnknowledge2014/omni-music/releases) whenever a `v*.*.*` tag is pushed.
 - **NixOS**: Run the `.AppImage` with `appimage-run` (or enable `programs.appimage.enable = true;`), or build from source inside the repo's reproducible `nix develop` shell ([`flake.nix`](flake.nix)).
 - Release notes are maintained in [`CHANGELOG.md`](CHANGELOG.md).
 - To bump versions across `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `web/index.html`, and `web/app.js`:

@@ -483,7 +483,7 @@ pub fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("OmniMusic/0.1.0 (https://github.com/vnknowledge2014/omni_music)")
+        .user_agent("OmniMusic/0.1.0 (https://github.com/vnknowledge2014/omni-music)")
         // Validate every redirect hop so an allowed host cannot bounce us to
         // http://169.254.169.254/.
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

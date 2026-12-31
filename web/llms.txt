@@ -3,14 +3,14 @@
 > Local-first desktop and LAN music hub built with Tauri v2, Svelte 5, Rust DSP, synchronized listening rooms, and the Graph Agent Protocol v2.2.0 AI Librarian.
 
 ## Product & Documentation
-- [Omni Music Home](https://vnknowledge2014.github.io/omni_music/): Product overview, Apple-style keynote commercial, 3-chapter interactive feature demo, Dual-Channel 10-band DSP showcase, GAP v2.2.0 architecture diagram, bandwidth calculator, FAQ, and 4-platform setup guide (macOS, Linux, NixOS, Windows).
-- [NixOS Flake](https://github.com/vnknowledge2014/omni_music/blob/main/flake.nix): Reproducible NixOS devShell for Tauri v2, Rust DSP, ffmpeg, and yt-dlp.
-- [GitHub Repository](https://github.com/vnknowledge2014/omni_music): Source code licensed under AGPL-3.0-only (Tauri v2, Svelte 5, Rust, 22 vendored zero-fork GAP crates).
-- [Architecture Reference](https://github.com/vnknowledge2014/omni_music/blob/main/docs/architecture.md): 7 Native Graph Connectors (148 typed GAP-QL ops), Cedar default-deny RBAC, Dual-Channel rodio/cpal DSP, and PAKE v2 pairing.
-- [Database Schema](https://github.com/vnknowledge2014/omni_music/blob/main/docs/database_schema.md): 22-table SQLite WAL library.db with ReadOnlyPool plus 4 isolated GAP WAL stores.
-- [Feature Flows](https://github.com/vnknowledge2014/omni_music/blob/main/docs/features_flow.md): 5-Meta-Tool AI Librarian, Collaborative Listening Rooms v2, Café Guest QR, Smart Auto-EQ, and Cordis physical tag undo.
-- [Changelog](https://github.com/vnknowledge2014/omni_music/blob/main/CHANGELOG.md): Release notes starting from v0.1.0.
-- [Releases](https://github.com/vnknowledge2014/omni_music/releases): Prebuilt installers for macOS (arm64/x64), Linux (AppImage/deb), and Windows (msi/exe).
+- [Omni Music Home](https://vnknowledge2014.github.io/omni-music/): Product overview, Apple-style keynote commercial, 3-chapter interactive feature demo, Dual-Channel 10-band DSP showcase, GAP v2.2.0 architecture diagram, bandwidth calculator, FAQ, and 4-platform setup guide (macOS, Linux, NixOS, Windows).
+- [NixOS Flake](https://github.com/vnknowledge2014/omni-music/blob/main/flake.nix): Reproducible NixOS devShell for Tauri v2, Rust DSP, ffmpeg, and yt-dlp.
+- [GitHub Repository](https://github.com/vnknowledge2014/omni-music): Source code licensed under AGPL-3.0-only (Tauri v2, Svelte 5, Rust, 22 vendored zero-fork GAP crates).
+- [Architecture Reference](https://github.com/vnknowledge2014/omni-music/blob/main/docs/architecture.md): 7 Native Graph Connectors (148 typed GAP-QL ops), Cedar default-deny RBAC, Dual-Channel rodio/cpal DSP, and PAKE v2 pairing.
+- [Database Schema](https://github.com/vnknowledge2014/omni-music/blob/main/docs/database_schema.md): 22-table SQLite WAL library.db with ReadOnlyPool plus 4 isolated GAP WAL stores.
+- [Feature Flows](https://github.com/vnknowledge2014/omni-music/blob/main/docs/features_flow.md): 5-Meta-Tool AI Librarian, Collaborative Listening Rooms v2, Café Guest QR, Smart Auto-EQ, and Cordis physical tag undo.
+- [Changelog](https://github.com/vnknowledge2014/omni-music/blob/main/CHANGELOG.md): Release notes starting from v0.1.0.
+- [Releases](https://github.com/vnknowledge2014/omni-music/releases): Prebuilt installers for macOS (arm64/x64), Linux (AppImage/deb), and Windows (msi/exe).
 
 ## Key Verified Facts
 - App version: v0.1.0 (AGPL-3.0-only)
