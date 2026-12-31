@@ -1,11 +1,11 @@
 [package]
 name = "omni_music"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
-license = "AGPL-3.0-only"
+description = "Omni Music — Non-commercial demonstration music hub for the Omni Ecosystem by Infinite Agent Labs"
+authors = ["Infinite Agent Labs"]
+license = "PolyForm-Noncommercial-1.0.0"
 default-run = "omni_music"
-repository = ""
+repository = "https://github.com/vnknowledge2014/omni-music"
 edition = "2021"
 rust-version = "1.85"
 # Auto-discovery would also compile src/bin/test_seek.rs and Tauri copies every

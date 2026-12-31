@@ -250,12 +250,12 @@ describe('Adversarial Challenge: Shazam String Normalization, Deduplication & FS
 })
 
 describe('Adversarial Challenge: Licensing & Attribution Compliance', () => {
-  it('asserts AGPL-3.0-only in Cargo.toml and package.json', () => {
+  it('asserts PolyForm-Noncommercial-1.0.0 in Cargo.toml and package.json', () => {
     const cargoToml = fs.readFileSync(path.resolve('src-tauri/Cargo.toml'), 'utf8')
-    expect(cargoToml).toMatch(/^license\s*=\s*"AGPL-3.0-only"/m)
+    expect(cargoToml).toMatch(/^license\s*=\s*"PolyForm-Noncommercial-1\.0\.0"/m)
 
     const packageJson = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'))
-    expect(packageJson.license).toBe('AGPL-3.0-only')
+    expect(packageJson.license).toBe('PolyForm-Noncommercial-1.0.0')
   })
 
   it('asserts Apache-2.0 in Obscura workspace Cargo.toml', () => {
@@ -263,17 +263,34 @@ describe('Adversarial Challenge: Licensing & Attribution Compliance', () => {
     expect(obscuraCargo).toMatch(/license\s*=\s*"Apache-2.0"/)
   })
 
-  it('asserts valid root NOTICE file with Obscura and Inter attributions', () => {
+  it('asserts valid root NOTICE file with Infinite Agent Labs required notices and attributions', () => {
     const noticePath = path.resolve('NOTICE')
     expect(fs.existsSync(noticePath)).toBe(true)
     const notice = fs.readFileSync(noticePath, 'utf8')
 
     expect(notice).toContain('Omni Music')
-    expect(notice).toContain('AGPL-3.0-only')
+    expect(notice).toContain('Infinite Agent Labs')
+    expect(notice).toContain('PolyForm-Noncommercial-1.0.0')
+    expect(notice).toContain('Required Notice:')
     expect(notice).toContain('Obscura Headless Browser Engine')
     expect(notice).toContain('Apache License, Version 2.0')
     expect(notice).toContain('Inter Typeface')
     expect(notice).toContain('SIL Open Font License, Version 1.1')
+  })
+
+  it('asserts valid DISCLAIMER.md covering demo scope, non-commercial rules, paid data commitment, and brand reservation', () => {
+    const disclaimerPath = path.resolve('DISCLAIMER.md')
+    expect(fs.existsSync(disclaimerPath)).toBe(true)
+    const disclaimer = fs.readFileSync(disclaimerPath, 'utf8')
+
+    expect(disclaimer).toContain('Omni Music')
+    expect(disclaimer).toContain('Omni Ecosystem')
+    expect(disclaimer).toContain('Infinite Agent Labs')
+    expect(disclaimer).toContain('PolyForm-Noncommercial-1.0.0')
+    expect(disclaimer).toMatch(/non-commercial|noncommercial/i)
+    expect(disclaimer).toMatch(/production/i)
+    expect(disclaimer).toMatch(/paid/i)
+    expect(disclaimer).toMatch(/trademark/i)
   })
 
   it('asserts valid Obscura crate NOTICE file with Apache 2.0 text', () => {

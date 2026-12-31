@@ -1,12 +1,12 @@
 # Changelog
 
-All notable changes to **Omni Music** (`omni_spotify`) are documented in this file.
+All notable changes to **Omni Music** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [0.1.0] - 2026-12-30
 
 ### Added
-- **Desktop & LAN Music Hub (`Tauri v2` + `Svelte 5` + `Rust`)**: Dual-channel `rodio`/`cpal` audio engine with 10-band Biquad IIR Equalizer, anti-clipping pre-gain, `0-12s` crossfade, on-demand `OutputStream` with `5s` CoreAudio idle hibernation, `300x300` Mini-Player, Shazam-like microphone recognition (`songrec-lib`), and responsive layout down to `320x480`.
+- **Desktop & LAN Music Hub (`Tauri v2` + `Svelte 5` + `Rust`)**: Dual-channel `rodio`/`cpal` audio engine with 10-band Biquad IIR Equalizer, anti-clipping pre-gain, `0-12s` crossfade, on-demand `OutputStream` with `5s` CoreAudio idle hibernation, `300x300` Mini-Player, acoustic-fingerprint microphone recognition (`songrec-lib`), and responsive layout down to `320x480`.
 - **Graph Agent Protocol (`GAP 0.1.0-rc.1` / `v2.2.0`, Milestone M23 + M22 + `v2.1.1` parity, commit `cf8fba4`)**:
   - 22 zero-fork vendored GAP crates (`100% #![forbid(unsafe_code)]`) plus 5 stub adapters (`gap-ngc-browser`, `gap-ngc-computer`, `gap-ngc-docs`, `gap-ngc-lsp`, `gap-ngc-media`).
   - 7 Native Graph Connectors exposing `148` typed GAP-QL operations (`0` opaque `JSON` scalars) behind a single Tauri IPC command (`gap_execute`) and unified Axum router (`:37711`) plus `NGC-over-UDS` (`~/.gap/run/omni-music.sock`).

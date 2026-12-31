@@ -3,11 +3,22 @@
 [![CI](https://github.com/vnknowledge2014/omni-music/actions/workflows/ci.yml/badge.svg)](https://github.com/vnknowledge2014/omni-music/actions/workflows/ci.yml)
 [![Pages](https://github.com/vnknowledge2014/omni-music/actions/workflows/pages.yml/badge.svg)](https://vnknowledge2014.github.io/omni-music/)
 [![Release](https://github.com/vnknowledge2014/omni-music/actions/workflows/release.yml/badge.svg)](https://github.com/vnknowledge2014/omni-music/releases)
-[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-ff4a1f)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-ff4a1f)](LICENSE)
+[![Disclaimer](https://img.shields.io/badge/status-demo%20%7C%20non--commercial-18191b)](DISCLAIMER.md)
 
 **Product Website:** [https://vnknowledge2014.github.io/omni-music/](https://vnknowledge2014.github.io/omni-music/)
 
-**Omni Music** (`omni_spotify`) is a local-first, privacy-preserving hybrid desktop and LAN music hub built on the **Graph Agent Protocol (`GAP 0.1.0-rc.1` / `v2.2.0`, Milestone M23 + M22 + `v2.1.1` cross-platform parity, commit `cf8fba4`)** and powered by a dual-system AI architecture. Built with **Tauri v2**, **Svelte 5 (Runes)**, and **Rust**, it unifies audiophile local playback, progressive YouTube streaming with automatic lossless upgrade, Spotify Connect-style multi-device LAN sync, Collaborative Listening Rooms v2, `7` Native Graph Connectors (`148` typed GAP-QL operations, `0` opaque `JSON` scalars anywhere) guarded by **Cedar** policy (`OPS-056` `TransportOrigin` provenance + live **`SessionRiskTracker`** Rule-of-Two) + **Ed25519** human approval, LMAX Disruptor wait-free rings & `GAPB` v1 binary IPC, `NGC-over-UDS` (`~/.gap/run/omni-music.sock`), A2A `RuntimeProfile` (`lite`, zero-fingerprint, `FleetIntrospectionPolicy::disabled()`), and an autonomous **5-Meta-Tool GAP AI Librarian**.
+> [!IMPORTANT]
+> **Omni Ecosystem Demo · Infinite Agent Labs — Non-Commercial & Non-Production Notice**
+>
+> **Omni Music** is a technical demonstration showcase of the **Omni Ecosystem**, developed by **Infinite Agent Labs**. This repository is licensed strictly under **[`PolyForm-Noncommercial-1.0.0`](LICENSE)** for **personal research, study, evaluation, and non-commercial demonstration only**.
+>
+> - **No commercial or production use:** Commercial use, production deployment, hosted services, monetization, or business operations competing directly with official music/streaming platforms are strictly prohibited.
+> - **Future paid data commitment:** If **Omni Music** ever becomes an official commercial or production product, Infinite Agent Labs will exclusively use **official paid, commercially licensed APIs and data channels**.
+> - **Brand reservation & non-affiliation:** All rights to the **"Omni Music"**, **"Omni"**, and **"Infinite Agent Labs"** names and marks are reserved — no trademark license is granted by `LICENSE`. Independent demo; not affiliated with or endorsed by any third-party platform.
+> - **Disclaimer:** Provided **"AS IS"** without warranty or liability. See [`DISCLAIMER.md`](DISCLAIMER.md) (English & Tiếng Việt) for complete terms.
+
+**Omni Music** is a local-first, privacy-preserving hybrid desktop and LAN music hub built on the **Graph Agent Protocol (`GAP 0.1.0-rc.1` / `v2.2.0`, Milestone M23 + M22 + `v2.1.1` cross-platform parity, commit `cf8fba4`)** and powered by a dual-system AI architecture. Built with **Tauri v2**, **Svelte 5 (Runes)**, and **Rust**, it unifies audiophile local playback, progressive YouTube streaming with automatic lossless upgrade, Connect-style multi-device LAN sync, Collaborative Listening Rooms v2, `7` Native Graph Connectors (`148` typed GAP-QL operations, `0` opaque `JSON` scalars anywhere) guarded by **Cedar** policy (`OPS-056` `TransportOrigin` provenance + live **`SessionRiskTracker`** Rule-of-Two) + **Ed25519** human approval, LMAX Disruptor wait-free rings & `GAPB` v1 binary IPC, `NGC-over-UDS` (`~/.gap/run/omni-music.sock`), A2A `RuntimeProfile` (`lite`, zero-fingerprint, `FleetIntrospectionPolicy::disabled()`), and an autonomous **5-Meta-Tool GAP AI Librarian**.
 
 ## Download & Releases
 
@@ -32,7 +43,7 @@
 
 - **Dual-Host Desktop & Web/LAN Hub (`:37711`)**:
   - **Single Tauri IPC Command (`gap_execute`)**: Frontend `call()` / `callBatch()` maps all operations cleanly to Desktop `gap_execute` or HTTP `POST /graphql?op=<cmd>`, with live subscriptions over `POST /graphql/stream` and streaming AI chat over `POST /ag-ui`.
-  - **Desktop Mode**: Dedicated **Dual-Channel** Rust DSP thread (`Personal` + `Room` independent `rodio` + `cpal` sinks with on-demand `OutputStream` and `5s` CoreAudio idle hibernation), 10-band Biquad IIR Equalizer with anti-clipping pre-gain, `0-12s` crossfade, instant `PlayerBar` source switching, `320x480` responsive minimum floor, `300x300` Mini-Player, OS media keys, Shazam-like mic recognition (`songrec-lib`), rapid-skip coalescing, and macOS Siri Shortcuts (`omnimusic://ai?text=...`).
+  - **Desktop Mode**: Dedicated **Dual-Channel** Rust DSP thread (`Personal` + `Room` independent `rodio` + `cpal` sinks with on-demand `OutputStream` and `5s` CoreAudio idle hibernation), 10-band Biquad IIR Equalizer with anti-clipping pre-gain, `0-12s` crossfade, instant `PlayerBar` source switching, `320x480` responsive minimum floor, `300x300` Mini-Player, OS media keys, acoustic-fingerprint mic recognition (`songrec-lib`), rapid-skip coalescing, and macOS Siri Shortcuts (`omnimusic://ai?text=...`).
   - **Web / LAN & Café Guest QR Mode**: Embedded Axum server (`127.0.0.1:37711` default, `0.0.0.0:37711` LAN) with rotatable Café Guest QR codes, TV display view, shareable room links (`?token=...&room=...`), Shared SSE Leader election (`BroadcastChannel`), autoplay unlock banner, Web Audio API 10-band EQ (`webAudio.ts`), and single-active-speaker handoff.
 
 - **Collaborative & Café Listening Rooms v2 (`room.rs` & `roomSync.svelte.ts`)**:
@@ -88,7 +99,7 @@
    npm install
    ```
 
-2. **Type-check & Frontend Unit Tests (58 suites / 765 tests)**:
+2. **Type-check & Frontend Unit Tests (59 suites / 773 tests)**:
    ```bash
    npm run check
    npm test
@@ -121,6 +132,9 @@
 - [`docs/features_flow.md`](docs/features_flow.md) — End-to-end sequence flows for the AI Librarian, Rooms v2, PAKE v2, Smart Auto-EQ, and Cordis Undo.
 - [`CHANGELOG.md`](CHANGELOG.md) — Version history and release notes.
 
-## License
+## License & Disclaimer
 
-Licensed under the **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full terms and third-party attributions.
+Licensed strictly for **non-commercial purposes** under the **PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`)**.
+
+- **Omni Music**, **Omni**, and **Infinite Agent Labs** names and marks are reserved — no trademark license is granted.
+- See [`LICENSE`](LICENSE), [`DISCLAIMER.md`](DISCLAIMER.md) (English & Tiếng Việt), and [`NOTICE`](NOTICE) for full non-commercial terms, future paid-data commitment, warranty disclaimer, and third-party attributions (`Obscura` `Apache-2.0`, `GAP` `Apache-2.0`, `Inter` `OFL-1.1`).

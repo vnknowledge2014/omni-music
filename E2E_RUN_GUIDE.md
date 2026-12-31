@@ -9,7 +9,7 @@ Run this guide on the **host macOS machine** where the repo lives.
 ## Quick Start
 
 ```bash
-cd <path-to>/omni_spotify
+cd <path-to>/omni-music
 chmod +x run_e2e_tests.sh
 ./run_e2e_tests.sh
 ```
