@@ -1502,13 +1502,30 @@ mod tests {
         assert_eq!(favs[0].id, track.id);
     }
 
+    fn spawn_dummy_sleeper(secs: u32) -> std::process::Child {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("sleep")
+                .arg(secs.to_string())
+                .spawn()
+                .expect("should spawn sleep")
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("ping")
+                .args(["-n", &(secs + 1).to_string(), "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("should spawn ping sleeper")
+        }
+    }
+
     #[tokio::test]
     async fn test_streamer_aborts_ffmpeg_on_skip() {
         let streamer = StreamerState::new();
-        let child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("should spawn sleep");
+        let child = spawn_dummy_sleeper(60);
+        #[cfg(unix)]
         let pid = child.id();
         {
             let mut guard = streamer.active_ffmpeg.lock().unwrap();
@@ -1556,16 +1573,12 @@ mod tests {
     #[test]
     fn test_streamer_abort_all_ffmpeg_kills_both_personal_and_room() {
         let streamer = StreamerState::new();
-        let personal_child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn personal dummy sleep process");
-        let room_child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn room dummy sleep process");
+        let personal_child = spawn_dummy_sleeper(30);
+        let room_child = spawn_dummy_sleeper(30);
 
+        #[cfg(unix)]
         let personal_pid = personal_child.id();
+        #[cfg(unix)]
         let room_pid = room_child.id();
 
         *streamer.active_ffmpeg.lock().unwrap() = Some(personal_child);

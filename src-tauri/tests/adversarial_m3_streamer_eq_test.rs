@@ -36,15 +36,32 @@ fn abort_process_handle(holder: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+fn spawn_dummy_sleeper(secs: u32) -> Child {
+    #[cfg(unix)]
+    {
+        Command::new("sleep")
+            .arg(secs.to_string())
+            .spawn()
+            .expect("should spawn sleep")
+    }
+    #[cfg(windows)]
+    {
+        Command::new("ping")
+            .args(["-n", &(secs + 1).to_string(), "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("should spawn ping sleeper")
+    }
+}
+
 #[test]
 fn test_ffmpeg_process_killed_and_reaped_no_zombies() {
     let holder = Arc::new(Mutex::new(None));
 
-    // Spawn a long-running process (sleep 60)
-    let child = Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .expect("should spawn sleep");
+    // Spawn a long-running process (60s)
+    let child = spawn_dummy_sleeper(60);
+    #[cfg(unix)]
     let pid = child.id();
 
     {
@@ -100,16 +117,14 @@ fn test_ffmpeg_process_killed_and_reaped_no_zombies() {
 #[test]
 fn test_rapid_song_skips_orphan_cleanup_stress() {
     let holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    #[cfg(unix)]
     let mut pids = Vec::new();
 
     // Simulate 25 rapid track skips in quick succession
     for _ in 0..25 {
-        let child = Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("should spawn sleep");
-        let pid = child.id();
-        pids.push(pid);
+        let child = spawn_dummy_sleeper(30);
+        #[cfg(unix)]
+        pids.push(child.id());
 
         // If a previous child was in the holder, kill and reap it (like transcode_into does)
         {
@@ -158,10 +173,7 @@ fn test_concurrent_abort_ffmpeg_no_deadlock_or_double_free() {
     }
 
     for _ in 0..10 {
-        let mut child = Command::new("sleep")
-            .arg("10")
-            .spawn()
-            .expect("should spawn sleep");
+        let mut child = spawn_dummy_sleeper(10);
         match holder.lock() {
             Ok(mut guard) => {
                 if let Some(mut old) = guard.take() {

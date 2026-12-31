@@ -5665,6 +5665,7 @@ async fn ngc_peer_uds_describe_query_mutate_and_host_desktop_deny_e2e() {
     assert!(!sock_path.exists(), "shutdown_transports must remove NGC UDS socket");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ngc_peer_uds_room_get_hydrates_join_track_and_room_name_lookup_e2e() {
     use futures_util::StreamExt as _;
@@ -5922,6 +5923,7 @@ async fn ngc_peer_uds_room_get_hydrates_join_track_and_room_name_lookup_e2e() {
     engine.shutdown_transports().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ngc_peer_uds_agent_chat_target_device_and_c2_isolation_e2e() {
     use gap_core::clock::SystemClock;

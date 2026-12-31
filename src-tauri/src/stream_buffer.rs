@@ -777,7 +777,11 @@ mod tests {
     fn registry_lifecycle_and_failed_buffer_retention() {
         static UNIQUE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/omni_reg_test_{}_{}.mp3", std::process::id(), seq));
+        let path = std::env::temp_dir().join(format!(
+            "omni_reg_test_{}_{}.mp3",
+            std::process::id(),
+            seq
+        ));
         let buffer = StreamBuffer::new(path.clone());
 
         register(Arc::clone(&buffer));

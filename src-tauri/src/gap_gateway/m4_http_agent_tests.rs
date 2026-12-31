@@ -1550,6 +1550,7 @@ async fn m4_librarian_5_meta_tools_prerouted_discovery_approval_resume_and_dream
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m4_live_download_youtube_task_cancellation_kills_process_and_updates_tasks_db() {
     use std::io::Write as _;
