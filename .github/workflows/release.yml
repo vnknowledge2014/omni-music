@@ -49,6 +49,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Build frontend bundle
+        run: npm run build
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -170,6 +172,11 @@ jobs:
           m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n([\s\S]*?)(?=^## \[|\Z)", text, re.M)
           print(m.group(1).strip() if m else f"Release v{ver}")
           PY
+          cat <<'EOF' >> release-notes.md
+
+          ---
+          > **Non-Commercial Demo Notice (`PolyForm-Noncommercial-1.0.0`):** **Omni Music** is a technical demonstration showcase of the **Omni Ecosystem** by **Infinite Agent Labs**. Not for commercial, production, or competing business use. If released as an official product in the future, paid commercially licensed data channels will be used. Provided "AS IS" without warranty — see [`DISCLAIMER.md`](https://github.com/vnknowledge2014/omni-music/blob/main/DISCLAIMER.md).
+          EOF
 
       - name: Create GitHub Release
         env:

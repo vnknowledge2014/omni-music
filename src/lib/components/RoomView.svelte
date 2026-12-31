@@ -3200,7 +3200,7 @@
 
         <header class="tv-topbar">
           <div class="tv-room-heading">
-            <h1 id="room-tv-dialog-title">{currentRoom.meta.name}</h1>
+            <h2 id="room-tv-dialog-title">{currentRoom.meta.name}</h2>
             <div class="badges">
               {#if currentRoom.meta.is_pinned}
                 <span class="badge pinned-badge pin-badge">
@@ -5353,7 +5353,7 @@
     min-width: 0;
   }
 
-  .tv-room-heading h1 {
+  .tv-room-heading h2 {
     margin: 0;
     font-size: clamp(24px, 3vw, 38px);
     font-weight: 800;

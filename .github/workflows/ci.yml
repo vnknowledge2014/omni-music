@@ -26,6 +26,9 @@ jobs:
         run: node scripts/bump-version.mjs --check
       - name: Validate static site artifacts
         run: |
+          test -f LICENSE
+          test -f DISCLAIMER.md
+          test -f NOTICE
           test -f flake.nix
           test -f web/index.html
           test -f web/styles.css
@@ -40,7 +43,7 @@ jobs:
           node --check web/app.js
           node --check web/scenes/omni-scenes.js
           node --check scripts/bump-version.mjs
-          python3 -c 'import pathlib; t = pathlib.Path("web/index.html").read_text(); assert "role=\"img\"" in t and "<title id=\"gap-arch-title\">" in t and "llms.txt" in t, "missing SVG or llms.txt reference"'
+          python3 -c 'import pathlib; h = pathlib.Path("web/index.html").read_text(); l = pathlib.Path("web/llms.txt").read_text(); assert "role=\"img\"" in h and "<title id=\"gap-arch-title\">" in h and "llms.txt" in h, "missing SVG or llms.txt reference"; assert "PolyForm-Noncommercial-1.0.0" in h and "Infinite Agent Labs" in h, "missing legal notice in web/index.html"; assert "PolyForm-Noncommercial-1.0.0" in l and "Infinite Agent Labs" in l, "missing legal notice in web/llms.txt"'
 
   # Frontend checks are platform-independent — run them once.
   frontend:
@@ -104,6 +107,12 @@ jobs:
         with:
           workspaces: src-tauri
           key: ${{ matrix.os }}
+
+      - name: Prepare frontendDist placeholder for Tauri context
+        shell: bash
+        run: |
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
 
       - name: Check
         run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
