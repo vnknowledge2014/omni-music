@@ -1826,47 +1826,6 @@ fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
     pattern.ends_with('*') || remainder.is_empty()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{truncate_on_char_boundary, url_matches_cdp_pattern};
-
-    #[test]
-    fn truncate_never_splits_a_multibyte_char() {
-        // A caller-supplied expression whose byte 80 lands inside a multi-byte
-        // char would make `&expression[..80]` panic; the helper truncates safely.
-        let s = format!("{}€tail", "a".repeat(79));
-        assert!(!s.is_char_boundary(80), "setup: byte 80 splits the € char");
-        let t = truncate_on_char_boundary(&s, 80);
-        assert!(s.starts_with(t));
-        assert_eq!(t.len(), 79, "should stop right before the € char");
-        assert_eq!(truncate_on_char_boundary("short", 80), "short");
-    }
-
-    #[test]
-    fn url_matches_cdp_pattern_handles_wildcards_across_url_parts() {
-        assert!(url_matches_cdp_pattern(
-            "*://*.gstatic.com/*.woff2",
-            "https://fonts.gstatic.com/s/inter/v18/UcCO3FwrK3iLTcviYwYZ8UA3.woff2",
-        ));
-        assert!(url_matches_cdp_pattern(
-            "*://*.google.com/maps/vt/*",
-            "https://www.google.com/maps/vt/pb=!1m4!1m3",
-        ));
-        assert!(url_matches_cdp_pattern(
-            "https://example.com/assets/*",
-            "https://example.com/assets/app.js",
-        ));
-        assert!(!url_matches_cdp_pattern(
-            "https://example.com/assets/*",
-            "https://cdn.example.com/assets/app.js",
-        ));
-        assert!(!url_matches_cdp_pattern(
-            "*://*.gstatic.com/*.woff2",
-            "https://fonts.gstatic.com/s/inter/v18/font.woff",
-        ));
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PageError {
     #[error("Invalid URL: {0}")]
@@ -1923,4 +1882,45 @@ fn response_body_byte_limit() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{truncate_on_char_boundary, url_matches_cdp_pattern};
+
+    #[test]
+    fn truncate_never_splits_a_multibyte_char() {
+        // A caller-supplied expression whose byte 80 lands inside a multi-byte
+        // char would make `&expression[..80]` panic; the helper truncates safely.
+        let s = format!("{}€tail", "a".repeat(79));
+        assert!(!s.is_char_boundary(80), "setup: byte 80 splits the € char");
+        let t = truncate_on_char_boundary(&s, 80);
+        assert!(s.starts_with(t));
+        assert_eq!(t.len(), 79, "should stop right before the € char");
+        assert_eq!(truncate_on_char_boundary("short", 80), "short");
+    }
+
+    #[test]
+    fn url_matches_cdp_pattern_handles_wildcards_across_url_parts() {
+        assert!(url_matches_cdp_pattern(
+            "*://*.gstatic.com/*.woff2",
+            "https://fonts.gstatic.com/s/inter/v18/UcCO3FwrK3iLTcviYwYZ8UA3.woff2",
+        ));
+        assert!(url_matches_cdp_pattern(
+            "*://*.google.com/maps/vt/*",
+            "https://www.google.com/maps/vt/pb=!1m4!1m3",
+        ));
+        assert!(url_matches_cdp_pattern(
+            "https://example.com/assets/*",
+            "https://example.com/assets/app.js",
+        ));
+        assert!(!url_matches_cdp_pattern(
+            "https://example.com/assets/*",
+            "https://cdn.example.com/assets/app.js",
+        ));
+        assert!(!url_matches_cdp_pattern(
+            "*://*.gstatic.com/*.woff2",
+            "https://fonts.gstatic.com/s/inter/v18/font.woff",
+        ));
+    }
 }

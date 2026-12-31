@@ -734,16 +734,12 @@ impl PeerPolicyAuthorizer for OmniPeerPolicyAuthorizer {
                 && matches!(op_str.as_str(), "gap.task" | "gap.submitTask" | "gapql"))
                 || (matches!(action, PeerAction::Query) && op_str == ANN_PEER_SUBGRAPH_QUERY);
 
-            let branch_slug = matched_branch.map_or_else(
-                || {
-                    if is_builtin_task_control {
-                        "librarian"
-                    } else {
-                        "peer"
-                    }
-                },
-                |bd| bd.id.as_str(),
-            );
+            let default_branch = if is_builtin_task_control {
+                "librarian"
+            } else {
+                "peer"
+            };
+            let branch_slug = matched_branch.map_or(default_branch, |bd| bd.id.as_str());
             let resource_trust = if is_builtin_task_control {
                 matched_branch.map_or(TrustTier::T0, |bd| bd.trust)
             } else {

@@ -63,6 +63,7 @@ export function apiBaseUrl(): string {
 const PENDING_ROOM_KEY = 'omni_pending_room_id'
 const FALLBACK_INVITE_TOKEN_KEY = 'omni_fallback_invite_token'
 let memPendingRoomId: string | null = null
+let memFallbackInviteToken: string | null = null
 
 function readSessionValue(key: string): string | null {
   try {
@@ -70,11 +71,14 @@ function readSessionValue(key: string): string | null {
       return sessionStorage.getItem(key)
     }
   } catch {}
-  return key === PENDING_ROOM_KEY ? memPendingRoomId : null
+  if (key === PENDING_ROOM_KEY) return memPendingRoomId
+  if (key === FALLBACK_INVITE_TOKEN_KEY) return memFallbackInviteToken
+  return null
 }
 
 function writeSessionValue(key: string, val: string | null) {
   if (key === PENDING_ROOM_KEY) memPendingRoomId = val
+  if (key === FALLBACK_INVITE_TOKEN_KEY) memFallbackInviteToken = val
   try {
     if (typeof sessionStorage !== 'undefined') {
       if (val) sessionStorage.setItem(key, val)
@@ -1701,5 +1705,7 @@ export function __resetTransport() {
   sseNeedsReconnectResync = false
   sseSuspendedWhileHidden = false
   authFailurePending = false
+  memPendingRoomId = null
+  memFallbackInviteToken = null
   tabId = safeRandomUuid()
 }
