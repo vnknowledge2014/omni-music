@@ -2837,13 +2837,17 @@ mod tests {
 
     #[test]
     fn test_find_command_ls() {
-        // `ls` should exist on any macOS/Linux system
+        // `ls` should exist on macOS/Linux (and Git-on-PATH Windows runners)
         let result = find_command("ls");
         assert!(result.is_some(), "ls should be found on the system");
         let path = result.unwrap();
+        let p = std::path::Path::new(&path);
+        assert!(p.is_absolute(), "path should be absolute, got: {}", path);
         assert!(
-            path.ends_with("/ls"),
-            "path should end with /ls, got: {}",
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("ls")),
+            "path file stem should be ls, got: {}",
             path
         );
     }

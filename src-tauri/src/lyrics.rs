@@ -2960,12 +2960,13 @@ mod tests {
         // `which`. A macOS GUI app has a minimal PATH, so that failed to spawn
         // in the shipped bundle even though it worked in a terminal.
         for candidate in python_candidates() {
+            let p = std::path::Path::new(&candidate);
             assert!(
-                candidate.starts_with('/'),
+                p.is_absolute(),
                 "candidate must be absolute, got: {}",
                 candidate
             );
-            assert!(std::path::Path::new(&candidate).exists());
+            assert!(p.exists());
         }
     }
 

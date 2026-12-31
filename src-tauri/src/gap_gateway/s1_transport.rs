@@ -240,14 +240,6 @@ impl ReqwestDecisionTransport {
     {
         let trimmed_url = url.trim();
         let (policy, scheme) = build_s1_egress_policy(trimmed_url, timeout)?;
-        let tls = match scheme {
-            Scheme::Https => Some(
-                self.tls
-                    .clone()
-                    .map_or_else(build_hybrid_pqc_tls_config, Ok)?,
-            ),
-            Scheme::Http => None,
-        };
 
         let guard = EgressGuard::with_resolver(policy.clone(), resolver.clone());
         let pinned = guard.check_and_pin(trimmed_url).map_err(|err| {
@@ -256,6 +248,15 @@ impl ReqwestDecisionTransport {
                 format!("System-1 egress denied: {err}"),
             )
         })?;
+
+        let tls = match scheme {
+            Scheme::Https => Some(
+                self.tls
+                    .clone()
+                    .map_or_else(build_hybrid_pqc_tls_config, Ok)?,
+            ),
+            Scheme::Http => None,
+        };
 
         let mut net_req = match json_body {
             Some(body) => HttpRequest::post(trimmed_url.to_owned(), body.as_bytes().to_vec())
