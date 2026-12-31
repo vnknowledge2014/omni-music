@@ -14,6 +14,7 @@ use gap_core::clock::{Clock, ManualClock, SystemClock};
 use gap_core::error::ErrorCode;
 use gap_core::ids::TenantScope;
 use gap_core::traits::GraphqlEngine;
+#[cfg(unix)]
 use gap_store::tasks::TaskStatus as StoreTaskStatus;
 use gap_store::types::{
     Caller as StoreCaller, Direction, EdgeType, NodeId, TraverseQuery, TraverseStrategy,
