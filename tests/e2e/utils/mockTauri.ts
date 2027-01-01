@@ -678,6 +678,7 @@ export async function setupTauriMock(page) {
         case 'search_youtube':
         case 'stream_youtube_search':
         case 'youtube_mix':
+        case 'youtube_playlist':
           return [];
         case 'resolve_stream_matches':
           return { matches: [] };
@@ -752,7 +753,7 @@ export async function setupTauriMock(page) {
             }
             ytMatches = [ytTrack];
           }
-          return { library_tracks: libMatches, youtube_tracks: ytMatches };
+          return { library_tracks: libMatches, youtube_tracks: ytMatches, youtube_collections: [] };
         }
 
         // ── secrets: the key lives in the OS keychain, never the WebView ──

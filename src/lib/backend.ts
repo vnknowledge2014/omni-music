@@ -295,6 +295,7 @@ const LONG_RUNNING_HTTP_COMMANDS = new Set([
   'scan_folder',
   'search_youtube',
   'youtube_mix',
+  'youtube_playlist',
 ])
 
 function isRoomMembershipError(msg: string): boolean {

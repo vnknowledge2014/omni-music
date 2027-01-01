@@ -342,14 +342,16 @@ impl Default for StreamerState {
     }
 }
 
-/// A YouTube video id is 11 URL-safe base64 chars. Anything else (notably
-/// `../`) must never reach a filesystem path or a URL we build.
+/// A playable YouTube video ID (plain `[A-Za-z0-9_-]`, never a playlist `PL...`/`OLAK5uy_...`,
+/// dynamic mix `RD...`, or channel `UC...`). Path-safe synthetic IDs (`<= 32` chars) remain
+/// allowed for local tests while all YouTube container IDs are strictly rejected.
 pub fn is_valid_video_id(video_id: &str) -> bool {
     !video_id.is_empty()
         && video_id.len() <= 32
         && video_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !crate::downloader::is_youtube_non_video_id(video_id)
 }
 
 /// Return the canonical temp path for a given YouTube video ID.
@@ -1328,8 +1330,15 @@ pub(crate) fn insert_stream_track_with_conn(
     conn: &rusqlite::Connection,
     track: &StreamTrack,
 ) -> Result<String, String> {
+    if !is_valid_video_id(&track.video_id) {
+        return Err(format!(
+            "ID '{}' không phải video YouTube đơn hợp lệ (không thể lưu Playlist/Mix/Channel vào thư viện).",
+            track.video_id
+        ));
+    }
     let db_track = stream_track_to_db_track(track);
     db::insert_track(conn, &db_track).map_err(|e| e.to_string())?;
+    db::mark_track_in_library(conn, &db_track.id).map_err(|e| e.to_string())?;
     Ok(db_track.id)
 }
 
@@ -1353,19 +1362,51 @@ pub async fn stream_youtube_search(
 
 pub fn persist_mix_tracks(conn: &rusqlite::Connection, tracks: &[Track]) {
     for track in tracks {
+        if track.source_type == SourceType::Stream {
+            let valid_vid = track
+                .video_id
+                .as_deref()
+                .is_some_and(is_valid_video_id);
+            if !valid_vid || track.duration == 0 {
+                continue;
+            }
+        }
         let _ = db::insert_track(conn, track);
     }
 }
 
 pub(crate) async fn youtube_mix_with_db(
     db_state: Option<&crate::db::DbState>,
-    video_id: String,
+    seed_or_mix_id: String,
     limit: Option<u32>,
 ) -> Result<Vec<Track>, String> {
-    let results =
-        tokio::task::spawn_blocking(move || crate::downloader::fetch_youtube_mix(&video_id, limit))
-            .await
-            .map_err(|e| format!("Mix task failed: {}", e))??;
+    let results = tokio::task::spawn_blocking(move || {
+        crate::downloader::fetch_youtube_mix(&seed_or_mix_id, limit)
+    })
+    .await
+    .map_err(|e| format!("Mix task failed: {}", e))??;
+    let tracks: Vec<Track> = results
+        .iter()
+        .map(|r| stream_track_to_db_track(&search_result_to_stream(r)))
+        .collect();
+    if let Some(db_state) = db_state {
+        if let Ok(conn) = db_state.conn.lock() {
+            persist_mix_tracks(&conn, &tracks);
+        }
+    }
+    Ok(tracks)
+}
+
+pub(crate) async fn youtube_playlist_with_db(
+    db_state: Option<&crate::db::DbState>,
+    playlist_url_or_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<Track>, String> {
+    let results = tokio::task::spawn_blocking(move || {
+        crate::downloader::fetch_youtube_playlist(&playlist_url_or_id, limit)
+    })
+    .await
+    .map_err(|e| format!("Playlist task failed: {}", e))??;
     let tracks: Vec<Track> = results
         .iter()
         .map(|r| stream_track_to_db_track(&search_result_to_stream(r)))
@@ -1456,6 +1497,10 @@ mod tests {
         assert!(!is_valid_video_id(""));
         assert!(!is_valid_video_id("id with space"));
         assert!(!is_valid_video_id(&"a".repeat(64)));
+        assert!(!is_valid_video_id("RDYcpMVsvK8pk"));
+        assert!(!is_valid_video_id("RDEM_YSw5MjO6pvvOK8g0Bl-rQ"));
+        assert!(!is_valid_video_id("PL3NVXx339FHWovej5FfYCTyRrKxpatyIR"));
+        assert!(!is_valid_video_id("UCnViSbCfRPqGP1xhZqWA2OA"));
     }
 
     #[test]

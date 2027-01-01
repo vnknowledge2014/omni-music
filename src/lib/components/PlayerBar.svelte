@@ -32,6 +32,7 @@
     Radio,
     Headphones,
     Check,
+    ListMusic,
   } from '@lucide/svelte'
   import { audioState, formatDuration, resolveCoverUrl } from '../audio.svelte.ts'
   import { createBrokenImageTracker } from '../brokenImages.svelte.ts'
@@ -725,6 +726,21 @@
               <span class="stream-badge" title={i18n.t('player.streaming_from_yt')}>
                 <Cloud size="12" aria-hidden="true" /> {i18n.t('player.stream_badge')}
               </span>
+              {#if !isRoomMode && audioState.activePlaybackMode === 'mix'}
+                <span
+                  class="mode-badge"
+                  title={audioState.activeCollectionTitle || i18n.t('player.mode_radio_mix')}
+                >
+                  <Radio size="11" aria-hidden="true" /> {i18n.t('player.mode_radio_mix')}
+                </span>
+              {:else if !isRoomMode && audioState.activePlaybackMode === 'playlist'}
+                <span
+                  class="mode-badge"
+                  title={audioState.activeCollectionTitle || i18n.t('player.mode_yt_playlist')}
+                >
+                  <ListMusic size="11" aria-hidden="true" /> {i18n.t('player.mode_yt_playlist')}
+                </span>
+              {/if}
             {:else if isRoomMode ? roomTrack?.video_id : personalTrack?.video_id}
               <span class="offline-badge" title={i18n.t('player.stream_upgraded')}>
                 <HardDrive size="12" aria-hidden="true" /> {i18n.t('player.offline_badge')}
@@ -1358,7 +1374,8 @@
      title's 14px/600 and read as part of the song name, and with no gap the
      cloud glyph collided with the word beside it. */
   .stream-badge,
-  .offline-badge {
+  .offline-badge,
+  .mode-badge {
     display: inline-flex;
     align-items: center;
     gap: 3px;

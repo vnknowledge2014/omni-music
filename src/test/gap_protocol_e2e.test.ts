@@ -67,7 +67,7 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
 
   it('covers all 144 GAP query/mutation commands with valid GraphQL selection sets and balanced braces', () => {
     const cmds = Object.keys(GAP_OPERATIONS)
-    expect(cmds.length).toBe(144)
+    expect(cmds.length).toBe(145)
 
     const SCALAR_RETURN_OPS = new Set([
       'get_genres',
@@ -187,7 +187,25 @@ describe('GAP Protocol Frontend E2E & Contract Suite', () => {
       local_tracks: [{ id: 't1' }],
       library_tracks: [{ id: 't1' }],
       youtube_tracks: [{ id: 'yt1' }],
+      youtube_collections: [],
     })
+
+    expect(
+      buildGapRequest('global_search').normalizeResult({
+        local_tracks: [],
+        youtube_tracks: [{ id: 'yt1' }],
+        youtube_collections: [{ id: 'PL123456789012', kind: 'playlist', title: 'Test' }],
+      }),
+    ).toEqual({
+      local_tracks: [],
+      library_tracks: [],
+      youtube_tracks: [{ id: 'yt1' }],
+      youtube_collections: [{ id: 'PL123456789012', kind: 'playlist', title: 'Test' }],
+    })
+
+    expect(
+      buildGapRequest('youtube_playlist', { playlistId: 'PL123456789012', limit: 10 }).query,
+    ).toContain('youtubePlaylist')
 
     expect(
       buildGapRequest('resolve_stream_matches').normalizeResult({

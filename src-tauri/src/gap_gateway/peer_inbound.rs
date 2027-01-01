@@ -107,6 +107,7 @@ fn peer_required_scope_for_op(
         op_id,
         "media.searchYoutube"
             | "media.youtubeMix"
+            | "media.youtubePlaylist"
             | "media.fetchLyrics"
             | "media.webSearch"
             | "media.imageSearch"
@@ -116,6 +117,7 @@ fn peer_required_scope_for_op(
         field_name,
         "searchYoutube"
             | "youtubeMix"
+            | "youtubePlaylist"
             | "fetchLyrics"
             | "webSearch"
             | "imageSearch"

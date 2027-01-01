@@ -455,6 +455,7 @@ pub fn required_permission_for_command(cmd: &str) -> &'static str {
         | "agent_chat"
         | "search_youtube"
         | "youtube_mix"
+        | "youtube_playlist"
         | "fetch_lyrics"
         | "analyze_track"
         | "analyze_eq"
@@ -553,6 +554,7 @@ pub const EXPOSED_COMMANDS: &[&str] = &[
     // native work done on the browser's behalf
     "search_youtube",
     "youtube_mix",
+    "youtube_playlist",
     "download_youtube",
     "fetch_lyrics",
     "insert_stream_track",
@@ -2145,6 +2147,7 @@ mod tests {
             "agent_chat",
             "search_youtube",
             "youtube_mix",
+            "youtube_playlist",
             "fetch_lyrics",
             "analyze_track",
             "analyze_eq",
@@ -2249,8 +2252,8 @@ mod tests {
             "read"
         );
 
-        // Invariant: all 94 EXPOSED_COMMANDS have a valid privilege tier
-        assert_eq!(EXPOSED_COMMANDS.len(), 94);
+        // Invariant: all 95 EXPOSED_COMMANDS have a valid privilege tier
+        assert_eq!(EXPOSED_COMMANDS.len(), 95);
         for cmd in EXPOSED_COMMANDS {
             let perm = required_permission_for_command(cmd);
             assert!(

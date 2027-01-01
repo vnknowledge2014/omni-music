@@ -772,6 +772,10 @@ fn apply_tags_and_move(
 
 // ─────────────────── YouTube Search via yt-dlp ────────────────────
 
+fn default_video_kind() -> String {
+    "video".to_string()
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct YouTubeSearchResult {
     pub id: String,
@@ -781,56 +785,383 @@ pub struct YouTubeSearchResult {
     pub duration_string: String,
     pub thumbnail_url: String,
     pub view_count: u64,
+    #[serde(default = "default_video_kind")]
+    pub item_kind: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeCollection {
+    pub id: String,
+    pub kind: String, // "playlist" | "mix"
+    pub title: String,
+    pub channel: String,
+    pub url: String,
+    pub thumbnail_url: String,
+    pub seed_video_id: Option<String>,
+    pub track_count: Option<u32>,
+}
+
+fn is_url_safe_yt_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Strict 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
+pub fn is_strict_youtube_video_id(id: &str) -> bool {
+    id.len() == 11 && is_url_safe_yt_id(id)
+}
+
+/// YouTube channel ID (`UC` + 22 URL-safe chars = 24 chars).
+pub fn is_youtube_channel_id(id: &str) -> bool {
+    id.len() == 24 && id.starts_with("UC") && is_url_safe_yt_id(id)
+}
+
+/// YouTube dynamic Mix / Radio playlist ID (`RD...`, len > 11).
+pub fn is_youtube_mix_id(id: &str) -> bool {
+    id.len() > 11 && id.len() <= 64 && id.starts_with("RD") && is_url_safe_yt_id(id)
+}
+
+/// YouTube static playlist or album ID (`PL...`, `OLAK5uy_...`, `UU...`, `FL...`, `LL...`).
+pub fn is_youtube_static_playlist_id(id: &str) -> bool {
+    id.len() > 11
+        && id.len() <= 64
+        && (id.starts_with("PL")
+            || id.starts_with("OLAK5uy_")
+            || id.starts_with("UU")
+            || id.starts_with("FL")
+            || id.starts_with("LL"))
+        && is_url_safe_yt_id(id)
+}
+
+/// True when `id` is a YouTube container/channel ID rather than a playable single video.
+pub fn is_youtube_non_video_id(id: &str) -> bool {
+    is_youtube_channel_id(id) || is_youtube_mix_id(id) || is_youtube_static_playlist_id(id)
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_youtube_channel_url(url: &str) -> bool {
+    url.contains("/channel/")
+        || url.contains("/@")
+        || url.contains("/c/")
+        || url.contains("/user/")
+}
+
+/// Extract a strict 11-char YouTube video ID from a raw ID or YouTube URL.
+pub fn extract_youtube_video_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if is_strict_youtube_video_id(trimmed) && !is_youtube_non_video_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    if let Some(v) = extract_query_param(trimmed, "v") {
+        if is_strict_youtube_video_id(&v) {
+            return Some(v);
+        }
+    }
+    let without_query = trimmed.split('?').next().unwrap_or(trimmed).split('#').next().unwrap_or(trimmed);
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/"] {
+        if let Some(rest) = without_query.split_once(marker).map(|(_, r)| r) {
+            let seg = rest.split('/').next().unwrap_or("");
+            if is_strict_youtube_video_id(seg) {
+                return Some(seg.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract a YouTube static playlist or dynamic Mix ID from a raw ID or URL `list=` param.
+pub fn extract_youtube_list_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if is_youtube_static_playlist_id(trimmed) || is_youtube_mix_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if let Some(list) = extract_query_param(trimmed, "list") {
+            if is_youtube_static_playlist_id(&list) || is_youtube_mix_id(&list) {
+                return Some(list);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the 11-char seed video ID behind a YouTube Radio Mix ID or URL.
+/// Returns `None` for unviewable artist/genre mixes like `RDEM...` with no seed video.
+pub fn extract_mix_seed_video_id(id_or_url: &str) -> Option<String> {
+    let trimmed = id_or_url.trim();
+    if let Some(v) = extract_youtube_video_id(trimmed) {
+        return Some(v);
+    }
+    if let Some(list_id) = extract_youtube_list_id(trimmed) {
+        if list_id.len() == 13 && list_id.starts_with("RD") {
+            let candidate = &list_id[2..];
+            if is_strict_youtube_video_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+        if list_id.len() == 17 && list_id.starts_with("RDAMVM") {
+            let candidate = &list_id[6..];
+            if is_strict_youtube_video_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Search YouTube returning classified single tracks AND playlist/mix collections.
+pub fn search_youtube_classified(
+    query: String,
+    limit: Option<u32>,
+) -> Result<(Vec<YouTubeSearchResult>, Vec<YouTubeCollection>), String> {
+    let trimmed = query.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // 1. Direct static playlist URL / ID (PL..., OLAK5uy_..., UU..., FL..., LL...)
+    if let Some(list_id) = extract_youtube_list_id(&trimmed) {
+        if is_youtube_static_playlist_id(&list_id) {
+            let max_items = limit.unwrap_or(20).clamp(1, 30);
+            let videos = fetch_youtube_playlist(&trimmed, Some(max_items))?;
+            let thumb = videos
+                .first()
+                .map(|v| v.thumbnail_url.clone())
+                .unwrap_or_default();
+            let channel = videos
+                .first()
+                .map(|v| v.channel.clone())
+                .unwrap_or_default();
+            let col = YouTubeCollection {
+                id: list_id.clone(),
+                kind: "playlist".to_string(),
+                title: format!("YouTube Playlist ({list_id})"),
+                channel,
+                url: format!("https://www.youtube.com/playlist?list={list_id}"),
+                thumbnail_url: thumb,
+                seed_video_id: None,
+                track_count: Some(videos.len() as u32),
+            };
+            return Ok((videos, vec![col]));
+        }
+
+        // 2. Direct dynamic Mix / Radio URL / ID (RD<11-char>, RDAMVM<11-char>, or watch?v=...&list=RD...)
+        if is_youtube_mix_id(&list_id) {
+            let seed = extract_mix_seed_video_id(&trimmed).ok_or_else(|| {
+                format!("YouTube Mix '{list_id}' không có video gốc để mở (không hỗ trợ RDEM không có seed).")
+            })?;
+            let max_items = limit.unwrap_or(15).clamp(1, 30);
+            let videos = fetch_youtube_mix(&trimmed, Some(max_items))?;
+            let thumb = videos
+                .first()
+                .map(|v| v.thumbnail_url.clone())
+                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{seed}/hqdefault.jpg"));
+            let title = videos
+                .first()
+                .map(|v| format!("Mix - {}", v.title))
+                .unwrap_or_else(|| format!("Mix ({list_id})"));
+            let channel = videos
+                .first()
+                .map(|v| v.channel.clone())
+                .unwrap_or_default();
+            let col = YouTubeCollection {
+                id: list_id.clone(),
+                kind: "mix".to_string(),
+                title,
+                channel,
+                url: format!("https://www.youtube.com/watch?v={seed}&list={list_id}"),
+                thumbnail_url: thumb,
+                seed_video_id: Some(seed),
+                track_count: Some(videos.len() as u32),
+            };
+            return Ok((videos, vec![col]));
+        }
+    }
+
+    // 3. Direct single video URL
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && extract_youtube_video_id(&trimmed).is_some()
+    {
+        let vid = extract_youtube_video_id(&trimmed).unwrap();
+        let ytdlp_bin = find_command("yt-dlp").ok_or_else(|| {
+            "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)"
+                .to_string()
+        })?;
+        let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+        let output = Command::new(&ytdlp_bin)
+            .env("PATH", build_ytdlp_env_path())
+            .arg(&watch_url)
+            .arg("--no-playlist")
+            .arg("--dump-json")
+            .arg("--no-warnings")
+            .arg("--socket-timeout")
+            .arg("10")
+            .output()
+            .map_err(|e| format!("Failed to resolve YouTube URL: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("yt-dlp lookup failed: {}", stderr.trim()));
+        }
+        let (videos, mut collections) =
+            parse_flat_playlist_classified(&String::from_utf8_lossy(&output.stdout));
+        if let Some(first) = videos.first() {
+            crate::streamer::prefetch_stream_url(&first.id);
+            collections.push(YouTubeCollection {
+                id: format!("RD{}", first.id),
+                kind: "mix".to_string(),
+                title: format!("Mix - {}", first.title),
+                channel: first.channel.clone(),
+                url: format!("https://www.youtube.com/watch?v={}&list=RD{}", first.id, first.id),
+                thumbnail_url: first.thumbnail_url.clone(),
+                seed_video_id: Some(first.id.clone()),
+                track_count: None,
+            });
+        }
+        return Ok((videos, collections));
+    }
+
+    // 4. Standard keyword search: run single-video ytsearch + bounded static-playlist lookup in parallel.
+    let ytdlp_bin = find_command("yt-dlp").ok_or_else(|| {
+        "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)"
+            .to_string()
+    })?;
+
+    let n = limit.unwrap_or(10).min(25);
+    let search_query = format!("ytsearch{}:{}", n, trimmed);
+    let playlist_url = format!(
+        "https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D",
+        urlencoding::encode(&trimmed)
+    );
+    let ytdlp_videos = ytdlp_bin.clone();
+    let ytdlp_playlists = ytdlp_bin;
+
+    let (video_res, playlist_cols) = std::thread::scope(|s| {
+        let video_handle = s.spawn(move || {
+            let output = Command::new(&ytdlp_videos)
+                .env("PATH", build_ytdlp_env_path())
+                .arg(&search_query)
+                .arg("--flat-playlist")
+                .arg("--dump-json")
+                .arg("--no-warnings")
+                .arg("--socket-timeout")
+                .arg("10")
+                .output()
+                .map_err(|e| format!("Failed to run yt-dlp search: {}", e))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("yt-dlp search failed: {}", stderr.trim()));
+            }
+            Ok(parse_flat_playlist_classified(&String::from_utf8_lossy(
+                &output.stdout,
+            )))
+        });
+
+        let playlist_handle = s.spawn(move || {
+            let output = Command::new(&ytdlp_playlists)
+                .env("PATH", build_ytdlp_env_path())
+                .arg(&playlist_url)
+                .arg("--flat-playlist")
+                .arg("--playlist-end")
+                .arg("4")
+                .arg("--dump-json")
+                .arg("--no-warnings")
+                .arg("--socket-timeout")
+                .arg("6")
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    parse_flat_playlist_classified(&String::from_utf8_lossy(&out.stdout)).1
+                }
+                _ => Vec::new(),
+            }
+        });
+
+        let vr = video_handle
+            .join()
+            .unwrap_or_else(|_| Err("YouTube search thread panicked".to_string()));
+        let pc = playlist_handle.join().unwrap_or_default();
+        (vr, pc)
+    });
+
+    let (videos, mut collections) = video_res?;
+
+    // Merge playlist search collections (cap static playlists at 4, dedup by id).
+    let mut static_count = collections.iter().filter(|c| c.kind == "playlist").count();
+    for col in playlist_cols {
+        if collections.iter().any(|c| c.id == col.id) {
+            continue;
+        }
+        if col.kind == "playlist" {
+            if static_count >= 4 {
+                continue;
+            }
+            static_count += 1;
+        }
+        collections.push(col);
+    }
+
+    // Synthesize a dynamic Radio Mix collection seeded from the top single video if none returned.
+    if let Some(first) = videos.first() {
+        crate::streamer::prefetch_stream_url(&first.id);
+        let has_mix = collections.iter().any(|c| c.kind == "mix");
+        if !has_mix && is_strict_youtube_video_id(&first.id) {
+            collections.insert(
+                0,
+                YouTubeCollection {
+                    id: format!("RD{}", first.id),
+                    kind: "mix".to_string(),
+                    title: format!("Mix - {}", first.title),
+                    channel: first.channel.clone(),
+                    url: format!(
+                        "https://www.youtube.com/watch?v={}&list=RD{}",
+                        first.id, first.id
+                    ),
+                    thumbnail_url: first.thumbnail_url.clone(),
+                    seed_video_id: Some(first.id.clone()),
+                    track_count: None,
+                },
+            );
+        }
+    }
+
+    Ok((videos, collections))
 }
 
 /// Search YouTube using yt-dlp's built-in `ytsearch` feature.
-/// Free, no API key required. Returns up to `limit` results.
+/// Free, no API key required. Returns up to `limit` single playable videos.
 #[tauri::command]
 pub fn search_youtube(
     query: String,
     limit: Option<u32>,
 ) -> Result<Vec<YouTubeSearchResult>, String> {
-    let ytdlp_bin = find_command("yt-dlp")
-        .ok_or_else(|| "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)".to_string())?;
-
-    let n = limit.unwrap_or(10).min(25);
-    let search_query = format!("ytsearch{}:{}", n, query);
-
-    let output = Command::new(&ytdlp_bin)
-        .env("PATH", build_ytdlp_env_path())
-        .arg(&search_query)
-        .arg("--flat-playlist")
-        .arg("--dump-json")
-        .arg("--no-warnings")
-        .arg("--socket-timeout")
-        .arg("10")
-        .output()
-        .map_err(|e| format!("Failed to run yt-dlp search: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp search failed: {}", stderr.trim()));
-    }
-
-    let results = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
-
-    // Warm the top hit's stream URL while the user reads the results. Resolving
-    // one costs ~2.8 s, almost all of it a round trip to YouTube that cannot be
-    // compressed — but it can happen before the click instead of after it.
-    if let Some(first) = results.first() {
-        crate::streamer::prefetch_stream_url(&first.id);
-    }
-
-    Ok(results)
+    let (videos, _) = search_youtube_classified(query, limit)?;
+    Ok(videos)
 }
 
-/// Parse `yt-dlp --flat-playlist --dump-json` output — one JSON object per line.
-///
-/// Shared by plain search and mix fetching: both ask yt-dlp for the same shape,
-/// and keeping two copies of ~60 lines of field extraction is exactly how the
-/// two would drift apart.
-fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
+/// Parse `yt-dlp --flat-playlist --dump-json` output into classified single videos
+/// and playlist/mix collections, dropping YouTube channels, upcoming livestreams,
+/// unviewable `RDEM...` mixes without a seed video, and zero-duration stubs.
+fn parse_flat_playlist_classified(
+    stdout: &str,
+) -> (Vec<YouTubeSearchResult>, Vec<YouTubeCollection>) {
     let mut results = Vec::new();
+    let mut collections = Vec::new();
 
     for line in stdout.lines() {
         let line = line.trim();
@@ -847,7 +1178,12 @@ fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .to_string();
+        if id.is_empty() {
+            continue;
+        }
+
         let title = json
             .get("title")
             .and_then(|v| v.as_str())
@@ -859,41 +1195,30 @@ fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let ie_key = json.get("ie_key").and_then(|v| v.as_str());
+        let live_status = json.get("live_status").and_then(|v| v.as_str());
         let channel = json
             .get("channel")
             .or_else(|| json.get("uploader"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let duration_string = json
+        let duration_secs = json
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|d| d.max(0.0) as u64)
+            .unwrap_or(0);
+        let duration_string_raw = json
             .get("duration_string")
             .and_then(|v| v.as_str())
-            .unwrap_or({
-                // Fallback: compute from duration seconds
-                ""
-            })
+            .unwrap_or("")
             .to_string();
-
-        // If duration_string is empty, compute from duration float
-        let duration_string = if duration_string.is_empty() {
-            if let Some(dur) = json.get("duration").and_then(|v| v.as_f64()) {
-                let secs = dur as u64;
-                let m = secs / 60;
-                let s = secs % 60;
-                format!("{}:{:02}", m, s)
-            } else {
-                "0:00".to_string()
-            }
-        } else {
-            duration_string
-        };
 
         // Pick best thumbnail
         let thumbnail_url = json
             .get("thumbnails")
             .and_then(|t| t.as_array())
             .and_then(|arr| {
-                // Prefer 720p thumbnail (second entry usually)
                 arr.iter().rev().find_map(|thumb| {
                     thumb
                         .get("url")
@@ -902,8 +1227,7 @@ fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
                 })
             })
             .or_else(|| {
-                // Fallback: construct from video ID
-                if !id.is_empty() {
+                if !is_youtube_non_video_id(&id) {
                     Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id))
                 } else {
                     None
@@ -911,22 +1235,128 @@ fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
             })
             .unwrap_or_default();
 
+        // Never surface YouTube channels as playable tracks.
+        if is_youtube_channel_id(&id) || is_youtube_channel_url(&url) {
+            continue;
+        }
+
+        // Dynamic YouTube Mix / Radio (`RD...`): keep only if backed by an 11-char seed video.
+        let url_list_id = extract_youtube_list_id(&url);
+        if is_youtube_mix_id(&id)
+            || url_list_id
+                .as_deref()
+                .is_some_and(is_youtube_mix_id)
+        {
+            let mix_id = if is_youtube_mix_id(&id) {
+                id.clone()
+            } else {
+                url_list_id.unwrap()
+            };
+            let seed_video_id = extract_mix_seed_video_id(&mix_id)
+                .or_else(|| extract_youtube_video_id(&url));
+            if let Some(seed) = seed_video_id {
+                if !collections.iter().any(|c: &YouTubeCollection| c.id == mix_id) {
+                    collections.push(YouTubeCollection {
+                        id: mix_id.clone(),
+                        kind: "mix".to_string(),
+                        title,
+                        channel,
+                        url: format!("https://www.youtube.com/watch?v={seed}&list={mix_id}"),
+                        thumbnail_url: if thumbnail_url.contains(&mix_id) {
+                            format!("https://i.ytimg.com/vi/{seed}/hqdefault.jpg")
+                        } else {
+                            thumbnail_url
+                        },
+                        seed_video_id: Some(seed),
+                        track_count: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Static YouTube Playlist (`PL...`, `OLAK5uy_...`, `UU...`, `FL...`, `LL...`).
+        if is_youtube_static_playlist_id(&id)
+            || (ie_key == Some("YoutubeTab") && url.contains("playlist?list="))
+        {
+            let playlist_id = if is_youtube_static_playlist_id(&id) {
+                id.clone()
+            } else if let Some(lid) = url_list_id {
+                lid
+            } else {
+                id.clone()
+            };
+            let track_count = json
+                .get("playlist_count")
+                .or_else(|| json.get("n_entries"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            if !collections
+                .iter()
+                .any(|c: &YouTubeCollection| c.id == playlist_id)
+            {
+                collections.push(YouTubeCollection {
+                    id: playlist_id.clone(),
+                    kind: "playlist".to_string(),
+                    title,
+                    channel,
+                    url: format!("https://www.youtube.com/playlist?list={playlist_id}"),
+                    thumbnail_url: if thumbnail_url.contains(&playlist_id) {
+                        String::new()
+                    } else {
+                        thumbnail_url
+                    },
+                    seed_video_id: None,
+                    track_count,
+                });
+            }
+            continue;
+        }
+
+        // Drop non-Youtube tabs/entries and upcoming premieres.
+        if let Some(ie) = ie_key {
+            if ie != "Youtube" {
+                continue;
+            }
+        }
+        if live_status == Some("is_upcoming") || is_youtube_non_video_id(&id) {
+            continue;
+        }
+        if ie_key == Some("Youtube") && (!is_strict_youtube_video_id(&id) || duration_secs == 0) {
+            continue;
+        }
+
+        let duration_string = if duration_string_raw.is_empty() {
+            if duration_secs > 0 {
+                let m = duration_secs / 60;
+                let s = duration_secs % 60;
+                format!("{}:{:02}", m, s)
+            } else {
+                "0:00".to_string()
+            }
+        } else {
+            duration_string_raw
+        };
+
         let view_count = json.get("view_count").and_then(|v| v.as_u64()).unwrap_or(0);
 
-        if !id.is_empty() {
-            results.push(YouTubeSearchResult {
-                id,
-                title,
-                url,
-                channel,
-                duration_string,
-                thumbnail_url,
-                view_count,
-            });
-        }
+        results.push(YouTubeSearchResult {
+            id,
+            title,
+            url,
+            channel,
+            duration_string,
+            thumbnail_url,
+            view_count,
+            item_kind: "video".to_string(),
+        });
     }
 
-    results
+    (results, collections)
+}
+
+fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
+    parse_flat_playlist_classified(stdout).0
 }
 
 /// How many mix entries to fetch when the caller does not say.
@@ -936,34 +1366,43 @@ fn parse_flat_playlist(stdout: &str) -> Vec<YouTubeSearchResult> {
 /// queue is refilled anyway.
 pub const DEFAULT_MIX_LIMIT: u32 = 12;
 
-/// Fetch YouTube's own "Mix" (radio) for a video — the same suggestion list the
-/// YouTube UI autoplays from.
+/// Fetch YouTube's own "Mix" (radio) for a video ID, `RD...` mix ID, or `watch?v=...&list=RD...` URL.
 ///
-/// A mix is a real playlist whose id is `RD` + the video id, so yt-dlp can
-/// expand it with no API key. That is what makes these suggestions YouTube's
-/// rather than ours: genre matching on a local library cannot approximate it.
-///
-/// The seed video is dropped — YouTube returns it as entry one, and keeping it
-/// would replay the song that just ended.
+/// Bare 11-char video IDs run in autoplay mode (the seed video at entry 1 is dropped).
+/// Explicit `RD...` mix IDs or URLs keep the seed track first so starting a named Mix plays it right away.
 pub fn fetch_youtube_mix(
-    video_id: &str,
+    seed_or_mix_id: &str,
     limit: Option<u32>,
 ) -> Result<Vec<YouTubeSearchResult>, String> {
-    // The id is interpolated into a URL and a CLI argument; reject anything
-    // that is not a plain YouTube id before it reaches either.
-    if !crate::streamer::is_valid_video_id(video_id) {
-        return Err(format!("Video ID không hợp lệ: '{}'", video_id));
-    }
+    let trimmed = seed_or_mix_id.trim();
+    let (seed, list_id, drop_seed) = if is_strict_youtube_video_id(trimmed)
+        && !is_youtube_non_video_id(trimmed)
+    {
+        (trimmed.to_string(), format!("RD{trimmed}"), true)
+    } else if is_youtube_mix_id(trimmed) {
+        let seed = extract_mix_seed_video_id(trimmed).ok_or_else(|| {
+            format!("YouTube Mix '{trimmed}' không có video gốc (seed) để mở.")
+        })?;
+        (seed, trimmed.to_string(), false)
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let valid_url = validate_media_url(trimmed)?;
+        let list_id = extract_youtube_list_id(&valid_url)
+            .filter(|l| is_youtube_mix_id(l))
+            .ok_or_else(|| format!("Mix URL không hợp lệ: '{trimmed}'"))?;
+        let seed = extract_mix_seed_video_id(&valid_url).ok_or_else(|| {
+            format!("YouTube Mix '{list_id}' không có video gốc (seed) để mở.")
+        })?;
+        (seed, list_id, false)
+    } else {
+        return Err(format!("Video ID không hợp lệ: '{trimmed}'"));
+    };
 
     let ytdlp_bin = find_command("yt-dlp")
         .ok_or_else(|| "yt-dlp is not installed. Please run: uv tool install yt-dlp (or pipx install yt-dlp)".to_string())?;
 
-    // +1 because the seed itself occupies the first slot and is discarded.
-    let n = limit.unwrap_or(DEFAULT_MIX_LIMIT).clamp(1, 50) + 1;
-    let url = format!(
-        "https://www.youtube.com/watch?v={}&list=RD{}",
-        video_id, video_id
-    );
+    let req_limit = limit.unwrap_or(DEFAULT_MIX_LIMIT).clamp(1, 50);
+    let n = if drop_seed { req_limit + 1 } else { req_limit };
+    let url = format!("https://www.youtube.com/watch?v={seed}&list={list_id}");
 
     let output = Command::new(&ytdlp_bin)
         .env("PATH", build_ytdlp_env_path())
@@ -974,6 +1413,8 @@ pub fn fetch_youtube_mix(
         .arg(n.to_string())
         .arg("--dump-json")
         .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg("15")
         .output()
         .map_err(|e| format!("Failed to run yt-dlp mix: {}", e))?;
 
@@ -983,12 +1424,16 @@ pub fn fetch_youtube_mix(
     }
 
     let mut results = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
-    results.retain(|r| r.id != video_id && crate::streamer::is_valid_video_id(&r.id));
+    results.retain(|r| {
+        is_strict_youtube_video_id(&r.id) && (!drop_seed || r.id != seed)
+    });
+    results.truncate(req_limit as usize);
     Ok(results)
 }
 
 /// Expand a YouTube playlist URL (or playlist ID such as `PL...` / `OLAK5uy_...`)
 /// into playable individual `YouTubeSearchResult` entries without downloading audio.
+/// Dynamic `RD...` mixes are routed automatically through [`fetch_youtube_mix`].
 pub fn fetch_youtube_playlist(
     playlist_url_or_id: &str,
     limit: Option<u32>,
@@ -998,17 +1443,17 @@ pub fn fetch_youtube_playlist(
         return Err("Playlist URL hoặc ID không được để trống.".to_string());
     }
 
+    // Dynamic YouTube Radio mixes (`RD...`) fail on `/playlist?list=RD...`;
+    // route them to `watch?v=<seed>&list=RD...` via `fetch_youtube_mix`.
+    if let Some(list_id) = extract_youtube_list_id(trimmed) {
+        if is_youtube_mix_id(&list_id) {
+            return fetch_youtube_mix(trimmed, limit);
+        }
+    }
+
     let normalized_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         validate_media_url(trimmed)?
-    } else if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        && (trimmed.starts_with("PL")
-            || trimmed.starts_with("OLAK5uy_")
-            || trimmed.starts_with("RD")
-            || trimmed.starts_with("UU")
-            || trimmed.starts_with("FL"))
-    {
+    } else if is_youtube_static_playlist_id(trimmed) {
         format!("https://www.youtube.com/playlist?list={}", trimmed)
     } else {
         return Err(format!("Playlist URL/ID không hợp lệ: '{}'", trimmed));
@@ -1019,7 +1464,7 @@ pub fn fetch_youtube_playlist(
             .to_string()
     })?;
 
-    let n = limit.unwrap_or(10).clamp(1, 30);
+    let n = limit.unwrap_or(15).clamp(1, 50);
     let output = Command::new(&ytdlp_bin)
         .env("PATH", build_ytdlp_env_path())
         .arg(&normalized_url)
@@ -1028,6 +1473,8 @@ pub fn fetch_youtube_playlist(
         .arg(n.to_string())
         .arg("--dump-json")
         .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg("15")
         .output()
         .map_err(|e| format!("Failed to run yt-dlp playlist fetch: {}", e))?;
 
@@ -1037,7 +1484,7 @@ pub fn fetch_youtube_playlist(
     }
 
     let mut results = parse_flat_playlist(&String::from_utf8_lossy(&output.stdout));
-    results.retain(|r| crate::streamer::is_valid_video_id(&r.id));
+    results.retain(|r| is_strict_youtube_video_id(&r.id));
     results.truncate(n as usize);
     if let Some(first) = results.first() {
         crate::streamer::prefetch_stream_url(&first.id);
@@ -1056,12 +1503,8 @@ pub fn search_youtube_playlist_tracks(
         return Err("Từ khoá tìm kiếm không được để trống.".to_string());
     }
 
-    // If caller passed a YouTube playlist URL or playlist ID directly, expand it!
-    if ((trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && trimmed.contains("list="))
-        || trimmed.starts_with("PL")
-        || trimmed.starts_with("OLAK5uy_")
-    {
+    // If caller passed a YouTube playlist/mix URL or ID directly, expand it!
+    if extract_youtube_list_id(trimmed).is_some() {
         return fetch_youtube_playlist(trimmed, limit);
     }
 
@@ -2957,6 +3400,60 @@ mod tests {
         assert_eq!(out[0].duration_string, "2:05");
         // Falls back to the canonical thumbnail URL built from the id.
         assert!(out[0].thumbnail_url.contains("abc123"));
+    }
+
+    #[test]
+    fn test_youtube_id_classifiers_and_mix_seed_extraction() {
+        assert!(is_strict_youtube_video_id("YcpMVsvK8pk"));
+        assert!(!is_strict_youtube_video_id("RDYcpMVsvK8pk"));
+        assert!(is_youtube_mix_id("RDYcpMVsvK8pk"));
+        assert!(is_youtube_mix_id("RDEM_YSw5MjO6pvvOK8g0Bl-rQ"));
+        assert!(is_youtube_static_playlist_id("PL3NVXx339FHWovej5FfYCTyRrKxpatyIR"));
+        assert!(is_youtube_static_playlist_id("OLAK5uy_k1234567890"));
+        assert!(is_youtube_channel_id("UCnViSbCfRPqGP1xhZqWA2OA"));
+        assert!(is_youtube_non_video_id("RDYcpMVsvK8pk"));
+        assert!(is_youtube_non_video_id("UCnViSbCfRPqGP1xhZqWA2OA"));
+        assert!(!is_youtube_non_video_id("YcpMVsvK8pk"));
+
+        assert_eq!(extract_mix_seed_video_id("RDYcpMVsvK8pk").as_deref(), Some("YcpMVsvK8pk"));
+        assert_eq!(
+            extract_mix_seed_video_id("https://www.youtube.com/watch?v=YcpMVsvK8pk&list=RDYcpMVsvK8pk").as_deref(),
+            Some("YcpMVsvK8pk")
+        );
+        assert_eq!(extract_mix_seed_video_id("RDEM_YSw5MjO6pvvOK8g0Bl-rQ"), None);
+        assert!(fetch_youtube_mix("RDEM_YSw5MjO6pvvOK8g0Bl-rQ", Some(5)).is_err());
+    }
+
+    #[test]
+    fn test_parse_flat_playlist_classified_separates_videos_playlists_mixes_and_drops_channels() {
+        let stdout = concat!(
+            r#"{"id":"YcpMVsvK8pk","ie_key":"Youtube","url":"https://www.youtube.com/watch?v=YcpMVsvK8pk","title":"bittersweet","channel":"Madison Beer","duration":269}"#,
+            "\n",
+            r#"{"id":"zeroDur0001","ie_key":"Youtube","url":"https://www.youtube.com/watch?v=zeroDur0001","title":"Upcoming Premiere","channel":"Madison Beer","duration":0}"#,
+            "\n",
+            r#"{"id":"RDYcpMVsvK8pk","ie_key":"YoutubeTab","url":"https://www.youtube.com/playlist?list=RDYcpMVsvK8pk","title":"Mix - Madison Beer - bittersweet","channel":"YouTube"}"#,
+            "\n",
+            r#"{"id":"RDEM_YSw5MjO6pvvOK8g0Bl-rQ","ie_key":"YoutubeTab","url":"https://www.youtube.com/playlist?list=RDEM_YSw5MjO6pvvOK8g0Bl-rQ","title":"Mix - Artist Unviewable","channel":"YouTube"}"#,
+            "\n",
+            r#"{"id":"PL3NVXx339FHWovej5FfYCTyRrKxpatyIR","ie_key":"YoutubeTab","url":"https://www.youtube.com/playlist?list=PL3NVXx339FHWovej5FfYCTyRrKxpatyIR","title":"Madison Beer all songs","channel":"Fan","playlist_count":18}"#,
+            "\n",
+            r#"{"id":"UCnViSbCfRPqGP1xhZqWA2OA","ie_key":"YoutubeTab","url":"https://www.youtube.com/channel/UCnViSbCfRPqGP1xhZqWA2OA","title":"MADISON B"}"#,
+            "\n",
+        );
+
+        let (videos, collections) = parse_flat_playlist_classified(stdout);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].id, "YcpMVsvK8pk");
+        assert_eq!(videos[0].item_kind, "video");
+
+        assert_eq!(collections.len(), 2);
+        let mix = collections.iter().find(|c| c.kind == "mix").expect("seedable RD mix kept");
+        assert_eq!(mix.id, "RDYcpMVsvK8pk");
+        assert_eq!(mix.seed_video_id.as_deref(), Some("YcpMVsvK8pk"));
+
+        let pl = collections.iter().find(|c| c.kind == "playlist").expect("static playlist kept");
+        assert_eq!(pl.id, "PL3NVXx339FHWovej5FfYCTyRrKxpatyIR");
+        assert_eq!(pl.track_count, Some(18));
     }
 
     // ── sanitize_path_component (library path traversal guard) ────────

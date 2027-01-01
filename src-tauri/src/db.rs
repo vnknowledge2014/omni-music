@@ -469,6 +469,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         [],
     );
     let _ = conn.execute("ALTER TABLE tracks ADD COLUMN video_id TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE tracks ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE tracks SET in_library = 1 WHERE source_type != 'stream' AND in_library = 0",
+        [],
+    );
 
     // Older databases had a 3-column `tracks_fts`. Migrating a virtual table
     // means dropping and recreating it, but doing that unconditionally meant
@@ -532,6 +540,10 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     ",
         );
     }
+
+    // Self-heal corrupt non-video/zero-duration stream rows and stale unengaged search placeholders
+    // (must run after playlist_tracks / room_queue / playback_history tables exist).
+    let _ = cleanup_corrupt_and_unengaged_streams(conn);
 
     // Vectorless RAG & Context Memory Migrations
     let _ = conn.execute_batch(
@@ -864,10 +876,12 @@ pub fn insert_track(conn: &Connection, track: &Track) -> Result<()> {
             .optional()?;
     }
 
+    let initial_in_library: i32 = if track.source_type == SourceType::File { 1 } else { 0 };
     if let Some(existing_id) = existing_track_id {
         actual_track_id = existing_id;
         // Update existing track metadata.
         // If the new track is a 'file', it takes precedence over a 'stream' source type.
+        // Never downgrade `in_library` from 1 back to 0 when refreshing metadata.
         tx.execute(
             "UPDATE tracks SET
                 title = ?1,
@@ -877,7 +891,8 @@ pub fn insert_track(conn: &Connection, track: &Track) -> Result<()> {
                 genre = CASE WHEN ?5 != '' THEN ?5 ELSE genre END,
                 source_type = CASE WHEN ?6 = 'file' THEN 'file' ELSE source_type END,
                 video_id = COALESCE(?7, video_id),
-                file_path = CASE WHEN ?6 = 'file' THEN ?9 ELSE file_path END
+                file_path = CASE WHEN ?6 = 'file' THEN ?9 ELSE file_path END,
+                in_library = CASE WHEN in_library = 1 OR ?10 = 1 THEN 1 ELSE 0 END
              WHERE id = ?8",
             params![
                 &track.title,
@@ -888,14 +903,15 @@ pub fn insert_track(conn: &Connection, track: &Track) -> Result<()> {
                 &track.source_type.as_str(),
                 &track.video_id,
                 &actual_track_id,
-                &track.file_path
+                &track.file_path,
+                initial_in_library
             ],
         )?;
     } else {
         // Insert new track
         tx.execute(
-            "INSERT INTO tracks (id, title, album_id, duration, file_path, cover_url, genre, source_type, video_id, fingerprint_status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending')",
+            "INSERT INTO tracks (id, title, album_id, duration, file_path, cover_url, genre, source_type, video_id, fingerprint_status, in_library)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
             params![
                 &actual_track_id,
                 &track.title,
@@ -905,7 +921,8 @@ pub fn insert_track(conn: &Connection, track: &Track) -> Result<()> {
                 &track.cover_url,
                 &track.genre,
                 &track.source_type,
-                &track.video_id
+                &track.video_id,
+                initial_in_library
             ],
         )?;
     }
@@ -941,27 +958,90 @@ pub fn update_track_genre(conn: &Connection, track_id: &str, genre: &str) -> Res
     Ok(())
 }
 
+const VISIBLE_LIBRARY_TRACK_SQL: &str = "(t.source_type != 'stream' OR (
+    t.video_id IS NOT NULL
+    AND t.duration > 0
+    AND t.video_id NOT LIKE 'RD%'
+    AND t.video_id NOT LIKE 'PL%'
+    AND t.video_id NOT LIKE 'OLAK5uy_%'
+    AND t.video_id NOT LIKE 'UC%'
+    AND (
+        t.in_library = 1
+        OR t.play_count > 0
+        OR t.is_favorite != 0
+        OR EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
+        OR EXISTS (SELECT 1 FROM room_queue rq WHERE rq.track_id = t.id)
+    )
+))";
+
+/// Mark a track as explicitly added/engaged so it stays visible in Library and AI Spaces.
+pub fn mark_track_in_library(conn: &Connection, track_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE tracks SET in_library = 1 WHERE id = ?1",
+        params![track_id],
+    )?;
+    Ok(())
+}
+
+/// Remove corrupt non-video/zero-duration stream rows (`RD...`, `PL...`, `OLAK5uy_...`, `UC...`)
+/// and unengaged background search/mix placeholders, then prune orphaned albums/artists.
+pub fn cleanup_corrupt_and_unengaged_streams(conn: &Connection) -> Result<usize> {
+    let corrupt = conn.execute(
+        "DELETE FROM tracks
+         WHERE source_type = 'stream'
+           AND (
+             video_id IS NULL
+             OR LENGTH(video_id) != 11
+             OR video_id LIKE 'RD%'
+             OR video_id LIKE 'PL%'
+             OR video_id LIKE 'OLAK5uy_%'
+             OR video_id LIKE 'UC%'
+             OR duration <= 0
+           )
+           AND is_favorite = 0
+           AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = tracks.id)
+           AND NOT EXISTS (SELECT 1 FROM room_queue rq WHERE rq.track_id = tracks.id)",
+        [],
+    )?;
+    let stale = conn.execute(
+        "DELETE FROM tracks
+         WHERE source_type = 'stream'
+           AND in_library = 0
+           AND play_count = 0
+           AND is_favorite = 0
+           AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = tracks.id)
+           AND NOT EXISTS (SELECT 1 FROM room_queue rq WHERE rq.track_id = tracks.id)
+           AND NOT EXISTS (SELECT 1 FROM playback_history ph WHERE ph.track_id = tracks.id)",
+        [],
+    )?;
+    let total = corrupt + stale;
+    if total > 0 {
+        let _ = clean_orphans(conn);
+        log::info!(
+            "Cleaned {total} YouTube stream rows ({corrupt} corrupt/non-video, {stale} unengaged search placeholders)"
+        );
+    }
+    Ok(total)
+}
+
 /// Return every library track as the flat `Track` struct the frontend expects.
 ///
 /// Unengaged `stream` rows inserted solely as FK placeholders (e.g. background
-/// `youtube_mix` autoplay candidates with `play_count = 0`, `is_favorite = 0`,
-/// and no playlist/room membership) are excluded from the Library view until
-/// played, favourited, or added to a playlist/room queue.
+/// search or `youtube_mix` autoplay candidates with `in_library = 0`, `play_count = 0`,
+/// `is_favorite = 0`, and no playlist/room membership) as well as corrupt non-video IDs
+/// are excluded from Library, Daily Mix, AI Spaces, and search results.
 pub fn get_all_tracks(conn: &Connection) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE t.source_type != 'stream'
-            OR t.play_count > 0
-            OR t.is_favorite != 0
-            OR EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
-            OR EXISTS (SELECT 1 FROM room_queue rq WHERE rq.track_id = t.id)
-         ORDER BY a.name, al.title, t.title",
-    )?;
+         WHERE {VISIBLE_LIBRARY_TRACK_SQL}
+         ORDER BY a.name, al.title, t.title"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let result: Result<Vec<_>, _> = stmt.query_map([], track_row_mapper)?.collect();
     result
 }
@@ -969,23 +1049,25 @@ pub fn get_all_tracks(conn: &Connection) -> Result<Vec<Track>> {
 /// Return tracks matching a genre (case-insensitive), falling back to title/artist matches if genre tags are missing.
 pub fn get_tracks_by_genre(conn: &Connection, genre: &str) -> rusqlite::Result<Vec<Track>> {
     let pattern = format!("%{}%", genre);
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE t.genre LIKE ?1 COLLATE NOCASE
+         WHERE {VISIBLE_LIBRARY_TRACK_SQL}
+           AND (t.genre LIKE ?1 COLLATE NOCASE
             OR t.title LIKE ?1 COLLATE NOCASE
             OR a.name LIKE ?1 COLLATE NOCASE
-            OR al.title LIKE ?1 COLLATE NOCASE
-         ORDER BY 
+            OR al.title LIKE ?1 COLLATE NOCASE)
+         ORDER BY
             CASE WHEN t.genre LIKE ?1 COLLATE NOCASE THEN 1 ELSE 2 END,
-            t.play_count DESC, 
+            t.play_count DESC,
             t.title COLLATE NOCASE
-         LIMIT 200",
-    )?;
+         LIMIT 200"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let result: Result<Vec<_>, _> = stmt
         .query_map(params![pattern], track_row_mapper)?
         .collect();
@@ -1015,7 +1097,7 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
         .join(" ");
 
     // Try exact phrase match first
-    let mut stmt = conn.prepare(
+    let sql1 = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
@@ -1023,9 +1105,10 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
          JOIN tracks t ON t.rowid = fts.rowid
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE tracks_fts MATCH ?1
-         ORDER BY rank",
-    )?;
+         WHERE tracks_fts MATCH ?1 AND {VISIBLE_LIBRARY_TRACK_SQL}
+         ORDER BY rank"
+    );
+    let mut stmt = conn.prepare(&sql1)?;
     let result: Result<Vec<_>, _> = stmt
         .query_map(params![escaped], track_row_mapper)?
         .collect();
@@ -1036,7 +1119,7 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
     }
 
     // Try prefix match
-    let mut stmt2 = conn.prepare(
+    let sql2 = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
@@ -1044,9 +1127,10 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
          JOIN tracks t ON t.rowid = fts.rowid
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE tracks_fts MATCH ?1
-         ORDER BY rank",
-    )?;
+         WHERE tracks_fts MATCH ?1 AND {VISIBLE_LIBRARY_TRACK_SQL}
+         ORDER BY rank"
+    );
+    let mut stmt2 = conn.prepare(&sql2)?;
     let result2: Result<Vec<_>, _> = stmt2
         .query_map(params![prefix_query], track_row_mapper)?
         .collect();
@@ -1058,14 +1142,15 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
 
     // Ultimate fallback: LIKE search on title, artist, album, genre
     let like_pattern = format!("%{}%", trimmed);
-    let mut stmt3 = conn.prepare(
+    let sql3 = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE t.title LIKE ?1
+         WHERE {VISIBLE_LIBRARY_TRACK_SQL}
+           AND (t.title LIKE ?1
             OR a.name LIKE ?1
             OR al.title LIKE ?1
             OR t.genre LIKE ?1
@@ -1074,10 +1159,11 @@ pub fn search_tracks(conn: &Connection, query: &str) -> Result<Vec<Track>> {
                 FROM track_artists ta
                 JOIN artists ar2 ON ar2.id = ta.artist_id
                 WHERE ar2.name LIKE ?1
-            )
+            ))
          ORDER BY t.title COLLATE NOCASE
-         LIMIT 200",
-    )?;
+         LIMIT 200"
+    );
+    let mut stmt3 = conn.prepare(&sql3)?;
     let result3: Result<Vec<_>, _> = stmt3
         .query_map(params![like_pattern], track_row_mapper)?
         .collect();
@@ -1181,6 +1267,9 @@ pub fn add_track_to_playlist_checked(
          VALUES (?1, ?2, ?3)",
         params![playlist_id, track_id, next_pos],
     )?;
+    if rows > 0 {
+        let _ = mark_track_in_library(conn, track_id);
+    }
     Ok(rows > 0)
 }
 
@@ -1416,7 +1505,10 @@ pub fn clean_missing_tracks(conn: &Connection) -> Result<u32> {
 /// Toggle the favorite status of a track.
 pub fn toggle_favorite(conn: &Connection, track_id: &str) -> Result<()> {
     conn.execute(
-        "UPDATE tracks SET is_favorite = NOT is_favorite WHERE id = ?1",
+        "UPDATE tracks
+         SET is_favorite = NOT is_favorite,
+             in_library = CASE WHEN NOT is_favorite THEN 1 ELSE in_library END
+         WHERE id = ?1",
         params![track_id],
     )?;
     Ok(())
@@ -1425,7 +1517,7 @@ pub fn toggle_favorite(conn: &Connection, track_id: &str) -> Result<()> {
 /// Increment the play count of a track.
 pub fn increment_play_count(conn: &Connection, track_id: &str) -> Result<()> {
     conn.execute(
-        "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
+        "UPDATE tracks SET play_count = play_count + 1, in_library = 1 WHERE id = ?1",
         params![track_id],
     )?;
     let now = std::time::SystemTime::now()
@@ -1455,19 +1547,21 @@ pub fn get_favorite_tracks(conn: &Connection) -> Result<Vec<Track>> {
     result
 }
 
-/// Return tracks for Daily Mix (random mix of favorites, top played, and others).
+/// Return tracks for Daily Mix (random mix of favorites, top played, and engaged library tracks).
 pub fn get_daily_mix(conn: &Connection) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         ORDER BY 
+         WHERE {VISIBLE_LIBRARY_TRACK_SQL}
+         ORDER BY
             (t.is_favorite * 10) + t.play_count + (RANDOM() % 20) DESC
-         LIMIT 20",
-    )?;
+         LIMIT 20"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let result: Result<Vec<_>, _> = stmt.query_map([], track_row_mapper)?.collect();
     result
 }
@@ -1477,16 +1571,18 @@ fn rank_tracks_for_space<F>(conn: &Connection, scorer: F) -> Result<Vec<Track>>
 where
     F: Fn(& crate::system_one::TrackSystemOneProfile) -> f64,
 {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
+         WHERE {VISIBLE_LIBRARY_TRACK_SQL}
          ORDER BY RANDOM()
-         LIMIT 200",
-    )?;
+         LIMIT 200"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let candidates: Vec<Track> = stmt
         .query_map([], track_row_mapper)?
         .filter_map(Result::ok)
@@ -1572,34 +1668,36 @@ pub fn get_track_by_id(conn: &Connection, track_id: &str) -> Result<Option<Track
 
 /// Return a track similar to the given track_id based on genre, or fallback to random.
 pub fn get_similar_track(conn: &Connection, track_id: &str) -> Result<Option<Track>> {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE t.id != ?1 AND t.genre = (SELECT genre FROM tracks WHERE id = ?1) AND t.genre IS NOT NULL
+         WHERE t.id != ?1 AND t.genre = (SELECT genre FROM tracks WHERE id = ?1) AND t.genre IS NOT NULL AND {VISIBLE_LIBRARY_TRACK_SQL}
          ORDER BY RANDOM()
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query_map(params![track_id], track_row_mapper)?;
     if let Some(Ok(track)) = rows.next() {
         return Ok(Some(track));
     }
 
-    // Fallback: random track
-    let mut fallback_stmt = conn.prepare(
+    // Fallback: random visible library track
+    let fallback_sql = format!(
         "SELECT t.id, t.title, t.duration, al.cover_url as cover_url, t.file_path,
                 (SELECT GROUP_CONCAT(a2.name, ', ') FROM track_artists ta2 JOIN artists a2 ON ta2.artist_id = a2.id WHERE ta2.track_id = t.id) AS artist, al.title AS album, t.is_favorite, t.play_count, t.genre,
                 t.source_type, t.video_id
          FROM tracks t
          JOIN albums al ON al.id = t.album_id
          JOIN artists a ON a.id = al.artist_id
-         WHERE t.id != ?1
+         WHERE t.id != ?1 AND {VISIBLE_LIBRARY_TRACK_SQL}
          ORDER BY RANDOM()
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    );
+    let mut fallback_stmt = conn.prepare(&fallback_sql)?;
     let mut fallback_rows = fallback_stmt.query_map(params![track_id], track_row_mapper)?;
     if let Some(Ok(track)) = fallback_rows.next() {
         return Ok(Some(track));
@@ -2828,6 +2926,7 @@ fn fts5_escape(query: &str) -> String {
 pub struct GlobalSearchResult {
     pub library_tracks: Vec<Track>,
     pub youtube_tracks: Vec<Track>,
+    pub youtube_collections: Vec<crate::downloader::YouTubeCollection>,
 }
 
 #[tauri::command]
@@ -2840,7 +2939,8 @@ pub async fn global_search(
     global_search_with_persist(state, query, source, yt_limit, true).await
 }
 
-/// Persist remote YouTube search rows only when caller policy permits it (host / paired write clients).
+/// Persist valid playable YouTube single-video rows as background FK placeholders
+/// (`in_library = 0`) only when caller policy permits it (host / paired write clients).
 pub fn persist_youtube_results_if_enabled(
     conn: &Connection,
     youtube_tracks: &[Track],
@@ -2848,6 +2948,15 @@ pub fn persist_youtube_results_if_enabled(
 ) {
     if persist_youtube && !youtube_tracks.is_empty() {
         for yt_track in youtube_tracks {
+            if yt_track.source_type == SourceType::Stream {
+                let valid_vid = yt_track
+                    .video_id
+                    .as_deref()
+                    .is_some_and(crate::streamer::is_valid_video_id);
+                if !valid_vid || yt_track.duration == 0 {
+                    continue;
+                }
+            }
             let _ = insert_track(conn, yt_track);
         }
     }
@@ -2862,12 +2971,14 @@ pub async fn global_search_with_persist(
 ) -> Result<GlobalSearchResult, String> {
     let mut library_tracks = Vec::new();
     let mut youtube_tracks = Vec::new();
+    let mut youtube_collections = Vec::new();
     let trimmed = query.trim().to_string();
 
     if trimmed.is_empty() {
         return Ok(GlobalSearchResult {
             library_tracks,
             youtube_tracks,
+            youtube_collections,
         });
     }
 
@@ -2880,8 +2991,8 @@ pub async fn global_search_with_persist(
     if source == "youtube" || source == "both" {
         let yt_query = trimmed.clone();
         let limit = yt_limit.unwrap_or(20);
-        let results = tokio::task::spawn_blocking(move || {
-            crate::downloader::search_youtube(yt_query, Some(limit))
+        let (results, collections) = tokio::task::spawn_blocking(move || {
+            crate::downloader::search_youtube_classified(yt_query, Some(limit))
         })
         .await
         .map_err(|e| format!("YouTube search task failed: {}", e))?
@@ -2895,6 +3006,7 @@ pub async fn global_search_with_persist(
                 )
             })
             .collect();
+        youtube_collections = collections;
         if persist_youtube && !youtube_tracks.is_empty() {
             if let Ok(conn) = state.conn.lock() {
                 persist_youtube_results_if_enabled(&conn, &youtube_tracks, true);
@@ -2905,6 +3017,7 @@ pub async fn global_search_with_persist(
     Ok(GlobalSearchResult {
         library_tracks,
         youtube_tracks,
+        youtube_collections,
     })
 }
 
@@ -4573,5 +4686,67 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count_enabled, 1);
+    }
+
+    #[test]
+    fn test_cleanup_and_visibility_filter_block_corrupt_and_unengaged_streams() {
+        let conn = test_db();
+        let local = sample_track("local-ok", "Real Local", "Artist", "Album");
+        insert_track(&conn, &local).unwrap();
+
+        let corrupt_mix = Track {
+            file_path: "yt:RDYcpMVsvK8pk".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("RDYcpMVsvK8pk".to_string()),
+            duration: 0,
+            ..sample_track("bad-mix", "Mix - Bad", "Unknown Artist", "Mix")
+        };
+        let corrupt_channel = Track {
+            file_path: "yt:UCnViSbCfRPqGP1xhZqWA2OA".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("UCnViSbCfRPqGP1xhZqWA2OA".to_string()),
+            duration: 0,
+            ..sample_track("bad-chan", "MADISON B", "MADISON B", "Channel")
+        };
+        let unengaged_search = Track {
+            file_path: "yt:OSb-X_YkLg4".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("OSb-X_YkLg4".to_string()),
+            duration: 128,
+            ..sample_track("stale-trailer", "The Madison | Official Trailer", "Paramount Plus", "Trailer")
+        };
+        let engaged_stream = Track {
+            file_path: "yt:YcpMVsvK8pk".to_string(),
+            source_type: SourceType::Stream,
+            video_id: Some("YcpMVsvK8pk".to_string()),
+            duration: 269,
+            ..sample_track("good-stream", "bittersweet", "Madison Beer", "Locket")
+        };
+        insert_track(&conn, &corrupt_mix).unwrap();
+        insert_track(&conn, &corrupt_channel).unwrap();
+        insert_track(&conn, &unengaged_search).unwrap();
+        insert_track(&conn, &engaged_stream).unwrap();
+        increment_play_count(&conn, "good-stream").unwrap();
+
+        // Visibility filters hide corrupt & unengaged rows even before cleanup runs.
+        let dm = get_daily_mix(&conn).unwrap();
+        assert!(dm.iter().any(|t| t.id == "local-ok"));
+        assert!(dm.iter().any(|t| t.id == "good-stream"));
+        assert!(!dm.iter().any(|t| t.id == "bad-mix" || t.id == "bad-chan" || t.id == "stale-trailer"));
+
+        let fs = get_focus_space(&conn).unwrap();
+        assert!(!fs.iter().any(|t| t.id == "bad-mix" || t.id == "bad-chan" || t.id == "stale-trailer"));
+
+        let s = search_tracks(&conn, "Madison").unwrap();
+        assert!(s.iter().any(|t| t.id == "good-stream"));
+        assert!(!s.iter().any(|t| t.id == "bad-mix" || t.id == "bad-chan" || t.id == "stale-trailer"));
+
+        // Self-healing cleanup deletes corrupt + stale rows and keeps local + engaged tracks.
+        let removed = cleanup_corrupt_and_unengaged_streams(&conn).unwrap();
+        assert_eq!(removed, 3);
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 2);
     }
 }

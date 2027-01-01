@@ -21,6 +21,9 @@
     Layers,
     Check,
     ListPlus,
+    ListMusic,
+    ChevronDown,
+    ChevronUp,
     Radio,
   } from '@lucide/svelte'
   import { onMount, onDestroy } from 'svelte'
@@ -37,6 +40,10 @@
   let activeGenre = $derived(searchState.activeGenre)
   let filteredTracks: Track[] = $state([])
   let youtubeResults: any[] = $state([])
+  let youtubeCollections: any[] = $state([])
+  let collectionLoadingId = $state('')
+  let expandedCollectionId = $state('')
+  let expandedCollectionTracks: Record<string, Track[]> = $state({})
   let isLoadingMore = $state(false)
   let isSearching = $state(false)
   let isSearchingYoutube = $state(false)
@@ -115,19 +122,106 @@
    * up-next list is visible and reorderable and there is no silent gap while
    * yt-dlp resolves the next track.
    */
-  async function playYoutubeResult(result: any) {
+  /** Play a single YouTube track immediately without waiting for Mix expansion. */
+  function playYoutubeSingle(result: any) {
+    audioState.playSingleYoutubeTrack(result)
+  }
+
+  /** Start a dynamic YouTube Radio Mix seeded from a single search result. */
+  async function playYoutubeMixForResult(result: any) {
     mixLoadingId = result.video_id
     try {
       const mix = (await call('youtube_mix', { videoId: result.video_id })) as any[]
       const tracks = mix.map(mapRustTrack).filter((t) => t.id !== result.id)
-      audioState.playTrack(result, [result, ...tracks])
+      await audioState.startDynamicYoutubeMix(
+        result.video_id,
+        `Mix - ${result.title}`,
+        [result, ...tracks],
+      )
     } catch (e) {
       // Offline, or yt-dlp unavailable. Play the clicked track on its own
       // rather than refusing to play anything at all.
       toasts.error(i18n.t('search.mix_failed', { error: String(e) }))
-      audioState.playTrack(result, [result])
+      audioState.playSingleYoutubeTrack(result)
     } finally {
       mixLoadingId = ''
+    }
+  }
+
+  async function fetchCollectionTracks(col: any): Promise<Track[]> {
+    const cached = expandedCollectionTracks[col.id]
+    if (cached && cached.length > 0) return cached
+    const raw =
+      col.kind === 'mix'
+        ? ((await call('youtube_mix', { mixId: col.id, url: col.url, limit: 15 })) as any[])
+        : ((await call('youtube_playlist', { playlistId: col.id, url: col.url, limit: 25 })) as any[])
+    const mapped = raw.map(mapRustTrack)
+    expandedCollectionTracks = { ...expandedCollectionTracks, [col.id]: mapped }
+    return mapped
+  }
+
+  async function playYoutubeCollection(col: any) {
+    collectionLoadingId = col.id
+    try {
+      if (col.kind === 'mix') {
+        const tracks = await fetchCollectionTracks(col)
+        await audioState.startDynamicYoutubeMix(col.seed_video_id || col.id, col.title, tracks)
+      } else {
+        const tracks = await fetchCollectionTracks(col)
+        if (tracks.length > 0) {
+          audioState.playStaticYoutubePlaylist(tracks, col.title)
+        }
+      }
+    } catch (e) {
+      const key = col.kind === 'mix' ? 'search.mix_failed' : 'search.playlist_failed'
+      toasts.error(i18n.t(key, { error: String(e) }))
+    } finally {
+      collectionLoadingId = ''
+    }
+  }
+
+  async function toggleCollectionPreview(col: any) {
+    if (expandedCollectionId === col.id) {
+      expandedCollectionId = ''
+      return
+    }
+    collectionLoadingId = col.id
+    try {
+      await fetchCollectionTracks(col)
+      expandedCollectionId = col.id
+    } catch (e) {
+      const key = col.kind === 'mix' ? 'search.mix_failed' : 'search.playlist_failed'
+      toasts.error(i18n.t(key, { error: String(e) }))
+    } finally {
+      collectionLoadingId = ''
+    }
+  }
+
+  async function saveCollectionAsPlaylist(col: any) {
+    if (!authState.canWrite || col.kind !== 'playlist') return
+    collectionLoadingId = col.id
+    try {
+      const tracks = await fetchCollectionTracks(col)
+      if (tracks.length === 0) return
+      const created = (await call('create_playlist', {
+        name: col.title,
+        description: col.url || col.channel || '',
+        coverUrl: col.thumbnail_url || '',
+      })) as { id: string }
+      const trackIds: string[] = []
+      for (const tr of tracks) {
+        const tid = (await call('insert_stream_track', { track: toStreamTrack(tr) })) as string
+        if (tid) trackIds.push(tid)
+      }
+      if (trackIds.length > 0) {
+        await call('add_tracks_to_playlist', { playlistId: created.id, trackIds })
+      }
+      window.dispatchEvent(new CustomEvent('reloadTracks'))
+      toasts.success(i18n.t('search.saved_playlist_toast', { title: col.title, count: trackIds.length }))
+    } catch (e) {
+      toasts.error(i18n.t('search.add_playlist_error', { error: String(e) }))
+    } finally {
+      collectionLoadingId = ''
     }
   }
 
@@ -234,6 +328,8 @@
     searchState.activeGenre = genre
     searchState.searchQuery = genre
     youtubeResults = []
+    youtubeCollections = []
+    expandedCollectionId = ''
     youtubeError = null
     isSearching = true
     searchError = null
@@ -356,6 +452,8 @@
       ++searchReqSeq
       filteredTracks = []
       youtubeResults = []
+      youtubeCollections = []
+      expandedCollectionId = ''
       ytLimit = 20
       hasMoreYoutube = false
       isSearching = false
@@ -389,10 +487,12 @@
         const result = (await call('global_search', { query, source: currentSource, ytLimit: 20 })) as {
           library_tracks: any[]
           youtube_tracks: any[]
+          youtube_collections?: any[]
         }
         if (reqSeq !== searchReqSeq) return
         filteredTracks = result.library_tracks.map(mapRustTrack)
         youtubeResults = result.youtube_tracks.map(mapRustTrack)
+        youtubeCollections = Array.isArray(result.youtube_collections) ? result.youtube_collections : []
         hasMoreYoutube = currentSource !== 'library' && result.youtube_tracks.length >= 10
       } catch (err) {
         if (reqSeq !== searchReqSeq) return
@@ -431,7 +531,7 @@
         query,
         source: 'youtube',
         ytLimit: nextLimit,
-      })) as { library_tracks: any[]; youtube_tracks: any[] }
+      })) as { library_tracks: any[]; youtube_tracks: any[]; youtube_collections?: any[] }
       if (reqSeq !== searchReqSeq) return
       ytLimit = nextLimit
       const newTracks = result.youtube_tracks.map(mapRustTrack)
@@ -439,6 +539,13 @@
       const existing = new Set(youtubeResults.map((r: any) => r.video_id))
       const added = newTracks.filter((t: any) => !existing.has(t.video_id))
       youtubeResults = [...youtubeResults, ...added]
+      if (Array.isArray(result.youtube_collections) && result.youtube_collections.length > 0) {
+        const existingColIds = new Set(youtubeCollections.map((c: any) => c.id))
+        const addedCols = result.youtube_collections.filter((c: any) => !existingColIds.has(c.id))
+        if (addedCols.length > 0) {
+          youtubeCollections = [...youtubeCollections, ...addedCols]
+        }
+      }
       hasMoreYoutube = added.length > 0 && nextLimit < 100
     } catch (e) {
       if (reqSeq !== searchReqSeq) return
@@ -496,7 +603,7 @@
         }}
         oninput={(e) => (searchState.searchQuery = e.currentTarget.value)}
         placeholder={searchSource === 'youtube'
-          ? i18n.t('search.placeholder_yt')
+          ? i18n.t('search.placeholder_yt_url')
           : i18n.t('search.placeholder_listen')}
         aria-label={i18n.t('search.title')}
       />
@@ -663,6 +770,110 @@
       </section>
     {/if}
 
+    {#if youtubeCollections.length > 0}
+      <section class="youtube-section" aria-label={i18n.t('search.collections_heading')}>
+        <h2 class="youtube-heading"><ListMusic size="18" /> {i18n.t('search.collections_heading')}</h2>
+        <div class="youtube-collections-grid">
+          {#each youtubeCollections as col (col.id)}
+            <div class="yt-collection-card">
+              <div class="yt-collection-top">
+                {#if covers.usable(col.thumbnail_url)}
+                  <img
+                    src={covers.usable(col.thumbnail_url)}
+                    alt={col.title}
+                    class="yt-collection-thumb"
+                    loading="lazy"
+                    decoding="async"
+                    onerror={covers.handleError}
+                  />
+                {:else}
+                  <div class="yt-collection-thumb youtube-thumb-placeholder" aria-hidden="true">
+                    {#if col.kind === 'mix'}
+                      <Radio size="22" aria-hidden="true" />
+                    {:else}
+                      <ListMusic size="22" aria-hidden="true" />
+                    {/if}
+                  </div>
+                {/if}
+                <div class="yt-collection-info">
+                  <span class="yt-kind-badge" class:is-mix={col.kind === 'mix'}>
+                    {#if col.kind === 'mix'}
+                      <Radio size="11" aria-hidden="true" /> {i18n.t('search.badge_mix')}
+                    {:else}
+                      <ListMusic size="11" aria-hidden="true" /> {i18n.t('search.badge_playlist')}
+                    {/if}
+                  </span>
+                  <div class="youtube-title" title={col.title}>{col.title}</div>
+                  <div class="youtube-meta">
+                    {col.channel || 'YouTube'}{#if col.track_count} • {col.track_count}{/if}
+                  </div>
+                </div>
+              </div>
+              <div class="youtube-actions">
+                <button
+                  type="button"
+                  class="yt-action primary"
+                  disabled={collectionLoadingId === col.id}
+                  onclick={() => playYoutubeCollection(col)}
+                  aria-label={col.kind === 'mix'
+                    ? i18n.t('search.start_mix_aria', { title: col.title })
+                    : i18n.t('search.play_playlist_aria', { title: col.title })}
+                >
+                  {#if collectionLoadingId === col.id}
+                    <Radio size="14" /> {i18n.t('search.loading_mix')}
+                  {:else if col.kind === 'mix'}
+                    <Radio size="14" /> {i18n.t('search.start_mix')}
+                  {:else}
+                    <Play size="14" fill="currentColor" /> {i18n.t('search.play_playlist')}
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  class="yt-action"
+                  disabled={collectionLoadingId === col.id}
+                  onclick={() => toggleCollectionPreview(col)}
+                >
+                  {#if expandedCollectionId === col.id}
+                    <ChevronUp size="14" /> {i18n.t('search.hide_tracks')}
+                  {:else}
+                    <ChevronDown size="14" /> {i18n.t('search.preview_tracks')}
+                  {/if}
+                </button>
+                {#if authState.canWrite && col.kind === 'playlist'}
+                  <button
+                    type="button"
+                    class="yt-action"
+                    disabled={collectionLoadingId === col.id}
+                    onclick={() => saveCollectionAsPlaylist(col)}
+                  >
+                    <ListPlus size="14" /> {i18n.t('search.save_playlist')}
+                  </button>
+                {/if}
+              </div>
+              {#if expandedCollectionId === col.id && (expandedCollectionTracks[col.id]?.length ?? 0) > 0}
+                <div class="yt-preview-list">
+                  {#each expandedCollectionTracks[col.id] as item, idx (item.id)}
+                    <button
+                      type="button"
+                      class="yt-preview-row"
+                      onclick={() =>
+                        col.kind === 'mix'
+                          ? audioState.startDynamicYoutubeMix(col.seed_video_id || col.id, col.title, expandedCollectionTracks[col.id].slice(idx))
+                          : audioState.playStaticYoutubePlaylist(expandedCollectionTracks[col.id].slice(idx), col.title)}
+                    >
+                      <span class="yt-preview-idx">{idx + 1}</span>
+                      <span class="yt-preview-title">{item.title}</span>
+                      <span class="yt-preview-dur">{item.duration}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
     {#if youtubeError}
       <div class="empty-state">
         <p style="color: var(--text-error);">{i18n.t('search.youtube_error', { error: youtubeError })}</p>
@@ -698,19 +909,26 @@
                   {result.artist} • {result.duration}
                 </div>
                 <div class="youtube-actions">
-                  <!-- One button, because Play now *is* the mix: a separate
-                       "Mix" control would have done exactly the same thing. -->
                   <button
                     type="button"
                     class="yt-action primary"
-                    onclick={() => playYoutubeResult(result)}
+                    onclick={() => playYoutubeSingle(result)}
+                    aria-label={i18n.t('search.play_single_aria', { title: result.title })}
+                  >
+                    <Play size="14" fill="currentColor" /> {i18n.t('search.play')}
+                  </button>
+                  <button
+                    type="button"
+                    class="yt-action"
+                    onclick={() => playYoutubeMixForResult(result)}
                     disabled={mixLoadingId === result.video_id}
                     aria-label={i18n.t('search.play_mix_aria', { title: result.title })}
                   >
+                    <Radio size="14" />
                     {#if mixLoadingId === result.video_id}
-                      <Radio size="14" /> {i18n.t('search.loading_mix')}
+                      {i18n.t('search.loading_mix')}
                     {:else}
-                      <Play size="14" fill="currentColor" /> {i18n.t('search.play')}
+                      {i18n.t('search.mix_btn')}
                     {/if}
                   </button>
                   {#if authState.canPlayback || authState.isGuest}
@@ -768,7 +986,7 @@
       </section>
     {/if}
 
-    {#if filteredTracks.length === 0 && youtubeResults.length === 0 && !youtubeError && !isSearching && !isSearchingYoutube}
+    {#if filteredTracks.length === 0 && youtubeResults.length === 0 && youtubeCollections.length === 0 && !youtubeError && !isSearching && !isSearchingYoutube}
       <div class="empty-state">
         <p>{i18n.t('search.no_results')}</p>
         <p class="empty-hint">{i18n.t('search.no_results_hint')}</p>
@@ -1672,5 +1890,105 @@
     .modal {
       padding: 18px;
     }
+  }
+
+  .youtube-collections-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  .yt-collection-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--glass-raised);
+    border: 1px solid var(--glass-border);
+  }
+
+  .yt-collection-top {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .yt-collection-thumb {
+    width: 68px;
+    height: 68px;
+    border-radius: 10px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+
+  .yt-collection-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .yt-kind-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    align-self: flex-start;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--text-h);
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .yt-kind-badge.is-mix {
+    color: var(--accent);
+    background: rgba(30, 215, 96, 0.14);
+  }
+
+  .yt-preview-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding-top: 6px;
+    border-top: 1px solid var(--glass-border);
+  }
+
+  .yt-preview-row {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .yt-preview-row:hover {
+    background: var(--glass-hover);
+  }
+
+  .yt-preview-idx,
+  .yt-preview-dur {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .yt-preview-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

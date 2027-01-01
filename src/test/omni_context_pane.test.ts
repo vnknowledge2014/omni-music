@@ -35,6 +35,9 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
       repeatMode: 'off',
       autoEqEnabled: true,
       activeTab: 'artists',
+      playbackMode: 'mix',
+      activeCollectionTitle: 'Mix - Madison Beer',
+      lastPlaybackError: 'ERROR: [youtube] RDYcpMVsvK8: This video is unavailable',
     })
 
     const parsed = JSON.parse(raw)
@@ -47,6 +50,9 @@ describe('OmniContextPane helpers (Wave 5 G13 & G19)', () => {
     expect(parsed.activeDeviceName).toBe('MacBook Pro')
     expect(parsed.autoEqEnabled).toBe(true)
     expect(parsed.activeTab).toBe('artists')
+    expect(parsed.playbackMode).toBe('mix')
+    expect(parsed.activeCollectionTitle).toBe('Mix - Madison Beer')
+    expect(parsed.lastPlaybackError).toContain('RDYcpMVsvK8')
   })
 
   it('builds a complete idle context payload when no track is loaded', () => {

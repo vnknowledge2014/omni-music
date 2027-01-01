@@ -1,5 +1,5 @@
 /**
- * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 144
+ * Persisted Graph Agent Protocol (GAP 0.1.0-rc.1) operation catalog covering all 145
  * Omni Music query/mutation operations across the 7 native graph connectors
  * (`library`, `audio`, `sync`, `rooms`, `media`, `librarian`, `system`).
  */
@@ -34,7 +34,9 @@ const ALBUM_SELECTION = '{ id title artist_id artist_name year cover_url }'
 const ARTIST_SELECTION = '{ id name cover_url }'
 const PLAYLIST_SELECTION = '{ id name description cover_url created_at }'
 const LIBRARY_FOLDER_SELECTION = '{ id path }'
-const GLOBAL_SEARCH_SELECTION = `{ local_tracks ${TRACK_SELECTION} youtube_tracks ${TRACK_SELECTION} }`
+const YOUTUBE_COLLECTION_SELECTION =
+  '{ id kind title channel url thumbnail_url seed_video_id track_count }'
+const GLOBAL_SEARCH_SELECTION = `{ local_tracks ${TRACK_SELECTION} youtube_tracks ${TRACK_SELECTION} youtube_collections ${YOUTUBE_COLLECTION_SELECTION} }`
 const STREAM_MATCH_SELECTION = '{ matches { video_id track_id } }'
 const EQ_PRESET_SELECTION = '{ id name gains is_custom }'
 const CACHED_TRACK_EQ_SELECTION = '{ track_id bands }'
@@ -165,13 +167,16 @@ function normalizeFolders(raw: unknown): unknown {
 function normalizeGlobalSearch(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object') return raw
   const obj = raw as Record<string, unknown>
-  if (!('library_tracks' in obj) && 'local_tracks' in obj) {
+  const withCollections = Array.isArray(obj.youtube_collections)
+    ? obj
+    : { ...obj, youtube_collections: [] }
+  if (!('library_tracks' in withCollections) && 'local_tracks' in withCollections) {
     return {
-      ...obj,
-      library_tracks: obj.local_tracks,
+      ...withCollections,
+      library_tracks: withCollections.local_tracks,
     }
   }
-  return obj
+  return withCollections
 }
 
 function normalizeStreamMatches(raw: unknown): unknown {
@@ -817,7 +822,23 @@ const OPS_LIST: readonly GapOperationDef[] = [
     cmd: 'youtube_mix',
     kind: 'query',
     gqlField: 'youtubeMix',
-    args: [a('videoId', 'ID', camelAliases('videoId')), a('limit', 'Int')],
+    args: [
+      a('videoId', 'ID', camelAliases('videoId')),
+      a('mixId', 'ID', camelAliases('mixId')),
+      a('url', 'String'),
+      a('limit', 'Int'),
+    ],
+    selection: YOUTUBE_MIX_SELECTION,
+  },
+  {
+    cmd: 'youtube_playlist',
+    kind: 'query',
+    gqlField: 'youtubePlaylist',
+    args: [
+      a('playlistId', 'ID', camelAliases('playlistId')),
+      a('url', 'String'),
+      a('limit', 'Int'),
+    ],
     selection: YOUTUBE_MIX_SELECTION,
   },
   {

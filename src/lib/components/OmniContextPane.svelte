@@ -643,6 +643,9 @@
       autoEqEnabled: audioState.autoEqEnabled,
       activeTab: activeTab ?? null,
       personalQueue: audioState.upcomingQueue ?? [],
+      playbackMode: isRoomMode ? 'single' : audioState.activePlaybackMode,
+      activeCollectionTitle: isRoomMode ? null : audioState.activeCollectionTitle,
+      lastPlaybackError: isRoomMode ? null : audioState.error,
     });
 
     if (roomSync.isInRoom && roomSync.currentRoom) {

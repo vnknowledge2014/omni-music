@@ -261,11 +261,11 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
         );
     }
 
-    // Exact 148 operations count (94 exposed + 41 desktop + 9 agent + 4 subscriptions)
+    // Exact 149 operations count (95 exposed + 41 desktop + 9 agent + 4 subscriptions)
     assert_eq!(
         all_ops.len(),
-        148,
-        "expected exactly 148 operations (94 exposed + 41 desktop + 9 agent + 4 subscriptions), got {}",
+        149,
+        "expected exactly 149 operations (95 exposed + 41 desktop + 9 agent + 4 subscriptions), got {}",
         all_ops.len()
     );
 
@@ -280,7 +280,7 @@ async fn m3_139_operation_parity_snapshot_and_multilingual_discovery() {
         })
         .collect();
 
-    assert_eq!(EXPOSED_COMMANDS.len(), 94);
+    assert_eq!(EXPOSED_COMMANDS.len(), 95);
     assert_eq!(DESKTOP_ONLY_COMMANDS_SPEC.len(), 41);
     assert_eq!(AGENT_ONLY_OPS.len(), 9);
     assert_eq!(SUBSCRIPTION_OPS.len(), 4);
@@ -485,7 +485,7 @@ async fn m3_exhaustive_rbac_matrix_148_x_6_and_approval_gate() {
         }
     }
 
-    assert_eq!(checked_pairs, 148 * 6);
+    assert_eq!(checked_pairs, 149 * 6);
 
     // Runtime execution checks through OmniGapEngine::execute for critical subtle boundaries:
     let guest_ctx = ctx_for(&engine, &OmniCallerCtx::guest(ip()), false);
@@ -2258,8 +2258,8 @@ async fn m3_schema_zero_opaque_json_and_field_projection() {
             }
         }
     }
-    assert_eq!(total_ops, 148, "expected 148 operations across 7 branches");
-    assert_eq!(checked_qm, 144, "expected 144 Query/Mutation ops (148 - 4 subscriptions)");
+    assert_eq!(total_ops, 149, "expected 149 operations across 7 branches");
+    assert_eq!(checked_qm, 145, "expected 145 Query/Mutation ops (149 - 4 subscriptions)");
     assert!(
         opaque_hits.is_empty(),
         "found forbidden opaque top-level JSON Query/Mutation returns: {opaque_hits:#?}"

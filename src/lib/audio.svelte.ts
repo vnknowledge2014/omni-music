@@ -149,6 +149,8 @@ import {
   type Track,
 } from './trackNormalize'
 
+export type YoutubePlaybackMode = 'single' | 'playlist' | 'mix'
+
 export {
   formatDuration,
   parseDurationSeconds,
@@ -369,6 +371,11 @@ function createAudioState() {
   let isShuffle = $state(false)
   /** Repeat mode: none, all, one. */
   let repeatMode: 'none' | 'all' | 'one' = $state('none')
+  /** Active YouTube playback mode: single video, static playlist, or dynamic radio mix. */
+  let activePlaybackMode: YoutubePlaybackMode = $state('single')
+  let activeCollectionTitle: string | null = $state(null)
+  let activeMixSeedId: string | null = $state(null)
+  let isRefillingMix = false
   /** True once enough metadata has loaded to know the duration. */
   let isReady = $state(false)
   /** True if the track has actually been loaded into the backend engine. */
@@ -2612,15 +2619,38 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     resolveQueueMatches()
   }
 
-  /**
-   * Start playing a specific track.
-   */
-  function playTrack(track: Track, tracks?: Track[]) {
+  function detectYoutubeContainer(track: Track): { kind: 'playlist' | 'mix'; id: string } | null {
+    const raw = youtubeVideoId(track).trim()
+    if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) return null
+    if (raw.length > 11 && raw.startsWith('RD')) return { kind: 'mix', id: raw }
+    if (
+      raw.length > 11 &&
+      (raw.startsWith('PL') ||
+        raw.startsWith('OLAK5uy_') ||
+        raw.startsWith('UU') ||
+        raw.startsWith('FL') ||
+        raw.startsWith('LL'))
+    ) {
+      return { kind: 'playlist', id: raw }
+    }
+    return null
+  }
+
+  function playTrackInternal(
+    track: Track,
+    tracks: Track[] | undefined,
+    mode: YoutubePlaybackMode,
+    collectionTitle: string | null,
+    mixSeedId: string | null,
+  ) {
     if (!isTauri() && !isRoomSyncActive()) {
       audio.unlockSync()
     }
     autoplayBlocked = false
     disarmPersonalGestureUnlock()
+    activePlaybackMode = mode
+    activeCollectionTitle = collectionTitle
+    activeMixSeedId = mixSeedId
     if (tracks && tracks.length > 0) {
       const index = tracks.findIndex((t) => t.id === track.id)
       setQueueInternal(tracks, index >= 0 ? index : 0)
@@ -2653,6 +2683,81 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     applyTrackAndPlayState()
     persistState()
     publishState(true)
+  }
+
+  /**
+   * Start playing a specific track (with deterministic self-healing fallback if a
+   * legacy/stale DB entry holds a YouTube Mix `RD...` or Playlist `PL...` ID).
+   */
+  function playTrack(track: Track, tracks?: Track[]) {
+    const container = detectYoutubeContainer(track)
+    if (container) {
+      if (container.kind === 'mix') {
+        void startDynamicYoutubeMix(container.id, track.title || container.id)
+      } else {
+        void (async () => {
+          try {
+            const raw = (await call('youtube_playlist', { playlistId: container.id, limit: 25 })) as any[]
+            const mapped = raw.map(mapRustTrack).filter((t) => !detectYoutubeContainer(t))
+            if (mapped.length > 0) {
+              playStaticYoutubePlaylist(mapped, track.title || container.id)
+            } else {
+              error = `Không tìm thấy bài hát hợp lệ trong playlist ${container.id}`
+              toasts.error(error)
+            }
+          } catch (e) {
+            error = String(e)
+            toasts.error(i18n.t('search.playlist_failed', { error: String(e) }))
+          }
+        })()
+      }
+      return
+    }
+    playTrackInternal(track, tracks, 'single', null, null)
+  }
+
+  /** Play a single YouTube track directly without waiting for Mix expansion. */
+  function playSingleYoutubeTrack(track: Track) {
+    playTrackInternal(track, [track], 'single', null, null)
+  }
+
+  /** Play an expanded static YouTube playlist in order. */
+  function playStaticYoutubePlaylist(tracks: Track[], title: string) {
+    const valid = tracks.filter((t) => !detectYoutubeContainer(t))
+    if (valid.length === 0) return
+    playTrackInternal(valid[0], valid, 'playlist', title, null)
+  }
+
+  /** Start or expand a dynamic YouTube Radio Mix (`RD...` ID, URL, or 11-char seed video ID). */
+  async function startDynamicYoutubeMix(
+    seedOrMixId: string,
+    title: string,
+    initialTracks?: Track[],
+  ) {
+    try {
+      let tracks: Track[]
+      if (initialTracks && initialTracks.length > 0) {
+        tracks = initialTracks.filter((t) => !detectYoutubeContainer(t))
+      } else {
+        const isMixId = seedOrMixId.startsWith('RD') && seedOrMixId.length > 11
+        const payload = isMixId
+          ? { mixId: seedOrMixId, limit: 15 }
+          : seedOrMixId.startsWith('http://') || seedOrMixId.startsWith('https://')
+            ? { url: seedOrMixId, limit: 15 }
+            : { videoId: seedOrMixId, limit: 15 }
+        const raw = (await call('youtube_mix', payload)) as any[]
+        tracks = raw.map(mapRustTrack).filter((t) => !detectYoutubeContainer(t))
+      }
+      if (tracks.length === 0) {
+        error = `Không mở được YouTube Mix (${title})`
+        toasts.error(error)
+        return
+      }
+      playTrackInternal(tracks[0], tracks, 'mix', title, seedOrMixId)
+    } catch (e) {
+      error = String(e)
+      toasts.error(i18n.t('search.mix_failed', { error: String(e) }))
+    }
   }
 
   /** Toggle play/pause. */
@@ -2879,6 +2984,42 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     // Tell the other devices immediately, so they mirror this choice rather
     // than waiting a second and, worse, making their own.
     publishState(true)
+
+    // Proactive Radio Mix refill: keep dynamic Mix playing continuously without stalling.
+    if (
+      activePlaybackMode === 'mix' &&
+      unplayed.length <= 2 &&
+      !isRefillingMix &&
+      currentTrack &&
+      !isMirroring
+    ) {
+      const refillGen = playGeneration
+      const seedTrack = currentTrack
+      isRefillingMix = true
+      suggestNextTracks(seedTrack)
+        .then((suggestions: any[]) => {
+          if (refillGen !== playGeneration || activePlaybackMode !== 'mix') return
+          const existingIds = new Set([
+            ...(currentTrack ? [currentTrack.id] : []),
+            ...unplayed.map((t) => t.id),
+            ...playbackHistory.map((t) => t.id),
+          ])
+          for (const s of suggestions) {
+            const mapped = mapRustTrack(s)
+            if (mapped?.id && !existingIds.has(mapped.id)) {
+              existingIds.add(mapped.id)
+              unplayed = [...unplayed, mapped]
+              baseQueue = [...baseQueue, mapped]
+            }
+          }
+          publishedQueueSig = ''
+          publishState(true)
+        })
+        .catch(() => {})
+        .finally(() => {
+          isRefillingMix = false
+        })
+    }
   }
 
   /** Go back to the previous track in history. */
@@ -3443,8 +3584,14 @@ Hãy thông báo kết quả cho người dùng. Nếu trước đó người d�
     get autoEqEnabled() { return autoEqEnabled },
     get wasPlayingBeforeRoom() { return wasPlayingBeforeRoom },
     get autoplayBlocked() { return autoplayBlocked },
+    get activePlaybackMode() { return activePlaybackMode },
+    get activeCollectionTitle() { return activeCollectionTitle },
+    get activeMixSeedId() { return activeMixSeedId },
 
     playTrack,
+    playSingleYoutubeTrack,
+    playStaticYoutubePlaylist,
+    startDynamicYoutubeMix,
     playQueued,
     togglePlay,
     unlockPersonalAudio,

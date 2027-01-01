@@ -86,9 +86,21 @@ type LibraryFolder {
     path: String!
 }
 
+type YouTubeCollection {
+    id: ID!
+    kind: String!
+    title: String!
+    channel: String!
+    url: String!
+    thumbnail_url: String!
+    seed_video_id: String
+    track_count: Int
+}
+
 type GlobalSearchResult {
     local_tracks: [Track!]!
     youtube_tracks: [Track!]!
+    youtube_collections: [YouTubeCollection!]!
 }
 
 type StreamMatchEntry {
@@ -1176,13 +1188,13 @@ impl Connector for LibraryConnector {
                     Vec::new()
                 };
 
-                let yt_tracks = if want_yt && !query.trim().is_empty() {
+                let (yt_tracks, yt_collections) = if want_yt && !query.trim().is_empty() {
                     let q_clone = query.clone();
-                    let yt_res = tokio::task::spawn_blocking(move || {
-                        crate::downloader::search_youtube(q_clone, yt_limit)
+                    let (yt_res, cols) = tokio::task::spawn_blocking(move || {
+                        crate::downloader::search_youtube_classified(q_clone, yt_limit)
                     })
                     .await
-                    .unwrap_or_else(|_| Ok(Vec::new()))
+                    .unwrap_or_else(|_| Ok((Vec::new(), Vec::new())))
                     .unwrap_or_default();
                     let tracks: Vec<crate::db::Track> = yt_res
                         .iter()
@@ -1200,14 +1212,15 @@ impl Connector for LibraryConnector {
                             Ok(())
                         });
                     }
-                    tracks
+                    (tracks, cols)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
 
                 let val = json!({
                     "local_tracks": local_tracks,
                     "youtube_tracks": yt_tracks,
+                    "youtube_collections": yt_collections,
                 });
                 ok_single_object_stream(Some(val))
             }

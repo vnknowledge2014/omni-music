@@ -1,4 +1,4 @@
-//! `media` GAP Connector (`TrustTier::T2`, spotlighted, 13 operations including `downloadProgress` subscription).
+//! `media` GAP Connector (`TrustTier::T2`, spotlighted, 14 operations including `downloadProgress` subscription).
 //!
 //! All T2 external/network operations are spotlighted cleanly through GAP policy (`omni_music.cedar`
 //! Rule 3 + Rule 11). `downloadYoutube` integrates with durable `TaskEngine` / `SqliteTaskStore`
@@ -47,6 +47,7 @@ type YouTubeSearchResult {
     duration_string: String!
     thumbnail_url: String!
     view_count: Int!
+    item_kind: String
 }
 
 type StreamTrack {
@@ -179,7 +180,8 @@ type MediaEvent {
 type Query {
     searchYoutube(query: String!, limit: Int): [YouTubeSearchResult!]!
     streamYoutubeSearch(query: String!, limit: Int): [StreamTrack!]!
-    youtubeMix(videoId: ID, video_id: ID, limit: Int): [YouTubeMixTrack!]!
+    youtubeMix(videoId: ID, video_id: ID, mixId: ID, mix_id: ID, url: String, limit: Int): [YouTubeMixTrack!]!
+    youtubePlaylist(playlistId: ID, playlist_id: ID, url: String, limit: Int): [YouTubeMixTrack!]!
     fetchLyrics(
         title: String!,
         artist: String!,
@@ -813,10 +815,15 @@ impl Connector for MediaConnector {
                 ex("Tìm luồng phát YouTube trực tiếp trên desktop", "query { streamYoutubeSearch(query: \"acoustic\") { video_id title } }"),
                 ex("桌面端搜索YouTube在线流媒体", "query { streamYoutubeSearch(query: \"jazz\") { video_id title } }"),
             ], "", false, vec!["video_id"]),
-            op_desc("youtubeMix", ProtoOpKind::Query, SideEffectHint::SeNone, "Fetch related YouTube mix radio recommendations for a video ID.", vec![
+            op_desc("youtubeMix", ProtoOpKind::Query, SideEffectHint::SeNone, "Fetch related YouTube dynamic mix radio recommendations for a video ID, RD mix ID, or watch?v=...&list=RD... URL.", vec![
                 ex("Get YouTube mix recommendations", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\", limit: 10) { id title artist duration video_id } }"),
                 ex("Lấy danh sách gợi ý nhạc tương tự từ YouTube Mix", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") { id title artist } }"),
                 ex("获取YouTube电台混音推荐", "query { youtubeMix(videoId: \"dQw4w9WgXcQ\") { id title artist } }"),
+            ], "", false, vec!["id"]),
+            op_desc("youtubePlaylist", ProtoOpKind::Query, SideEffectHint::SeNone, "Expand a static YouTube playlist (PL..., OLAK5uy_..., UU..., FL...) or dynamic RD... mix URL/ID into playable individual tracks.", vec![
+                ex("Expand a YouTube playlist URL into playable tracks", "query { youtubePlaylist(playlistId: \"PL3NVXx339FHWovej5FfYCTyRrKxpatyIR\", limit: 20) { id title artist duration video_id } }"),
+                ex("Mở rộng playlist YouTube tĩnh thành danh sách bài hát", "query { youtubePlaylist(url: \"https://www.youtube.com/playlist?list=PL3NVXx339FHWovej5FfYCTyRrKxpatyIR\") { id title artist } }"),
+                ex("展开YouTube静态播放列表为可播放曲目", "query { youtubePlaylist(playlistId: \"PL3NVXx339FHWovej5FfYCTyRrKxpatyIR\") { id title artist } }"),
             ], "", false, vec!["id"]),
             op_desc("fetchLyrics", ProtoOpKind::Query, SideEffectHint::SeNone, "Fetch synced or plain lyrics from local cache, tags, or LRCLIB.", vec![
                 ex("Fetch lyrics for a track", "query { fetchLyrics(title: \"Yellow\", artist: \"Coldplay\") { trackName artistName syncedLyrics plainLyrics source } }"),
@@ -939,7 +946,7 @@ impl Connector for MediaConnector {
                 ok_object_stream(streams)
             }
             "youtubeMix" => {
-                let video_id = req_str(&args, &["videoId", "video_id"])?;
+                let target = req_str(&args, &["videoId", "video_id", "mixId", "mix_id", "url"])?;
                 let limit = arg_u32(&args, &["limit"]);
                 let db_guard = self
                     .handles
@@ -950,7 +957,32 @@ impl Connector for MediaConnector {
                     .as_deref()
                     .or(self.handles.headless_db.as_deref());
                 let tracks =
-                    crate::streamer::youtube_mix_with_db(db_ref, video_id, limit)
+                    crate::streamer::youtube_mix_with_db(db_ref, target, limit)
+                        .await
+                        .map_err(ngc_from_domain_err)?;
+
+                let rows = tracks
+                    .into_iter()
+                    .map(|t| {
+                        serde_json::to_value(t)
+                            .map_err(|e| ngc_invalid(format!("serialize error: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ok_object_stream(rows)
+            }
+            "youtubePlaylist" => {
+                let target = req_str(&args, &["playlistId", "playlist_id", "url"])?;
+                let limit = arg_u32(&args, &["limit"]);
+                let db_guard = self
+                    .handles
+                    .app_handle
+                    .as_ref()
+                    .and_then(|app| app.try_state::<crate::db::DbState>());
+                let db_ref = db_guard
+                    .as_deref()
+                    .or(self.handles.headless_db.as_deref());
+                let tracks =
+                    crate::streamer::youtube_playlist_with_db(db_ref, target, limit)
                         .await
                         .map_err(ngc_from_domain_err)?;
 

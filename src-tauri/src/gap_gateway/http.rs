@@ -925,6 +925,7 @@ pub fn check_graphql_or_chat_rate_limit(
             != Some("library");
     let is_heavy = text.contains("searchYoutube")
         || text.contains("youtubeMix")
+        || text.contains("youtubePlaylist")
         || text.contains("fetchLyrics")
         || text.contains("analyzeTrack")
         || text.contains("analyzeEq")

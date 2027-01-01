@@ -20,6 +20,9 @@ export interface AudioContextInput {
   autoEqEnabled: boolean
   activeTab?: string | null
   personalQueue?: Array<{ id: string; title: string; artist: string }>
+  lastPlaybackError?: string | null
+  playbackMode?: 'single' | 'playlist' | 'mix'
+  activeCollectionTitle?: string | null
 }
 
 export const A2A_DEFAULT_SESSION_ID = 'omni-a2a-default-session'
@@ -58,6 +61,9 @@ export function buildAgentContextPayload(state: AudioContextInput): string {
       autoEqEnabled: state.autoEqEnabled,
       activeTab: state.activeTab ?? null,
       personalQueue: state.personalQueue ?? [],
+      playbackMode: state.playbackMode ?? 'single',
+      activeCollectionTitle: state.activeCollectionTitle ?? null,
+      lastPlaybackError: state.lastPlaybackError ?? null,
     })
   }
 
@@ -82,6 +88,9 @@ export function buildAgentContextPayload(state: AudioContextInput): string {
     autoEqEnabled: state.autoEqEnabled,
     activeTab: state.activeTab ?? null,
     personalQueue: state.personalQueue ?? [],
+    playbackMode: state.playbackMode ?? 'single',
+    activeCollectionTitle: state.activeCollectionTitle ?? null,
+    lastPlaybackError: state.lastPlaybackError ?? null,
   })
 }
 
